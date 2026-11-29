@@ -88,6 +88,13 @@ from .measure import (
     measurement_failed_detail,
 )
 from .memory import node_payload, normalize_payload
+from .stagnation import (
+    RepairStagnationTracker,
+    StalledRepairError,
+    repair_fingerprint,
+    repair_stagnation_enabled,
+    repair_stagnation_limit,
+)
 from .models import ExecutionPlan, PlanNode, PlanStatus, TaskIntent
 from .prompts import (
     FORMATTER_SYSTEM_PROMPT,
@@ -13239,6 +13246,16 @@ def _call_llm_with_repair(
     endorsed_paths: set[str] = set()
     last_signature: frozenset | None = None
     signature_streak = 0
+    # Repair stagnation (2026-11-29): behind
+    # FREETALON_REPAIR_STAGNATION_ENABLED (default off), a
+    # tracker fingerprints each failed attempt in this call
+    # (see stagnation.py). Flag off, the tracker is None and
+    # nothing in this loop changes.
+    stagnation_tracker = (
+        RepairStagnationTracker(limit=repair_stagnation_limit())
+        if repair_stagnation_enabled()
+        else None
+    )
     # Seed with approaches rejected in an earlier planning call, in
     # order, deduplicated — the first repair prompt of this call already
     # names them (retry #20).
@@ -13396,10 +13413,31 @@ def _call_llm_with_repair(
             # before any budget decision, so an attempt that ends
             # the call (budget exhausted, stuck detection) is
             # persisted exactly like one that earns a repair.
+            # Repair stagnation (2026-11-29): fingerprint this
+            # failed attempt (normalized delta + failure
+            # signature) before the record is written, so a
+            # stalled attempt is recorded AS stalled. Empty plans
+            # are exempt, like the stuck detector below: they
+            # carry their own grounded escalation.
+            stagnation_fp = None
+            stagnation_count = 0
+            stagnation_stalled = False
+            if stagnation_tracker is not None and not isinstance(
+                exc, EmptyPlanError
+            ):
+                stagnation_fp = repair_fingerprint(
+                    response_text, error_codes, [str(exc)]
+                )
+                stagnation_count = stagnation_tracker.observe(
+                    stagnation_fp
+                )
+                stagnation_stalled = stagnation_tracker.stalled(
+                    stagnation_fp
+                )
             _record_planner_attempt(
                 phase=attempt_phase,
                 attempt=attempt_no,
-                outcome="rejected",
+                outcome="stalled" if stagnation_stalled else "rejected",
                 response_text=response_text,
                 error_codes=error_codes,
                 errors=[str(exc)],
@@ -13408,6 +13446,24 @@ def _call_llm_with_repair(
                 )
                 or (),
             )
+            if stagnation_stalled and stagnation_fp is not None:
+                stalled_error = StalledRepairError(
+                    "Repair loop stalled: the same failure "
+                    "signature repeated with a materially "
+                    f"identical repair delta {stagnation_count} "
+                    "times in this planning call (fingerprint "
+                    f"{stagnation_fp.fingerprint[:16]}), so this "
+                    "repair path stops early instead of spending "
+                    "the remaining attempts. Outcome: stalled. "
+                    f"Last rejection: {exc}",
+                    fingerprint=stagnation_fp.fingerprint,
+                    failure_signature=stagnation_fp.failure_signature,
+                    stagnation_count=stagnation_count,
+                )
+                raise _attach_plan_errors(
+                    stalled_error,
+                    getattr(exc, "plan_errors", None) or [],
+                ) from exc
             # Campaign build #4: record this attempt's plan-shape
             # facts BEFORE the budget decision, so the anchoring
             # block built below describes every attempt the model
