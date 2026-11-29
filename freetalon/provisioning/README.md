@@ -20,10 +20,11 @@ source:
   (port of render-os-image.py) with explicit root/env paths.
 - `freetalon/pairing/node_console.py` was already in the repo and
   is byte-identical to the workspace copy; it was not duplicated.
-- `post_claim.Config` defaults for `console_source` and
-  `switch_driver` now point at these in-repo files (still
-  overridable via `FREETALON_CONSOLE_SOURCE` /
-  `FREETALON_SWITCH_DRIVER`).
+- `post_claim.Config` defaults for `console_source`,
+  `switch_driver` and `netplan_source` now point at these
+  in-repo files (still overridable via
+  `FREETALON_CONSOLE_SOURCE` / `FREETALON_SWITCH_DRIVER` /
+  `FREETALON_NETPLAN_SOURCE`).
 
 ## Known pre-existing drift (found during migration)
 
@@ -53,6 +54,8 @@ placeholder in the repo copy; the workspace original is untouched).
 - `http/erase-nvme.py`: NOT migrated in this dispatch — the
   offline-wipe path is a separately tracked, Pat-directed item
   (tracker intake #7) and stays out until that route is chosen.
-- Netplan source under `provisioning/sandbox/update-e2e/` (a
-  post_claim default) still lives in the workspace sandbox; see
-  the follow-up list in the migration report.
+- Netplan source now lives in the repo at
+  `freetalon/provisioning/assets/00-freetalon.yaml`, and the
+  `post_claim` default for `netplan_source` points at that
+  in-repo file (still overridable via
+  `FREETALON_NETPLAN_SOURCE`).

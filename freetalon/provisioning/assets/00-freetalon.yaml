@@ -1,0 +1,40 @@
+# FreeTalon node network: DHCP on any management-class interface.
+# The fabric ports are deliberately excluded — see the fabric stanza.
+network:
+  version: 2
+  ethernets:
+    mgmt:
+      # Management-class NICs only, matched by DRIVER: the onboard
+      # gigabit ports (igc / e1000e / igb) and USB network adapters
+      # (r8152 / ax88179_178a / cdc_ether). Any of them may carry the
+      # node's management address, so a node whose onboard jack dies
+      # can move its cable to a USB adapter and stay in the fleet.
+      # optional: true keeps an unplugged management port from
+      # stalling boot while networkd waits for a lease that cannot
+      # come.
+      match:
+        driver:
+          - "igc"
+          - "e1000e"
+          - "igb"
+          - "r8152"
+          - "ax88179_178a"
+          - "cdc_ether"
+      dhcp4: true
+      dhcp6: false
+      optional: true
+    fabric:
+      # The 100G fabric ports (Intel E810, driver ice; ConnectX,
+      # driver mlx5_core) are DELIBERATELY NOT given DHCP — do not add
+      # it. They are reserved for the future static point-to-point
+      # ring config; a DHCP client here would fight that addressing
+      # and could pull a default route over the ring. This stanza only
+      # marks them managed-and-quiet until the ring config lands.
+      match:
+        driver:
+          - "ice"
+          - "mlx5_core"
+      dhcp4: false
+      dhcp6: false
+      link-local: []
+      optional: true

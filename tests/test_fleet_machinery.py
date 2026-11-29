@@ -146,6 +146,16 @@ class PostClaimProductDefaultsTests(unittest.TestCase):
         self.assertTrue(cfg.console_source.endswith("freetalon/pairing/node_console.py"))
         self.assertTrue(Path(cfg.console_source).is_file())
 
+    def test_default_netplan_source_exists_in_repo(self):
+        from freetalon.pairing.post_claim import Config
+        cfg = Config()
+        self.assertTrue(
+            cfg.netplan_source.endswith(
+                "freetalon/provisioning/assets/00-freetalon.yaml"
+            )
+        )
+        self.assertTrue(Path(cfg.netplan_source).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
