@@ -132,6 +132,127 @@ class FleetStoreTests(unittest.TestCase):
         with self.assertRaises(InvalidBundle):
             self.store.record_report("nope", {"machine_id": "nope"})
 
+    def _history(self, machine=MACHINE):
+        raw = json.loads(
+            (self.root / "fleet" / "state.json").read_text(encoding="utf-8")
+        )
+        return raw["nodes"][machine].get("history", [])
+
+    def test_report_with_metrics_round_trip(self) -> None:
+        metrics = {
+            "ts": "2026-11-29T05:00:00Z",
+            "cpu_load": 0.42,
+            "ram_pct": 31.5,
+            "disk_pct": 12.0,
+            "net_bps": 1536.0,
+            "temp_c": 47.0,
+            "uptime_s": 90061,
+        }
+        view = self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-6438",
+                "console_version": "3.3",
+                "bundle_version": "2026.11.29-1",
+                "last_result": "applied",
+                "at": "2026-11-29T05:00:00Z",
+                "metrics": metrics,
+            },
+        )
+        self.assertEqual(view["metrics"], metrics)
+        fleet = self.store.fleet_view()
+        self.assertEqual(fleet["nodes"][0]["metrics"], metrics)
+        again = FleetStore(self.root / "fleet")
+        self.assertEqual(again.fleet_view()["nodes"][0]["metrics"], metrics)
+
+    def test_metrics_are_whitelisted_and_type_checked(self) -> None:
+        view = self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-6438",
+                "metrics": {
+                    "ts": "2026-11-29T05:00:00Z",
+                    "cpu_load": "busy",          # not a number -> None
+                    "ram_pct": True,             # bool is not a number
+                    "disk_pct": 12,              # int is fine
+                    "net_bps": None,
+                    "temp_c": 47.5,
+                    "uptime_s": 60,
+                    "gpu_power_w": 212.0,        # not in the contract
+                    "hostname": "spoof",         # not in the contract
+                },
+            },
+        )
+        self.assertEqual(
+            view["metrics"],
+            {
+                "ts": "2026-11-29T05:00:00Z",
+                "cpu_load": None,
+                "ram_pct": None,
+                "disk_pct": 12,
+                "net_bps": None,
+                "temp_c": 47.5,
+                "uptime_s": 60,
+            },
+        )
+
+    def test_metrics_reports_refresh_current_without_churning_history(self) -> None:
+        base = {
+            "machine_id": MACHINE,
+            "hostname": "freetalon-6438",
+            "console_version": "3.3",
+            "bundle_version": "2026.11.29-1",
+            "last_result": "applied",
+        }
+        self.store.record_report(
+            MACHINE,
+            dict(base, at="2026-11-29T05:00:00Z",
+                 metrics={"ts": "2026-11-29T05:00:00Z", "cpu_load": 0.1}),
+        )
+        self.assertEqual(len(self._history()), 1)
+        # Five poll-cycle metrics reports, same outcome: current moves,
+        # history does not.
+        for i in range(5):
+            view = self.store.record_report(
+                MACHINE,
+                dict(base, at="2026-11-29T05:0%d:00Z" % (i + 1),
+                     metrics={"ts": "2026-11-29T05:0%d:00Z" % (i + 1),
+                              "cpu_load": 0.2 + i}),
+            )
+        self.assertEqual(view["metrics"]["cpu_load"], 4.2)
+        self.assertEqual(len(self._history()), 1)
+        # A new bundle outcome is a version event: history grows.
+        self.store.record_report(
+            MACHINE,
+            dict(base, bundle_version="2026.11.29-2",
+                 at="2026-11-29T05:10:00Z",
+                 metrics={"ts": "2026-11-29T05:10:00Z", "cpu_load": 0.3}),
+        )
+        self.assertEqual(len(self._history()), 2)
+
+    def test_report_without_metrics_keeps_stored_sample(self) -> None:
+        self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-6438",
+                "last_result": "applied",
+                "metrics": {"ts": "2026-11-29T05:00:00Z", "cpu_load": 0.9},
+            },
+        )
+        view = self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-6438",
+                "last_result": "applied",
+                "at": "2026-11-29T05:05:00Z",
+            },
+        )
+        self.assertEqual(view["metrics"]["cpu_load"], 0.9)
+
     def test_corrupt_state_raises_never_resets(self) -> None:
         fleet_dir = self.root / "fleet2"
         fleet_dir.mkdir(parents=True)
@@ -215,6 +336,23 @@ class FleetHttpTests(unittest.TestCase):
             "POST", "/fleet/report", {"machine_id": "bad"}
         )
         self.assertEqual(status, 400)
+
+    def test_report_metrics_reach_operator_view(self) -> None:
+        status, _ = self.request(
+            "POST", "/fleet/report",
+            {"machine_id": MACHINE, "hostname": "freetalon-6438",
+             "console_version": "3.3", "last_result": "applied",
+             "metrics": {"ts": "2026-11-29T05:00:00Z", "cpu_load": 1.5,
+                         "ram_pct": 40.0, "disk_pct": 9.5,
+                         "net_bps": None, "temp_c": None, "uptime_s": 123}},
+        )
+        self.assertEqual(status, 200)
+        status, body = self.request("GET", "/fleet", token=TOKEN)
+        self.assertEqual(status, 200)
+        metrics = body["nodes"][0]["metrics"]
+        self.assertEqual(metrics["cpu_load"], 1.5)
+        self.assertIsNone(metrics["temp_c"])
+        self.assertEqual(metrics["uptime_s"], 123)
 
     def test_wrong_method_is_405_and_pairing_unaffected(self) -> None:
         status, _ = self.request("POST", "/fleet/updates/%s" % MACHINE, {})

@@ -17,7 +17,10 @@ that gap without weakening the posture:
     signature and every hash before touching anything; an unsigned or
     mismatched bundle is ignored. Apply/rollback outcomes come back
     as ``POST /fleet/report`` and land in the fleet state file, which
-    is the dashboard's view of fleet versions.
+    is the dashboard's view of fleet versions. Consoles also carry a
+    metrics sample on every report (they report once per poll cycle);
+    the state file keeps the latest sample per node, which is what
+    the dashboard's node-metrics pipeline reads.
   * Publishing is a CLI on the control side (this module's ``main``),
     writing bundle files into the fleet directory directly — there is
     no HTTP publish route, so the node's segment can only ever read.
@@ -52,6 +55,35 @@ SIGN_PRINCIPAL = "freetalon-fleet"
 _MACHINE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _MAX_REPORT_HISTORY = 20
+
+# The node-metrics contract (dashboard pipeline): a report may carry a
+# "metrics" object sampled by the node's console. Only these keys are
+# stored, each a number or None (ts is the node's own sample timestamp
+# string); anything else a node sends is dropped, so the fleet state —
+# and the dashboard snapshot built from it — keeps one exact shape.
+_METRIC_KEYS = (
+    "ts", "cpu_load", "ram_pct", "disk_pct", "net_bps", "temp_c", "uptime_s",
+)
+
+
+def _clean_metrics(raw: Any) -> dict[str, Any] | None:
+    """Whitelist + type-check a report's metrics object.
+
+    Returns None when the report carries no metrics object at all.
+    Numeric fields accept ints/floats (never bools) and degrade to
+    None individually; ts is kept only when it is a string."""
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, Any] = {}
+    for key in _METRIC_KEYS:
+        value = raw.get(key)
+        if key == "ts":
+            out[key] = value if isinstance(value, str) else None
+        elif isinstance(value, bool) or not isinstance(value, (int, float)):
+            out[key] = None
+        else:
+            out[key] = value
+    return out
 
 
 class FleetError(Exception):
@@ -255,11 +287,21 @@ class FleetStore:
         """Store one node report; returns the node's public view.
 
         The report is the node's own account of itself (console and
-        bundle versions, last apply outcome). It is informational —
-        the segment is sealed and pairing's node routes follow the
-        same unauthenticated posture (CONTRACT.md)."""
+        bundle versions, last apply outcome, and — since console 3.3 —
+        a metrics sample). It is informational — the segment is sealed
+        and pairing's node routes follow the same unauthenticated
+        posture (CONTRACT.md).
+
+        Consoles report every poll cycle so the dashboard sees live
+        metrics, but history is the fleet's VERSION record: an entry
+        is appended only when the report's outcome fields (bundle
+        version, last result, last detail) differ from what is
+        stored, or the node is reporting for the first time. A
+        metrics-only report refreshes the node's current entry —
+        metrics included — without churning that record."""
         if not _MACHINE_ID_RE.fullmatch(machine_id or ""):
             raise InvalidBundle("machine_id must be 32 lowercase hex characters")
+        metrics = _clean_metrics(report.get("metrics"))
         entry = {
             "machine_id": machine_id,
             "hostname": report.get("hostname"),
@@ -273,8 +315,18 @@ class FleetStore:
         }
         with self._lock:
             node = self._state["nodes"].get(machine_id, {})
+            if metrics is None:
+                # A report with no metrics (pre-3.3 consoles, apply
+                # reports) must not erase the last known sample.
+                metrics = node.get("metrics")
+            entry["metrics"] = metrics
+            outcome_changed = not node or any(
+                entry[key] != node.get(key)
+                for key in ("bundle_version", "last_result", "last_detail")
+            )
             history = list(node.get("history", []))
-            history.append(entry)
+            if outcome_changed:
+                history.append(entry)
             node.update(entry)
             node["history"] = history[-_MAX_REPORT_HISTORY:]
             self._state["nodes"][machine_id] = node
@@ -288,7 +340,7 @@ class FleetStore:
             for key in (
                 "machine_id", "hostname", "mac", "console_version",
                 "bundle_version", "last_result", "last_detail",
-                "reported_at", "received_at",
+                "reported_at", "received_at", "metrics",
             )
         }
 
