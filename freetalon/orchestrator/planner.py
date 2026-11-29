@@ -14591,6 +14591,98 @@ def _repair_no_change_error(
     return "\n".join(lines)
 
 
+def _anchor_retry_enabled() -> bool:
+    """Is the anchor-grounding retry armed?
+
+    FREETALON_ANCHOR_RETRY_ENABLED (truthy) — the env style of
+    the critic and formatter switches. Unset or non-truthy, the
+    fill loop runs exactly as before this plumbing existed.
+    """
+    return os.environ.get(
+        "FREETALON_ANCHOR_RETRY_ENABLED", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
+
+
+def _scoped_edit_not_found(errors: Collection[str]) -> bool:
+    """Did these fill errors include a scoped-edit not_found?
+
+    The materializer's rejection is the one place the failure
+    class survives as text: "scoped edits for '<target>' that
+    do not apply (not_found): ...". Only that class is a
+    stale-anchor candidate — an ambiguous or overlapping edit
+    is the model's own text, judged correctly against any
+    version of the file.
+    """
+    return any("do not apply (not_found)" in error for error in errors)
+
+
+def _current_target_source(
+    target: str,
+    prior_dicts: list[dict[str, Any]],
+    repo_root: str | Path | None,
+) -> str | None:
+    """The target's content as validation will judge it, re-read.
+
+    Every earlier fill materialized in plan order over the file
+    on disk — the same accumulation _filled_candidate_errors
+    applies a candidate against — read back through
+    _standing_source_for. This is the refresh the anchor retry
+    shows the model: the caller's existing_source comes from
+    _standing_source_for over the UNmaterialized priors, where
+    an earlier edit-form fill carries no content string yet, so
+    a target an earlier node edited in edit form reads stale
+    (the disk text) there. None when the priors themselves no
+    longer materialize — nothing trustworthy to show.
+    """
+    import copy as _copy
+
+    dicts = [_copy.deepcopy(item) for item in prior_dicts]
+    try:
+        _materialize_plan_edits(dicts, repo_root)
+    except LLMResponseError:
+        return None
+    return _standing_source_for(
+        target, dicts, resolve_repo_root(repo_root)
+    )
+
+
+def _anchor_retry_note(target: str) -> str:
+    """The anchor retry's steering note (see _fill_node_payload).
+
+    Names the miss and why it can happen to a faithful copy:
+    the content the model anchored against was captured before
+    an earlier node of the same plan edited the file, so the
+    search text it copied exactly no longer stands. The retry's
+    prompt carries the file re-read after the miss; the note
+    tells the model to anchor against THAT text and to leave
+    the missed search text behind.
+    """
+    return (
+        "ANCHOR RETRY: your previous payload's search text was "
+        f"not found in {target} as it now stands. The file's "
+        "content above was re-read AFTER that miss — an earlier "
+        "node in this same plan may have edited the file since "
+        "the content you anchored against was captured, so a "
+        "search text copied faithfully from that earlier text "
+        "can still miss. Copy every search text "
+        "character-for-character from the CURRENT content above "
+        "and do not reuse the missed search text."
+    )
+
+
+#: The fill note an anchor-retry attempt carries on its planner
+#: attempt record (see _fill_node_payload). The stable
+#: "anchor_retry:" prefix is screening's counting key: a node
+#: fill whose records carry the note and that is later accepted
+#: is an anchor-retry SAVE; one that still fails is an
+#: anchor-retry DEATH.
+_ANCHOR_RETRY_FILL_NOTE = (
+    "anchor_retry: scoped-edit not_found answered with the "
+    "target's re-read current content "
+    "(FREETALON_ANCHOR_RETRY_ENABLED)"
+)
+
+
 def _fill_node_payload(
     node: PlanNode,
     intent: str,
@@ -14659,6 +14751,27 @@ def _fill_node_payload(
     the evidence: whole-file repair fills returned the standing
     files unchanged while the same model, handed the defects
     directly, patched all five.
+
+    Anchor retry (2026-11-29): the held-out screening's 16
+    runs at b99696e measured 3 planner-emission failures, 2 of
+    them one class — a scoped edit's search text not found at
+    validation. The mechanism is visible in the B5 trace: an
+    earlier node's accepted edit changed the target after the
+    content this fill was shown had been captured (the caller's
+    standing source reads unmaterialized priors, so an edit-form
+    earlier fill is invisible to it), and the model anchored
+    faithfully against stale text. Behind
+    FREETALON_ANCHOR_RETRY_ENABLED (default off), the first
+    not_found rejection whose re-read current content DIFFERS
+    from the content shown earns ONE retry: the prompt carries
+    the re-read content plus an explicit anchor-miss note, the
+    attempt cap extends by one when the miss spent the last
+    budgeted attempt, and the retry attempt's record carries
+    the anchor_retry fill note so screening can count saves
+    against deaths. A miss against unchanged content is an
+    ordinary miscopy and takes the ordinary retry path; a
+    second miss fails exactly as before. Flag off, nothing in
+    this function changes.
     """
     target = _node_write_target(node) or ""
     repair_patch = _is_repair_patch_fill(
@@ -14723,7 +14836,13 @@ def _fill_node_payload(
     errors_block = ""
     last_errors: list[str] = []
     last_defects: list[str] = []
-    for attempt in range(1, _CONTENT_FILL_MAX_ATTEMPTS + 1):
+    anchor_retry_armed = _anchor_retry_enabled()
+    anchor_retry_used = False
+    anchor_note_pending = False
+    attempt_cap = _CONTENT_FILL_MAX_ATTEMPTS
+    attempt = 0
+    while attempt < attempt_cap:
+        attempt += 1
         prompt = (
             f"CONTENT FILL — node '{node.id}' writes {target} "
             f"(content_intent: {intent}).\n\n"
@@ -14839,6 +14958,12 @@ def _fill_node_payload(
                 last_errors = [
                     _repair_no_change_error(node, obligations)
                 ]
+        if anchor_note_pending:
+            # The retry attempt's records carry the anchor
+            # marker (accepted or rejected alike) — the
+            # counting key for anchor-retry saves vs deaths.
+            fill_notes = [*fill_notes, _ANCHOR_RETRY_FILL_NOTE]
+            anchor_note_pending = False
         if not last_errors:
             if repair_patch:
                 fill_notes = [
@@ -14913,12 +15038,41 @@ def _fill_node_payload(
                 + "\n".join(f"  - {error}" for error in last_errors)
                 + "\nReturn a corrected payload only."
             )
+        if (
+            anchor_retry_armed
+            and not anchor_retry_used
+            and not last_defects
+            and _scoped_edit_not_found(last_errors)
+        ):
+            # Anchor retry (2026-11-29): the miss may be
+            # staleness, not a miscopy — re-read the target
+            # as validation judges it, and when it truly
+            # moved, spend the one retry with the current
+            # content in the prompt. The cap extends only
+            # when the miss spent the last budgeted attempt,
+            # so the retry is exactly one and never eats
+            # another failure's budget.
+            refreshed = _current_target_source(
+                target, prior_dicts, repo_root
+            )
+            if refreshed is not None and refreshed != existing_source:
+                anchor_retry_used = True
+                anchor_note_pending = True
+                attempt_cap = max(attempt_cap, attempt + 1)
+                existing_source = refreshed
+                existing_block = (
+                    f"\n\nCurrent content of {target} (the file as it "
+                    f"stands before this node):\n{existing_source}"
+                )
+                errors_block = (
+                    "\n\n" + _anchor_retry_note(target) + errors_block
+                )
     # Campaign build #29: the fill's terminal failure is a lineage
     # fact too — the node was planned and scheduled, and its fill
     # produced nothing acceptable in the attempts it was given.
     record_fill_outcome(
         phase=attempt_phase,
-        attempt=_CONTENT_FILL_MAX_ATTEMPTS,
+        attempt=attempt,
         node_id=node.id,
         target=target,
         intent=intent,
@@ -14928,7 +15082,7 @@ def _fill_node_payload(
     raise LLMResponseError(
         f"Content fill for planner node '{node.id}' (target "
         f"{target!r}, intent {intent!r}) failed after "
-        f"{_CONTENT_FILL_MAX_ATTEMPTS} attempts. Last errors: "
+        f"{attempt} attempts. Last errors: "
         + "; ".join(last_errors)
     )
 
