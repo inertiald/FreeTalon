@@ -6,7 +6,9 @@ Staged server-side, NOT yet the live default:
 
 Both are the live seed with ONLY the storage block changed: the stock
 `layout: name: lvm` is replaced by an explicit config (VG `freetalon-vg`,
-LV `freetalon-lv`, exactly 100G, disk pinned to /dev/nvme0n1).
+LV `freetalon-lv` sized -1 (all remaining space; changed
+2026-11-29 from exactly 100G to match the template and the live
+fleet), disk pinned to /dev/nvme0n1).
 Provenance: rig-built in `provisioning/sandbox/probe-matrix/` (seed-v4,
 seed-bios); proof log `logs/probe-matrix-2026-11-27.log`.
 
@@ -24,8 +26,13 @@ completely. Consequences:
   (shim -> kernel -> firstboot -> console).
 - Reinstall over a LAYOUT-built disk (every fleet disk today, incl.
   node #1): use the explicit pair. Clean in both modes.
-- Reinstall over an EXPLICIT-built disk: use the stock layout seed
-  (preserved at `provisioning/http/autoinstall/`, md5 1e8afef2...).
+- Reinstall over an EXPLICIT-built disk: use the stock layout seed.
+  NOTE 2026-11-29: `provisioning/http/autoinstall/` is no longer
+  the preserved stock-layout seed -- it is now a fresh render of
+  the template (explicit config, lv-root -1). The stock-layout
+  seed must be recovered from git history (pre-2026-11-29) if a
+  cross-form reinstall needs it, and the QEMU proof re-run before
+  any imaging use.
 - Record each node's build form when it joins. Node #1 (freetalon-8abf)
   is LAYOUT-built.
 

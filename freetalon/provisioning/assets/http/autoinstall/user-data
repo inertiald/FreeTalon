@@ -75,8 +75,75 @@ autoinstall:
     allow-pw: false
     authorized-keys: []
   storage:
-    layout:
-      name: lvm
+    config:
+      - id: disk0
+        type: disk
+        path: /dev/nvme0n1
+        ptable: gpt
+        wipe: superblock-recursive
+        preserve: false
+        grub_device: true
+      - id: part-biosgrub
+        type: partition
+        device: disk0
+        size: 1M
+        flag: bios_grub
+        preserve: false
+      - id: part-esp
+        type: partition
+        device: disk0
+        size: 1G
+        flag: boot
+        preserve: false
+      - id: part-boot
+        type: partition
+        device: disk0
+        size: 2G
+        preserve: false
+      - id: part-lvm
+        type: partition
+        device: disk0
+        size: -1
+        preserve: false
+      - id: fmt-esp
+        type: format
+        fstype: fat32
+        volume: part-esp
+        preserve: false
+      - id: fmt-boot
+        type: format
+        fstype: ext4
+        volume: part-boot
+        preserve: false
+      - id: vg0
+        type: lvm_volgroup
+        name: freetalon-vg
+        devices:
+          - part-lvm
+        preserve: false
+      - id: lv-root
+        type: lvm_partition
+        name: freetalon-lv
+        volgroup: vg0
+        size: -1
+        preserve: false
+      - id: fmt-root
+        type: format
+        fstype: ext4
+        volume: lv-root
+        preserve: false
+      - id: mount-root
+        type: mount
+        path: /
+        device: fmt-root
+      - id: mount-boot
+        type: mount
+        path: /boot
+        device: fmt-boot
+      - id: mount-esp
+        type: mount
+        path: /boot/efi
+        device: fmt-esp
   # No extra packages at install time: anything beyond the base system is
   # fetched by late-commands / first boot from seeker7, which we control,
   # instead of depending on the ISO's package pool.

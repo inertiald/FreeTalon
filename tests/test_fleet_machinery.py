@@ -96,22 +96,20 @@ class ProvisioningAssetTests(unittest.TestCase):
         root = str(assets_root())
         env = render.load_env(os.path.join(root, "os-image.env"))
         self.assertEqual(env["OS_VERSION"], "24.04.5")
-        # Two of three payloads match their templates exactly. The
-        # third (http/autoinstall/user-data) is a known pre-existing
-        # drift in the source tree: the template renders the v4
-        # variant, the shipped autoinstall/ payload is the older
-        # variant. Recorded in the migration README; not silently
-        # "fixed" by re-rendering over the live payload here.
+        # All three payloads match their templates exactly. The
+        # autoinstall drift was resolved 2026-11-29: the shipped
+        # payload is a fresh render of the template (lv-root -1,
+        # no separate data LV; v4/bios variants agree on layout).
         import io
         from contextlib import redirect_stdout
         buf = io.StringIO()
         with redirect_stdout(buf):
             rc = render.do_check(root, env)
         out = buf.getvalue()
-        self.assertIn("ok         http/boot.ipxe", out)
-        self.assertIn("ok         tftp/grub/grub.cfg", out)
-        self.assertIn("DRIFT      http/autoinstall/user-data", out)
-        self.assertEqual(rc, 1)
+        self.assertIn('ok         http/boot.ipxe', out)
+        self.assertIn('ok         tftp/grub/grub.cfg', out)
+        self.assertIn('ok         http/autoinstall/user-data', out)
+        self.assertEqual(rc, 0)
 
     def test_render_then_check_is_clean_in_temp_tree(self):
         import shutil

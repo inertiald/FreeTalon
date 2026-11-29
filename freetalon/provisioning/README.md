@@ -36,14 +36,21 @@ source:
   the code, and there is no site switch-host default:
   `FREETALON_SWITCH_HOST` must be set for the daemon to start.
 
-## Known pre-existing drift (found during migration)
+## Storage layout (drift resolved 2026-11-29)
 
-`http/autoinstall/user-data` in the source tree does not match a
-fresh render of `templates/http/autoinstall/user-data.tmpl` (the
-template renders the v4 variant; the shipped payload is older).
-boot.ipxe and grub.cfg match exactly. The drift is recorded, not
-silently overwritten: re-rendering would change the live payload
-nodes install from, which is a separate, deliberate step.
+`http/autoinstall/user-data` is a fresh render of
+`templates/http/autoinstall/user-data.tmpl`; `render --check` is
+clean and the fleet-machinery test asserts that. The template is
+close to, but not identical with, the v4 variant: it drops the ESP
+grub_device flag and the LVM partition flag, and the variants keep
+their documented boot-mode flags (see http/SEED-PAIR-README.md).
+All variants now agree on the storage layout: lv-root is sized -1
+(all remaining space, no separate data LV), matching the live
+fleet as grown 2026-11-29. Before this, v4/bios pinned lv-root at
+107374182400 (100 GiB) and the shipped payload was older still --
+a plain `layout: name: lvm` with no explicit config. GATE: the
+DESIGN.md QEMU proof must be re-run before any node is imaged
+from this payload; nothing has been imaged from it yet.
 
 Also scrubbed during migration: a real node MAC that appeared in a
 comment in `http/firstboot/firstboot.sh` (replaced with a

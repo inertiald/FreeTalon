@@ -125,7 +125,7 @@ autoinstall:
         type: lvm_partition
         name: freetalon-lv
         volgroup: vg0
-        size: 107374182400
+        size: -1
         preserve: false
       - id: fmt-root
         type: format
