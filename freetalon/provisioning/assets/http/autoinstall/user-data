@@ -1,0 +1,139 @@
+#cloud-config
+# FreeTalon M6 — Ubuntu 24.04 Server autoinstall seed.
+#
+# ZERO SECRETS BY DESIGN. This file crosses a cleartext boot segment and is
+# treated as public. The single local account has a LOCKED password, SSH
+# password authentication is disabled, and no keys or tokens appear here.
+# Real credentials arrive only after install, via the pairing-code join
+# (DESIGN.md §6), over the encrypted Tailscale channel.
+autoinstall:
+  version: 1
+  locale: en_US.UTF-8
+  keyboard:
+    layout: us
+  network:
+    network:
+      version: 2
+      # Management networking: DHCP on any management-class NIC,
+      # matched by DRIVER -- the onboard gigabit ports (igc / e1000e /
+      # igb) and USB network adapters (r8152 / ax88179_178a /
+      # cdc_ether). A node whose onboard jack dies can move its cable
+      # to a USB adapter and stay reachable. (This replaces the old
+      # onboard-only enp*s0 match, and before that a match-all that
+      # also claimed the fabric cards and stalled every boot for ~2
+      # minutes in networkd-wait-online, observed on node #1,
+      # 2026-11-26. netplan 1.1.2 renders no RequiredForOnline=no for
+      # "optional: true" on the networkd backend -- verified with
+      # netplan generate, 2026-11-28 -- so the fabric exclusion
+      # below, not optional, is what keeps dark ports from stalling
+      # boot.)
+      # The 100G fabric ports (E810 = driver ice, ConnectX = driver
+      # mlx5_core) are DELIBERATELY NOT given DHCP -- do not add it.
+      # They are reserved for the future static point-to-point ring
+      # config; a DHCP client there would fight that addressing and
+      # could pull a default route over the ring. The fabric stanza
+      # only marks them managed-and-quiet until the ring config lands.
+      ethernets:
+        mgmt:
+          match:
+            driver:
+              - "igc"
+              - "e1000e"
+              - "igb"
+              - "r8152"
+              - "ax88179_178a"
+              - "cdc_ether"
+          dhcp4: true
+          dhcp6: false
+          optional: true
+        fabric:
+          match:
+            driver:
+              - "ice"
+              - "mlx5_core"
+          dhcp4: false
+          dhcp6: false
+          link-local: []
+          optional: true
+  # The installer's packages come from the ISO. The provisioning segment has
+  # no internet by design; post-install extras go through seeker7's apt
+  # proxy / mirrored payloads (DESIGN.md §4), so nothing here reaches out.
+  identity:
+    # Temporary name; first boot renames the node from the MAC map
+    # (firstboot/nodes.yaml). The account exists so the system is complete;
+    # its password is locked ("!") — console login is the node console
+    # (autologin, no shell), never a password prompt.
+    hostname: freetalon-node
+    username: node
+    password: "!"
+  ssh:
+    install-server: true
+    allow-pw: false
+    authorized-keys: []
+  storage:
+    layout:
+      name: lvm
+  # No extra packages at install time: anything beyond the base system is
+  # fetched by late-commands / first boot from seeker7, which we control,
+  # instead of depending on the ISO's package pool.
+  packages: []
+  user-data:
+    # The installed system must not try to phone home on its own.
+    package_update: false
+    package_upgrade: false
+  # Crypto-erase every drive BEFORE storage setup (Pat, 2026-11-25: fleet
+  # drives are wiped by destroying the media encryption key, not merely
+  # repartitioned). Fail-closed: if no erase path works, the install stops
+  # here rather than imaging an unerased drive.
+  early-commands:
+    - |
+      set -e
+      curl -sO http://10.40.0.1/erase-nvme.py
+      for d in /dev/nvme*n1; do
+        [ -e "$d" ] || continue
+        python3 erase-nvme.py "$d"
+      done
+      for d in /dev/sda /dev/sdb; do
+        [ -e "$d" ] || continue
+        blkdiscard --secure --force "$d" || true
+      done
+  late-commands:
+    # Seed cloud-init first-boot config onto the installed system.
+    - mkdir -p /target/var/lib/cloud/seed/nocloud
+    - curl -fsS http://10.40.0.1/firstboot/user-data -o /target/var/lib/cloud/seed/nocloud/user-data
+    - curl -fsS http://10.40.0.1/firstboot/meta-data -o /target/var/lib/cloud/seed/nocloud/meta-data
+    # Undo the installer's cloud-init self-disable (FOUND IN SANDBOX
+    # TESTING, 2026-11-18): subiquity leaves
+    # /etc/cloud/cloud.cfg.d/99-installer.cfg with
+    # `datasource_list: [None]`, and its embedded user-data writes
+    # /etc/cloud/cloud-init.disabled on first boot — together they make
+    # the target's cloud-init run with NO datasource and never read the
+    # seed above (observed verbatim in the target's cloud-init.log:
+    # "Searching for local data source in: []"). Removing the drop-in is
+    # safe: the `node` user and the sshd settings are written by
+    # subiquity itself during install, not by that file. Without it,
+    # first boot does normal datasource detection and finds the seed.
+    - rm -f /target/etc/cloud/cloud.cfg.d/99-installer.cfg
+    - rm -f /target/etc/cloud/cloud-init.disabled
+    # Install the node console and its wiring.
+    - mkdir -p /target/usr/local/lib/freetalon /target/etc/freetalon
+    - curl -fsS http://10.40.0.1/console/node_console.py -o /target/usr/local/lib/freetalon/node_console.py
+    - chmod 0755 /target/usr/local/lib/freetalon/node_console.py
+    # The fleet update channel (DESIGN.md §13): the console carries its
+    # rollback script, and verifies update bundles against the fleet
+    # public key — a public key, safe on this public segment by design.
+    - curl -fsS http://10.40.0.1/console/update-rollback.sh -o /target/usr/local/lib/freetalon/update-rollback.sh
+    - chmod 0755 /target/usr/local/lib/freetalon/update-rollback.sh
+    - curl -fsS http://10.40.0.1/fleet/fleet-pubkey -o /target/etc/freetalon/fleet-pubkey
+    - chmod 0644 /target/etc/freetalon/fleet-pubkey
+    - curl -fsS http://10.40.0.1/console/freetalon-node-console.service -o /target/etc/systemd/system/freetalon-node-console.service
+    - curl -fsS http://10.40.0.1/firstboot/firstboot.sh -o /target/usr/local/lib/freetalon/firstboot.sh
+    - chmod 0755 /target/usr/local/lib/freetalon/firstboot.sh
+    - curl -fsS http://10.40.0.1/firstboot/apply-mode.sh -o /target/usr/local/lib/freetalon/apply-mode.sh
+    - chmod 0755 /target/usr/local/lib/freetalon/apply-mode.sh
+    # The mode flag: every node is born `compute` (DESIGN.md §7).
+    - printf 'compute\n' > /target/etc/freetalon/mode
+    # Enable the node console on tty1 (replaces getty there; the getty
+    # override drop-in is shipped as the documented alternative wiring).
+    - curtin in-target -- systemctl enable freetalon-node-console.service
+    - curtin in-target -- systemctl mask getty@tty1.service

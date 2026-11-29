@@ -1,0 +1,9 @@
+#cloud-config
+# FreeTalon M6 — cloud-init config for the INSTALLED system (first boot).
+# Seeded by autoinstall late-commands into /var/lib/cloud/seed/nocloud/.
+# All real work lives in firstboot.sh so it can be re-run by hand and unit
+# tested; this file is only the trigger. No secrets here either.
+package_update: false
+package_upgrade: false
+runcmd:
+  - [ /usr/local/lib/freetalon/firstboot.sh ]

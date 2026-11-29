@@ -1,0 +1,18 @@
+#!ipxe
+# FreeTalon M6 provisioning — iPXE boot script.
+# Fetched from http://10.40.0.1/boot.ipxe after chainload (see dnsmasq.conf).
+# Everything fetched here is public by design: no secrets cross the boot
+# chain. Node identity is established later, by pairing code (DESIGN.md §6).
+
+dhcp
+
+set base http://10.40.0.1
+set iso {{ISO_FILE}}
+
+# Installer kernel + initrd are served extracted from the ISO for speed;
+# the installer then pulls its root filesystem from the ISO itself (url=).
+# ds=nocloud-net points cloud-init/subiquity at the autoinstall seed.
+# console=ttyS0 mirrors installer output to serial for evidence/debugging.
+kernel ${base}/iso/vmlinuz ip=dhcp url=${base}/iso/${iso} modprobe.blacklist=ice,mlx5_core,mlx5_ib autoinstall ds=nocloud-net;s=${base}/autoinstall/ console=tty0 loglevel=7 raid=noautodetect ---
+initrd ${base}/iso/initrd
+boot

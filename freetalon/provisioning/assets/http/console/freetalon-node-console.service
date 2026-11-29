@@ -1,0 +1,35 @@
+[Unit]
+# FreeTalon Node Console on tty1 — replaces getty there.
+# Installed by autoinstall late-commands; getty@tty1 is masked so the two
+# never fight over the console. The getty drop-in
+# (getty-tty1-override.conf) is the documented alternative wiring if a
+# future image prefers autologin-getty over a dedicated unit.
+Description=FreeTalon Node Console (tty1)
+Documentation=file:///usr/local/lib/freetalon/node_console.py
+After=systemd-user-sessions.service plymouth-quit-wait.service
+Before=getty.target
+Conflicts=getty@tty1.service
+
+[Service]
+Type=simple
+# tty1 is a linux console: without TERM, curses cannot initialise
+# and the console silently falls back to the plain UI.
+Environment=TERM=linux
+ExecStart=/usr/bin/python3 /usr/local/lib/freetalon/node_console.py
+StandardInput=tty
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+# The console must never exit into anything interactive: if it dies, it
+# comes back. There is no shell behind it to fall into.
+Restart=always
+RestartSec=2
+# Root so it can read /etc/machine-id, write the mode flag and pairing
+# state, and run on a bare install with no extra users. The console itself
+# exposes no shell, no file access and no command execution.
+User=root
+
+[Install]
+WantedBy=multi-user.target

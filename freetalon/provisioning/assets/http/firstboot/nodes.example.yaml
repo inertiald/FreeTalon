@@ -1,0 +1,29 @@
+# FreeTalon M6 — node map: MAC address -> node name + intended mode.
+#
+# This file is the single source of truth for node identity (DESIGN.md §5).
+# firstboot.sh fetches it from seeker7, matches the node's primary NIC MAC
+# (case-insensitive), and applies the name. The mode here is the INTENDED
+# mode recorded at provisioning time; the live flag lives on the node at
+# /etc/freetalon/mode and in the management interface (DESIGN.md §7).
+#
+# Fill in real entries as hardware is unboxed — the MAC is on the NIC/box
+# label, and the node console also shows its own MAC on its main screen.
+# Pat has not named the physical node hardware yet (as of 2026-11-18), so
+# the real entries below are placeholders to replace, plus one REAL entry:
+# the QEMU sandbox test VM, which proves this map end to end.
+nodes:
+  # --- Sandbox proof (QEMU VM on seeker7, MAC pinned in the test rig) ---
+  - mac: "52:54:00:00:40:01"
+    name: kestrel-vm
+    mode: compute
+
+  # --- Real nodes: REPLACE these placeholders during Pat's session ---
+  - mac: "aa:bb:cc:dd:ee:01"
+    name: node-01
+    mode: compute
+  - mac: "aa:bb:cc:dd:ee:02"
+    name: node-02
+    mode: compute
+  - mac: "aa:bb:cc:dd:ee:03"
+    name: node-03
+    mode: desktop

@@ -64,6 +64,13 @@ logger = logging.getLogger("freetalon.post_claim")
 
 _STORE_DEFAULT = "/home/seeker/freetalon-workspace/pairing-store.json"
 _WORKSPACE = "/home/seeker/freetalon-workspace"
+# Product defaults: the console source and the switch driver are repo
+# source now (fleet machinery migration, intake #10). Operator data
+# paths (store, nodes.yaml, fleet keys) stay workspace-configurable
+# via Config.from_env; these two no longer need the workspace tree.
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_REPO_CONSOLE_SOURCE = str(_REPO_ROOT / "freetalon" / "pairing" / "node_console.py")
+_REPO_SWITCH_DRIVER = str(_REPO_ROOT / "freetalon" / "fleet" / "switch_driver.py")
 
 # Action outcomes. Terminal outcomes are never retried; RETRY is the
 # only non-terminal one.
@@ -302,7 +309,7 @@ class Config:
     fleet_dir: str = f"{_WORKSPACE}/fleet"
     fleet_key: str = f"{_WORKSPACE}/fleet-control-key"
     repo_root: str = "/home/seeker/projects/FreeTalon"
-    console_source: str = f"{_WORKSPACE}/provisioning/http/console/node_console.py"
+    console_source: str = _REPO_CONSOLE_SOURCE
     netplan_source: str = (
         f"{_WORKSPACE}/provisioning/sandbox/update-e2e/00-freetalon.yaml"
     )
@@ -310,7 +317,7 @@ class Config:
     nodes_yaml_path: str = f"{_WORKSPACE}/provisioning/http/firstboot/nodes.yaml"
     vlan_dry_run: bool = True
     switch_host: str = "192.168.1.131"
-    switch_driver: str = f"{_WORKSPACE}/provisioning/switch/switch_telnet.py"
+    switch_driver: str = _REPO_SWITCH_DRIVER
     switch_workdir: str = f"{_WORKSPACE}/post-claim/switch-runs"
     excluded_ports: frozenset = frozenset({"0/48", "0/49", "0/50", "0/51", "0/52"})
     from_vlan: int = 40

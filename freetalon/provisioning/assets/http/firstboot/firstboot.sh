@@ -1,0 +1,126 @@
+#!/bin/bash
+# FreeTalon M6 — first-boot worker for a freshly installed node.
+# Triggered by cloud-init (firstboot/user-data) on the installed system's
+# first boot; safe to re-run by hand. Idempotent. Never blocks forever and
+# never fails the boot: every optional step logs and defers instead.
+#
+# Duties (DESIGN.md §5):
+#   1. Name the node from the MAC -> name map (nodes.yaml on seeker7).
+#   2. Ensure /etc/freetalon/mode exists (default: compute).
+#   3. Ensure pairing state exists so the console can show a code.
+#   4. Best-effort Docker + Tailscale install via seeker7 (proxy/payload);
+#      on the isolated segment these usually DEFER to pairing time.
+#   5. Enable the node console; drop the done-marker.
+set -u
+exec >>/var/log/freetalon-firstboot.log 2>&1
+echo "=== firstboot $(date -Is) ==="
+
+BASE="http://10.40.0.1"
+FT_ETC=/etc/freetalon
+FT_LIB=/usr/local/lib/freetalon
+FT_VAR=/var/lib/freetalon
+mkdir -p "$FT_ETC" "$FT_VAR"
+
+# --- 1. Hostname from the MAC map -------------------------------------------
+# Primary NIC preference (fixed 2026-11-26): (1) the interface carrying
+# the default route, (2) the onboard wired NIC, (3) any ethernet. The old
+# "first en* in glob order" pick chose node #1's first 100G fabric port
+# (enp1s0f0np0 sorts before the onboard enp89s0), so the node registered
+# — and took its fallback name — from its fabric MAC instead of the
+# provisioning NIC's MAC (<node-1-provisioning-mac>).
+MAC=""
+ROUTE_IF=$(ip -4 route show default 2>/dev/null | awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
+if [ -n "${ROUTE_IF:-}" ]; then
+  # Management-scoped (2026-11-28): a default route over a 100G fabric
+  # port (drivers ice / mlx5_core) must not make that port the node's
+  # identity -- fabric is reserved for the static ring config. Only
+  # management-class interfaces (onboard gigabit, USB adapters) may
+  # anchor the recorded MAC.
+  ROUTE_DRV=$(basename "$(readlink "/sys/class/net/$ROUTE_IF/device/driver" 2>/dev/null)" 2>/dev/null || true)
+  case "$ROUTE_DRV" in
+    ice|mlx5_core)
+      echo "default route is on fabric ($ROUTE_IF, driver $ROUTE_DRV); ignoring it for identity"
+      ;;
+    *)
+      m=$(cat "/sys/class/net/$ROUTE_IF/address" 2>/dev/null || true)
+      if [ -n "$m" ] && [ "$m" != "00:00:00:00:00:00" ]; then MAC="$m"; fi
+      ;;
+  esac
+fi
+if [ -z "$MAC" ]; then
+  for n in /sys/class/net/enp*s0 /sys/class/net/eth* /sys/class/net/en*; do
+    [ -e "$n" ] || continue
+    case "$n" in */enp*f*) continue ;; esac  # fabric functions are not the onboard NIC
+    m=$(cat "$n/address" 2>/dev/null || true)
+    if [ -n "$m" ] && [ "$m" != "00:00:00:00:00:00" ]; then MAC="$m"; break; fi
+  done
+fi
+if [ -z "$MAC" ]; then
+  for n in /sys/class/net/en* /sys/class/net/eth*; do
+    [ -e "$n" ] || continue
+    m=$(cat "$n/address" 2>/dev/null || true)
+    if [ -n "$m" ] && [ "$m" != "00:00:00:00:00:00" ]; then MAC="$m"; break; fi
+  done
+fi
+echo "primary MAC: ${MAC:-unknown}"
+
+NAME=""
+MODE_FROM_MAP=""
+if [ -n "$MAC" ] && curl -fsS --max-time 10 "$BASE/firstboot/nodes.yaml" -o /tmp/nodes.yaml; then
+  # Minimal YAML scrape: find the block whose mac matches, read name/mode.
+  # nodes.yaml is our own flat format; no YAML library on a bare node.
+  read -r NAME MODE_FROM_MAP <<EOF
+$(awk -v mac="$(echo "$MAC" | tr 'A-F' 'a-f')" '
+  BEGIN { IGNORECASE=1 }
+  /mac:/   { inblk = (index(tolower($0), mac) > 0) }
+  inblk && /name:/ { n = $2 }
+  inblk && /mode:/ { m = $2; print n, m; exit }
+' /tmp/nodes.yaml)
+EOF
+fi
+
+if [ -n "${NAME:-}" ]; then
+  echo "map match: name=$NAME mode=${MODE_FROM_MAP:-compute}"
+else
+  suffix=$(echo "${MAC:-0000}" | tr -d ':' | tail -c 5)
+  NAME="freetalon-$suffix"
+  echo "no map match; fallback name=$NAME (add this MAC to nodes.yaml)"
+fi
+hostnamectl set-hostname "$NAME" 2>/dev/null || echo "$NAME" > /etc/hostname
+grep -q "$NAME" /etc/hosts || echo "127.0.1.1 $NAME" >> /etc/hosts
+echo "$NAME" > "$FT_ETC/node-name"
+[ -n "$MAC" ] && echo "$MAC" > "$FT_ETC/node-mac"
+
+# --- 2. Mode flag -------------------------------------------------------------
+if [ ! -f "$FT_ETC/mode" ]; then
+  echo "${MODE_FROM_MAP:-compute}" > "$FT_ETC/mode"
+  echo "mode initialised: $(cat "$FT_ETC/mode")"
+fi
+
+# --- 3. Pairing state ---------------------------------------------------------
+python3 "$FT_LIB/node_console.py" --ensure-state || \
+  echo "pairing state: deferred (console will generate on first launch)"
+
+# --- 4. Auxiliary installs (best effort; defer, never block) ------------------
+# The provisioning segment is unrouted (DESIGN.md §4): packages come from
+# seeker7's apt proxy (apt-cacher-ng on 10.40.0.1:3142) or not at all.
+# If the proxy is not up yet, log the deferral — pairing time is the latest
+# these land, over the tailnet, once the node has joined.
+APT_PROXY="http://10.40.0.1:3142"
+if curl -fsS --max-time 5 -o /dev/null "http://10.40.0.1:3142/" 2>/dev/null; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get -o Acquire::http::Proxy="$APT_PROXY" update -qq \
+    && apt-get -o Acquire::http::Proxy="$APT_PROXY" install -y -qq docker.io \
+    && systemctl enable --now docker \
+    && echo "docker installed via proxy" \
+    || echo "docker install failed via proxy; deferred"
+else
+  echo "apt proxy not reachable; docker/tailscale installs deferred to pairing"
+fi
+# Tailscale is delivered as part of the pairing bundle (its auth key is a
+# credential, so it cannot exist before pairing — DESIGN.md §6).
+
+# --- 5. Console on, marker down ------------------------------------------------
+systemctl enable freetalon-node-console.service 2>/dev/null || true
+touch "$FT_VAR/firstboot.done"
+echo "=== firstboot complete $(date -Is) ==="

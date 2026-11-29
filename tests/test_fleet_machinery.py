@@ -1,0 +1,151 @@
+"""Tests for the migrated fleet machinery (intake #10).
+
+Covers the switch driver credential rules (env/config only, never
+embedded, no operator-specific default path), the provisioning
+asset tree, and the OS-image renderer against the shipped assets.
+"""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from freetalon.fleet import switch_driver
+from freetalon.provisioning import assets_root, render
+
+
+class SwitchCredentialTests(unittest.TestCase):
+    def test_env_vars_win(self):
+        user, pw, en = switch_driver.resolve_credentials(
+            env={"SW_USER": "alice", "SW_PASS": "pw1", "SW_ENABLE_PASS": "pw2"},
+            env_file="/nonexistent/switch.env")
+        self.assertEqual((user, pw, en), ("alice", "pw1", "pw2"))
+
+    def test_env_file_fallback_and_enable_defaults_to_password(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "switch.env"
+            f.write_text("SW_USER=bob\nSW_PASS=secret-from-file\n")
+            user, pw, en = switch_driver.resolve_credentials(env={}, env_file=str(f))
+        self.assertEqual((user, pw, en), ("bob", "secret-from-file", "secret-from-file"))
+
+    def test_no_password_anywhere_returns_none(self):
+        user, pw, en = switch_driver.resolve_credentials(
+            env={}, env_file="/nonexistent/switch.env")
+        self.assertIsNone(pw)
+
+    def test_main_refuses_without_password(self):
+        old = os.environ.pop("SW_PASS", None)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                rc = switch_driver.main(["192.0.2.1", str(Path(d) / "o"), str(Path(d) / "c")])
+        finally:
+            if old is not None:
+                os.environ["SW_PASS"] = old
+        self.assertEqual(rc, 2)
+
+    def test_no_operator_workspace_path_in_driver_source(self):
+        src = Path(switch_driver.__file__).read_text()
+        self.assertNotIn("freetalon-workspace", src)
+        self.assertNotIn("192.168.1.131", src)
+
+    def test_fake_session_run_flow(self):
+        class Fake:
+            def __init__(self):
+                self.transcript = []
+                self.sent = []
+            def read_until(self, needles, timeout=20):
+                for n in needles:
+                    if n in ("User:", "Password:", ">"):
+                        return n
+                return needles[0]
+            def send(self, line):
+                self.sent.append(line)
+        fake = Fake()
+        switch_driver.run(fake, ["show version"], "u", "p", "p")
+        self.assertEqual(fake.sent[0], "u")
+        self.assertIn("show version", fake.sent)
+
+
+class ProvisioningAssetTests(unittest.TestCase):
+    def test_assets_present(self):
+        root = assets_root()
+        for rel in ["DESIGN.md", "OS-IMAGE-MANIFEST.md", "os-image.env",
+                    "templates/http/boot.ipxe.tmpl",
+                    "templates/http/autoinstall/user-data.tmpl",
+                    "templates/tftp/grub/grub.cfg.tmpl",
+                    "http/firstboot/firstboot.sh", "http/fleet/bootstrap.sh",
+                    "http/console/update-rollback.sh",
+                    "http/firstboot/nodes.example.yaml",
+                    "switch/edgeswitch-provisioning-vlan.txt"]:
+            self.assertTrue((root / rel).is_file(), rel)
+
+    def test_no_real_node_macs_or_secrets_in_assets(self):
+        root = assets_root()
+        blob = ""
+        for p in root.rglob("*"):
+            if p.is_file():
+                blob += p.read_text(errors="replace")
+        for mac in ("1c:69:7a:d9:8a:bf", "88:ae:dd:61:77:fa", "1c:69:7a:d8:cc:b0"):
+            self.assertNotIn(mac, blob)
+        import re
+        self.assertIsNone(re.search(r"SW_(?:PASS|ENABLE_PASS)=\S+", blob))
+
+    def test_render_check_on_shipped_assets(self):
+        root = str(assets_root())
+        env = render.load_env(os.path.join(root, "os-image.env"))
+        self.assertEqual(env["OS_VERSION"], "24.04.5")
+        # Two of three payloads match their templates exactly. The
+        # third (http/autoinstall/user-data) is a known pre-existing
+        # drift in the source tree: the template renders the v4
+        # variant, the shipped autoinstall/ payload is the older
+        # variant. Recorded in the migration README; not silently
+        # "fixed" by re-rendering over the live payload here.
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = render.do_check(root, env)
+        out = buf.getvalue()
+        self.assertIn("ok         http/boot.ipxe", out)
+        self.assertIn("ok         tftp/grub/grub.cfg", out)
+        self.assertIn("DRIFT      http/autoinstall/user-data", out)
+        self.assertEqual(rc, 1)
+
+    def test_render_then_check_is_clean_in_temp_tree(self):
+        import shutil
+        root = assets_root()
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            for rel in ["os-image.env", "templates/http/boot.ipxe.tmpl",
+                        "templates/http/autoinstall/user-data.tmpl",
+                        "templates/tftp/grub/grub.cfg.tmpl",
+                        "http/boot.ipxe", "http/autoinstall/user-data",
+                        "tftp/grub/grub.cfg"]:
+                dst = tmp / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / rel, dst)
+            env = render.load_env(str(tmp / "os-image.env"))
+            self.assertEqual(render.do_render(str(tmp), env), 0)
+            self.assertEqual(render.do_check(str(tmp), env), 0)
+
+    def test_render_roundtrip_and_unknown_placeholder(self):
+        env = {"OS_VERSION": "1.2.3"}
+        self.assertEqual(render.render_text("v={{OS_VERSION}}", env), "v=1.2.3")
+        with self.assertRaises(SystemExit):
+            render.render_text("{{NOPE}}", env)
+
+
+class PostClaimProductDefaultsTests(unittest.TestCase):
+    def test_defaults_point_into_repo(self):
+        from freetalon.pairing.post_claim import Config
+        cfg = Config()
+        self.assertTrue(cfg.switch_driver.endswith("freetalon/fleet/switch_driver.py"))
+        self.assertTrue(Path(cfg.switch_driver).is_file())
+        self.assertTrue(cfg.console_source.endswith("freetalon/pairing/node_console.py"))
+        self.assertTrue(Path(cfg.console_source).is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

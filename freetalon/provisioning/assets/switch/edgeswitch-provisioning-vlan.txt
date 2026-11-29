@@ -1,0 +1,98 @@
+! =====================================================================
+!  FreeTalon M6 — EdgeSwitch provisioning VLAN (ES-48-LITE)
+!  *** NOT APPLIED — DOCUMENT ONLY ***
+!  Prepared 2026-11-18 for Pat's hardware session. Nothing in this file
+!  has been pushed to any switch. Review together, then paste section
+!  by section.
+!
+!  Placeholders to confirm at the switch:
+!    PORT-SEEKER7  = the port cabled to seeker7's provisioning NIC
+!                    (written below as 0/1 — REPLACE with the real port)
+!    PORT-NODE-*   = ports cabled to fleet nodes
+!                    (written below as 0/2 .. 0/4 — REPLACE as cabled)
+!
+!  Syntax is the EdgeSwitch (ES-series) CLI. Confirm each command with
+!  "?" on the box during the session — firmware revisions differ in
+!  small ways, and the switch, not this file, is the authority.
+!
+!  Design invariants (DESIGN.md §2/§4) — do not "improve" these away:
+!    * VLAN 40 has NO routing interface (no SVI, no IP). Unrouted.
+!    * DHCP snooping ON for VLAN 40; ONLY seeker7's port is trusted.
+!    * Node ports are members of VLAN 40 and SHUT. A port is un-shut
+!      only for one node's provisioning window, then shut again.
+! =====================================================================
+
+enable
+
+! --- 1. Create VLAN 40 -------------------------------------------------
+vlan database
+ vlan 40
+ exit
+
+configure
+
+! --- 2. DHCP snooping: on for the VLAN, trusted only at seeker7 --------
+ip dhcp snooping
+ip dhcp snooping vlan 40
+
+! --- 3. seeker7's provisioning port ------------------------------------
+! REPLACE 0/1 with the real port.
+interface 0/1
+ description freetalon-seeker7-provisioning
+ switchport mode access
+ switchport access vlan 40
+ ip dhcp snooping trust
+ no shutdown
+ exit
+
+! --- 4. Node ports: members of VLAN 40, SHUT by default ----------------
+! REPLACE with the real node ports. Repeat per port (or use
+! "interface range" if this firmware offers it — verify with "?").
+interface 0/2
+ description freetalon-node-01
+ switchport mode access
+ switchport access vlan 40
+ shutdown
+ exit
+
+interface 0/3
+ description freetalon-node-02
+ switchport mode access
+ switchport access vlan 40
+ shutdown
+ exit
+
+interface 0/4
+ description freetalon-node-03
+ switchport mode access
+ switchport access vlan 40
+ shutdown
+ exit
+
+! --- 5. What NOT to configure ------------------------------------------
+! Do NOT create a VLAN routing interface for VLAN 40:
+!   (absent on purpose)  interface vlan 40 / routing / ip address ...
+! The segment stays unrouted. seeker7 serves it directly at 10.40.0.1.
+! Do NOT mark any other port "ip dhcp snooping trust".
+! Do NOT add VLAN 40 to any trunk that leaves the rack.
+
+exit
+
+! --- 6. Verify before saving -------------------------------------------
+show vlan 40
+show ip dhcp snooping
+show interfaces status all
+
+! --- 7. Save ------------------------------------------------------------
+write memory
+
+! =====================================================================
+!  Per-node provisioning window (the only routine operation):
+!
+!    Open the window for node-01's port:
+!      enable / configure / interface 0/2 / no shutdown / exit / exit
+!    ... node installs, shows its pairing code, joins ...
+!    Close the window:
+!      enable / configure / interface 0/2 / shutdown / exit / exit
+!      write memory
+! =====================================================================
