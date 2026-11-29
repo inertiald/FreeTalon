@@ -67,6 +67,12 @@ from .repo_index import (
     package_lineage_overlap,
     qualified_def_names,
 )
+from .chunked_emission import (
+    ChunkedEmissionError,
+    build_plan_manifest as _build_plan_manifest,
+    chunked_emission_enabled as _chunked_flag,
+    validate_plan_manifest as _validate_plan_manifest,
+)
 from .lineage import record_fill_outcome, record_fill_prompt
 from .run_store import RunStore, new_run_id
 from .measure import (
@@ -14591,6 +14597,18 @@ def _repair_no_change_error(
     return "\n".join(lines)
 
 
+def _chunked_emission_enabled() -> bool:
+    """Is chunked plan emission armed?
+
+    FREETALON_CHUNKED_EMISSION_ENABLED (truthy) — the env style
+    of the anchor-retry switch below. Unset or non-truthy, the
+    fill path runs exactly as before this plumbing existed:
+    a pre-filled skeleton stands, and a fill failure is the
+    ordinary LLMResponseError. See chunked_emission.py.
+    """
+    return _chunked_flag()
+
+
 def _anchor_retry_enabled() -> bool:
     """Is the anchor-grounding retry armed?
 
@@ -15160,6 +15178,28 @@ def _prefilled_reroute_standing(
     return standing
 
 
+def _fill_node_payload_atomic(node, intent, **kwargs):
+    """One chunk turn, with chunked atomicity when armed.
+
+    Flag off, this is _fill_node_payload unchanged. Flag on, a
+    chunk failure is re-raised as ChunkedEmissionError: the
+    caller (_fill_plan_contents) returns nothing, the chunks
+    already filled in this call are discarded with its local
+    state, and plan_task_intent records a FAILED plan with
+    zero nodes — the plan is never partially applied. The
+    failed plan survives only as its attempt records.
+    """
+    try:
+        return _fill_node_payload(node, intent, **kwargs)
+    except LLMResponseError as exc:
+        if _chunked_emission_enabled():
+            raise ChunkedEmissionError(
+                "chunked emission aborted \u2014 the plan is not "
+                f"applied: chunk for node {node.id!r} failed: {exc}"
+            ) from exc
+        raise
+
+
 def _fill_plan_contents(
     nodes: list[PlanNode],
     *,
@@ -15201,6 +15241,21 @@ def _fill_plan_contents(
     re-plan to drift from.
     """
     effective = _content_fill_settings(settings)
+    # Chunked emission (2026-11-29, flag-gated): the manifest
+    # is judged BEFORE any payload turn runs — file list and
+    # intent only, no payloads (see chunked_emission.py). A
+    # manifest error aborts the plan whole, before a single
+    # chunk is spent.
+    chunked = _chunked_emission_enabled()
+    if chunked:
+        manifest_errors = _validate_plan_manifest(
+            _build_plan_manifest(nodes)
+        )
+        if manifest_errors:
+            raise ChunkedEmissionError(
+                "chunked emission aborted \u2014 the plan is not "
+                "applied: " + "; ".join(manifest_errors)
+            )
     skeleton_json = json.dumps(
         [
             {
@@ -15249,6 +15304,7 @@ def _fill_plan_contents(
                     node, filled_dicts, root, attempt_phase
                 )
                 is None
+                and not chunked
             ):
                 raw_inputs = dict(raw.get("inputs") or {})
                 raw_inputs.pop("content_intent", None)
@@ -15281,7 +15337,7 @@ def _fill_plan_contents(
             existing_source = _standing_source_for(
                 target, filled_dicts, root
             )
-        candidate, used = _fill_node_payload(
+        candidate, used = _fill_node_payload_atomic(
             node,
             intent,
             settings=effective,
@@ -16541,6 +16597,11 @@ def _plan_task_intent(
             "content_attempts": fill_attempts,
             "prefilled": prefilled_ids,
         }
+        if _chunked_emission_enabled():
+            emission["chunked_emission"] = {
+                "atomic": True,
+                "chunks": sorted(fill_attempts),
+            }
         if prefilled_rerouted_ids:
             # Campaign build #31: never non-empty on this path
             # (the reroute requires the re-plan phase); stamped
@@ -17257,6 +17318,11 @@ def _replan_from_brief(
             "content_attempts": fill_attempts,
             "prefilled": prefilled_ids,
         }
+        if _chunked_emission_enabled():
+            replan_emission["chunked_emission"] = {
+                "atomic": True,
+                "chunks": sorted(fill_attempts),
+            }
         if prefilled_rerouted_ids:
             # Campaign build #31: pre-filled repair nodes this
             # delta rerouted through the fill (byte-identical
