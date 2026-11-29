@@ -11,10 +11,12 @@ from __future__ import annotations
 
 import json
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -23,6 +25,7 @@ from freetalon.pairing.server import make_server
 from freetalon.pairing.store import PairingStore
 from freetalon.pairing.updates import (
     FleetStateCorrupt,
+    FleetStatePermissionError,
     FleetStore,
     InvalidBundle,
     build_bundle,
@@ -252,6 +255,47 @@ class FleetStoreTests(unittest.TestCase):
             },
         )
         self.assertEqual(view["metrics"]["cpu_load"], 0.9)
+
+    def test_state_file_mode_0640_and_view_read_back(self) -> None:
+        self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-6438",
+                "console_version": "3.0",
+                "bundle_version": "2026.11.27-1",
+                "last_result": "applied",
+                "last_detail": "ok",
+                "at": "2026-11-27T02:00:00Z",
+            },
+        )
+        state_path = self.root / "fleet" / "state.json"
+        mode = stat.S_IMODE(state_path.stat().st_mode)
+        self.assertEqual(mode, 0o640)
+        # The operator view reads the saved state back.
+        again = FleetStore(self.root / "fleet")
+        fleet = again.fleet_view()
+        self.assertEqual(len(fleet["nodes"]), 1)
+        self.assertEqual(fleet["nodes"][0]["machine_id"], MACHINE)
+        self.assertEqual(fleet["nodes"][0]["hostname"], "freetalon-6438")
+
+    def test_permission_denied_load_raises_permission_error(self) -> None:
+        fleet_dir = self.root / "fleet-perm"
+        fleet_dir.mkdir(parents=True)
+        (fleet_dir / "state.json").write_text(
+            json.dumps({"nodes": {}}), encoding="utf-8"
+        )
+        denied = PermissionError(13, "Permission denied")
+        with unittest.mock.patch.object(
+            Path, "read_text", side_effect=denied
+        ):
+            with self.assertRaises(FleetStatePermissionError) as ctx:
+                FleetStore(fleet_dir)
+        # Distinct from corruption: not a FleetStateCorrupt instance,
+        # and catchable as a plain PermissionError by callers.
+        self.assertNotIsInstance(ctx.exception, FleetStateCorrupt)
+        self.assertIsInstance(ctx.exception, PermissionError)
+        self.assertIn("permission denied", str(ctx.exception).lower())
 
     def test_corrupt_state_raises_never_resets(self) -> None:
         fleet_dir = self.root / "fleet2"
