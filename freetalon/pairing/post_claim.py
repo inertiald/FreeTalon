@@ -9,7 +9,11 @@ are needed:
      updates.py publish CLI: standard payload, signed, keyed to the
      node's machine-id, reboot-after-apply),
   2. append the node's real entry to the provisioning nodes.yaml
-     map (MAC -> hostname, mode compute),
+     map (MAC -> fleet name, mode compute). The recorded name is
+     derived from the MAC (freetalon-<last 4 hex>), never the
+     claim's self-reported hostname: claims arrive generic
+     ("freetalon-node"), identical on every node, so recording it
+     would collide as soon as a second node joined.
   3. move the node's switch port from the provisioning VLAN (40) to
      the fleet VLAN (50) on the EdgeSwitch. This action is DRY-RUN
      by default: it performs its read-only lookups, evaluates every
@@ -117,6 +121,20 @@ def normalize_mac(value: Any) -> str | None:
     if len(digits) != 12:
         return None
     return ":".join(digits[i : i + 2] for i in range(0, 12, 2))
+
+
+def fleet_name(mac: Any) -> str | None:
+    """A node's fleet name, derived from its MAC: 'freetalon-<last 4 hex>'.
+
+    Mirrors firstboot.sh's fallback naming (the last 4 hex digits of
+    the MAC), so the name the daemon records in nodes.yaml is the
+    name the node would pick for itself. Accepts any rendering
+    normalize_mac accepts; None when the MAC is unusable.
+    """
+    normalized = normalize_mac(mac)
+    if normalized is None:
+        return None
+    return "freetalon-" + normalized.replace(":", "")[-4:]
 
 
 # ---------------------------------------------------------------------
@@ -561,7 +579,7 @@ class PostClaimDaemon:
         if not mac:
             return ActionResult(SKIP, "record has no usable MAC")
         if not hostname:
-            return ActionResult(SKIP, "record has no hostname to enter")
+            return ActionResult(SKIP, "record has no hostname")
         path = Path(self._cfg.nodes_yaml_path)
         try:
             text = path.read_text(encoding="utf-8")
@@ -569,7 +587,14 @@ class PostClaimDaemon:
             return ActionResult(RETRY, f"nodes.yaml unreadable: {exc}")
         if mac in nodes_yaml_macs(text):
             return ActionResult(PRESENT, f"{mac} already in nodes.yaml")
-        entry = f'  - mac: "{mac}"\n    name: {hostname}\n    mode: compute\n'
+        # The recorded name comes from the MAC, not the claim (see the
+        # module docstring). The claim hostname is not written to the
+        # file -- the nodes.yaml schema is mac/name/mode, parsed by
+        # firstboot.sh, and has no field for it -- but it is carried
+        # in the result detail below, so it lands in the daemon state
+        # and journal rather than being silently dropped.
+        name = fleet_name(mac)
+        entry = f'  - mac: "{mac}"\n    name: {name}\n    mode: compute\n'
         try:
             with path.open("a", encoding="utf-8") as fh:
                 if text and not text.endswith("\n"):
@@ -583,7 +608,10 @@ class PostClaimDaemon:
             return ActionResult(RETRY, f"nodes.yaml re-read failed: {exc}")
         if mac not in nodes_yaml_macs(after):
             return ActionResult(RETRY, "nodes.yaml append did not take")
-        return ActionResult(DONE, f"entered {mac} as {hostname} (compute)")
+        return ActionResult(
+            DONE,
+            f"entered {mac} as {name} (compute; claim hostname: {hostname})",
+        )
 
     def _lookup_ports(self, mac: str) -> set[str]:
         """Read-only forwarding-table lookup, with a fallback command."""

@@ -29,6 +29,7 @@ from freetalon.pairing.post_claim import (
     StateCorruptError,
     SwitchError,
     bounce_commands,
+    fleet_name,
     move_commands,
     nodes_yaml_macs,
     normalize_mac,
@@ -39,6 +40,7 @@ from freetalon.pairing.post_claim import (
 
 MAC1 = "1c:69:7a:d9:8a:bf"  # node #1, port 0/1
 MAC2 = "88:ae:dd:61:77:fa"  # node #2, port 0/2
+MAC3 = "1c:69:7a:d8:cc:b0"  # node #3, port 0/3
 
 
 def fdb_transcript(rows: list[tuple[int, str, str]]) -> str:
@@ -473,6 +475,28 @@ class BundleActionTests(TempConfigMixin, unittest.TestCase):
 
 
 # ---------------------------------------------------------------------
+# Fleet-name derivation
+# ---------------------------------------------------------------------
+
+
+class FleetNameTests(unittest.TestCase):
+    def test_known_fleet_macs(self):
+        self.assertEqual(fleet_name(MAC1), "freetalon-8abf")
+        self.assertEqual(fleet_name(MAC2), "freetalon-77fa")
+        self.assertEqual(fleet_name(MAC3), "freetalon-ccb0")
+
+    def test_renderings_normalize_to_the_same_name(self):
+        self.assertEqual(fleet_name("1C:69:7A:D8:CC:B0"), "freetalon-ccb0")
+        self.assertEqual(fleet_name("1c69.7ad8.ccb0"), "freetalon-ccb0")
+        self.assertEqual(fleet_name("1c-69-7a-d8-cc-b0"), "freetalon-ccb0")
+
+    def test_unusable_mac_has_no_name(self):
+        self.assertIsNone(fleet_name("not-a-mac"))
+        self.assertIsNone(fleet_name(None))
+        self.assertIsNone(fleet_name(""))
+
+
+# ---------------------------------------------------------------------
 # nodes.yaml action
 # ---------------------------------------------------------------------
 
@@ -508,6 +532,30 @@ class NodesYamlActionTests(TempConfigMixin, unittest.TestCase):
     def test_missing_hostname_skips(self):
         result = self.daemon.action_nodes_yaml(make_record(hostname=None))
         self.assertEqual(result.status, SKIP)
+
+    def test_generic_claim_hostname_records_mac_derived_name(self):
+        # Claims arrive with the generic hostname "freetalon-node" on
+        # every node; the entry must carry the MAC-derived name.
+        result = self.daemon.action_nodes_yaml(
+            make_record(mac=MAC3, hostname="freetalon-node")
+        )
+        self.assertEqual(result.status, DONE)
+        text = Path(self.cfg.nodes_yaml_path).read_text(encoding="utf-8")
+        self.assertIn(
+            f'  - mac: "{MAC3}"\n    name: freetalon-ccb0\n    mode: compute\n',
+            text,
+        )
+        self.assertNotIn("name: freetalon-node", text)
+
+    def test_foreign_claim_hostname_is_not_recorded(self):
+        # Even a claim reporting another node's name records the name
+        # its own MAC derives -- two nodes can never collide.
+        result = self.daemon.action_nodes_yaml(
+            make_record(mac=MAC3, hostname="freetalon-77fa")
+        )
+        self.assertEqual(result.status, DONE)
+        text = Path(self.cfg.nodes_yaml_path).read_text(encoding="utf-8")
+        self.assertIn("name: freetalon-ccb0", text)
 
 
 # ---------------------------------------------------------------------
