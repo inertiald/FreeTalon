@@ -106,6 +106,21 @@ class ProvisioningAssetTests(unittest.TestCase):
             self.assertEqual(len(kernel), 1, rel)
             self.assertIn("vmlinuz boot=casper ip=dhcp", kernel[0], rel)
 
+    def test_grub_kernel_line_has_boot_casper(self):
+        # Regression (2026-11-29): the GRUB netboot path is the
+        # UEFI counterpart of boot.ipxe; its linux line lacked
+        # boot=casper, the same PXE-chain root-mount risk class
+        # fixed for boot.ipxe in c8fee48. boot=casper goes
+        # immediately after vmlinuz, before ip=dhcp, in both
+        # the template and the rendered payload.
+        root = assets_root()
+        for rel in ["templates/tftp/grub/grub.cfg.tmpl", "tftp/grub/grub.cfg"]:
+            text = (root / rel).read_text()
+            linux = [ln.strip() for ln in text.splitlines()
+                     if ln.strip().startswith("linux ")]
+            self.assertEqual(len(linux), 1, rel)
+            self.assertIn("vmlinuz boot=casper ip=dhcp", linux[0], rel)
+
     def test_render_check_on_shipped_assets(self):
         root = str(assets_root())
         env = render.load_env(os.path.join(root, "os-image.env"))
