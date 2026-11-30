@@ -157,5 +157,29 @@ class PostClaimProductDefaultsTests(unittest.TestCase):
         self.assertTrue(Path(cfg.netplan_source).is_file())
 
 
+class NodeKvmQemuTests(unittest.TestCase):
+    """Node-product defects #2/#3 (2026-11-28): KVM + QEMU on nodes."""
+
+    def _firstboot(self):
+        return (assets_root() / "http/firstboot/firstboot.sh").read_text()
+
+    def test_node_user_added_to_kvm_group(self):
+        src = self._firstboot()
+        self.assertIn("usermod -aG kvm node", src)
+        self.assertIn("getent group kvm", src)
+
+    def test_qemu_and_ovmf_in_firstboot_package_install(self):
+        src = self._firstboot()
+        install_lines = [ln for ln in src.splitlines() if "install -y" in ln]
+        self.assertTrue(install_lines)
+        joined = " ".join(install_lines)
+        self.assertIn("qemu-system-x86", joined)
+        self.assertIn("ovmf", joined)
+        self.assertIn("docker.io", joined)
+        # Installs go through the provisioning-interface apt proxy:
+        # fleet-side apt has no path (defect #3 cause).
+        self.assertIn("Acquire::http::Proxy", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

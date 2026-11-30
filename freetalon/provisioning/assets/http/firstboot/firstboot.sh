@@ -8,9 +8,12 @@
 #   1. Name the node from the MAC -> name map (nodes.yaml on seeker7).
 #   2. Ensure /etc/freetalon/mode exists (default: compute).
 #   3. Ensure pairing state exists so the console can show a code.
-#   4. Best-effort Docker + Tailscale install via seeker7 (proxy/payload);
+#   4. Add the node user to the kvm group so it can use /dev/kvm
+#      natively (nodes have no sudo by design).
+#   5. Best-effort Docker + QEMU/OVMF + Tailscale install via seeker7
+#      (proxy/payload);
 #      on the isolated segment these usually DEFER to pairing time.
-#   5. Enable the node console; drop the done-marker.
+#   6. Enable the node console; drop the done-marker.
 set -u
 exec >>/var/log/freetalon-firstboot.log 2>&1
 echo "=== firstboot $(date -Is) ==="
@@ -101,7 +104,18 @@ fi
 python3 "$FT_LIB/node_console.py" --ensure-state || \
   echo "pairing state: deferred (console will generate on first launch)"
 
-# --- 4. Auxiliary installs (best effort; defer, never block) ------------------
+# --- 4. KVM access for the node user ------------------------------------------
+# /dev/kvm exists on nodes but is group-kvm only, and nodes have no sudo
+# by design, so without this the node user cannot host the QEMU proof
+# rig natively (node-product defect #2, 2026-11-28). Idempotent.
+if getent group kvm >/dev/null && id node >/dev/null 2>&1; then
+  usermod -aG kvm node && echo "node user added to kvm group" \
+    || echo "kvm group add failed; deferred"
+else
+  echo "kvm group or node user missing; kvm access deferred"
+fi
+
+# --- 5. Auxiliary installs (best effort; defer, never block) ------------------
 # The provisioning segment is unrouted (DESIGN.md §4): packages come from
 # seeker7's apt proxy (apt-cacher-ng on 10.40.0.1:3142) or not at all.
 # If the proxy is not up yet, log the deferral — pairing time is the latest
@@ -110,17 +124,17 @@ APT_PROXY="http://10.40.0.1:3142"
 if curl -fsS --max-time 5 -o /dev/null "http://10.40.0.1:3142/" 2>/dev/null; then
   export DEBIAN_FRONTEND=noninteractive
   apt-get -o Acquire::http::Proxy="$APT_PROXY" update -qq \
-    && apt-get -o Acquire::http::Proxy="$APT_PROXY" install -y -qq docker.io \
+    && apt-get -o Acquire::http::Proxy="$APT_PROXY" install -y -qq docker.io qemu-system-x86 ovmf \
     && systemctl enable --now docker \
-    && echo "docker installed via proxy" \
-    || echo "docker install failed via proxy; deferred"
+    && echo "docker+qemu/ovmf installed via proxy" \
+    || echo "docker/qemu install failed via proxy; deferred"
 else
   echo "apt proxy not reachable; docker/tailscale installs deferred to pairing"
 fi
 # Tailscale is delivered as part of the pairing bundle (its auth key is a
 # credential, so it cannot exist before pairing — DESIGN.md §6).
 
-# --- 5. Console on, marker down ------------------------------------------------
+# --- 6. Console on, marker down ------------------------------------------------
 systemctl enable freetalon-node-console.service 2>/dev/null || true
 touch "$FT_VAR/firstboot.done"
 echo "=== firstboot complete $(date -Is) ==="
