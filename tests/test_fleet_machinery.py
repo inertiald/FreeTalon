@@ -92,6 +92,20 @@ class ProvisioningAssetTests(unittest.TestCase):
         import re
         self.assertIsNone(re.search(r"SW_(?:PASS|ENABLE_PASS)=\S+", blob))
 
+    def test_boot_ipxe_kernel_line_has_boot_casper(self):
+        # Regression (2026-11-29 QEMU proof): production boot.ipxe
+        # lacked boot=casper and the PXE full-install chain
+        # kernel-panicked on root mount. The proven sandbox line
+        # places boot=casper immediately after vmlinuz, before
+        # ip=dhcp, in both the template and the rendered payload.
+        root = assets_root()
+        for rel in ["templates/http/boot.ipxe.tmpl", "http/boot.ipxe"]:
+            text = (root / rel).read_text()
+            kernel = [ln for ln in text.splitlines()
+                      if ln.startswith("kernel ")]
+            self.assertEqual(len(kernel), 1, rel)
+            self.assertIn("vmlinuz boot=casper ip=dhcp", kernel[0], rel)
+
     def test_render_check_on_shipped_assets(self):
         root = str(assets_root())
         env = render.load_env(os.path.join(root, "os-image.env"))

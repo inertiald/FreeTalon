@@ -13,6 +13,6 @@ set iso {{ISO_FILE}}
 # the installer then pulls its root filesystem from the ISO itself (url=).
 # ds=nocloud-net points cloud-init/subiquity at the autoinstall seed.
 # console=ttyS0 mirrors installer output to serial for evidence/debugging.
-kernel ${base}/iso/vmlinuz ip=dhcp url=${base}/iso/${iso} modprobe.blacklist=ice,mlx5_core,mlx5_ib autoinstall ds=nocloud-net;s=${base}/autoinstall/ console=tty0 loglevel=7 raid=noautodetect ---
+kernel ${base}/iso/vmlinuz boot=casper ip=dhcp url=${base}/iso/${iso} modprobe.blacklist=ice,mlx5_core,mlx5_ib autoinstall ds=nocloud-net;s=${base}/autoinstall/ console=tty0 loglevel=7 raid=noautodetect ---
 initrd ${base}/iso/initrd
 boot
