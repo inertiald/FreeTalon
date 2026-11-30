@@ -17,7 +17,9 @@ autoinstall:
       # Management networking: DHCP on any management-class NIC,
       # matched by DRIVER -- the onboard gigabit ports (igc / e1000e /
       # igb) and USB network adapters (r8152 / ax88179_178a /
-      # cdc_ether). A node whose onboard jack dies can move its cable
+      # cdc_ether) and virtual NICs (virtio_net / e1000 -- QEMU test
+      # nodes, added 2026-11-29 on Pat's direction). A node whose
+      # onboard jack dies can move its cable
       # to a USB adapter and stay reachable. (This replaces the old
       # onboard-only enp*s0 match, and before that a match-all that
       # also claimed the fabric cards and stalled every boot for ~2
@@ -43,6 +45,8 @@ autoinstall:
               - "r8152"
               - "ax88179_178a"
               - "cdc_ether"
+              - "virtio_net"
+              - "e1000"
           dhcp4: true
           dhcp6: false
           optional: true

@@ -196,11 +196,14 @@ def _iface_mac(name):
 
 # Management-class NIC drivers: the interfaces allowed to carry the
 # node's management address. Onboard gigabit (igc / e1000e / igb) and
-# USB network adapters (r8152 / ax88179_178a / cdc_ether). The 100G
+# USB network adapters (r8152 / ax88179_178a / cdc_ether) and
+# virtual NICs (virtio_net / e1000 -- QEMU test nodes, added
+# 2026-11-29 on Pat's direction). The 100G
 # fabric drivers (ice / mlx5_core) are deliberately absent: a fabric
 # port must never become the node's reported management interface.
 MGMT_DRIVERS = frozenset([
     "igc", "e1000e", "igb", "r8152", "ax88179_178a", "cdc_ether",
+    "virtio_net", "e1000",
 ])
 
 

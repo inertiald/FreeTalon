@@ -6,7 +6,10 @@ network:
     mgmt:
       # Management-class NICs only, matched by DRIVER: the onboard
       # gigabit ports (igc / e1000e / igb) and USB network adapters
-      # (r8152 / ax88179_178a / cdc_ether). Any of them may carry the
+      # (r8152 / ax88179_178a / cdc_ether) and virtual NICs
+      # (virtio_net / e1000 -- QEMU test nodes, added 2026-11-29 on
+      # Pat's direction so QEMU-born nodes can be tested). Any of
+      # them may carry the
       # node's management address, so a node whose onboard jack dies
       # can move its cable to a USB adapter and stay in the fleet.
       # optional: true keeps an unplugged management port from
@@ -20,6 +23,8 @@ network:
           - "r8152"
           - "ax88179_178a"
           - "cdc_ether"
+          - "virtio_net"
+          - "e1000"
       dhcp4: true
       dhcp6: false
       optional: true
