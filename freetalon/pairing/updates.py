@@ -91,8 +91,14 @@ class FleetError(Exception):
 
 
 class FleetStateCorrupt(FleetError):
-    """The fleet state file exists but cannot be read. Never silently
-    reset: the state is the fleet's version record."""
+    """The fleet state file exists but its contents are corrupt.
+    Never silently reset: the state is the fleet's version record."""
+
+
+class FleetStatePermissionError(FleetError, PermissionError):
+    """The fleet state file exists but cannot be read due to file
+    permissions. This is an operator-access problem, not corruption:
+    the contents were never read, so nothing can be said about them."""
 
 
 class InvalidBundle(FleetError, ValueError):
@@ -219,6 +225,11 @@ class FleetStore:
             return {"nodes": {}}
         try:
             raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except PermissionError as exc:
+            raise FleetStatePermissionError(
+                f"fleet state at {self._state_path} cannot be read: "
+                f"permission denied: {exc}"
+            ) from exc
         except (OSError, ValueError) as exc:
             raise FleetStateCorrupt(
                 f"fleet state at {self._state_path} is unreadable: {exc}"
@@ -233,7 +244,13 @@ class FleetStore:
         text = json.dumps(self._state, indent=2, sort_keys=True)
         self._root.mkdir(parents=True, exist_ok=True)
         tmp = self._state_path.with_name(self._state_path.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        # State contents are whitelisted node reports (no secrets), so
+        # group-read lets an operator read the view without the writer
+        # account. No shared fleet group mechanism exists in the repo,
+        # so 0640 owned by the writer is the slice. fchmod enforces it
+        # regardless of umask or a pre-existing tmp file.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+        os.fchmod(fd, 0o640)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 fh.write(text)
