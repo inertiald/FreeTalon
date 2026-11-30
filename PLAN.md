@@ -1,7 +1,11 @@
 # FreeTalon — Plan
 
 Living plan. Updated at the end of every work session, alongside STATUS.md.
-Last updated: 2026-11-20. Owner: Pat. Working node: seeker7 (RTX 3090, 24 GB).
+Last updated: 2026-11-30. Owner: Pat. Working node: seeker7 (RTX 3090, 24 GB).
+This refresh reconciles the plan with shipped reality at main
+01aa65197c757773716c2a8af54c88bf695fcd19 (2026-11-30). Claims below are
+checked against that tree, its git history, and the in-repo docs
+(README.md, freetalon/provisioning/README.md, freetalon/pairing/CONTRACT.md).
 
 ## 1. Goal
 
@@ -9,6 +13,10 @@ FreeTalon is a general autonomous operator, not a script runner. You give it a
 goal and it plans the work, gathers data, runs tests, makes research bets,
 trains models, measures what happened, and iterates — stopping for a human
 only at irreversible steps.
+
+Product purpose (unchanged): a local, self-hosted autonomous work hive on
+the user's own hardware serving many verticals, with approval gates only
+at irreversible cliff edges (publish, pay, flash, send).
 
 North Star (2026-11-17): the finance example, taken all the way. FreeTalon collects its own market data, applies real ML methods to it, develops a model, and trades the real market for profit - paper first, real money only at the human gate. Every other vertical is judged against the same bar: scary capable on its own, stopped only at cliff edges (publish, pay, flash, send).
 
@@ -22,11 +30,13 @@ pre-registered hypotheses, out-of-sample validation, false-discovery
 control, and a plausible mechanism required before a correlation is
 tradeable.
 
-Model development — open work item: every validated strategy so far is
-a hand-written rule (two equity rules, one crypto rule). No learned ML
-model exists yet. Developing one on the self-collected data — trained,
-validated out-of-sample under the same discipline, then paper-tracked —
-is a tracked step of the North Star, not yet started.
+Model development: the earlier statement that no learned ML model
+exists is stale. A first learned-model candidate (trial #9 / T2 — a
+frozen LightGBM model plus a train-only volatility-targeted exposure
+overlay) validated against its pre-registered bar and is paper-tracked
+from 2026-11-28. That work is programme state around the loop, not a
+loop feature; nothing trades off an unpromoted association, and the
+promotion discipline in the paragraph above still binds.
 
 Two worked examples define what "done" looks like:
 
@@ -40,11 +50,11 @@ Two worked examples define what "done" looks like:
   environment first; build tooling; iterate toward a product. Human approval
   only at dangerous steps (e.g. flashing firmware).
 
-The fleet (~14 nodes, 48-port switch, isolated compute VLAN) is the muscle
-for this loop, not a substitute for it. The loop has to work on one node
-before the fleet is worth cabling. See section 6.
+The fleet is the muscle for this loop, not a substitute for it. The loop
+works on one node; the fleet (section 6) is now three joined nodes, not
+the ~14-node aspiration the previous version described as current work.
 
-## 2. Where we are (verified 2026-11-20)
+## 2. Where we are (verified 2026-11-30, at 01aa651)
 
 - The autonomous loop works end-to-end on one node. The /health proving
   goal succeeded 2026-11-18 (planner qwen3.8:27b, critic-gated): plan,
@@ -58,14 +68,47 @@ before the fleet is worth cabling. See section 6.
   module others import from; a deterministic AST validator checks it,
   the validated contract is pinned into plan metadata, and re-plans
   may not change it.
-- Critic: merged and production-enabled (2026-11-18). The judge is
-  qwen2.5-coder:7b on seeker88; a verdict must quote verbatim evidence
-  or it is void, and a deterministic rule voids code that confesses
-  its own hollowness.
-- Pairing endpoint shipped (freetalon/pairing): contract-first store +
-  server, 35 reference tests; the shipped Node Console's poll client
-  matches the server exactly. Exercised live in the UEFI netboot
-  proof (register/poll against the provisioning-segment address).
+- Planner hardening shipped since 2026-11-20, all flag-gated and
+  default OFF (flag off = prior behaviour, byte-identical by design):
+  - Anchor-grounding retry — FREETALON_ANCHOR_RETRY_ENABLED
+    (a28ea48, on main).
+  - Chunked plan emission — FREETALON_CHUNKED_EMISSION_ENABLED
+    (da39198, on main; freetalon/orchestrator/chunked_emission.py:
+    manifest first, bounded per-file turns, atomic assembly, no
+    partial plan applied).
+  - Repair-stagnation fingerprinting —
+    FREETALON_REPAIR_STAGNATION_ENABLED, limit override
+    FREETALON_REPAIR_STAGNATION_LIMIT (4077b44, on main;
+    freetalon/orchestrator/stagnation.py: normalised fingerprint of
+    a repair delta plus its failure signature; a repeated identical
+    failure is reported distinctly as "stalled").
+  - Fill-loop stagnation fingerprinting — the same fingerprinting
+    extended to the fill loop under its own flag
+    FREETALON_FILL_STAGNATION_ENABLED (080623c). Status at this
+    refresh: gated and merging — built and suite-gated, NOT yet on
+    main at 01aa651. Do not describe it as shipped on main.
+  Production enables of these flags are separate, later steps, each
+  pending its own screening arm; none is enabled by default.
+- Critic: shipped in the loop (freetalon/orchestrator/critic.py) as a
+  measurement, not a gate of its own: a verdict must quote verbatim
+  evidence or it is void. Correction to the previous version of this
+  plan: the critic is NOT production-enabled by default — it stays
+  OFF by default, enabled only when configured
+  (FREETALON_CRITIC_ENABLED truthy, or a critic endpoint/model is
+  set), and an unreachable critic degrades to no-critic rather than
+  blocking the loop.
+- Pairing and fleet machinery are in-repo product source (2f3dcbb):
+  the pairing contract-first store + server (freetalon/pairing), the
+  Node Console poll client, the provisioning tree
+  (freetalon/provisioning: templates as source of truth, rendered
+  payloads, autoinstall variants, firstboot, console units, the
+  renderer freetalon/provisioning/render.py), and the EdgeSwitch
+  drivers (freetalon/fleet/switch_driver.py,
+  switch_interactive.py). Credentials resolve from env / a 0600 env
+  file; no embedded password and no operator-specific default path.
+  Post-claim automation (bundle publish, nodes.yaml entry, VLAN move
+  as a dry-run-first flow) and the signed fleet update channel with
+  auto-rollback are shipped in the same tree.
 - Content pipeline complete through video V1: photo/video + blurb
   becomes blog, Instagram and YouTube drafts plus a rendered MP4, with
   the PLATE photo standard applied to stills. Drafts only — nothing
@@ -78,25 +121,27 @@ before the fleet is worth cabling. See section 6.
   and trades only in the agentic account. The $43 demo trade closed
   2026-11-20 at a $2.82 loss; under the ladder, larger sums stay
   locked until a model validates and live profit is demonstrated.
-- Test suite: 1419/1419 green. Hosted CI (tests + secrets scan) is
-  green on every push; the GPU workflow runs on seeker7's self-hosted
-  runner.
-- seeker7 is currently down: the RTX 3090 fell off the bus on
-  2026-11-20 and the directed reboot hung; the box waits on Pat's
-  power cycle. Its data legs (collectors, paper trackers, dashboard
-  pusher, content generator) pause with it — all backfillable.
-  Development continues on seeker88.
+- Test suite: the gate at 01aa651 stands at 2,222 tests (AST count),
+  with full-suite gates run on fleet nodes (2,222 OK, skipped=4 at
+  the last combined gate). Suite sharding across the fleet nodes is
+  the default gate path; an unsharded run on a single node is the
+  fallback when a change must not touch an excluded node. Hosted CI
+  (tests + secrets scan) runs on push; the GPU workflow runs on
+  seeker7's self-hosted runner.
+- seeker7 is up. The previous version's "seeker7 is currently down"
+  note (RTX 3090 bus fall, 2026-11-20) is historical and removed:
+  the box recovered and is the primary node again.
 
 ## 3. The loop — phases and current state
 
 | Phase | What it means | State today |
 |---|---|---|
 | Intake | Turn a request into a validated TaskIntent, with budgets, risk limits and forbidden actions captured as constraints | Works: validated TaskIntent via Ollama intake; budgets, risk limits and forbidden actions captured as constraints |
-| Plan | Produce a DAG with acceptance criteria per node | Works: DAG with per-node acceptance criteria; delta re-plans from measurements (M1); module contract declared, validated and pinned (2026-11-20) |
+| Plan | Produce a DAG with acceptance criteria per node | Works: DAG with per-node acceptance criteria; delta re-plans from measurements (M1); module contract declared, validated and pinned (2026-11-20); split/chunked emission available behind its flag (section 2) |
 | Execute | Run nodes through the tool registry | DONE (M0): exit codes are read and judged; a node is COMPLETED only when execution completed AND its acceptance measurement passed |
 | Measure | Record what actually happened (exit codes, outputs, metrics) | DONE (M0): measure.py evaluates criteria deterministically; verdicts PASS/FAIL/UNMEASURABLE; measurements.jsonl per run |
 | Judge | Decide pass/fail against acceptance criteria | DONE (M1): judge.py — CONTINUE/RETRY/REPLAN/ESCALATE from measurements; budget accounting; progress rule (stall after 2 re-plans without a newly passing criterion); repeated UNMEASURABLE escalates |
-| Re-plan | On failure, plan again from the measurements | DONE (M1): structured re-plan briefs; delta plans validated against repeating a failed approach; plan versions numbered and kept in the run directory |
+| Re-plan | On failure, plan again from the measurements | DONE (M1): structured re-plan briefs; delta plans validated against repeating a failed approach; plan versions numbered and kept in the run directory; stagnation fingerprinting available behind its flag (section 2) |
 | Remember | Keep hypothesis, measurement, next try across runs | DONE (M2): ExperimentStore (SQLite, same file as the plan store); lessons written at judge time from measurements; planner retrieves past attempts; repeats refused before running |
 | Research | Gather data, research risks, fetch files — with provenance | DONE (M3): research claw (DuckDuckGo + Stack Exchange + Wikipedia, sourced/dated/trust-noted artifacts); failures recorded, never hidden |
 | Gate | Pause for human approval before irreversible actions (invest, flash) | DONE (M4): gate packets bound to a hash, expiring (deny on timeout), denial never re-asked; dashboard + API approve/deny |
@@ -194,39 +239,66 @@ capture (source="live") is refused in code. Known behaviour: approving a
 gated stub records a failed experiment, so re-running the same goal needs
 a stated differs_by (the smoke script does this).
 
-### M6 — Fleet (prep proven 2026-11-20; live session pending)
-Provisioning prep is done and proven end-to-end in QEMU on both boot
-paths: BIOS/PXE, and UEFI with Secure Boot on (shim -> Canonical-signed
-grubnet -> autoinstall -> Node Console on tty1, pairing poll exercised
-against the shipped server). The pairing server endpoint is shipped
-(freetalon/pairing) and the Node Console is built. Remaining blockers
-are session inputs only: real EdgeSwitch port numbers, and per-unit
-inventory (RAM/SSD read at first boot).
-Fleet: ~14 CPU-only nodes — 4x Intel NUC 11 Extreme, 10x Intel NUC 9
-Extreme — most carrying a dual-port 100G QSFP NIC in the PCIe slot.
-Fabric: node-to-node 1m DAC in a ring, no 100G switch (the EdgeSwitch
-cannot terminate 100G); provisioning and management ride the onboard
-1G LAN. The provisioning segment is an isolated unrouted VLAN 40
-(10.40.0.0/24): ports normally shut, opened as a window, no secrets in
-the boot chain — pairing credentials move over the encrypted channel
-after the console appears. Desktop is a flag: compute|desktop
-(default compute; desktop = Budgie + GUI console). See section 6.
+### M6 — Fleet (three nodes joined; build-out open)
+Status correction to the previous version ("prep proven; live session
+pending"): the fleet is live. Three nodes have been imaged and joined
+(on the fleet VLAN 50 segment at 10.50.0.187, 10.50.0.139 and
+10.50.0.151 — node #3 is 10.50.0.151). The provisioning machinery that
+joined them — provisioning tree, switch drivers, pairing, post-claim
+automation, signed update channel — lives in this repo (section 2).
+Node metrics flow to the dashboard (console 3.3+: a metrics sample on
+every fleet report; all-node monitoring shipped in console 3.3 /
+bundle 2026.11.29-1, console since bumped to 3.4 for the QEMU NIC
+allowlist). QEMU NIC drivers virtio_net/e1000 are in the management
+allowlist; the 100G fabric ports (ice/mlx5_core) are explicitly
+excluded from DHCP.
+Still open under M6:
+- Cluster control build-out. DECIDED (2026-11-24): option B — the
+  Proxmox pattern on stock Ubuntu (quorum, replicated config,
+  management on every node; any node can control the cluster, no
+  single-master control plane). The decision is made; building it
+  out across the three nodes is open work.
+- Node #2 thermal check: its idle temperature creeps (47–49°C,
+  suite peaks in the 90s), so suite gates bench to nodes #1/#3 only
+  pending a physical look at its cooling path.
+- Imaging still begins with an offline wipe; the certified stick is
+  interactive (ShredOS) — it is not the automated erase originally
+  specified, and no seed or stick is "ready" until proven end-to-end
+  for the target machine and boot mode.
+Fleet hardware on record: Intel NUC Extreme nodes, CPU-only, some
+carrying a dual-port 100G QSFP NIC (fabric census is per-node; not
+every node has one). Fabric: node-to-node 1m DAC in a ring, no 100G
+switch (the EdgeSwitch cannot terminate 100G); provisioning and
+management ride the onboard 1G LAN. The provisioning segment is an
+isolated unrouted VLAN 40 (10.40.0.0/24): ports normally shut, opened
+as a window, no secrets in the boot chain — pairing credentials move
+over the encrypted channel after the console appears. Desktop is a
+flag: compute|desktop (default compute; desktop = Budgie + GUI
+console). See section 6.
 
 ## 5. Version control rules
 
-- main is the stable line. Development happens on dev/* and pushes to
-  dev/seeker7-single-node only; no PR or merge to main unless Pat asks
-  (Pat, 2026-11-19).
-- CI: .github/workflows/tests.yml runs the unit suite (1419 tests) on
-  every push to main / dev/* and every PR; secrets-scan.yml (gitleaks)
-  runs on push and PR. A red build blocks promotion to main. The
-  existing trusted-dependency-policy.yml runs only on pushes to
-  main and on PRs — not on dev/* pushes, so it never runs on a dev
-  branch until a PR targets main. (Corrected 2026-11-14: an earlier
-  version of this plan wrongly said it ran on dev/* too.)
-- Commit in logical chunks with messages that say what and why. Never
-  commit local-only artefacts: *.bak, *.db, .env, Modelfile,
-  models/, generated/, .venv, logs. (See .gitignore.)
+- Development happens on dev/* branches and on
+  dev/seeker7-single-node. Correction to the previous version: the
+  2026-11-19 "no merge to main unless Pat asks" rule was superseded
+  on 2026-11-23 — verified updates (full suite green + hosted Tests
+  SUCCESS + secrets scan clean) are fast-forward merged to main
+  directly. Still no PRs; the merge is a direct fast-forward ref
+  push. main is the stable line.
+- CI: .github/workflows/tests.yml runs the unit suite on every push
+  to main / dev/* and every PR; secrets-scan.yml (gitleaks) runs on
+  push and PR. A red build blocks promotion to main. The existing
+  trusted-dependency-policy.yml runs only on pushes to main and on
+  PRs — not on dev/* pushes, so it never runs on a dev branch until
+  a PR targets main. (Corrected 2026-11-14: an earlier version of
+  this plan wrongly said it ran on dev/* too.)
+- Commit in logical chunks; the subject is one short line (<=72
+  chars) and the explanation goes in the body. Never commit
+  local-only artefacts: *.bak, *.db, .env, Modelfile, models/,
+  generated/, .venv, logs. (See .gitignore.)
+- Wall: freetalon/api.py's qualified-def inventory is hard-pinned at
+  exactly 12. Any change touching it must prove the count is
+  unchanged.
 
 ## 6. Fleet track
 
@@ -240,21 +312,29 @@ after the console appears. Desktop is a flag: compute|desktop
 - seeker88 (auxiliary node): Ryzen 5 2600, 32 GB, RTX 3060 Ti 8 GB,
   Ubuntu 24.04. Runs inertiald.com and serves as the second model
   node (critic judge qwen2.5-coder:7b; the site's own llama3).
-- Fleet nodes: ~14 Intel NUCs (4x NUC 11 Extreme, 10x NUC 9 Extreme),
-  CPU-only, most with dual-port 100G NICs; RAM/SSD per unit is read at
-  first-boot inventory. There is no RTX 4090 machine (resolved
-  2026-11-15).
-- Provisioning: Ubuntu Server 24.04, netboot-installed fresh (iPXE +
+- Fleet nodes: three joined Intel NUC nodes (section 4, M6) on
+  VLAN 50 (10.50.0.187 / .139 / .151), imaged from the in-repo
+  provisioning tree; RAM/SSD per unit is read at first-boot
+  inventory. There is no RTX 4090 machine (resolved 2026-11-15).
+- Provisioning: Ubuntu Server 24.04.5 is today's OS pin only — the
+  OS image is a swappable provisioning parameter, never an
+  architectural commitment. Netboot-installed fresh (iPXE +
   autoinstall + cloud-init) on the isolated VLAN 40 segment; no
-  standing PXE network and no secrets in the boot chain. The Node
-  Console (self-launching TUI on tty1) is the join point; desktop is
-  a compute|desktop flag.
+  standing PXE network and no secrets in the boot chain. Every
+  production boot.ipxe and GRUB kernel line carries boot=casper
+  (669a821, 01aa651). The Node Console (self-launching TUI on tty1)
+  is the join point; desktop is a compute|desktop flag.
+- Persistence, backup and quorum are bolt-on, user-configured
+  product features — never infrastructure supplied by an operator's
+  own machines or accounts.
 
 ## 7. Standup
 
 STATUS.md is updated at the end of every work session in this format:
 Done / Doing / Blocked / Next, plus health (tests, OS, services). That file
-is the standup update — no separate meeting notes.
+is the standup update — no separate meeting notes. Note: STATUS.md in
+this tree is stale (its head is dated 2026-11-14); refreshing it is
+separate work, not part of this PLAN.md refresh.
 
 ## 8. Questions for Pat (all answered)
 
@@ -272,9 +352,11 @@ is the standup update — no separate meeting notes.
   seed scale by Pat's decision (2026-11-18) and arrive with larger
   sums.
 - The two Copilot branches (section 5): merge, rework, or drop?
-  ANSWERED 2026-11-19: triaged and removed in the branch cleanup;
-  origin now holds only main, dev/seeker7-single-node and
-  dev/critic-experiment.
+  ANSWERED 2026-11-19: triaged and removed in the branch cleanup.
+  Correction: the critic-experiment branch named in the previous
+  version was itself removed on 2026-11-30 (its tip was already an
+  ancestor of main; nothing was lost). Origin now holds only main
+  and dev/seeker7-single-node.
 - Switch model, when known. ANSWERED 2026-11-16: Ubiquiti EdgeSwitch
   48 Lite (ES-48-LITE).
 
@@ -305,7 +387,8 @@ Alignment notes, read from the finished document:
   the loop never re-asks the same gate in the same run.
 - Fleet boundary (design doc): no compute connection until the loop
   passes its done tests on one node; fleet work returns after Phase 2.
-  This plan's M6 says the same thing (after M0-M2).
+  This plan's M6 says the same thing (after M0-M2) — and M6 has since
+  been worked: three nodes joined (section 4).
 
 Decisions for Pat before Phase 1 (from the design doc, defaults assumed
 until Pat says otherwise):
