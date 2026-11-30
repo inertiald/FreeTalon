@@ -89,8 +89,13 @@ from .measure import (
 )
 from .memory import node_payload, normalize_payload
 from .stagnation import (
+    FILL_STAGNATION_NOTE_PREFIX,
+    FillStagnationTracker,
     RepairStagnationTracker,
+    StalledFillError,
     StalledRepairError,
+    fill_stagnation_enabled,
+    fill_stagnation_limit,
     repair_fingerprint,
     repair_stagnation_enabled,
     repair_stagnation_limit,
@@ -14911,6 +14916,16 @@ def _fill_node_payload(
     last_errors: list[str] = []
     last_defects: list[str] = []
     anchor_retry_armed = _anchor_retry_enabled()
+    # Fill stagnation (2026-11-30): behind
+    # FREETALON_FILL_STAGNATION_ENABLED (default off), a
+    # tracker fingerprints each failed fill attempt in this
+    # node fill (see stagnation.py). Flag off, the tracker
+    # is None and nothing in this loop changes.
+    fill_stagnation_tracker = (
+        FillStagnationTracker(limit=fill_stagnation_limit())
+        if fill_stagnation_enabled()
+        else None
+    )
     anchor_retry_used = False
     anchor_note_pending = False
     attempt_cap = _CONTENT_FILL_MAX_ATTEMPTS
@@ -15071,10 +15086,31 @@ def _fill_node_payload(
                 existing_source=existing_source,
             )
             return candidate, attempt
+        # Fill stagnation: fingerprint this failed attempt
+        # (normalized delta + failure signature) before the
+        # record is written, so a stalled attempt is recorded
+        # AS stalled.
+        fill_fp = None
+        fill_count = 0
+        fill_stalled = False
+        if fill_stagnation_tracker is not None:
+            fill_fp = repair_fingerprint(
+                response_text, (), last_errors
+            )
+            fill_count = fill_stagnation_tracker.observe(fill_fp)
+            fill_stalled = fill_stagnation_tracker.stalled(fill_fp)
+            if fill_stalled and fill_fp is not None:
+                fill_notes = [
+                    *fill_notes,
+                    f"{FILL_STAGNATION_NOTE_PREFIX} identical "
+                    f"fill delta {fill_count} times under the "
+                    f"same failure signature (fingerprint "
+                    f"{fill_fp.fingerprint[:16]})",
+                ]
         _record_planner_attempt(
             phase=attempt_phase,
             attempt=attempt,
-            outcome="rejected",
+            outcome="stalled" if fill_stalled else "rejected",
             response_text=response_text,
             errors=last_errors,
             node_id=node.id,
@@ -15082,6 +15118,21 @@ def _fill_node_payload(
             intent=intent,
             fill_notes=fill_notes,
         )
+        if fill_stalled and fill_fp is not None:
+            raise StalledFillError(
+                "Content fill stalled: the same failure "
+                "signature repeated with a materially "
+                f"identical fill delta {fill_count} times "
+                f"for planner node {node.id!r} (target "
+                f"{target!r}, intent {intent!r}; fingerprint "
+                f"{fill_fp.fingerprint[:16]}), so this fill "
+                "stops early instead of spending the "
+                "remaining attempts. Outcome: stalled. "
+                "Last errors: " + "; ".join(last_errors),
+                fingerprint=fill_fp.fingerprint,
+                failure_signature=fill_fp.failure_signature,
+                stagnation_count=fill_count,
+            )
         if repair_patch:
             # Campaign build #30: a rejected repair attempt is a
             # lineage fact in its own right — the patch text rides

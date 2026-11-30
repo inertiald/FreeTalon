@@ -69,6 +69,8 @@ from .intake import LLMResponseError
 
 REPAIR_STAGNATION_ENABLED_ENV = "FREETALON_REPAIR_STAGNATION_ENABLED"
 REPAIR_STAGNATION_LIMIT_ENV = "FREETALON_REPAIR_STAGNATION_LIMIT"
+FILL_STAGNATION_ENABLED_ENV = "FREETALON_FILL_STAGNATION_ENABLED"
+FILL_STAGNATION_LIMIT_ENV = "FREETALON_FILL_STAGNATION_LIMIT"
 
 #: Default cap: a signature+delta seen this many times in one
 #: repair loop is stalled. The panel's "~2": the first attempt
@@ -120,6 +122,39 @@ def repair_stagnation_enabled() -> bool:
         .lower()
         in _TRUTHY
     )
+
+
+def _stagnation_limit(env_name: str) -> int:
+    raw = os.environ.get(env_name, "").strip()
+    if raw:
+        try:
+            value = int(raw)
+        except ValueError:
+            return DEFAULT_STAGNATION_LIMIT
+        if value >= 1:
+            return value
+    return DEFAULT_STAGNATION_LIMIT
+
+
+def fill_stagnation_enabled() -> bool:
+    """Is fill-loop stagnation fingerprinting armed?
+
+    FREETALON_FILL_STAGNATION_ENABLED (truthy) -- a separate
+    switch from the repair loops, mirroring the fill loops own
+    separate switches (anchor retry, chunked emission). Unset
+    or non-truthy, the fill loop runs exactly as before.
+    """
+    return (
+        os.environ.get(FILL_STAGNATION_ENABLED_ENV, "")
+        .strip()
+        .lower()
+        in _TRUTHY
+    )
+
+
+def fill_stagnation_limit() -> int:
+    """The configured fill stagnation cap (default 2)."""
+    return _stagnation_limit(FILL_STAGNATION_LIMIT_ENV)
 
 
 def repair_stagnation_limit() -> int:
@@ -309,3 +344,37 @@ class StalledRepairError(LLMResponseError):
 #: "repair_stagnation:" prefix is screening's counting key, on
 #: the anchor_retry fill-note precedent.
 STAGNATION_NOTE_PREFIX = "repair_stagnation:"
+
+
+class FillStagnationTracker(RepairStagnationTracker):
+    """Counts fingerprints inside one fill loop (same logic)."""
+
+
+class StalledFillError(LLMResponseError):
+    """The fill loop stopped: the fill has stagnated.
+
+    Distinct from an ordinary fill failure: the same failure
+    signature repeated with a materially identical normalized
+    fill delta at the fill stagnation cap. Callers that catch
+    LLMResponseError are unaffected; screening keys on
+    ``outcome == "stalled"`` / the attempt records outcome.
+    """
+
+    outcome = "stalled"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        fingerprint: str = "",
+        failure_signature: str = "",
+        stagnation_count: int = 0,
+    ) -> None:
+        super().__init__(message)
+        self.fingerprint = fingerprint
+        self.failure_signature = failure_signature
+        self.stagnation_count = stagnation_count
+
+
+#: The attempt-record note a stalled fill attempt carries.
+FILL_STAGNATION_NOTE_PREFIX = "fill_stagnation:"
