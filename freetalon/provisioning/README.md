@@ -25,6 +25,16 @@ source:
   in-repo files (still overridable via
   `FREETALON_CONSOLE_SOURCE` / `FREETALON_SWITCH_DRIVER` /
   `FREETALON_NETPLAN_SOURCE`).
+- Operator data paths in `post_claim.Config` (pairing store,
+  daemon state, fleet dir/key, staging, nodes.yaml, switch
+  workdir) and the pairing server store default are derived,
+  not hardcoded: `$FREETALON_WORKSPACE` when set, else the
+  last-resort fallback `~/freetalon-workspace` (operator data
+  has no repo default -- it stays out of the repo). Every path
+  keeps its individual `FREETALON_*` override, which wins
+  byte-for-byte. `repo_root` derives from the repo containing
+  the code, and there is no site switch-host default:
+  `FREETALON_SWITCH_HOST` must be set for the daemon to start.
 
 ## Known pre-existing drift (found during migration)
 

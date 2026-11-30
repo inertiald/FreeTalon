@@ -53,7 +53,12 @@ from .store import (
 logger = logging.getLogger("freetalon.pairing")
 
 _MAX_BODY_BYTES = 65536
-_DEFAULT_STORE_PATH = "/home/seeker/freetalon-workspace/pairing-store.json"
+# Operator data path, derived like post_claim._workspace_root (kept
+# local: this module must not import the daemon): $FREETALON_WORKSPACE
+# is honoured in PairingServerConfig.from_env; the bare default is
+# the last-resort ~/freetalon-workspace fallback, which on seeker7
+# resolves to exactly the old hardcoded path.
+_DEFAULT_STORE_PATH = str(Path.home() / "freetalon-workspace" / "pairing-store.json")
 
 
 class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
@@ -78,7 +83,11 @@ class PairingServerConfig:
             host=env.get("FREETALON_PAIRING_HOST") or "0.0.0.0",
             port=int(env.get("FREETALON_PAIRING_PORT") or 8080),
             store_path=env.get("FREETALON_PAIRING_STORE_PATH")
-            or _DEFAULT_STORE_PATH,
+            or (
+                str(Path(env["FREETALON_WORKSPACE"]) / "pairing-store.json")
+                if env.get("FREETALON_WORKSPACE")
+                else _DEFAULT_STORE_PATH
+            ),
             ttl_seconds=float(env.get("FREETALON_PAIRING_TTL_SECONDS") or 1800),
             token=token,
             static_root=env.get("FREETALON_PAIRING_STATIC_ROOT") or None,

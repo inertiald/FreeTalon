@@ -62,14 +62,35 @@ from typing import Any, Callable
 
 logger = logging.getLogger("freetalon.post_claim")
 
-_STORE_DEFAULT = "/home/seeker/freetalon-workspace/pairing-store.json"
-_WORKSPACE = "/home/seeker/freetalon-workspace"
+_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def _workspace_root(env: dict[str, str] | None = None) -> Path:
+    """The operator data root: where operator DATA lives.
+
+    Operator data (pairing store, nodes.yaml, fleet keys, daemon
+    state) has no sensible repo default -- it is real site data and
+    must stay out of the repo -- so it is derived, never hardcoded
+    to one operator: $FREETALON_WORKSPACE when set, else the
+    last-resort fallback ~/freetalon-workspace (the operator
+    workspace convention, derived from the running user home).
+    On seeker7 (user seeker) that fallback resolves to exactly the
+    path the old hardcoded default named. Every path derived from
+    it is individually overridable in Config.from_env, and
+    $FREETALON_WORKSPACE itself is honoured there too.
+    """
+    env = os.environ if env is None else env
+    override = env.get("FREETALON_WORKSPACE")
+    if override:
+        return Path(override)
+    return Path.home() / "freetalon-workspace"
+
+
+_WORKSPACE = str(_workspace_root())
+_STORE_DEFAULT = f"{_WORKSPACE}/pairing-store.json"
 # Product defaults: the console source, the switch driver and the
 # netplan source are repo source now (fleet machinery migration,
-# intake #10). Operator data paths (store, nodes.yaml, fleet keys)
-# stay workspace-configurable via Config.from_env; these no longer
-# need the workspace tree.
-_REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+# intake #10), derived from _REPO_ROOT like repo_root below.
 _REPO_CONSOLE_SOURCE = str(_REPO_ROOT / "freetalon" / "pairing" / "node_console.py")
 _REPO_SWITCH_DRIVER = str(_REPO_ROOT / "freetalon" / "fleet" / "switch_driver.py")
 _REPO_NETPLAN_SOURCE = str(
@@ -312,13 +333,16 @@ class Config:
     fdb_max_attempts: int = 20
     fleet_dir: str = f"{_WORKSPACE}/fleet"
     fleet_key: str = f"{_WORKSPACE}/fleet-control-key"
-    repo_root: str = "/home/seeker/projects/FreeTalon"
+    repo_root: str = str(_REPO_ROOT)
     console_source: str = _REPO_CONSOLE_SOURCE
     netplan_source: str = _REPO_NETPLAN_SOURCE
     staging_root: str = f"{_WORKSPACE}/post-claim/staging"
     nodes_yaml_path: str = f"{_WORKSPACE}/provisioning/http/firstboot/nodes.yaml"
     vlan_dry_run: bool = True
-    switch_host: str = "192.168.1.131"
+    # No site-specific switch default (mirrors switch_interactive:
+    # a switch host is site data, not product data). Empty means
+    # unset; main() refuses to start without FREETALON_SWITCH_HOST.
+    switch_host: str = ""
     switch_driver: str = _REPO_SWITCH_DRIVER
     switch_workdir: str = f"{_WORKSPACE}/post-claim/switch-runs"
     excluded_ports: frozenset = frozenset({"0/48", "0/49", "0/50", "0/51", "0/52"})
@@ -347,6 +371,23 @@ class Config:
         for env_name, field_name in simple.items():
             if env.get(env_name):
                 kwargs[field_name] = env[env_name]
+        if env.get("FREETALON_WORKSPACE"):
+            # Derive every operator data path not explicitly set
+            # from the workspace root, so one variable relocates
+            # the whole data tree; explicit per-path vars above win
+            # byte-for-byte.
+            ws = str(_workspace_root(env))
+            derived = {
+                "store_path": f"{ws}/pairing-store.json",
+                "state_path": f"{ws}/post-claim/state.json",
+                "fleet_dir": f"{ws}/fleet",
+                "fleet_key": f"{ws}/fleet-control-key",
+                "staging_root": f"{ws}/post-claim/staging",
+                "nodes_yaml_path": f"{ws}/provisioning/http/firstboot/nodes.yaml",
+                "switch_workdir": f"{ws}/post-claim/switch-runs",
+            }
+            for field_name, value in derived.items():
+                kwargs.setdefault(field_name, value)
         if env.get("FREETALON_POSTCLAIM_POLL_SECONDS"):
             kwargs["poll_seconds"] = float(env["FREETALON_POSTCLAIM_POLL_SECONDS"])
         if env.get("FREETALON_VLAN_FROM"):
@@ -796,6 +837,12 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     cfg = Config.from_env()
+    if not cfg.switch_host:
+        logger.error(
+            "fatal: FREETALON_SWITCH_HOST is not set; "
+            "there is no site-specific switch default"
+        )
+        return 2
     runner = DriverSwitchRunner(cfg.switch_host, cfg.switch_driver, cfg.switch_workdir)
     daemon = PostClaimDaemon(cfg, switch_runner=runner)
     try:

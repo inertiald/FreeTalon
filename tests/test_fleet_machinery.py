@@ -146,6 +146,88 @@ class PostClaimProductDefaultsTests(unittest.TestCase):
         self.assertTrue(cfg.console_source.endswith("freetalon/pairing/node_console.py"))
         self.assertTrue(Path(cfg.console_source).is_file())
 
+    def test_operator_paths_derived_not_hardcoded(self):
+        from freetalon.pairing import post_claim
+        from freetalon.pairing.post_claim import Config
+        cfg = Config()
+        ws = Path.home() / "freetalon-workspace"
+        self.assertEqual(cfg.store_path, str(ws / "pairing-store.json"))
+        self.assertEqual(cfg.state_path, str(ws / "post-claim" / "state.json"))
+        self.assertEqual(cfg.fleet_dir, str(ws / "fleet"))
+        self.assertEqual(cfg.fleet_key, str(ws / "fleet-control-key"))
+        self.assertEqual(cfg.staging_root, str(ws / "post-claim" / "staging"))
+        self.assertEqual(
+            cfg.nodes_yaml_path,
+            str(ws / "provisioning" / "http" / "firstboot" / "nodes.yaml"),
+        )
+        self.assertEqual(cfg.switch_workdir, str(ws / "post-claim" / "switch-runs"))
+        repo = Path(__file__).resolve().parent.parent
+        self.assertEqual(cfg.repo_root, str(repo))
+        self.assertEqual(cfg.switch_host, "")
+        src = Path(post_claim.__file__).read_text()
+        self.assertNotIn("/home/seeker", src)
+        self.assertNotIn("192.168.1.131", src)
+
+    def test_workspace_env_derives_unset_paths_explicit_wins(self):
+        from freetalon.pairing.post_claim import Config
+        cfg = Config.from_env(
+            {
+                "FREETALON_WORKSPACE": "/tmp/ws-x",
+                "FREETALON_NODES_YAML": "/explicit/nodes.yaml",
+            }
+        )
+        self.assertEqual(cfg.store_path, "/tmp/ws-x/pairing-store.json")
+        self.assertEqual(cfg.fleet_dir, "/tmp/ws-x/fleet")
+        self.assertEqual(cfg.fleet_key, "/tmp/ws-x/fleet-control-key")
+        self.assertEqual(cfg.nodes_yaml_path, "/explicit/nodes.yaml")
+
+    def test_explicit_env_overrides_byte_for_byte(self):
+        from freetalon.pairing.post_claim import Config
+        env = {
+            "FREETALON_PAIRING_STORE_PATH": "/a/store.json",
+            "FREETALON_POSTCLAIM_STATE_PATH": "/a/state.json",
+            "FREETALON_FLEET_DIR": "/a/fleet",
+            "FREETALON_FLEET_KEY_PATH": "/a/key",
+            "FREETALON_REPO_ROOT": "/a/repo",
+            "FREETALON_POSTCLAIM_STAGING": "/a/staging",
+            "FREETALON_NODES_YAML": "/a/nodes.yaml",
+            "FREETALON_SWITCH_HOST": "192.0.2.55",
+            "FREETALON_SWITCH_WORKDIR": "/a/runs",
+            "FREETALON_WORKSPACE": "/ignored-when-explicit",
+        }
+        cfg = Config.from_env(env)
+        self.assertEqual(cfg.store_path, "/a/store.json")
+        self.assertEqual(cfg.state_path, "/a/state.json")
+        self.assertEqual(cfg.fleet_dir, "/a/fleet")
+        self.assertEqual(cfg.fleet_key, "/a/key")
+        self.assertEqual(cfg.repo_root, "/a/repo")
+        self.assertEqual(cfg.staging_root, "/a/staging")
+        self.assertEqual(cfg.nodes_yaml_path, "/a/nodes.yaml")
+        self.assertEqual(cfg.switch_host, "192.0.2.55")
+        self.assertEqual(cfg.switch_workdir, "/a/runs")
+
+    def test_server_store_path_derived_and_explicit_wins(self):
+        from freetalon.pairing.server import PairingServerConfig
+        self.assertEqual(
+            PairingServerConfig().store_path,
+            str(Path.home() / "freetalon-workspace" / "pairing-store.json"),
+        )
+        self.assertEqual(
+            PairingServerConfig.from_env(
+                {"FREETALON_WORKSPACE": "/tmp/ws-x"}
+            ).store_path,
+            "/tmp/ws-x/pairing-store.json",
+        )
+        self.assertEqual(
+            PairingServerConfig.from_env(
+                {
+                    "FREETALON_WORKSPACE": "/tmp/ws-x",
+                    "FREETALON_PAIRING_STORE_PATH": "/explicit/store.json",
+                }
+            ).store_path,
+            "/explicit/store.json",
+        )
+
     def test_default_netplan_source_exists_in_repo(self):
         from freetalon.pairing.post_claim import Config
         cfg = Config()
