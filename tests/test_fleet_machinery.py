@@ -265,6 +265,15 @@ class PostClaimProductDefaultsTests(unittest.TestCase):
         )
         self.assertTrue(Path(cfg.netplan_source).is_file())
 
+    def test_pairing_contract_names_no_operator_absolute_path(self):
+        # Remainder (b) closure: the pairing contract must state the
+        # derived store default, never one operator's absolute path.
+        repo = Path(__file__).resolve().parent.parent
+        contract = (repo / "freetalon" / "pairing" / "CONTRACT.md").read_text()
+        self.assertNotIn("/home/seeker", contract)
+        self.assertIn("FREETALON_WORKSPACE", contract)
+        self.assertIn("freetalon/provisioning/assets/DESIGN.md", contract)
+
 
 class NodeKvmQemuTests(unittest.TestCase):
     """Node-product defects #2/#3 (2026-11-28): KVM + QEMU on nodes."""

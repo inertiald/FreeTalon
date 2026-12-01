@@ -1,7 +1,7 @@
 # Pairing endpoint — module contract
 
 `freetalon.pairing` is the server side of the M6 pairing-join protocol
-(DESIGN.md §6, `/home/seeker/freetalon-workspace/provisioning/DESIGN.md`).
+(DESIGN.md §6, in-repo at `freetalon/provisioning/assets/DESIGN.md`).
 This file is the contract: the store, the HTTP layer, and the tests all
 answer to what is written here. Where DESIGN.md §6 pins a behavior, it
 wins; where it is silent, the choice made here is the only choice — do
@@ -248,7 +248,7 @@ Read by `PairingServerConfig.from_env`.
 | var | default | meaning |
 |-----|---------|---------|
 | `FREETALON_PAIRING_TOKEN` | *(unset → operator API closed)* | operator bearer token |
-| `FREETALON_PAIRING_STORE_PATH` | `/home/seeker/freetalon-workspace/pairing-store.json` | store file |
+| `FREETALON_PAIRING_STORE_PATH` | `$FREETALON_WORKSPACE/pairing-store.json`, else `~/freetalon-workspace/pairing-store.json` | store file |
 | `FREETALON_PAIRING_TTL_SECONDS` | `1800` | code lifetime |
 | `FREETALON_PAIRING_HOST` | `0.0.0.0` | bind host |
 | `FREETALON_PAIRING_PORT` | `8080` | bind port |

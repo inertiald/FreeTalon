@@ -1,8 +1,8 @@
 # Seed pair — explicit storage configs (staged 2026-11-28)
 
 Staged server-side, NOT yet the live default:
-- `provisioning/http/autoinstall-v4/user-data` — UEFI variant (ESP carries `grub_device: true`, LVM partition carries `flag: lvm`)
-- `provisioning/http/autoinstall-bios/user-data` — BIOS variant (identical except the ESP has NO `grub_device`; proven seed-bios form, no `flag: lvm`)
+- `assets/http/autoinstall-v4/user-data` (this directory) — UEFI variant (ESP carries `grub_device: true`, LVM partition carries `flag: lvm`)
+- `assets/http/autoinstall-bios/user-data` (this directory) — BIOS variant (identical except the ESP has NO `grub_device`; proven seed-bios form, no `flag: lvm`)
 
 Both are the live seed with ONLY the storage block changed: the stock
 `layout: name: lvm` is replaced by an explicit config (VG `freetalon-vg`,
@@ -40,9 +40,10 @@ completely. Consequences:
 
 The stick's grub.cfg must select the seed URL by `$grub_platform`
 (efi -> autoinstall-v4/, pc -> autoinstall-bios/). Until the stick is
-next in seeker7 and updated, `autoinstall/` (stock layout) is what the
-current stick serves; that remains safe for fresh installs on blank or
-wiped disks.
+next in seeker7 and updated, `autoinstall/` is what the
+current stick serves; in the repo that payload is now the template
+render (explicit config, lv-root -1 -- see the 2026-11-29 note above),
+not the stock-layout seed.
 
 Warning: `seed-v4bios` in the sandbox (BIOS twin of v4, with `flag: lvm`)
 was never given a Case-B pass. Do not use it; the staged BIOS file is

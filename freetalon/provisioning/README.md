@@ -42,8 +42,9 @@ source:
 `templates/http/autoinstall/user-data.tmpl`; `render --check` is
 clean and the fleet-machinery test asserts that. The template is
 close to, but not identical with, the v4 variant: it drops the ESP
-grub_device flag and the LVM partition flag, and the variants keep
-their documented boot-mode flags (see http/SEED-PAIR-README.md).
+grub_device flag and the LVM partition flag, which only the v4
+variant keeps; the bios variant is byte-identical to the shipped
+render (see http/SEED-PAIR-README.md).
 All variants now agree on the storage layout: lv-root is sized -1
 (all remaining space, no separate data LV), matching the live
 fleet as grown 2026-11-29. Before this, v4/bios pinned lv-root at
