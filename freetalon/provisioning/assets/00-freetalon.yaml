@@ -6,7 +6,7 @@ network:
     mgmt:
       # Management-class NICs only, matched by DRIVER: the onboard
       # gigabit ports (igc / e1000e / igb) and USB network adapters
-      # (r8152 / ax88179_178a / cdc_ether) and virtual NICs
+      # (r8152 / ax88179_178a / cdc_ether / cdc_ncm) and virtual NICs
       # (virtio_net / e1000 -- QEMU test nodes, added 2026-11-29 on
       # Pat's direction so QEMU-born nodes can be tested). Any of
       # them may carry the
@@ -23,6 +23,7 @@ network:
           - "r8152"
           - "ax88179_178a"
           - "cdc_ether"
+          - "cdc_ncm"
           - "virtio_net"
           - "e1000"
       dhcp4: true

@@ -10,6 +10,11 @@ its rendered payload, the hand-maintained v4/bios payloads, the
 installed-node netplan asset, and the console's MGMT_DRIVERS). These
 tests pin every copy to the same set so the copies cannot drift apart
 silently.
+
+cdc_ncm joined 2026-11-30: node #2's AX88179B USB adapter binds
+cdc_ncm (not ax88179_178a), and with cdc_ncm missing from the
+allowlist its USB management path sat dark while the adapter's
+link lights showed link and activity.
 """
 import pathlib
 import re
@@ -29,7 +34,7 @@ NETPLAN_FILES = [
 ]
 
 EXPECTED_MGMT = {
-    "igc", "e1000e", "igb", "r8152", "ax88179_178a", "cdc_ether",
+    "igc", "e1000e", "igb", "r8152", "ax88179_178a", "cdc_ether", "cdc_ncm",
     "virtio_net", "e1000",
 }
 EXPECTED_FABRIC = {"ice", "mlx5_core"}
@@ -76,6 +81,7 @@ class QemuNicAllowlistTests(unittest.TestCase):
 
         self.assertIn("virtio_net", node_console.MGMT_DRIVERS)
         self.assertIn("e1000", node_console.MGMT_DRIVERS)
+        self.assertIn("cdc_ncm", node_console.MGMT_DRIVERS)
         self.assertEqual(set(node_console.MGMT_DRIVERS), EXPECTED_MGMT)
 
     def test_console_mgmt_drivers_exclude_fabric(self):
@@ -90,6 +96,7 @@ class QemuNicAllowlistTests(unittest.TestCase):
                 mgmt, _ = _driver_lists_from_text(path.read_text(encoding="utf-8"))
                 self.assertIn("virtio_net", mgmt["drivers"])
                 self.assertIn("e1000", mgmt["drivers"])
+                self.assertIn("cdc_ncm", mgmt["drivers"])
                 self.assertTrue(mgmt["dhcp4"])
 
     def test_every_netplan_copy_keeps_fabric_dark(self):

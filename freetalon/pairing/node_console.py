@@ -60,7 +60,7 @@ NODE_USER = "node"
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.4"
+CONSOLE_VERSION = "3.5"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -196,13 +196,13 @@ def _iface_mac(name):
 
 # Management-class NIC drivers: the interfaces allowed to carry the
 # node's management address. Onboard gigabit (igc / e1000e / igb) and
-# USB network adapters (r8152 / ax88179_178a / cdc_ether) and
+# USB network adapters (r8152 / ax88179_178a / cdc_ether / cdc_ncm) and
 # virtual NICs (virtio_net / e1000 -- QEMU test nodes, added
 # 2026-11-29 on Pat's direction). The 100G
 # fabric drivers (ice / mlx5_core) are deliberately absent: a fabric
 # port must never become the node's reported management interface.
 MGMT_DRIVERS = frozenset([
-    "igc", "e1000e", "igb", "r8152", "ax88179_178a", "cdc_ether",
+    "igc", "e1000e", "igb", "r8152", "ax88179_178a", "cdc_ether", "cdc_ncm",
     "virtio_net", "e1000",
 ])
 
