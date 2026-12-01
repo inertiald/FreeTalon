@@ -20,6 +20,10 @@ and proves it. Three pieces, each in its own module:
     debounced decision to re-DHCP the surviving management
     interfaces when the addressed one loses carrier/address. Fabric
     interfaces are never reported as management and never touched.
+  * ``install`` — the install/enable step for this pack: the
+    asset -> target map, the sysctl apply command, and the
+    boot-confirm timer enable steps (live for firstboot, offline
+    symlink for bootstrap) that wire the pack into a node.
 
 Deferred by the design, NOT in this slice: the control-side
 staleness detector / automatic port bounce (R1 item 4 — the
@@ -28,6 +32,6 @@ second path (R2), PDU power control (R3), peer-replicated control
 (R4). Nothing here changes live network, switch, or power state.
 """
 
-from freetalon.recovery import boot_confirm, link_guardian, pack
+from freetalon.recovery import boot_confirm, install, link_guardian, pack
 
-__all__ = ["boot_confirm", "link_guardian", "pack"]
+__all__ = ["boot_confirm", "install", "link_guardian", "pack"]

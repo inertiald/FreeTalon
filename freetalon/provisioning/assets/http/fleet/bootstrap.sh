@@ -7,10 +7,13 @@
 # root path exists by design (the fleet SSH account is unprivileged,
 # sudo is password-locked). The one remaining door is the same one the
 # erase pre-wipe uses: a human boots the provisioning stick, opens the
-# installer's shell, and runs this script as root. It installs exactly
-# three files into the installed system — the channel-carrying console,
-# its rollback script, and the fleet public key — and nothing else.
-# From the next boot on, the node updates itself through the channel.
+# installer's shell, and runs this script as root. It installs the
+# channel files into the installed system — the channel-carrying
+# console, its rollback script, and the fleet public key — plus the
+# node self-recovery pack (R1 install/enable: sysctl drop-in,
+# boot-confirm service + timer enabled offline, watchdog drop-in
+# only where a watchdog device exists). From the next boot on, the
+# node updates itself through the channel.
 #
 #   curl -fsS http://10.50.0.1/fleet/bootstrap.sh | bash
 #
@@ -85,6 +88,29 @@ fi
 fetch "$BASE/console/node_console.py"    "$T/$LIB_REL/node_console.py"    0755
 fetch "$BASE/console/update-rollback.sh" "$T/$LIB_REL/update-rollback.sh" 0755
 fetch "$BASE/fleet/fleet-pubkey"         "$T/$ETC_REL/fleet-pubkey"       0644
+
+# --- install the node self-recovery pack (R1 install/enable) -----------------
+# Same assets firstboot installs on a fresh node; the install plan is
+# freetalon.recovery.install. The sysctl drop-in cannot be APPLIED
+# from the installer (its kernel is not the node's kernel): it takes
+# effect on the next boot via systemd-sysctl, and this script says so
+# instead of pretending otherwise. The timer is enabled offline, the
+# way systemctl enable does it: a symlink in timers.target.wants.
+# The watchdog drop-in lands ONLY when a watchdog device exists on
+# this hardware (the installer runs on the node itself, so /dev here
+# is the node's /dev); nodes #1/#3 have none -- no watchdog layer is
+# installed or claimed there.
+fetch "$BASE/console/60-freetalon-recovery.conf"    "$T/etc/sysctl.d/60-freetalon-recovery.conf"             0644
+if ls /dev/watchdog* >/dev/null 2>&1; then
+  fetch "$BASE/console/60-freetalon-watchdog.conf"  "$T/etc/systemd/system.conf.d/60-freetalon-watchdog.conf" 0644
+else
+  echo "recovery pack: no /dev/watchdog* on this node; watchdog drop-in NOT installed (no watchdog layer exists here)"
+fi
+fetch "$BASE/console/freetalon-boot-confirm.service" "$T/etc/systemd/system/freetalon-boot-confirm.service"  0644
+fetch "$BASE/console/freetalon-boot-confirm.timer"   "$T/etc/systemd/system/freetalon-boot-confirm.timer"    0644
+mkdir -p "$T/etc/systemd/system/timers.target.wants"
+ln -sf /etc/systemd/system/freetalon-boot-confirm.timer "$T/etc/systemd/system/timers.target.wants/freetalon-boot-confirm.timer" \
+  && echo "recovery pack: freetalon-boot-confirm.timer enabled (offline symlink); sysctls apply on next boot via systemd-sysctl"
 
 # --- prove the installed console runs -----------------------------------------
 VERSION="$(FREETALON_ETC="$(mktemp -d)" FREETALON_VAR="$(mktemp -d)" FREETALON_APPLY=0 \

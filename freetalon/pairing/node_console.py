@@ -407,6 +407,188 @@ def health_lines():
 
 
 # --------------------------------------------------------------------------
+# Link guardian (recovery R1, install/enable step). The console is a
+# single stdlib file on nodes, so this is a self-contained mirror of
+# freetalon/recovery/link_guardian.py -- same classification, same
+# debounce/cooldown state machine, pinned by tests so the two cannot
+# drift silently. It runs inside the update poll loop
+# (run_update_cycle): every poll folds a fresh interface report into
+# the guardian, and a "redhcp" decision re-runs netplan apply so the
+# surviving management interfaces pick up DHCP. Fabric interfaces
+# (ice / mlx5_core) are never management candidates and never acted
+# on. The guardian itself only decides; _netplan_apply acts, and it
+# already records an intent instead of acting when sandboxed.
+# --------------------------------------------------------------------------
+
+FABRIC_DRIVERS = frozenset(["ice", "mlx5_core"])
+GUARDIAN_DEBOUNCE_SECONDS = 30.0
+GUARDIAN_COOLDOWN_SECONDS = 300.0
+
+
+def _iface_field(name, field):
+    try:
+        with open("/sys/class/net/%s/%s" % (name, field)) as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def _link_entry(name, driver=None, carrier=None, operstate=None,
+                ipv4_addresses=(), is_default_route=False):
+    """One interface's guardian report entry, classified by driver."""
+    has_carrier = carrier == "1" or operstate == "up"
+    return {
+        "name": name,
+        "driver": driver,
+        "is_mgmt": driver in MGMT_DRIVERS,
+        "is_fabric": driver in FABRIC_DRIVERS,
+        "carrier": has_carrier,
+        "operstate": operstate,
+        "ipv4": list(ipv4_addresses),
+        "has_address": bool(ipv4_addresses),
+        "is_default_route": bool(is_default_route),
+    }
+
+
+def _link_report_from_entries(entries):
+    """Assemble a report: the addressed management interface (the one
+    holding an IPv4 address; the default-route holder wins) and the
+    survivors a guardian could re-DHCP onto. Fabric excluded."""
+    ifaces = sorted((dict(e) for e in entries), key=lambda e: e["name"])
+    addressed = None
+    for entry in ifaces:
+        if entry["is_mgmt"] and entry["has_address"]:
+            if addressed is None or (
+                entry["is_default_route"]
+                and not addressed["is_default_route"]
+            ):
+                addressed = entry
+    survivors = [
+        e["name"] for e in ifaces
+        if e["is_mgmt"] and e["carrier"]
+        and (addressed is None or e["name"] != addressed["name"])
+    ]
+    return {
+        "interfaces": ifaces,
+        "addressed_interface": addressed["name"] if addressed else None,
+        "survivors": survivors,
+    }
+
+
+def _link_interface_report():
+    """Read a live report from sysfs + the console's IPv4 reader.
+    Read-only: this never changes any interface."""
+    try:
+        names = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        names = []
+    route_iface = _default_route_iface()
+    entries = []
+    for name in names:
+        if name == "lo":
+            continue
+        carrier = _iface_field(name, "carrier")
+        operstate = _iface_field(name, "operstate")
+        up = carrier == "1" or operstate == "up"
+        ip = _ipv4(name) if up else ""
+        entries.append(_link_entry(
+            name, driver=_iface_driver(name), carrier=carrier,
+            operstate=operstate,
+            ipv4_addresses=(ip,) if ip else (),
+            is_default_route=(name == route_iface)))
+    return _link_report_from_entries(entries)
+
+
+class _LinkGuardian:
+    """Debounced self-heal decisions over successive reports."""
+
+    def __init__(self, debounce_seconds=GUARDIAN_DEBOUNCE_SECONDS,
+                 cooldown_seconds=GUARDIAN_COOLDOWN_SECONDS):
+        self.debounce_seconds = float(debounce_seconds)
+        self.cooldown_seconds = float(cooldown_seconds)
+        self._healthy_iface = None
+        self._loss_since = None
+        self._loss_iface = None
+        self._last_action_at = None
+        self._escalated_for_loss = False
+
+    def observe(self, report, now, dhcp_runner=None):
+        addressed = report.get("addressed_interface")
+        if addressed is not None:
+            was_lost = self._loss_since is not None
+            self._healthy_iface = addressed
+            self._loss_since = None
+            self._loss_iface = None
+            self._escalated_for_loss = False
+            return {"action": "none", "addressed_interface": addressed,
+                    "recovered": was_lost}
+        if self._loss_since is None:
+            self._loss_since = now
+            self._loss_iface = self._healthy_iface
+            self._escalated_for_loss = False
+        elapsed = now - self._loss_since
+        if elapsed < self.debounce_seconds:
+            return {"action": "wait", "reason": "debounce",
+                    "lost_interface": self._loss_iface,
+                    "remaining_s": self.debounce_seconds - elapsed}
+        survivors = list(report.get("survivors") or [])
+        if survivors:
+            if (self._last_action_at is not None
+                    and now - self._last_action_at < self.cooldown_seconds):
+                return {"action": "wait", "reason": "cooldown",
+                        "lost_interface": self._loss_iface,
+                        "survivors": survivors}
+            self._last_action_at = now
+            if dhcp_runner is not None:
+                dhcp_runner(survivors)
+            return {"action": "redhcp",
+                    "reason": "addressed-interface-lost",
+                    "lost_interface": self._loss_iface,
+                    "interfaces": survivors}
+        if not self._escalated_for_loss:
+            self._escalated_for_loss = True
+            return {"action": "escalate",
+                    "reason": "no-surviving-interface",
+                    "lost_interface": self._loss_iface}
+        return {"action": "wait", "reason": "escalated",
+                "lost_interface": self._loss_iface}
+
+
+_LINK_GUARDIAN = _LinkGuardian()
+
+
+def _guardian_dhcp_runner(survivors):
+    _update_log("link guardian: re-DHCP via netplan apply on "
+                "survivors %s" % ",".join(survivors))
+    _netplan_apply()
+
+
+def run_link_guardian_cycle(now=None, report=None, guardian=None,
+                            dhcp_runner=None):
+    """One guardian step of the poll loop. Never raises into the
+    caller beyond what observe does with the injected runner; the
+    poll loop additionally guards the call. Returns the action dict,
+    with the report folded in for logging/tests."""
+    if report is None:
+        report = _link_interface_report()
+    if guardian is None:
+        guardian = _LINK_GUARDIAN
+    if dhcp_runner is None:
+        dhcp_runner = _guardian_dhcp_runner
+    out = guardian.observe(
+        report, now=time.time() if now is None else now,
+        dhcp_runner=dhcp_runner)
+    if out.get("action") in ("redhcp", "escalate"):
+        _update_log("link guardian: %s (%s) lost=%s survivors=%s"
+                    % (out.get("action"), out.get("reason"),
+                       out.get("lost_interface"),
+                       ",".join(report.get("survivors") or []) or "none"))
+    result = dict(out)
+    result["report"] = report
+    return result
+
+
+# --------------------------------------------------------------------------
 # Pairing poll (DESIGN.md §6): 404 = waiting, 200 = claimed once, 410 = gone.
 # --------------------------------------------------------------------------
 
@@ -1137,6 +1319,12 @@ def run_update_cycle():
     try:
         _LAST_UPDATE_POLL["at"] = time.time()
         _process_rollback_marker()
+        # Link guardian (recovery R1): one debounced self-heal
+        # step per poll. It must never take the updater down.
+        try:
+            run_link_guardian_cycle()
+        except Exception:
+            pass
         state = _load_update_state()
         bundle = fetch_update_bundle()
         if bundle is None:
