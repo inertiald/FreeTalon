@@ -20,6 +20,29 @@ DESIGN.md §12.
   `http/iso/vmlinuz` + `http/iso/initrd` come out of this ISO at refresh
   time (DESIGN.md §12), so they follow the pin without being text.
 
+## virtio-net netboot initrd (queue #16)
+
+A virtio-net VM can only netboot-install if the installer kernel
+carries `virtio_net`. `freetalon/provisioning/virtio_initrd.py`
+builds that guarantee from the pinned kernel's actual module tree
+(`modules.dep` / `modules.builtin` under
+`usr/lib/modules/<kver>/`): it resolves the transitive closure of
+`virtio_net`, appends a cpio overlay with every loadable `.ko` in
+the closure to a copy of the stock initrd, and records each module
+as `loadable` (injected) or `builtin` (verified in the kernel
+image) in `virtio-initrd-manifest.json`, embedded in the overlay
+and written beside the output.
+
+For the current pin (6.8.0-139-generic) the whole chain is
+built-in -- `modules.builtin` lists `kernel/drivers/virtio/virtio.ko`,
+`virtio_ring.ko`, `virtio_pci.ko`, `kernel/drivers/net/virtio_net.ko`,
+`kernel/drivers/net/net_failover.ko` and
+`kernel/net/core/failover.ko`, and the ISO pool config has
+`CONFIG_VIRTIO_NET=y` -- so the built initrd carries the manifest
+as its proof and no `.ko` payloads. On a kernel where the chain is
+`=m`, the same builder injects the `.ko` files. A required module
+that is in neither index is a hard build error.
+
 ## No OS version present (verified by grep, 2026-11-24)
 
 - `dnsmasq.conf` — DHCP arch tags (BIOS/UEFI) only; arch is a firmware

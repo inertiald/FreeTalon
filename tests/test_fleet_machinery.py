@@ -290,5 +290,119 @@ class NodeKvmQemuTests(unittest.TestCase):
         self.assertIn("Acquire::http::Proxy", joined)
 
 
+class VirtioInitrdTests(unittest.TestCase):
+    """The virtio PXE initrd builder (queue #16).
+
+    Fixture module trees mirror the real layout: modules.dep /
+    modules.builtin under usr/lib/modules/<kver>/, .ko files at the
+    depmap paths. The loadable fixture uses the dependency chain
+    virtio_net actually carries on kernels where it is =m
+    (net_failover + virtio_ring/virtio_pci via virtio), so the
+    closure assertion is against real module names and paths.
+    """
+
+    KVER = "6.8.0-139-generic"
+    DEPS = {
+        "kernel/drivers/net/virtio_net.ko.zst": [
+            "kernel/drivers/net/net_failover.ko.zst",
+            "kernel/drivers/virtio/virtio.ko.zst",
+            "kernel/drivers/virtio/virtio_ring.ko.zst",
+        ],
+        "kernel/drivers/net/net_failover.ko.zst": [
+            "kernel/net/core/failover.ko.zst",
+        ],
+        "kernel/drivers/virtio/virtio.ko.zst": [],
+        "kernel/drivers/virtio/virtio_ring.ko.zst": [],
+        "kernel/net/core/failover.ko.zst": [],
+    }
+
+    def _tree(self, d, builtin=()):
+        from freetalon.provisioning import virtio_initrd
+        root = Path(d) / "usr" / "lib" / "modules" / self.KVER
+        root.mkdir(parents=True)
+        dep_lines = []
+        for target, deps in self.DEPS.items():
+            if virtio_initrd.module_name(target) in builtin:
+                continue
+            f = Path(d) / "usr" / "lib" / "modules" / self.KVER / target
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_bytes(b"fake-ko:" + target.encode())
+            dep_lines.append(target + ": " + " ".join(deps))
+        (root / "modules.dep").write_text("\n".join(dep_lines) + "\n")
+        (root / "modules.builtin").write_text(
+            "".join(self._builtin_path(n) + "\n" for n in builtin))
+        return str(Path(d))
+
+    def _builtin_path(self, name):
+        for target in self.DEPS:
+            from freetalon.provisioning import virtio_initrd
+            if virtio_initrd.module_name(target) == name:
+                return target
+        raise AssertionError(name)
+
+    def _stock(self, d):
+        stock = Path(d) / "initrd"
+        stock.write_bytes(b"070701-stock-padding-to-512".ljust(512, b"\0"))
+        return str(stock)
+
+    def test_loadable_closure_is_injected_into_built_initrd(self):
+        from freetalon.provisioning import virtio_initrd
+        with tempfile.TemporaryDirectory() as d:
+            tree = self._tree(d)
+            out = str(Path(d) / "initrd.virtio")
+            man = str(Path(d) / "manifest.json")
+            manifest = virtio_initrd.build(
+                self._stock(d), tree, self.KVER, out, man)
+            self.assertEqual(manifest["virtio_net"], "loadable")
+            names = [m["name"] for m in manifest["modules"]]
+            # Dependencies first, root last (load order).
+            self.assertEqual(names[-1], "virtio_net")
+            self.assertEqual(set(names), {
+                "virtio_net", "net_failover", "failover",
+                "virtio", "virtio_ring"})
+            blob = Path(out).read_bytes()
+            overlay_names = virtio_initrd.list_newc_names(
+                blob, manifest["overlay_offset"])
+            for target in self.DEPS:
+                arc = f"usr/lib/modules/{self.KVER}/{target}"
+                self.assertIn(arc, overlay_names)
+            self.assertIn(virtio_initrd.OVERLAY_MANIFEST_PATH,
+                          overlay_names)
+            on_disk = __import__("json").loads(Path(man).read_text())
+            self.assertEqual(on_disk["modules"], manifest["modules"])
+
+    def test_builtin_kernel_is_proven_not_injected(self):
+        from freetalon.provisioning import virtio_initrd
+        with tempfile.TemporaryDirectory() as d:
+            tree = self._tree(d, builtin=tuple(
+                virtio_initrd.module_name(t) for t in self.DEPS))
+            out = str(Path(d) / "initrd.virtio")
+            man = str(Path(d) / "manifest.json")
+            manifest = virtio_initrd.build(
+                self._stock(d), tree, self.KVER, out, man)
+            self.assertEqual(manifest["virtio_net"], "builtin")
+            self.assertTrue(all(m["status"] == "builtin"
+                                for m in manifest["modules"]))
+            blob = Path(out).read_bytes()
+            overlay_names = virtio_initrd.list_newc_names(
+                blob, manifest["overlay_offset"])
+            # No .ko payloads: the kernel image itself carries them.
+            self.assertEqual(overlay_names,
+                             [virtio_initrd.OVERLAY_MANIFEST_PATH])
+
+    def test_missing_module_is_a_hard_error(self):
+        from freetalon.provisioning import virtio_initrd
+        with tempfile.TemporaryDirectory() as d:
+            tree = self._tree(d)
+            root = Path(tree) / "usr" / "lib" / "modules" / self.KVER
+            (root / "modules.dep").write_text(
+                "kernel/drivers/net/virtio_net.ko.zst: "
+                "kernel/drivers/net/no_such_dep.ko.zst\n")
+            with self.assertRaises(SystemExit):
+                virtio_initrd.build(self._stock(d), tree, self.KVER,
+                                    str(Path(d) / "o"),
+                                    str(Path(d) / "m.json"))
+
+
 if __name__ == "__main__":
     unittest.main()
