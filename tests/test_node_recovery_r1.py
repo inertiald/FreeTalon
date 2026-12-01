@@ -48,12 +48,29 @@ class SelfRecoveryPackTests(unittest.TestCase):
     def test_pack_files_and_watchdog_gating(self) -> None:
         with_wd = pack.build_self_recovery_pack(watchdog_available=True)
         self.assertEqual(set(with_wd["files"]), {
-            pack.SYSCTL_TARGET, pack.WATCHDOG_TARGET, pack.CHECKLIST_TARGET})
+            pack.SYSCTL_TARGET, pack.WATCHDOG_TARGET,
+            pack.CHECKLIST_TARGET, pack.POLKIT_TARGET})
         self.assertIn("RuntimeWatchdogSec=30s",
                       with_wd["files"][pack.WATCHDOG_TARGET])
         without = pack.build_self_recovery_pack(watchdog_available=False)
         self.assertNotIn(pack.WATCHDOG_TARGET, without["files"])
         self.assertIn(pack.SYSCTL_TARGET, without["files"])
+        # The polkit rule is not a hardware layer: it ships either way.
+        self.assertIn(pack.POLKIT_TARGET, without["files"])
+
+    def test_polkit_render_is_scoped_to_node_user_and_logind(self) -> None:
+        text = pack.render_polkit_rules()
+        self.assertIn('subject.user == "%s"' % pack.POLKIT_NODE_USER, text)
+        self.assertEqual(pack.POLKIT_NODE_USER, "node")
+        for action in pack.POLKIT_ACTIONS:
+            self.assertIn('action.id == "%s"' % action, text)
+            self.assertTrue(action.startswith("org.freedesktop.login1."))
+        self.assertIn("polkit.Result.YES", text)
+        # Nothing beyond the six logind reboot/power-off actions.
+        self.assertEqual(text.count("org.freedesktop.login1."),
+                         len(pack.POLKIT_ACTIONS))
+        self.assertNotIn("org.freedesktop.systemd1", text)
+        self.assertNotIn("Result.AUTH", text)
 
     def test_verify_all_present(self) -> None:
         record = pack.verify_self_recovery(
@@ -190,6 +207,9 @@ class BootConfirmAssetTests(unittest.TestCase):
         self.assertEqual(
             (root / "60-freetalon-watchdog.conf").read_text(),
             pack.render_watchdog_conf())
+        self.assertEqual(
+            (root / "49-freetalon-reboot.rules").read_text(),
+            pack.render_polkit_rules())
 
 
 def _entry(name, driver, carrier="1", addr=(), route=False):
@@ -303,6 +323,7 @@ class ConsoleAllowlistTests(unittest.TestCase):
             "/etc/systemd/system/freetalon-boot-confirm.service",
             "/etc/systemd/system/freetalon-boot-confirm.timer",
             "/etc/freetalon/recovery-checklist.json",
+            "/etc/polkit-1/rules.d/49-freetalon-reboot.rules",
         ):
             self.assertTrue(self.console._allowed_target(path), path)
 
@@ -314,6 +335,11 @@ class ConsoleAllowlistTests(unittest.TestCase):
             "/etc/passwd",
             "/etc/systemd/system.conf.d/evil.sh",
             "/usr/local/lib/freetalon/../../etc/shadow",
+            # Polkit rules stay confined to the pack's own shape:
+            # no freetalon name, no .rules suffix, no subdirs.
+            "/etc/polkit-1/rules.d/50-other.rules",
+            "/etc/polkit-1/rules.d/freetalon-evil.conf",
+            "/etc/polkit-1/rules.d/sub/49-freetalon-reboot.rules",
         ):
             self.assertFalse(self.console._allowed_target(path), path)
 

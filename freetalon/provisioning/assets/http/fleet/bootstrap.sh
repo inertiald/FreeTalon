@@ -12,8 +12,8 @@
 # console, its rollback script, and the fleet public key — plus the
 # node self-recovery pack (R1 install/enable: sysctl drop-in,
 # boot-confirm service + timer enabled offline, watchdog drop-in
-# only where a watchdog device exists). From the next boot on, the
-# node updates itself through the channel.
+# only where a watchdog device exists, polkit reboot rule). From
+# the next boot on, the node updates itself through the channel.
 #
 #   curl -fsS http://10.50.0.1/fleet/bootstrap.sh | bash
 #
@@ -108,6 +108,11 @@ else
 fi
 fetch "$BASE/console/freetalon-boot-confirm.service" "$T/etc/systemd/system/freetalon-boot-confirm.service"  0644
 fetch "$BASE/console/freetalon-boot-confirm.timer"   "$T/etc/systemd/system/freetalon-boot-confirm.timer"    0644
+# Polkit rule: the node account may reboot / power off its own node
+# without an interactive prompt (remote recovery over SSH; polkitd
+# reads rules.d at every evaluation, so installation is the whole
+# step — Pat, 2026-12-01).
+fetch "$BASE/console/49-freetalon-reboot.rules"      "$T/etc/polkit-1/rules.d/49-freetalon-reboot.rules"      0644
 mkdir -p "$T/etc/systemd/system/timers.target.wants"
 ln -sf /etc/systemd/system/freetalon-boot-confirm.timer "$T/etc/systemd/system/timers.target.wants/freetalon-boot-confirm.timer" \
   && echo "recovery pack: freetalon-boot-confirm.timer enabled (offline symlink); sysctls apply on next boot via systemd-sysctl"

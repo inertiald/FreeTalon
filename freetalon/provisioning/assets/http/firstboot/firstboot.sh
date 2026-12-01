@@ -16,7 +16,10 @@
 #   6. Install + enable the node self-recovery pack (R1): sysctl
 #      drop-in fetched + applied, boot-confirm timer installed +
 #      enabled, watchdog drop-in ONLY where a watchdog device
-#      exists (nodes #1/#3 have none -- no watchdog layer claimed).
+#      exists (nodes #1/#3 have none -- no watchdog layer claimed),
+#      and the polkit rule that lets the node account reboot /
+#      power off its own node without an interactive prompt
+#      (remote recovery over SSH -- Pat, 2026-12-01).
 #   7. Enable the node console; drop the done-marker.
 set -u
 exec >>/var/log/freetalon-firstboot.log 2>&1
@@ -178,6 +181,12 @@ if [ -f /etc/systemd/system/freetalon-boot-confirm.timer ]; then
     && echo "recovery pack: freetalon-boot-confirm.timer enabled" \
     || echo "recovery pack: timer enable failed; deferred"
 fi
+# Polkit rule: the node account may reboot / power off its own node
+# non-interactively, so a remote operator can recover the node over
+# SSH (stock policy demands an interactive prompt an SSH session
+# cannot answer). polkitd picks up rules.d changes on its own --
+# there is no enable step to forget.
+install_recovery_asset 49-freetalon-reboot.rules /etc/polkit-1/rules.d/49-freetalon-reboot.rules 0644
 
 # --- 7. Console on, marker down ------------------------------------------------
 systemctl enable freetalon-node-console.service 2>/dev/null || true

@@ -18,9 +18,12 @@ contract the two install paths execute:
 
 Live enablement on already-joined nodes is NOT either script's job:
 it rides the signed-bundle path (the console allowlist already covers
-exactly these targets). Nothing here touches a live node, a live
-network, or live sysctls — it is the plan + the pinned commands, and
-the shell scripts are pinned to it by tests.
+exactly these targets), and the console executes this plan's live
+steps for the targets a bundle writes — the sysctl apply and the
+timer enable — so a delivered pack is an enabled pack. Nothing here
+touches a live node, a live network, or live sysctls — it is the
+plan + the pinned commands, and the shell scripts are pinned to it
+by tests.
 
 Watchdog honesty (design Q1, live-verified on nodes #1/#3):
 ``kernel.panic=0`` / ``hung_task_panic=0`` were the pre-pack values
@@ -46,9 +49,11 @@ ASSET_TARGETS: dict[str, str] = {
         "/etc/systemd/system/" + boot_confirm.SERVICE_NAME),
     "freetalon-boot-confirm.timer": (
         "/etc/systemd/system/" + boot_confirm.TIMER_NAME),
+    "49-freetalon-reboot.rules": pack.POLKIT_TARGET,
 }
 
 WATCHDOG_ASSET = "60-freetalon-watchdog.conf"
+POLKIT_ASSET = "49-freetalon-reboot.rules"
 
 # The sysctl apply step (firstboot, on the node's own running
 # system). Bootstrap deliberately has no equivalent live step.
@@ -73,6 +78,9 @@ def build_install_plan(*, watchdog_available: bool) -> dict[str, Any]:
     executes against a target root. The watchdog step is present in
     both cases — as an install step when a device exists, and as an
     explicitly excluded step (with the reason) when it does not.
+    The polkit reboot rule is unconditional: it is not a hardware
+    layer, it is the operator's remote-recovery path, and polkitd
+    picks up rules.d changes without any enable step.
     """
     steps: list[dict[str, Any]] = []
     for asset, target in ASSET_TARGETS.items():

@@ -1,0 +1,19 @@
+// FreeTalon node recovery (R1) — do not edit by hand;
+// rendered by freetalon.recovery.pack. The fleet node
+// account may reboot / power off its own node without an
+// interactive auth prompt, so a remote operator can
+// recover the node over SSH (nodes have no sudo, and an
+// SSH session has no seat for polkit to prompt). No other
+// user, no other action.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "node") {
+        if (action.id == "org.freedesktop.login1.reboot" ||
+            action.id == "org.freedesktop.login1.reboot-multiple-sessions" ||
+            action.id == "org.freedesktop.login1.reboot-ignore-inhibit" ||
+            action.id == "org.freedesktop.login1.power-off" ||
+            action.id == "org.freedesktop.login1.power-off-multiple-sessions" ||
+            action.id == "org.freedesktop.login1.power-off-ignore-inhibit") {
+            return polkit.Result.YES;
+        }
+    }
+});

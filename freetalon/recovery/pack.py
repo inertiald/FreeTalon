@@ -4,7 +4,8 @@ One pack of OS parameters, identical on every node, configured at
 join and delivered either in the OS image or as a signed fleet
 bundle (the bundle targets used here are in the node console's
 allowlist: ``/etc/sysctl.d/*.conf``, ``/etc/systemd/system.conf.d/*.conf``,
-``/etc/systemd/system/freetalon-*.{service,timer}`` and
+``/etc/systemd/system/freetalon-*.{service,timer}``,
+``/etc/polkit-1/rules.d/*freetalon*.rules`` and
 ``/etc/freetalon/*``):
 
   * ``kernel.panic=10`` — a panicked kernel reboots itself after
@@ -21,6 +22,15 @@ allowlist: ``/etc/sysctl.d/*.conf``, ``/etc/systemd/system.conf.d/*.conf``,
     pretending the layer is fleet-wide.
   * pstore/ramoops kernel parameters — a wedged node returns WITH
     its crash record instead of rebooting silently.
+  * polkit reboot authorization — the fleet node account may
+    reboot / power off its own node non-interactively (logind
+    actions only, no other user, no other action), so a remote
+    operator can recover a node over SSH. Stock policy answers
+    those actions with an interactive prompt, and an SSH session
+    has no seat to answer it from: without this rule a live but
+    wedged node is unreachable for the one action recovery needs
+    (Pat's call, 2026-12-01, after survival-proof V1's
+    state-node-reboot fault was blocked on exactly this).
 
 Everything here is pure rendering + verification over injected
 values, so the whole pack is testable off-node. OS parameters are
@@ -94,6 +104,45 @@ def render_watchdog_conf(timeout: str = DEFAULT_WATCHDOG_TIMEOUT) -> str:
         "# where a watchdog device exists (see the recovery checklist).\n"
         "[Manager]\n"
         "RuntimeWatchdogSec=%s\n" % timeout
+    )
+
+
+# Operator remote-reboot authorization. The rule authorizes ONLY
+# the fleet node account and ONLY logind's reboot / power-off
+# actions; polkit evaluates it for the requesting subject, so the
+# seat-less SSH session is covered while every other user and
+# action keeps the stock policy.
+POLKIT_TARGET = "/etc/polkit-1/rules.d/49-freetalon-reboot.rules"
+POLKIT_NODE_USER = "node"
+POLKIT_ACTIONS: tuple[str, ...] = (
+    "org.freedesktop.login1.reboot",
+    "org.freedesktop.login1.reboot-multiple-sessions",
+    "org.freedesktop.login1.reboot-ignore-inhibit",
+    "org.freedesktop.login1.power-off",
+    "org.freedesktop.login1.power-off-multiple-sessions",
+    "org.freedesktop.login1.power-off-ignore-inhibit",
+)
+
+
+def render_polkit_rules(user: str = POLKIT_NODE_USER) -> str:
+    """The exact bytes of the pack's polkit rules file."""
+    checks = " ||\n            ".join(
+        'action.id == "%s"' % action for action in POLKIT_ACTIONS)
+    return (
+        "// FreeTalon node recovery (R1) — do not edit by hand;\n"
+        "// rendered by freetalon.recovery.pack. The fleet node\n"
+        "// account may reboot / power off its own node without an\n"
+        "// interactive auth prompt, so a remote operator can\n"
+        "// recover the node over SSH (nodes have no sudo, and an\n"
+        "// SSH session has no seat for polkit to prompt). No other\n"
+        "// user, no other action.\n"
+        "polkit.addRule(function(action, subject) {\n"
+        "    if (subject.user == \"%s\") {\n"
+        "        if (%s) {\n"
+        "            return polkit.Result.YES;\n"
+        "        }\n"
+        "    }\n"
+        "});\n" % (user, checks)
     )
 
 
@@ -192,11 +241,15 @@ def build_self_recovery_pack(
     files: dict[str, str] = {SYSCTL_TARGET: render_sysctl_conf()}
     if watchdog_available:
         files[WATCHDOG_TARGET] = render_watchdog_conf(watchdog_timeout)
+    # The polkit rule is not hardware-dependent: every node gets
+    # the operator's remote-reboot path.
+    files[POLKIT_TARGET] = render_polkit_rules()
     checklist = {
         "pack": "self-recovery-r1",
         "watchdog_device_expected": bool(watchdog_available),
         "ramoops_cmdline": ramoops_cmdline(),
         "sysctl_target": SYSCTL_TARGET,
+        "polkit_target": POLKIT_TARGET,
     }
     files[CHECKLIST_TARGET] = json.dumps(checklist, indent=2) + "\n"
     return {"files": files, "checklist": checklist}

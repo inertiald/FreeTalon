@@ -60,7 +60,7 @@ NODE_USER = "node"
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.5"
+CONSOLE_VERSION = "3.6"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -869,6 +869,15 @@ def _allowed_target(path):
         return (rest.startswith("freetalon-")
                 and (rest.endswith(".service") or rest.endswith(".timer"))
                 and "/" not in rest)
+    # Operator remote-reboot authorization (recovery R1, Pat
+    # 2026-12-01): the pack's polkit rule, and only that shape —
+    # the filename must carry the freetalon name and the .rules
+    # suffix, so a signed bundle cannot drop an arbitrary polkit
+    # rule for other software or other users.
+    if path.startswith("/etc/polkit-1/rules.d/"):
+        rest = path[len("/etc/polkit-1/rules.d/"):]
+        return (rest.endswith(".rules") and "freetalon" in rest
+                and "/" not in rest)
     return False
 
 
@@ -1042,6 +1051,63 @@ def _schedule_reboot():
             capture_output=True, timeout=15)
     except Exception:
         _update_log("WARNING: reboot could not be scheduled")
+
+
+# The recovery pack's live install steps. freetalon.recovery.install
+# is the contract (asset -> target, sysctl apply command, timer
+# enable commands); this console is its executor on a joined node,
+# the same mirror relationship as the link guardian below. Writing
+# the pack's files is not enabling them — the sysctl drop-in must be
+# applied and the boot-confirm timer enabled, or the pack sits inert
+# until a human notices — so a bundle that writes either target runs
+# its step here, right after the swap. Rollback stays file-level,
+# like the rest of the updater: a restored sysctl file's values are
+# re-read at next boot, and a leftover timer wants-symlink for a
+# rolled-back unit is a systemd no-op warning, never a boot block.
+_RECOVERY_SYSCTL_TARGET = "/etc/sysctl.d/60-freetalon-recovery.conf"
+
+
+def _sysctl_apply():
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(), "sysctl-apply")
+        return
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["sysctl", "-p", _RECOVERY_SYSCTL_TARGET],
+            capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            _update_log("sysctl apply failed: %s"
+                        % proc.stderr.strip()[:200])
+    except Exception as exc:
+        _update_log("sysctl apply errored: %r" % (exc,))
+
+
+def _enable_timer(name):
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(), "timer-enable")
+        return
+    import subprocess
+    for args in (["systemctl", "daemon-reload"],
+                 ["systemctl", "enable", name]):
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True,
+                                  timeout=30)
+            if proc.returncode != 0:
+                _update_log("timer enable failed (%s): %s"
+                            % (" ".join(args), proc.stderr.strip()[:200]))
+        except Exception as exc:
+            _update_log("timer enable errored: %r" % (exc,))
+
+
+def _run_recovery_install_steps(written_targets):
+    """The install plan's live steps for the targets just written."""
+    if _RECOVERY_SYSCTL_TARGET in written_targets:
+        _sysctl_apply()
+    for path in sorted(written_targets):
+        if path.startswith("/etc/systemd/system/") \
+                and path.endswith(".timer"):
+            _enable_timer(os.path.basename(path))
 
 
 def _load1():
@@ -1235,6 +1301,8 @@ def apply_update_bundle(manifest, files):
     _save_update_state(state)
     if netplan_changed:
         _netplan_apply()
+    _run_recovery_install_steps(
+        {path for path, staged in targets if staged is not None})
     if console_in_bundle:
         state = _load_update_state()
         state["pending_confirm"] = version
@@ -1243,7 +1311,10 @@ def apply_update_bundle(manifest, files):
                     % version)
         _restart_console()
         return "applied-pending-confirm"
-    return _confirm_applied(state, pending, "applied")
+    # Reload before confirming: the post-swap steps above record
+    # intents into a freshly loaded state, and confirming from this
+    # older snapshot would silently drop them.
+    return _confirm_applied(_load_update_state(), pending, "applied")
 
 
 def _process_rollback_marker():

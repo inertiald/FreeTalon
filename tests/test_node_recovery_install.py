@@ -42,7 +42,22 @@ class InstallPlanTests(unittest.TestCase):
             pack.SYSCTL_TARGET, pack.WATCHDOG_TARGET,
             "/etc/systemd/system/" + boot_confirm.SERVICE_NAME,
             "/etc/systemd/system/" + boot_confirm.TIMER_NAME,
+            pack.POLKIT_TARGET,
         })
+
+    def test_plan_polkit_rule_is_unconditional(self) -> None:
+        # The operator's remote-reboot path is not a hardware layer:
+        # it installs with or without a watchdog device, and it is
+        # never the excluded step.
+        for available in (True, False):
+            plan = install.build_install_plan(watchdog_available=available)
+            steps = [s for s in plan["steps"]
+                     if s.get("target") == pack.POLKIT_TARGET]
+            self.assertEqual(len(steps), 1)
+            self.assertEqual(steps[0]["kind"], "install-file")
+            self.assertEqual(steps[0]["asset"], install.POLKIT_ASSET)
+            self.assertEqual(install.ASSET_TARGETS[install.POLKIT_ASSET],
+                             pack.POLKIT_TARGET)
 
     def test_plan_without_watchdog_excludes_dropin_honestly(self) -> None:
         # Live nodes #1/#3: no /dev/watchdog* — no watchdog layer.
@@ -92,6 +107,10 @@ class ScriptWiringTests(unittest.TestCase):
         # Watchdog drop-in gated on a device actually existing.
         self.assertIn("/dev/watchdog", src)
         self.assertIn("60-freetalon-watchdog.conf", src)
+        # Polkit reboot rule installed to its rules.d target.
+        self.assertIn("49-freetalon-reboot.rules", src)
+        self.assertIn("/etc/polkit-1/rules.d/49-freetalon-reboot.rules",
+                      src)
 
     def test_bootstrap_installs_pack_and_enables_timer_offline(self) -> None:
         src = (assets_root() / "http/fleet/bootstrap.sh").read_text()
@@ -101,6 +120,9 @@ class ScriptWiringTests(unittest.TestCase):
         self.assertIn("/dev/watchdog", src)
         # Bootstrap never claims a live sysctl apply.
         self.assertIn("systemd-sysctl", src)
+        self.assertIn("49-freetalon-reboot.rules", src)
+        self.assertIn("/etc/polkit-1/rules.d/49-freetalon-reboot.rules",
+                      src)
 
 
 def _load_console():
@@ -192,6 +214,72 @@ class ConsoleGuardianTests(unittest.TestCase):
             outcome = self.console.run_update_cycle()
         self.assertEqual(outcome, "no-bundle")
         self.assertEqual(calls, [True])
+
+
+class ConsoleInstallStepsTests(unittest.TestCase):
+    """The console is the install plan's executor on a joined node:
+    a bundle that writes the pack's sysctl drop-in or boot-confirm
+    timer must run the plan's live steps (sysctl apply, timer
+    enable), or the delivered pack is inert. Sandboxed here — the
+    steps land as recorded intents, never as real system actions."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(self._tmp.name)
+        self.root = tmp / "root"
+        env = {
+            "FREETALON_VAR": str(tmp / "var"),
+            "FREETALON_ETC": str(tmp / "etc"),
+            "FREETALON_APPLY": "0",
+            "FREETALON_MACHINE_ID": MACHINE,
+            "FREETALON_ROOT_PREFIX": str(self.root),
+        }
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        spec = importlib.util.spec_from_file_location(
+            "node_console_recovery_install_steps_test", CONSOLE_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.console = module
+
+    def test_bundle_apply_runs_sysctl_apply_and_timer_enable(self) -> None:
+        contents = {
+            "sysctl": pack.render_sysctl_conf(),
+            "timer": boot_confirm.render_boot_confirm_timer(),
+            "rules": pack.render_polkit_rules(),
+        }
+        entries = [
+            {"name": "sysctl", "path": pack.SYSCTL_TARGET},
+            {"name": "timer",
+             "path": "/etc/systemd/system/" + boot_confirm.TIMER_NAME},
+            {"name": "rules", "path": pack.POLKIT_TARGET},
+        ]
+        manifest = {"version": "v-polkit-test", "files": entries}
+        files = {name: text.encode() for name, text in contents.items()}
+        with mock.patch.object(self.console, "report_update_state",
+                               lambda *a, **k: True):
+            result = self.console.apply_update_bundle(manifest, files)
+        self.assertEqual(result, "applied")
+        for entry, name in zip(entries, ("sysctl", "timer", "rules")):
+            landed = self.root / entry["path"].lstrip("/")
+            self.assertEqual(landed.read_text(), contents[name])
+        intents = self.console._load_update_state().get("intents", [])
+        self.assertIn("sysctl-apply", intents)
+        self.assertIn("timer-enable", intents)
+
+    def test_unrelated_bundle_runs_no_install_steps(self) -> None:
+        manifest = {"version": "v-plain-test", "files": [
+            {"name": "note", "path": "/etc/freetalon/mode-note"}]}
+        files = {"note": b"compute\n"}
+        with mock.patch.object(self.console, "report_update_state",
+                               lambda *a, **k: True):
+            result = self.console.apply_update_bundle(manifest, files)
+        self.assertEqual(result, "applied")
+        intents = self.console._load_update_state().get("intents", [])
+        self.assertNotIn("sysctl-apply", intents)
+        self.assertNotIn("timer-enable", intents)
 
 
 if __name__ == "__main__":
