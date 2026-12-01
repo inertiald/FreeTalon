@@ -28,6 +28,16 @@ from .thermal import (
     run_record_fragment,
     verify_power_limit,
 )
+from .results_collection import (
+    RESULTS_MANIFEST_FORMAT,
+    aggregate_collected,
+    build_results_manifest,
+    classify_result,
+    enrich_run_record,
+    ingest_bundle,
+    verify_results_bundle,
+    write_results_bundle,
+)
 from .heldout_distribution import (
     MANIFEST_FORMAT,
     build_manifest,
@@ -67,4 +77,12 @@ __all__ = [
     "parse_profile_text",
     "verify_bundle",
     "write_bundle",
+    "RESULTS_MANIFEST_FORMAT",
+    "aggregate_collected",
+    "build_results_manifest",
+    "classify_result",
+    "enrich_run_record",
+    "ingest_bundle",
+    "verify_results_bundle",
+    "write_results_bundle",
 ]
