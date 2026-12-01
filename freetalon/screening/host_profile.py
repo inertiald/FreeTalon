@@ -61,9 +61,74 @@ PROFILE_ENV_KEYS: dict[str, str] = {
     "FREETALON_OLLAMA_MODEL": "ollama_model",
     "FREETALON_FAN_CMD": "fan_cmd",
     "FREETALON_GPU_PROBE_CMD": "gpu_probe_cmd",
+    # Thermal/GPU layer (slice S4, freetalon/screening/thermal.py).
+    "FREETALON_GPU_CAPABILITY": "gpu_capability",
+    "FREETALON_FAN_CAPABILITY": "fan_capability",
+    "FREETALON_FAN_WAIVED": "fan_waived",
+    "FREETALON_EXPECTED_POWER_LIMIT_W": "expected_power_limit_w",
+    "FREETALON_THERMAL_PAUSE_C": "thermal_pause_c",
+    "FREETALON_THERMAL_RESUME_C": "thermal_resume_c",
+    "FREETALON_THERMAL_KILL_C": "thermal_kill_c",
+    "FREETALON_THERMAL_KILL_SAMPLES": "thermal_kill_samples",
+    "FREETALON_THERMAL_BLIND_SAMPLES": "thermal_blind_samples",
+    "FREETALON_THERMAL_PREFLIGHT_MAX_C": "thermal_preflight_max_c",
 }
 
 _PATH_FIELDS = {"workspace", "repo_root", "heldout_dir", "critic_env", "fan_cmd"}
+_INT_FIELDS = {
+    "thermal_pause_c",
+    "thermal_resume_c",
+    "thermal_kill_c",
+    "thermal_kill_samples",
+    "thermal_blind_samples",
+    "thermal_preflight_max_c",
+}
+_BOOL_FIELDS = {"fan_waived"}
+_GPU_CAPABILITIES = {"nvidia", "none"}
+_FAN_CAPABILITIES = {"nvidia-settings", "none"}
+
+
+def _convert_profile_value(key: str, field: str, value: str) -> object:
+    """Type-convert one merged profile value (S4 thermal fields).
+
+    Capability strings are validated here so a typo fails loudly at
+    load, exactly like an unknown key; numeric/bool fields raise
+    ValueError naming the key. S1 string/path fields pass through.
+    """
+    if field in _PATH_FIELDS:
+        return Path(value)
+    if field in _INT_FIELDS:
+        try:
+            return int(value)
+        except ValueError:
+            raise ValueError(f"profile key {key}: expected an integer, got {value!r}") from None
+    if field in _BOOL_FIELDS:
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes"):
+            return True
+        if lowered in ("0", "false", "no"):
+            return False
+        raise ValueError(f"profile key {key}: expected 0/1, got {value!r}")
+    if field == "expected_power_limit_w":
+        if value.strip().lower() in ("none", ""):
+            return None
+        try:
+            return float(value)
+        except ValueError:
+            raise ValueError(
+                f"profile key {key}: expected a number or 'none', got {value!r}"
+            ) from None
+    if field == "gpu_capability" and value not in _GPU_CAPABILITIES:
+        raise ValueError(
+            f"profile key {key}: unknown GPU capability {value!r} "
+            f"(expected one of {sorted(_GPU_CAPABILITIES)})"
+        )
+    if field == "fan_capability" and value not in _FAN_CAPABILITIES:
+        raise ValueError(
+            f"profile key {key}: unknown fan capability {value!r} "
+            f"(expected one of {sorted(_FAN_CAPABILITIES)})"
+        )
+    return value
 
 
 def parse_profile_text(text: str) -> dict[str, str]:
@@ -103,6 +168,18 @@ class ScreeningHostProfile:
     ollama_model: str = DEFAULT_OLLAMA_MODEL
     fan_cmd: Path | None = None
     gpu_probe_cmd: str = DEFAULT_GPU_PROBE_CMD
+    # Thermal/GPU layer (slice S4): capability declarations + the
+    # thermal policy as data. Defaults are the legacy seeker7 values.
+    gpu_capability: str = "nvidia"
+    fan_capability: str = "nvidia-settings"
+    fan_waived: bool = False
+    expected_power_limit_w: float | None = 300.0
+    thermal_pause_c: int = 85
+    thermal_resume_c: int = 78
+    thermal_kill_c: int = 90
+    thermal_kill_samples: int = 3
+    thermal_blind_samples: int = 3
+    thermal_preflight_max_c: int = 70
 
     @property
     def resolved_heldout_dir(self) -> Path:
@@ -138,6 +215,26 @@ class ScreeningHostProfile:
             "FREETALON_GPU_PROBE_CMD": self.gpu_probe_cmd,
         }
 
+    def thermal_env(self) -> dict[str, str]:
+        """The S4 thermal ``FREETALON_*`` keys (separate from as_env,
+        whose nine keys are pinned byte-identical by the S1 tests)."""
+        return {
+            "FREETALON_GPU_CAPABILITY": self.gpu_capability,
+            "FREETALON_FAN_CAPABILITY": self.fan_capability,
+            "FREETALON_FAN_WAIVED": "1" if self.fan_waived else "0",
+            "FREETALON_EXPECTED_POWER_LIMIT_W": (
+                "none"
+                if self.expected_power_limit_w is None
+                else f"{self.expected_power_limit_w:.2f}"
+            ),
+            "FREETALON_THERMAL_PAUSE_C": str(self.thermal_pause_c),
+            "FREETALON_THERMAL_RESUME_C": str(self.thermal_resume_c),
+            "FREETALON_THERMAL_KILL_C": str(self.thermal_kill_c),
+            "FREETALON_THERMAL_KILL_SAMPLES": str(self.thermal_kill_samples),
+            "FREETALON_THERMAL_BLIND_SAMPLES": str(self.thermal_blind_samples),
+            "FREETALON_THERMAL_PREFLIGHT_MAX_C": str(self.thermal_preflight_max_c),
+        }
+
 
 def load_host_profile(
     profile_path: Path | str | None = None,
@@ -159,5 +256,5 @@ def load_host_profile(
     fields: dict[str, object] = {}
     for key, value in merged.items():
         field = PROFILE_ENV_KEYS[key]
-        fields[field] = Path(value) if field in _PATH_FIELDS else value
+        fields[field] = _convert_profile_value(key, field, value)
     return ScreeningHostProfile(**fields)  # type: ignore[arg-type]

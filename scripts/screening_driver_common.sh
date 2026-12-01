@@ -48,6 +48,19 @@ export FREETALON_VENV_PYTHON=${FREETALON_VENV_PYTHON:-$FREETALON_REPO_ROOT/.venv
 
 gpu_probe() { $FREETALON_GPU_PROBE_CMD "$@"; }
 
+# S4 thermal/GPU layer: source the capability-declaring thermal twin
+# when it lives beside this header (repo or workspace copy). It adds
+# gpu_temp / gpu_power_limit / fan_apply / fan_verify /
+# fan_discipline_state; fan_verify replaces the legacy fan-verify line
+# that called nvidia-settings directly in the launchers. The S1/S2
+# resolution dump below is unchanged (pinned byte-identical).
+_s4_common_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -f "$_s4_common_dir/screening_thermal.sh" ]; then
+    # shellcheck disable=SC1091
+    . "$_s4_common_dir/screening_thermal.sh"
+fi
+unset _s4_common_dir
+
 # Dry resolution dump: the resolved profile as KEY=VALUE lines.
 # Executes nothing, contacts no Ollama/GPU. Used to diff profile
 # resolution against the legacy hardwired values.

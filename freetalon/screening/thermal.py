@@ -1,0 +1,330 @@
+"""Thermal / GPU abstraction for held-out screening (portability S4).
+
+The 2026-11-30 screening-portability audit (category A) found the
+thermal layer seeker7-hardwired in four divergent ways at once:
+
+* A2: the launchers' fan-verify line calls ``nvidia-settings`` directly
+  (``run_heldout.sh:40`` / ``run_heldout_f100.sh:40``), bypassing the
+  fan seam entirely;
+* A3: the thermal discipline (SIGSTOP >=85C, SIGCONT <78C, kill at 90C)
+  is duplicated across four monitors with divergent sample counts and
+  kill behaviour -- no single portable policy exists;
+* A5: batch drivers verify ``power.limit`` against seeker7's 300.00W
+  3090 with no per-host power profile;
+* A1/A6: every probe presumes a local NVIDIA GPU; ``nvidia-smi``
+  failing on a GPU-less fleet node is indistinguishable from GPU loss.
+
+This module is slice S4 of the remediation sketch: ONE capability-
+declaring thermal/GPU layer driven by the S1 host profile.
+
+Capabilities are declared, never presumed:
+
+* ``gpu_capability``: ``nvidia`` (probe via the profile's GPU probe
+  command) or ``none`` (the host has no GPU; probing resolves cleanly
+  to the first-class :data:`GpuState.NO_GPU` state, never an error).
+* ``fan_capability``: ``nvidia-settings`` (the seeker7 fan command) or
+  ``none`` (no fan control on this host).
+* ``fan_waived``: when fan control is absent, the standing "fans at
+  screening speed" discipline is either explicitly WAIVED -- recorded
+  in the run-record fragment -- or it is surfaced as unapplied. It is
+  never silently assumed.
+
+The thermal policy itself (thresholds, sustained-sample counts,
+pre-flight ceiling, expected power limit) is data on the profile with
+the legacy seeker7 discipline as the defaults, so with no thermal
+configuration the behaviour is exactly the historical one: pause at
+85C, resume below 78C, kill at 90C sustained for 3 samples, GPU-loss
+kill after 3 empty reads, pre-flight below 70C, power limit 300.00W.
+
+Slice S0 (GPU node vs remote Ollama) is NOT decided here and nothing
+in this module prejudges it: a host with no local GPU resolves cleanly
+whether the model eventually lives on a GPU node (S0a) or is reached
+remotely (S0b) -- under S0b the probes simply describe the screening
+host, and pointing them at a model host is a profile change, not a
+code change.
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+from dataclasses import dataclass
+from enum import Enum
+from typing import Callable, Mapping, Optional, Sequence
+
+from .host_profile import ScreeningHostProfile, load_host_profile
+
+GPU_CAPABILITIES = ("nvidia", "none")
+FAN_CAPABILITIES = ("nvidia-settings", "none")
+
+# env key -> ScreeningHostProfile field name (thermal layer only; the
+# S1 PROFILE_ENV_KEYS map carries the same keys for profile files).
+THERMAL_ENV_KEYS: dict[str, str] = {
+    "FREETALON_GPU_CAPABILITY": "gpu_capability",
+    "FREETALON_FAN_CAPABILITY": "fan_capability",
+    "FREETALON_FAN_WAIVED": "fan_waived",
+    "FREETALON_EXPECTED_POWER_LIMIT_W": "expected_power_limit_w",
+    "FREETALON_THERMAL_PAUSE_C": "thermal_pause_c",
+    "FREETALON_THERMAL_RESUME_C": "thermal_resume_c",
+    "FREETALON_THERMAL_KILL_C": "thermal_kill_c",
+    "FREETALON_THERMAL_KILL_SAMPLES": "thermal_kill_samples",
+    "FREETALON_THERMAL_BLIND_SAMPLES": "thermal_blind_samples",
+    "FREETALON_THERMAL_PREFLIGHT_MAX_C": "thermal_preflight_max_c",
+}
+
+
+@dataclass(frozen=True)
+class ThermalPolicy:
+    """The screening thermal discipline as data (legacy defaults)."""
+
+    pause_c: int = 85
+    resume_c: int = 78
+    kill_c: int = 90
+    kill_samples: int = 3
+    blind_samples: int = 3
+    preflight_max_c: int = 70
+    expected_power_limit_w: Optional[float] = 300.0
+
+    def __post_init__(self) -> None:
+        if not (self.resume_c < self.pause_c < self.kill_c):
+            raise ValueError(
+                "thermal policy requires resume_c < pause_c < kill_c, got "
+                f"resume={self.resume_c} pause={self.pause_c} kill={self.kill_c}"
+            )
+        if self.kill_samples < 1 or self.blind_samples < 1:
+            raise ValueError("thermal sample counts must be >= 1")
+        if self.preflight_max_c >= self.pause_c:
+            raise ValueError("preflight_max_c must be below pause_c")
+        if self.expected_power_limit_w is not None and self.expected_power_limit_w <= 0:
+            raise ValueError("expected_power_limit_w must be positive or None")
+
+
+class GpuState(str, Enum):
+    OK = "ok"
+    NO_GPU = "no_gpu"  # declared absent, or probe tool absent: first-class
+    UNAVAILABLE = "unavailable"  # probe present but read failed/empty
+
+
+@dataclass(frozen=True)
+class GpuReading:
+    state: GpuState
+    temp_c: Optional[float] = None
+    power_limit_w: Optional[float] = None
+    power_draw_w: Optional[float] = None
+    detail: str = ""
+
+
+class ThermalAction(str, Enum):
+    NONE = "none"
+    PAUSE = "pause"  # SIGSTOP the exact driver pid
+    RESUME = "resume"  # SIGCONT the exact driver pid
+    KILL = "kill"  # sustained kill_c: stop the run
+    GPU_LOSS = "gpu_loss"  # sustained empty reads on a GPU host: stop the run
+
+
+@dataclass(frozen=True)
+class FanAction:
+    kind: str  # "apply" | "waived" | "unavailable"
+    mode: str
+    detail: str
+
+
+def policy_from_profile(profile: ScreeningHostProfile) -> ThermalPolicy:
+    return ThermalPolicy(
+        pause_c=profile.thermal_pause_c,
+        resume_c=profile.thermal_resume_c,
+        kill_c=profile.thermal_kill_c,
+        kill_samples=profile.thermal_kill_samples,
+        blind_samples=profile.thermal_blind_samples,
+        preflight_max_c=profile.thermal_preflight_max_c,
+        expected_power_limit_w=profile.expected_power_limit_w,
+    )
+
+
+def validate_capabilities(profile: ScreeningHostProfile) -> None:
+    if profile.gpu_capability not in GPU_CAPABILITIES:
+        raise ValueError(
+            f"unknown GPU capability {profile.gpu_capability!r}; "
+            f"expected one of {GPU_CAPABILITIES}"
+        )
+    if profile.fan_capability not in FAN_CAPABILITIES:
+        raise ValueError(
+            f"unknown fan capability {profile.fan_capability!r}; "
+            f"expected one of {FAN_CAPABILITIES}"
+        )
+
+
+Runner = Callable[[Sequence[str]], "subprocess.CompletedProcess[str]"]
+
+
+def _default_runner(argv: Sequence[str]) -> "subprocess.CompletedProcess[str]":
+    return subprocess.run(list(argv), capture_output=True, text=True, timeout=15)
+
+
+def probe_gpu(
+    profile: ScreeningHostProfile,
+    runner: Optional[Runner] = None,
+) -> GpuReading:
+    """Probe the host GPU through the declared capability.
+
+    A host declaring ``gpu_capability=none`` -- or a host whose probe
+    tool is absent -- resolves to ``NO_GPU`` without raising: absence
+    is a first-class state, distinct from ``UNAVAILABLE`` (the probe
+    ran but produced no reading, the GPU-loss signal on a GPU host).
+    """
+    validate_capabilities(profile)
+    if profile.gpu_capability == "none":
+        return GpuReading(GpuState.NO_GPU, detail="host declares no GPU")
+    probe = profile.gpu_probe_cmd
+    if shutil.which(probe) is None and runner is None:
+        return GpuReading(GpuState.NO_GPU, detail=f"probe tool {probe!r} not found")
+    run = runner or _default_runner
+    try:
+        out = run(
+            [
+                probe,
+                "--query-gpu=temperature.gpu,power.limit,power.draw",
+                "--format=csv,noheader,nounits",
+            ]
+        )
+    except FileNotFoundError:
+        return GpuReading(GpuState.NO_GPU, detail=f"probe tool {probe!r} not found")
+    except Exception as exc:  # probe timeout etc: a failed read, not absence
+        return GpuReading(GpuState.UNAVAILABLE, detail=f"probe error: {exc}")
+    if out.returncode != 0 or not (out.stdout or "").strip():
+        return GpuReading(
+            GpuState.UNAVAILABLE,
+            detail=f"probe rc={out.returncode} empty/failed read",
+        )
+    first = out.stdout.strip().splitlines()[0]
+    parts = [p.strip() for p in first.split(",")]
+    try:
+        temp = float(parts[0])
+        limit = float(parts[1]) if len(parts) > 1 and parts[1] not in ("", "[N/A]") else None
+        draw = float(parts[2]) if len(parts) > 2 and parts[2] not in ("", "[N/A]") else None
+    except ValueError:
+        return GpuReading(GpuState.UNAVAILABLE, detail=f"unparseable probe output: {first!r}")
+    return GpuReading(GpuState.OK, temp_c=temp, power_limit_w=limit, power_draw_w=draw)
+
+
+def verify_power_limit(reading: GpuReading, policy: ThermalPolicy) -> Optional[bool]:
+    """True/False when a check applies; None when it cannot (no GPU,
+    no reading, or the profile declares no expected limit)."""
+    if reading.state is not GpuState.OK or reading.power_limit_w is None:
+        return None
+    if policy.expected_power_limit_w is None:
+        return None
+    return abs(reading.power_limit_w - policy.expected_power_limit_w) < 0.005
+
+
+def preflight_ok(reading: GpuReading, policy: ThermalPolicy) -> Optional[bool]:
+    """Legacy gate: temp below the pre-flight ceiling before a launch.
+    None when there is no GPU reading to gate on."""
+    if reading.state is not GpuState.OK or reading.temp_c is None:
+        return None
+    return reading.temp_c < policy.preflight_max_c
+
+
+def fan_action(profile: ScreeningHostProfile, mode: str) -> FanAction:
+    """Decide what setting fans to ``mode`` means on this host.
+
+    Never raises and never pretends: with fan control the launcher
+    applies via the profile's fan command; without it the discipline
+    is WAIVED only when the profile says so explicitly, otherwise it
+    is reported unavailable (a launcher must surface that, not hide it).
+    """
+    validate_capabilities(profile)
+    if profile.fan_capability != "none":
+        return FanAction("apply", mode, f"via fan command {profile.resolved_fan_cmd}")
+    if profile.fan_waived:
+        return FanAction(
+            "waived", mode, "fan discipline explicitly waived for this host (no fan control)"
+        )
+    return FanAction(
+        "unavailable", mode, "no fan control on this host and discipline not waived"
+    )
+
+
+class ThermalMonitor:
+    """The one thermal policy, as a pure state machine.
+
+    Replaces the four divergent monitor loops (audit A3): feed it
+    readings, act on the returned action against the exact driver pid.
+    NO_GPU readings never produce an action -- there is nothing to
+    protect and nothing to kill on a GPU-less host.
+    """
+
+    def __init__(self, policy: ThermalPolicy) -> None:
+        self.policy = policy
+        self.paused = False
+        self.peak_c: Optional[float] = None
+        self._hot = 0
+        self._blind = 0
+        self.pause_cycles = 0
+
+    def feed(self, reading: GpuReading) -> ThermalAction:
+        if reading.state is GpuState.NO_GPU:
+            return ThermalAction.NONE
+        if reading.state is GpuState.UNAVAILABLE or reading.temp_c is None:
+            self._blind += 1
+            if self._blind >= self.policy.blind_samples:
+                return ThermalAction.GPU_LOSS
+            return ThermalAction.NONE
+        self._blind = 0
+        temp = reading.temp_c
+        if self.peak_c is None or temp > self.peak_c:
+            self.peak_c = temp
+        if temp >= self.policy.kill_c:
+            self._hot += 1
+        else:
+            self._hot = 0
+        if self._hot >= self.policy.kill_samples:
+            return ThermalAction.KILL
+        if not self.paused and temp >= self.policy.pause_c:
+            self.paused = True
+            self.pause_cycles += 1
+            return ThermalAction.PAUSE
+        if self.paused and temp < self.policy.resume_c:
+            self.paused = False
+            return ThermalAction.RESUME
+        return ThermalAction.NONE
+
+
+def run_record_fragment(
+    profile: ScreeningHostProfile, reading: Optional[GpuReading] = None
+) -> dict[str, object]:
+    """What a run record should carry about this host's thermal layer:
+    the declared capabilities and whether the fan discipline was
+    applied, waived, or unavailable -- never silently assumed."""
+    validate_capabilities(profile)
+    action = fan_action(profile, "screening")
+    fragment: dict[str, object] = {
+        "host_id": profile.host_id,
+        "gpu_capability": profile.gpu_capability,
+        "fan_capability": profile.fan_capability,
+        "fan_discipline": action.kind,
+        "thermal_policy": {
+            "pause_c": profile.thermal_pause_c,
+            "resume_c": profile.thermal_resume_c,
+            "kill_c": profile.thermal_kill_c,
+            "kill_samples": profile.thermal_kill_samples,
+            "blind_samples": profile.thermal_blind_samples,
+            "preflight_max_c": profile.thermal_preflight_max_c,
+            "expected_power_limit_w": profile.expected_power_limit_w,
+        },
+    }
+    if reading is not None:
+        fragment["gpu_state"] = reading.state.value
+        fragment["gpu_temp_c"] = reading.temp_c
+        fragment["gpu_power_limit_w"] = reading.power_limit_w
+    return fragment
+
+
+def load_thermal_profile(
+    profile_path: object = None,
+    environ: Optional[Mapping[str, str]] = None,
+) -> tuple[ScreeningHostProfile, ThermalPolicy]:
+    """Resolve host profile + thermal policy in one call (S1 order)."""
+    profile = load_host_profile(profile_path=profile_path, environ=environ)  # type: ignore[arg-type]
+    validate_capabilities(profile)
+    return profile, policy_from_profile(profile)
