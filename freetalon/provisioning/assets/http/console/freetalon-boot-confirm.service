@@ -1,0 +1,11 @@
+[Unit]
+Description=FreeTalon boot confirm-or-restore (pending bundle deadline)
+After=freetalon-node-console.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# update-rollback.sh is a no-op when no bundle is pending; when
+# one is, the new console had the whole confirm window to delete
+# the pending record and did not — restore its backups.
+ExecStart=/usr/local/lib/freetalon/update-rollback.sh

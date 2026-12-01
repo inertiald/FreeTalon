@@ -1,0 +1,9 @@
+[Unit]
+Description=FreeTalon boot confirm-or-restore deadline timer
+
+[Timer]
+OnBootSec=300s
+Unit=freetalon-boot-confirm.service
+
+[Install]
+WantedBy=timers.target

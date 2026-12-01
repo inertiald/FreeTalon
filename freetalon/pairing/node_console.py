@@ -670,6 +670,23 @@ def _allowed_target(path):
     if path.startswith("/etc/netplan/"):
         rest = path[len("/etc/netplan/"):]
         return rest.endswith(".yaml") and "/" not in rest
+    # Node self-recovery pack targets (recovery R1, design 2026-11-30):
+    # the pack's sysctl drop-in, its systemd manager watchdog drop-in,
+    # and the boot confirm-or-restore units. Single filename only,
+    # fixed suffixes, and the units must carry the freetalon- prefix —
+    # a signed bundle still cannot touch another service's unit, a
+    # sysctl file of any other shape, or anything outside these dirs.
+    if path.startswith("/etc/sysctl.d/"):
+        rest = path[len("/etc/sysctl.d/"):]
+        return rest.endswith(".conf") and "/" not in rest
+    if path.startswith("/etc/systemd/system.conf.d/"):
+        rest = path[len("/etc/systemd/system.conf.d/"):]
+        return rest.endswith(".conf") and "/" not in rest
+    if path.startswith("/etc/systemd/system/"):
+        rest = path[len("/etc/systemd/system/"):]
+        return (rest.startswith("freetalon-")
+                and (rest.endswith(".service") or rest.endswith(".timer"))
+                and "/" not in rest)
     return False
 
 
