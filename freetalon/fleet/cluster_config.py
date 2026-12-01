@@ -9,9 +9,10 @@ pluggable transport, with reads and writes gated on a majority quorum.
 Honest scope: this proves the pattern's three properties — any member
 can coordinate a write, writes are refused below quorum, and stale
 members converge via anti-entropy sync. It is NOT production consensus:
-slice 1 ships in-memory and per-member-directory transports only. A
-later slice swaps the transport for Corosync votequorum membership or
-an etcd-class store behind this same read/write contract.
+slice 1 shipped in-memory and per-member-directory transports;
+slice 2 adds a real stdlib-HTTP network transport plus a member
+replica server behind this same contract. Corosync votequorum
+membership or an etcd-class store remain possible later swaps.
 
 Replica locations are caller-supplied (bolt-on, user-configured);
 nothing here references a fixed witness machine or any operator
@@ -304,3 +305,155 @@ class QuorumCluster:
                 except OSError:
                     continue
         return updated
+
+
+# ---------------------------------------------------------------------------
+# Slice 2: real network transport (stdlib HTTP) + member replica server.
+#
+# The design note for slice 1 left the real transport mechanism open,
+# naming HTTP/SSH as candidates. HTTP over the fleet LAN is the simplest
+# real transport consistent with the PeerTransport contract: stdlib only,
+# no new services to install (each member runs this module's small
+# replica server), no new credentials. Replica servers are unauthenticated
+# and must only listen on the trusted fleet segment; TLS/auth remain
+# deferred exactly as slice 1 left them.
+# ---------------------------------------------------------------------------
+import threading
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+REPLICA_PATH = "/replica"
+HEALTH_PATH = "/health"
+
+
+class ReplicaStore:
+    """Thread-safe holder for one member's replica, optionally persisted
+    to a state file so a restarted member keeps what it already held."""
+
+    def __init__(self, state_file: Path | None = None) -> None:
+        self._lock = threading.Lock()
+        self._state_file = Path(state_file) if state_file else None
+        self._replica: Replica | None = None
+        if self._state_file and self._state_file.is_file():
+            self._replica = Replica.from_json(self._state_file.read_text())
+
+    def get(self) -> Replica | None:
+        with self._lock:
+            return self._replica
+
+    def put(self, replica: Replica) -> None:
+        with self._lock:
+            if self._replica is not None and replica.version < self._replica.version:
+                return
+            self._replica = replica
+            if self._state_file is not None:
+                self._state_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self._state_file.with_suffix(".tmp")
+                tmp.write_text(replica.to_json())
+                tmp.replace(self._state_file)
+
+
+def make_replica_handler(store: ReplicaStore):
+    """Build a request handler class serving one member's replica."""
+
+    class ReplicaHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # keep member logs clean
+            pass
+
+        def do_GET(self):  # noqa: N802 - http.server naming
+            if self.path == HEALTH_PATH:
+                body = b"ok"
+                self.send_response(200)
+            elif self.path == REPLICA_PATH:
+                replica = store.get()
+                if replica is None:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                body = replica.to_json().encode()
+                self.send_response(200)
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_PUT(self):  # noqa: N802 - http.server naming
+            if self.path != REPLICA_PATH:
+                self.send_response(404)
+                self.end_headers()
+                return
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+                replica = Replica.from_json(self.rfile.read(length).decode())
+            except Exception:
+                self.send_response(400)
+                self.end_headers()
+                return
+            store.put(replica)
+            body = b"ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    return ReplicaHandler
+
+
+def serve_replica(
+    store: ReplicaStore, host: str, port: int
+) -> ThreadingHTTPServer:
+    """Create (but do not start) a member's replica HTTP server."""
+    server = ThreadingHTTPServer((host, port), make_replica_handler(store))
+    server.daemon_threads = True
+    return server
+
+
+class HttpPeerTransport:
+    """PeerTransport over real HTTP to each member's replica server.
+
+    ``endpoints`` maps member name -> base URL, e.g.
+    ``http://10.50.0.187:18711``. A member whose server is down raises
+    ConnectionError on fetch (unreachable) and returns False on push,
+    matching the slice-1 transports' quorum accounting.
+    """
+
+    def __init__(self, endpoints: dict[str, str], timeout: float = 5.0) -> None:
+        self.endpoints = {k: v.rstrip("/") for k, v in endpoints.items()}
+        self.timeout = timeout
+
+    def _url(self, member: str) -> str:
+        return self.endpoints[member] + REPLICA_PATH
+
+    def fetch(self, member: str) -> Replica | None:
+        request = urllib.request.Request(self._url(member), method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+                return Replica.from_json(resp.read().decode())
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise ConnectionError(
+                f"member {member} fetch failed: HTTP {exc.code}"
+            ) from exc
+        except urllib.error.URLError as exc:
+            raise ConnectionError(
+                f"member {member} unreachable: {exc.reason}"
+            ) from exc
+
+    def push(self, member: str, replica: Replica) -> bool:
+        request = urllib.request.Request(
+            self._url(member),
+            data=replica.to_json().encode(),
+            headers={"Content-Type": "application/json"},
+            method="PUT",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+                return resp.status == 200
+        except (urllib.error.URLError, OSError):
+            return False
