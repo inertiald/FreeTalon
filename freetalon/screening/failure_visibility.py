@@ -1,0 +1,161 @@
+"""Failure visibility for held-out exam run records.
+
+The per-run result JSON written by the exam drivers
+(``tools/heldout/_heldout_common.write_run_record``) has always
+carried ``failure_classification`` / ``classification_notes`` keys,
+but the driver hard-coded both to ``None`` -- they were filled in
+by hand after inspection, per the preregistration. A run could
+therefore score 17/17 with zero failed/errored tests yet end
+``PlanStatus.FAILED`` and the result JSON said nothing about why:
+the reason lived only in the audit artifacts (batch at 59257df,
+runs 5-6: the planner-generated test harness created an HTTP
+server via ``make_server(...)`` but never started it, the 120s
+isolated-test node timed out twice, the judge escalated
+``timeout_retries_exhausted``, the goal verdict came back
+INCONCLUSIVE, and the driver mapped that to PlanStatus.FAILED).
+
+This module derives the two fields mechanically from the loop
+outcome the driver already has in hand -- plan status, goal
+verdict/detail, escalation, judge decision history, and the
+external score -- so a FAILED-despite-passing record is legible
+to any consumer of the JSON. Visibility only: nothing here
+changes planner, repair, judge, or scoring behaviour.
+
+Classification precedence (first match wins):
+
+1. ``timeout_retries_exhausted`` -- any escalation / decision /
+   detail text naming that judge failure class, or its reason
+   text ("timed-out nodes exhausted their retries"). This is
+   checked before the later stall / budget classes because a
+   converted timeout escalation is the root cause of the
+   stall that ends such a run (59257df runs 5-6).
+2. ``test-failure`` -- the external score itself reports failed
+   or errored tests.
+3. ``judge-inconclusive`` -- the goal verdict is INCONCLUSIVE
+   with no timeout evidence and no failing tests.
+4. Any other known judge failure class named in the outcome
+   (``replan_budget_spent``, ``stalled``, ``wall_clock``,
+   ``missing_tool``, ``unmeasurable``, ``environment``,
+   ``plan_state``).
+5. ``plan-failed`` -- a FAILED/INCONCLUSIVE plan with no more
+   specific evidence available.
+
+COMPLETED (and any non-failure) plans keep the historical
+shape exactly: both fields are ``None``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable, Optional
+
+# Judge failure classes (freetalon/orchestrator/judge.py) that may
+# surface in an escalation string, a decision-history reason, or a
+# goal detail. Ordered only for deterministic scanning; the
+# timeout class is handled explicitly before this list.
+KNOWN_FAILURE_CLASSES = (
+    "timeout_retries_exhausted",
+    "replan_budget_spent",
+    "stalled",
+    "wall_clock",
+    "missing_tool",
+    "unmeasurable",
+    "environment",
+    "plan_state",
+)
+
+_TIMEOUT_TEXT_MARKERS = (
+    "timeout_retries_exhausted",
+    "timed-out nodes exhausted their retries",
+    "timed out nodes exhausted their retries",
+)
+
+FAILURE_CLASSIFICATION_TIMEOUT = "timeout_retries_exhausted"
+FAILURE_CLASSIFICATION_TEST_FAILURE = "test-failure"
+FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE = "judge-inconclusive"
+FAILURE_CLASSIFICATION_PLAN_FAILED = "plan-failed"
+
+_NOTES_CAP = 300
+
+
+def _status_name(plan_status: Any) -> str:
+    text = str(plan_status or "")
+    # PlanStatus.FAILED -> FAILED; a bare enum formats the same way.
+    return text.rsplit(".", 1)[-1].strip().upper()
+
+
+def _outcome_texts(
+    escalation: Optional[str],
+    goal_detail: Optional[str],
+    decision_history: Optional[Iterable[dict[str, Any]]],
+) -> list[str]:
+    texts: list[str] = []
+    for value in (escalation, goal_detail):
+        if value:
+            texts.append(str(value))
+    for entry in decision_history or ():
+        if isinstance(entry, dict):
+            for key in ("failure_class", "reason", "decision"):
+                value = entry.get(key)
+                if value:
+                    texts.append(str(value))
+        elif entry:
+            texts.append(str(entry))
+    return texts
+
+
+def failure_record_fragment(
+    plan_status: Any,
+    *,
+    goal_verdict: Optional[str] = None,
+    goal_detail: Optional[str] = None,
+    escalation: Optional[str] = None,
+    decision_history: Optional[Iterable[dict[str, Any]]] = None,
+    score: Optional[dict[str, Any]] = None,
+) -> dict[str, Optional[str]]:
+    """What a run record should carry about why a plan failed.
+
+    Returns ``{"failure_classification": ..., "classification_notes":
+    ...}``. Both values are ``None`` unless the plan status is
+    FAILED or the goal verdict is INCONCLUSIVE, preserving the
+    historical record shape for completed runs.
+    """
+    status = _status_name(plan_status)
+    verdict = str(goal_verdict or "").strip().upper()
+    failed_plan = status == "FAILED" or verdict == "INCONCLUSIVE"
+    if not failed_plan:
+        return {"failure_classification": None, "classification_notes": None}
+
+    texts = _outcome_texts(escalation, goal_detail, decision_history)
+    joined = "\n".join(texts).lower()
+
+    score = score or {}
+    failed_tests = list(score.get("failed_tests") or ())
+    error_tests = list(score.get("error_tests") or ())
+
+    if any(marker in joined for marker in _TIMEOUT_TEXT_MARKERS):
+        classification = FAILURE_CLASSIFICATION_TIMEOUT
+    elif failed_tests or error_tests:
+        classification = FAILURE_CLASSIFICATION_TEST_FAILURE
+    elif verdict == "INCONCLUSIVE":
+        classification = FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE
+    else:
+        classification = FAILURE_CLASSIFICATION_PLAN_FAILED
+        for known in KNOWN_FAILURE_CLASSES:
+            if known in joined:
+                classification = known
+                break
+
+    notes = ""
+    for candidate in (goal_detail, escalation):
+        if candidate:
+            notes = str(candidate).strip()
+            break
+    if not notes:
+        for entry in decision_history or ():
+            if isinstance(entry, dict) and entry.get("reason"):
+                notes = str(entry["reason"]).strip()
+    if not notes:
+        notes = f"plan status {status or 'unknown'}; goal verdict {verdict or 'unknown'}"
+    if len(notes) > _NOTES_CAP:
+        notes = notes[: _NOTES_CAP - 1].rstrip() + "…"
+    return {"failure_classification": classification, "classification_notes": notes}

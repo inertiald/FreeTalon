@@ -38,6 +38,13 @@ from .results_collection import (
     verify_results_bundle,
     write_results_bundle,
 )
+from .failure_visibility import (
+    FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE,
+    FAILURE_CLASSIFICATION_PLAN_FAILED,
+    FAILURE_CLASSIFICATION_TEST_FAILURE,
+    FAILURE_CLASSIFICATION_TIMEOUT,
+    failure_record_fragment,
+)
 from .heldout_distribution import (
     MANIFEST_FORMAT,
     build_manifest,
@@ -65,6 +72,11 @@ __all__ = [
     "preflight_ok",
     "probe_gpu",
     "run_record_fragment",
+    "FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE",
+    "FAILURE_CLASSIFICATION_PLAN_FAILED",
+    "FAILURE_CLASSIFICATION_TEST_FAILURE",
+    "FAILURE_CLASSIFICATION_TIMEOUT",
+    "failure_record_fragment",
     "verify_power_limit",
     "MANIFEST_FORMAT",
     "PROFILE_ENV_KEYS",
