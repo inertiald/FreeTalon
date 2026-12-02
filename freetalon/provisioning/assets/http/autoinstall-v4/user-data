@@ -211,3 +211,16 @@ autoinstall:
     # override drop-in is shipped as the documented alternative wiring).
     - curtin in-target -- systemctl enable freetalon-node-console.service
     - curtin in-target -- systemctl mask getty@tty1.service
+    # Node self-recovery pack (R1): the ramoops kernel parameters are
+    # image parameters -- they can only take effect from the installed
+    # system's own GRUB config, never from a signed bundle (the console
+    # allowlist has no GRUB target) and never from the installer's
+    # kernel line (grub.cfg / boot.ipxe boot the live installer; that
+    # session is gone at first real boot). Write them as a grub.d
+    # drop-in on the target and regenerate the target's grub.cfg
+    # in-target, so the node's first boot already carries them. The
+    # fragment is freetalon.recovery.pack.ramoops_cmdline(), pinned
+    # byte-for-byte by tests/test_ramoops_image_cmdline.py.
+    - mkdir -p /target/etc/default/grub.d
+    - printf '%s\n' 'GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT ramoops.mem_size=1048576 ramoops.record_size=16384 ramoops.console_size=16384"' > /target/etc/default/grub.d/60-freetalon-ramoops.cfg
+    - curtin in-target -- update-grub
