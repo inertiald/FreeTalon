@@ -784,8 +784,10 @@ _DOC_WALK_EXCLUDED = {".git", ".venv", "__pycache__", "node_modules"}
 class SpecContextError(ValueError):
     """A goal-named spec cannot be grounded as-is.
 
-    Raised when a named file cannot be read, is not UTF-8 text, or
-    the named specs together exceed _MAX_SPEC_CONTEXT_BYTES.
+    Raised when a named file cannot be read, is not UTF-8 text,
+    the named specs together exceed _MAX_SPEC_CONTEXT_BYTES, or a
+    directory-bearing token would resolve only by substituting a
+    same-basename spec from a different package.
     Planning fails loudly rather than proceeding ungrounded or
     silently truncating the normative text.
     """
@@ -826,6 +828,26 @@ def _scan_repo_docs(root: Path) -> dict[str, int]:
     return docs
 
 
+def _spec_package_local(candidate: str, match: str) -> bool:
+    """True when ``match`` lives in the package ``candidate`` names.
+
+    Package-local means the two directories share a package lineage
+    (one is a prefix of the other, per package_lineage_overlap) or
+    they end in the same package name at a different depth (the
+    goal naming "notes/CONTRACT.md" for the in-tree
+    "freetalon/notes/CONTRACT.md", or the reverse). A match in a
+    sibling package (freetalon/pairing/ for a goal naming
+    freetalon/notes/) is NOT package-local.
+    """
+    candidate_dir = tuple(candidate.split("/")[:-1])
+    match_dir = tuple(match.split("/")[:-1])
+    if not candidate_dir or not match_dir:
+        return False
+    if package_lineage_overlap(candidate_dir, match_dir):
+        return True
+    return candidate_dir[-1] == match_dir[-1]
+
+
 def _match_spec_token(
     token: str, root: Path, docs: dict[str, int]
 ) -> str | None:
@@ -833,9 +855,20 @@ def _match_spec_token(
 
     A token matches when it IS a repo-relative doc path, when it is
     an absolute path under the root, or when its basename is unique
-    among the repo's docs. An ambiguous basename matches nothing —
-    guessing between two same-named specs would ground the plan in
-    the wrong text.
+    among the repo's docs. An ambiguous bare basename matches
+    nothing — guessing between two same-named specs would ground
+    the plan in the wrong text.
+
+    Hardened 2026-12-02 (BACKLOG #78, the CPU #70 seam): a token
+    that carries a directory (the goal named a path, e.g.
+    freetalon/notes/CONTRACT.md) but does not exist at that path
+    never falls back silently to a same-basename spec from a
+    DIFFERENT package. Package-local basename matches are
+    preferred; when every basename match is cross-package, the
+    match raises SpecContextError naming both the requested path
+    and the would-be substitute — the exam regression grounded
+    plans on freetalon/pairing/CONTRACT.md exactly this way when
+    the repo root pointed at a checkout without freetalon/notes/.
     """
     if token.startswith("/"):
         try:
@@ -852,9 +885,30 @@ def _match_spec_token(
     matches = [
         rel for rel in docs if rel.rsplit("/", 1)[-1] == basename
     ]
-    if len(matches) == 1:
-        return matches[0]
-    return None
+    if not matches:
+        return None
+    if "/" not in candidate:
+        # Bare basename: the goal named no package, so there is no
+        # package to substitute across. Unique resolves, ambiguous
+        # matches nothing — the pre-hardening behavior, unchanged.
+        if len(matches) == 1:
+            return matches[0]
+        return None
+    local = [rel for rel in matches if _spec_package_local(candidate, rel)]
+    if len(local) == 1:
+        return local[0]
+    if len(local) > 1:
+        return None
+    found = ", ".join(sorted(matches))
+    raise SpecContextError(
+        f"goal-named spec {candidate!r} does not exist in this repo, "
+        f"and its basename {basename!r} matches only spec(s) from a "
+        f"different package: {found}. Refusing to ground the plan on "
+        f"a cross-package substitute: requested {candidate!r}, found "
+        f"{found}. Name the spec by the full repo-relative path in "
+        "its own package, or point the repo root at the tree that "
+        f"contains {candidate!r}."
+    )
 
 
 def goal_named_specs(
@@ -867,7 +921,11 @@ def goal_named_specs(
     Deterministic: goal tokens are matched against the repo's docs
     (``index``'s inventory when given — it must be the index of the
     same root — a fresh scan otherwise), each matched file is read
-    once, and the result is sorted by path. A named file that
+    once, and the result is sorted by path. A directory-bearing
+    token whose path does not exist but whose basename matches only
+    a different package's spec raises SpecContextError instead of
+    silently resolving to that substitute (BACKLOG #78). A named
+    file that
     cannot be read or decoded, or a set whose total size exceeds
     _MAX_SPEC_CONTEXT_BYTES, raises SpecContextError: planning
     fails loudly rather than running ungrounded or on a truncated
