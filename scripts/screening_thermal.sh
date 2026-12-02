@@ -39,6 +39,16 @@ export FREETALON_THERMAL_KILL_C=${FREETALON_THERMAL_KILL_C:-90}
 export FREETALON_THERMAL_KILL_SAMPLES=${FREETALON_THERMAL_KILL_SAMPLES:-3}
 export FREETALON_THERMAL_BLIND_SAMPLES=${FREETALON_THERMAL_BLIND_SAMPLES:-3}
 export FREETALON_THERMAL_PREFLIGHT_MAX_C=${FREETALON_THERMAL_PREFLIGHT_MAX_C:-70}
+# Junction guard (2026-12-01, Pat-approved): pause at GDDR6X junction
+# >=100C, resume below 90C, alongside the core guard above. The
+# junction source is a ONE-SHOT probe command (gputemps --json --once
+# on seeker7, declared by the host profile); empty declares no
+# junction source and gpu_junction_temp prints nothing. One-shot is
+# deliberate: the long-lived PTY reader this replaces exited after
+# its first frame in four consecutive batches (SIGHUP on stdin EOF).
+export FREETALON_THERMAL_JUNCTION_PAUSE_C=${FREETALON_THERMAL_JUNCTION_PAUSE_C:-100}
+export FREETALON_THERMAL_JUNCTION_RESUME_C=${FREETALON_THERMAL_JUNCTION_RESUME_C:-90}
+export FREETALON_JUNCTION_PROBE_CMD=${FREETALON_JUNCTION_PROBE_CMD:-}
 
 # gpu_temp: print the GPU temperature (C, integer or float as probed),
 # or nothing when this host has no GPU / the probe is absent. rc=0 in
@@ -47,6 +57,38 @@ gpu_temp() {
     if [ "$FREETALON_GPU_CAPABILITY" = "none" ]; then return 0; fi
     if ! command -v "${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" >/dev/null 2>&1; then return 0; fi
     "${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true
+}
+
+# gpu_junction_temp: print the GDDR6X junction temperature (C) from
+# the declared one-shot junction probe, or nothing when this host
+# declares no junction source / the probe fails. The probe's stdout
+# is gputemps-style JSON ({"gpus":[{"junction":58,...}]}) or a bare
+# number. rc=0 in every non-error case: "no junction source" is a
+# first-class state the caller records, never a silent zero.
+gpu_junction_temp() {
+    if [ "$FREETALON_GPU_CAPABILITY" = "none" ]; then return 0; fi
+    if [ -z "${FREETALON_JUNCTION_PROBE_CMD:-}" ]; then return 0; fi
+    local out
+    out=$($FREETALON_JUNCTION_PROBE_CMD 2>/dev/null) || return 0
+    if [ -z "$out" ]; then return 0; fi
+    printf '%s' "$out" | python3 -c '
+import json, sys
+text = sys.stdin.read().strip()
+if not text:
+    raise SystemExit(0)
+try:
+    print(int(float(text.splitlines()[0].strip())))
+    raise SystemExit(0)
+except ValueError:
+    pass
+try:
+    payload = json.loads(text)
+    value = (payload.get("gpus") or [{}])[0].get("junction")
+    if value is not None:
+        print(int(float(value)))
+except Exception:
+    pass
+' 2>/dev/null || true
 }
 
 # gpu_power_limit: print the configured power limit (W), or nothing
@@ -111,6 +153,9 @@ thermal_dump() {
     echo "FREETALON_THERMAL_KILL_SAMPLES=$FREETALON_THERMAL_KILL_SAMPLES"
     echo "FREETALON_THERMAL_BLIND_SAMPLES=$FREETALON_THERMAL_BLIND_SAMPLES"
     echo "FREETALON_THERMAL_PREFLIGHT_MAX_C=$FREETALON_THERMAL_PREFLIGHT_MAX_C"
+    echo "FREETALON_THERMAL_JUNCTION_PAUSE_C=$FREETALON_THERMAL_JUNCTION_PAUSE_C"
+    echo "FREETALON_THERMAL_JUNCTION_RESUME_C=$FREETALON_THERMAL_JUNCTION_RESUME_C"
+    echo "FREETALON_JUNCTION_PROBE_CMD=$FREETALON_JUNCTION_PROBE_CMD"
     echo "FREETALON_FAN_DISCIPLINE=$(fan_discipline_state)"
 }
 

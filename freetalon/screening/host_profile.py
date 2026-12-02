@@ -72,6 +72,11 @@ PROFILE_ENV_KEYS: dict[str, str] = {
     "FREETALON_THERMAL_KILL_SAMPLES": "thermal_kill_samples",
     "FREETALON_THERMAL_BLIND_SAMPLES": "thermal_blind_samples",
     "FREETALON_THERMAL_PREFLIGHT_MAX_C": "thermal_preflight_max_c",
+    # Junction guard (2026-12-01): GDDR6X junction thresholds + the
+    # one-shot junction probe command (empty = no junction source).
+    "FREETALON_THERMAL_JUNCTION_PAUSE_C": "thermal_junction_pause_c",
+    "FREETALON_THERMAL_JUNCTION_RESUME_C": "thermal_junction_resume_c",
+    "FREETALON_JUNCTION_PROBE_CMD": "junction_probe_cmd",
 }
 
 _PATH_FIELDS = {"workspace", "repo_root", "heldout_dir", "critic_env", "fan_cmd"}
@@ -82,6 +87,8 @@ _INT_FIELDS = {
     "thermal_kill_samples",
     "thermal_blind_samples",
     "thermal_preflight_max_c",
+    "thermal_junction_pause_c",
+    "thermal_junction_resume_c",
 }
 _BOOL_FIELDS = {"fan_waived"}
 _GPU_CAPABILITIES = {"nvidia", "none"}
@@ -180,6 +187,15 @@ class ScreeningHostProfile:
     thermal_kill_samples: int = 3
     thermal_blind_samples: int = 3
     thermal_preflight_max_c: int = 70
+    # Junction guard (2026-12-01, Pat-approved): pause the batch at
+    # GDDR6X junction >=100C, resume below 90C, alongside the core
+    # guard. junction_probe_cmd is the one-shot probe that prints a
+    # junction reading (gputemps --json --once on seeker7); empty
+    # declares NO junction source -- the guard then never engages and
+    # run records say so, rather than reading nothing silently.
+    thermal_junction_pause_c: int = 100
+    thermal_junction_resume_c: int = 90
+    junction_probe_cmd: str = ""
 
     @property
     def resolved_heldout_dir(self) -> Path:
@@ -233,6 +249,9 @@ class ScreeningHostProfile:
             "FREETALON_THERMAL_KILL_SAMPLES": str(self.thermal_kill_samples),
             "FREETALON_THERMAL_BLIND_SAMPLES": str(self.thermal_blind_samples),
             "FREETALON_THERMAL_PREFLIGHT_MAX_C": str(self.thermal_preflight_max_c),
+            "FREETALON_THERMAL_JUNCTION_PAUSE_C": str(self.thermal_junction_pause_c),
+            "FREETALON_THERMAL_JUNCTION_RESUME_C": str(self.thermal_junction_resume_c),
+            "FREETALON_JUNCTION_PROBE_CMD": self.junction_probe_cmd,
         }
 
 

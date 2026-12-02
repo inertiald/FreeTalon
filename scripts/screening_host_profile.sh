@@ -64,6 +64,13 @@ export FREETALON_THERMAL_KILL_C=${FREETALON_THERMAL_KILL_C:-90}
 export FREETALON_THERMAL_KILL_SAMPLES=${FREETALON_THERMAL_KILL_SAMPLES:-3}
 export FREETALON_THERMAL_BLIND_SAMPLES=${FREETALON_THERMAL_BLIND_SAMPLES:-3}
 export FREETALON_THERMAL_PREFLIGHT_MAX_C=${FREETALON_THERMAL_PREFLIGHT_MAX_C:-70}
+# Junction guard defaults (2026-12-01): the seeker7 junction source
+# is the gputemps one-shot JSON probe (the MMIO sensor reader run
+# once per sample; see thermal.py's probe_junction for why one-shot
+# replaced the long-lived PTY reader). Also kept out of --print.
+export FREETALON_THERMAL_JUNCTION_PAUSE_C=${FREETALON_THERMAL_JUNCTION_PAUSE_C:-100}
+export FREETALON_THERMAL_JUNCTION_RESUME_C=${FREETALON_THERMAL_JUNCTION_RESUME_C:-90}
+export FREETALON_JUNCTION_PROBE_CMD=${FREETALON_JUNCTION_PROBE_CMD:-sudo -n /home/seeker/freetalon-workspace/tools/gputemps-build/gputemps --json --once}
 
 if [ "${1:-}" = "--print" ]; then
     echo "FREETALON_HOST_ID=$FREETALON_HOST_ID"

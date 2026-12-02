@@ -36,6 +36,22 @@ configuration the behaviour is exactly the historical one: pause at
 85C, resume below 78C, kill at 90C sustained for 3 samples, GPU-loss
 kill after 3 empty reads, pre-flight below 70C, power limit 300.00W.
 
+The junction guard (2026-12-01, Pat-approved) extends the same policy
+with a second sensor: GDDR6X memory-junction temperature. Pause at
+junction >=100C, resume below 90C, in parallel with the core guard --
+the driver stays stopped while EITHER guard holds, and resumes only
+when both have cleared. Junction has no kill threshold (the core
+guard and the hardware's own throttling bound the run) and a missing
+junction reading never acts: hosts declare a junction source via
+``junction_probe_cmd`` or have none, and a sample that carries no
+junction value leaves the junction hold unchanged. The probe is a
+one-shot command per sample (``gputemps --json --once`` on seeker7),
+NOT the long-lived PTY reader: that reader exited after its first
+frame in four consecutive batches (its ``script`` PTY received SIGHUP
+the moment the detached driver's stdin hit EOF, and the reader
+handles SIGHUP as a clean stop), leaving junction peaks unmeasured
+while appearing to run. A one-shot probe has no session to hang up.
+
 Slice S0 (GPU node vs remote Ollama) is NOT decided here and nothing
 in this module prejudges it: a host with no local GPU resolves cleanly
 whether the model eventually lives on a GPU node (S0a) or is reached
@@ -46,6 +62,8 @@ code change.
 
 from __future__ import annotations
 
+import json
+import shlex
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -70,6 +88,9 @@ THERMAL_ENV_KEYS: dict[str, str] = {
     "FREETALON_THERMAL_KILL_SAMPLES": "thermal_kill_samples",
     "FREETALON_THERMAL_BLIND_SAMPLES": "thermal_blind_samples",
     "FREETALON_THERMAL_PREFLIGHT_MAX_C": "thermal_preflight_max_c",
+    "FREETALON_THERMAL_JUNCTION_PAUSE_C": "thermal_junction_pause_c",
+    "FREETALON_THERMAL_JUNCTION_RESUME_C": "thermal_junction_resume_c",
+    "FREETALON_JUNCTION_PROBE_CMD": "junction_probe_cmd",
 }
 
 
@@ -84,6 +105,10 @@ class ThermalPolicy:
     blind_samples: int = 3
     preflight_max_c: int = 70
     expected_power_limit_w: Optional[float] = 300.0
+    # Junction guard (2026-12-01): pause at junction >=100C, resume
+    # below 90C. No junction kill: the junction hold only pauses.
+    junction_pause_c: int = 100
+    junction_resume_c: int = 90
 
     def __post_init__(self) -> None:
         if not (self.resume_c < self.pause_c < self.kill_c):
@@ -97,6 +122,12 @@ class ThermalPolicy:
             raise ValueError("preflight_max_c must be below pause_c")
         if self.expected_power_limit_w is not None and self.expected_power_limit_w <= 0:
             raise ValueError("expected_power_limit_w must be positive or None")
+        if not (0 < self.junction_resume_c < self.junction_pause_c):
+            raise ValueError(
+                "junction policy requires 0 < junction_resume_c < "
+                f"junction_pause_c, got resume={self.junction_resume_c} "
+                f"pause={self.junction_pause_c}"
+            )
 
 
 class GpuState(str, Enum):
@@ -112,6 +143,10 @@ class GpuReading:
     power_limit_w: Optional[float] = None
     power_draw_w: Optional[float] = None
     detail: str = ""
+    # GDDR6X junction temperature when the sample carried one (via
+    # probe_junction); None = no junction value this sample, which
+    # leaves the monitor's junction hold unchanged -- never a blind act.
+    junction_c: Optional[float] = None
 
 
 class ThermalAction(str, Enum):
@@ -138,6 +173,8 @@ def policy_from_profile(profile: ScreeningHostProfile) -> ThermalPolicy:
         blind_samples=profile.thermal_blind_samples,
         preflight_max_c=profile.thermal_preflight_max_c,
         expected_power_limit_w=profile.expected_power_limit_w,
+        junction_pause_c=profile.thermal_junction_pause_c,
+        junction_resume_c=profile.thermal_junction_resume_c,
     )
 
 
@@ -207,6 +244,58 @@ def probe_gpu(
     return GpuReading(GpuState.OK, temp_c=temp, power_limit_w=limit, power_draw_w=draw)
 
 
+def probe_junction(
+    profile: ScreeningHostProfile,
+    runner: Optional[Runner] = None,
+) -> Optional[float]:
+    """One-shot GDDR6X junction probe; None when there is no reading.
+
+    The junction source is DECLARED per host as ``junction_probe_cmd``
+    -- a one-shot command whose stdout is either gputemps-style JSON
+    (``{"gpus": [{"junction": 58, ...}]}``) or a bare number. An empty
+    command declares no junction source and resolves to None, exactly
+    like a failed or unparseable probe: the caller records "no
+    junction reading", never a silent zero and never an exception.
+
+    One-shot per sample is deliberate: the previous sampler was the
+    gputemps interactive reader kept alive under a ``script`` PTY for
+    a whole batch, and it exited after its first frame in four
+    consecutive batches -- when the detached driver shell's stdin hit
+    EOF, ``script`` hung up the PTY session and the reader's SIGHUP
+    handler stopped it cleanly (exit 0, one 380-byte frame). A
+    one-shot process has no session to lose; a failed sample costs
+    one sample, not the batch's whole junction record.
+    """
+    validate_capabilities(profile)
+    if profile.gpu_capability == "none":
+        return None
+    cmd = (profile.junction_probe_cmd or "").strip()
+    if not cmd:
+        return None
+    argv = shlex.split(cmd)
+    if shutil.which(argv[0]) is None and runner is None:
+        return None
+    run = runner or _default_runner
+    try:
+        out = run(argv)
+    except Exception:
+        return None
+    if out.returncode != 0 or not (out.stdout or "").strip():
+        return None
+    text = out.stdout.strip()
+    try:
+        return float(text.splitlines()[0].strip())
+    except ValueError:
+        pass
+    try:
+        payload = json.loads(text)
+        gpus = payload.get("gpus") or []
+        value = gpus[0].get("junction")
+        return float(value) if value is not None else None
+    except (ValueError, AttributeError, IndexError, TypeError):
+        return None
+
+
 def verify_power_limit(reading: GpuReading, policy: ThermalPolicy) -> Optional[bool]:
     """True/False when a check applies; None when it cannot (no GPU,
     no reading, or the profile declares no expected limit)."""
@@ -252,15 +341,35 @@ class ThermalMonitor:
     readings, act on the returned action against the exact driver pid.
     NO_GPU readings never produce an action -- there is nothing to
     protect and nothing to kill on a GPU-less host.
+
+    Two holds compose into the one pause: the core hold (set at
+    >= pause_c, cleared below resume_c) and the junction hold (set at
+    >= junction_pause_c, cleared below junction_resume_c). PAUSE is
+    returned when the composed hold first engages, RESUME only when
+    BOTH holds have cleared -- a cool core never resumes a run whose
+    junction is still hot, and vice versa. A sample with no junction
+    value leaves the junction hold exactly as it was.
     """
 
     def __init__(self, policy: ThermalPolicy) -> None:
         self.policy = policy
         self.paused = False
         self.peak_c: Optional[float] = None
+        self.junction_peak_c: Optional[float] = None
         self._hot = 0
         self._blind = 0
         self.pause_cycles = 0
+        self.junction_pause_cycles = 0
+        self._core_hold = False
+        self._junction_hold = False
+
+    @property
+    def core_hold(self) -> bool:
+        return self._core_hold
+
+    @property
+    def junction_hold(self) -> bool:
+        return self._junction_hold
 
     def feed(self, reading: GpuReading) -> ThermalAction:
         if reading.state is GpuState.NO_GPU:
@@ -280,11 +389,29 @@ class ThermalMonitor:
             self._hot = 0
         if self._hot >= self.policy.kill_samples:
             return ThermalAction.KILL
-        if not self.paused and temp >= self.policy.pause_c:
+        # Core hold: hysteresis between pause_c and resume_c.
+        if temp >= self.policy.pause_c:
+            self._core_hold = True
+        elif temp < self.policy.resume_c:
+            self._core_hold = False
+        # Junction hold: same shape on the junction sensor; a sample
+        # without a junction value changes nothing.
+        junction = reading.junction_c
+        if junction is not None:
+            if self.junction_peak_c is None or junction > self.junction_peak_c:
+                self.junction_peak_c = junction
+            if junction >= self.policy.junction_pause_c:
+                if not self._junction_hold:
+                    self.junction_pause_cycles += 1
+                self._junction_hold = True
+            elif junction < self.policy.junction_resume_c:
+                self._junction_hold = False
+        want_paused = self._core_hold or self._junction_hold
+        if want_paused and not self.paused:
             self.paused = True
             self.pause_cycles += 1
             return ThermalAction.PAUSE
-        if self.paused and temp < self.policy.resume_c:
+        if not want_paused and self.paused:
             self.paused = False
             return ThermalAction.RESUME
         return ThermalAction.NONE
@@ -311,12 +438,19 @@ def run_record_fragment(
             "blind_samples": profile.thermal_blind_samples,
             "preflight_max_c": profile.thermal_preflight_max_c,
             "expected_power_limit_w": profile.expected_power_limit_w,
+            "junction_pause_c": profile.thermal_junction_pause_c,
+            "junction_resume_c": profile.thermal_junction_resume_c,
         },
+        # Whether a junction source is declared at all: a run record
+        # must be able to say "junction unmeasured -- no source"
+        # instead of leaving the gap silent (the 2026-12-01 failure).
+        "junction_source": "declared" if profile.junction_probe_cmd.strip() else "none",
     }
     if reading is not None:
         fragment["gpu_state"] = reading.state.value
         fragment["gpu_temp_c"] = reading.temp_c
         fragment["gpu_power_limit_w"] = reading.power_limit_w
+        fragment["gpu_junction_c"] = reading.junction_c
     return fragment
 
 
