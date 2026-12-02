@@ -28,6 +28,20 @@ the model lives (audit slice S0: GPU node vs remote Ollama); a profile
 for a fleet node simply sets ``FREETALON_OLLAMA_BASE_URL`` (and, if
 needed, ``FREETALON_OLLAMA_MODEL``) to whatever S0 decides.
 
+BACKLOG #84: clone source vs grounding root. ``FREETALON_REPO_ROOT``
+was conflated: the held-out plumbing used it as the ``git clone``
+source (and venv python), while the planner's ``resolve_repo_root()``
+uses the same variable as its grounding root. CPU #72 therefore unset
+it for the exam child (grounding must fall back to the exam worktree),
+which left the clone source falling back to the seeker7 default path
+-- nonexistent on a fleet host, so the launcher died there. The clone
+source is now its own key, ``FREETALON_CLONE_SOURCE``: when unset it
+resolves to the profile's repo root (so a fleet profile pointing
+``FREETALON_REPO_ROOT`` at the node's own checkout clones from that
+checkout), and it may be set explicitly to differ. Launchers export
+it for the exam child and keep ``FREETALON_REPO_ROOT`` unset, so
+grounding stays on the exam worktree on every host.
+
 Profile files are data, never code: lines are ``KEY=VALUE`` with an
 optional ``export `` prefix and optional surrounding quotes; blank lines
 and ``#`` comments are ignored. Unknown keys and malformed lines raise
@@ -55,6 +69,7 @@ PROFILE_ENV_KEYS: dict[str, str] = {
     "FREETALON_HOST_ID": "host_id",
     "FREETALON_WS": "workspace",
     "FREETALON_REPO_ROOT": "repo_root",
+    "FREETALON_CLONE_SOURCE": "clone_source",
     "FREETALON_HELDOUT_DIR": "heldout_dir",
     "FREETALON_CRITIC_ENV": "critic_env",
     "FREETALON_OLLAMA_BASE_URL": "ollama_base_url",
@@ -79,7 +94,14 @@ PROFILE_ENV_KEYS: dict[str, str] = {
     "FREETALON_JUNCTION_PROBE_CMD": "junction_probe_cmd",
 }
 
-_PATH_FIELDS = {"workspace", "repo_root", "heldout_dir", "critic_env", "fan_cmd"}
+_PATH_FIELDS = {
+    "workspace",
+    "repo_root",
+    "clone_source",
+    "heldout_dir",
+    "critic_env",
+    "fan_cmd",
+}
 _INT_FIELDS = {
     "thermal_pause_c",
     "thermal_resume_c",
@@ -169,6 +191,11 @@ class ScreeningHostProfile:
     host_id: str = DEFAULT_HOST_ID
     workspace: Path = DEFAULT_WORKSPACE
     repo_root: Path = DEFAULT_REPO_ROOT
+    # BACKLOG #84: the git clone source for exam worktrees. None =
+    # follow repo_root (the pre-#84 behaviour on seeker7, and the
+    # fleet behaviour once the profile points repo_root at the
+    # node's own checkout).
+    clone_source: Path | None = None
     heldout_dir: Path | None = None
     critic_env: Path | None = None
     ollama_base_url: str = DEFAULT_OLLAMA_BASE_URL
@@ -210,8 +237,14 @@ class ScreeningHostProfile:
         return self.fan_cmd or (self.workspace / "tools" / "set-gpu-fans.sh")
 
     @property
+    def resolved_clone_source(self) -> Path:
+        return self.clone_source or self.repo_root
+
+    @property
     def venv_python(self) -> Path:
-        return self.repo_root / ".venv" / "bin" / "python"
+        # The venv belongs to the clone source checkout: it is the
+        # interpreter that exists BEFORE any exam worktree is cloned.
+        return self.resolved_clone_source / ".venv" / "bin" / "python"
 
     @property
     def logs_dir(self) -> Path:
@@ -230,6 +263,14 @@ class ScreeningHostProfile:
             "FREETALON_FAN_CMD": str(self.resolved_fan_cmd),
             "FREETALON_GPU_PROBE_CMD": self.gpu_probe_cmd,
         }
+
+    def clone_env(self) -> dict[str, str]:
+        """The BACKLOG #84 clone-source key (separate from as_env,
+        whose nine keys are pinned byte-identical by the S1 tests).
+        A launcher exports this for the exam child while leaving
+        FREETALON_REPO_ROOT unset, so the child clones from the
+        host's own profile repo but grounds on its exam worktree."""
+        return {"FREETALON_CLONE_SOURCE": str(self.resolved_clone_source)}
 
     def thermal_env(self) -> dict[str, str]:
         """The S4 thermal ``FREETALON_*`` keys (separate from as_env,

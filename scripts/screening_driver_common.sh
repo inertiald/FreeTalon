@@ -33,6 +33,7 @@ else
     export FREETALON_HOST_ID=${FREETALON_HOST_ID:-seeker7}
     export FREETALON_WS=${FREETALON_WS:-/home/seeker/freetalon-workspace}
     export FREETALON_REPO_ROOT=${FREETALON_REPO_ROOT:-/home/seeker/projects/FreeTalon}
+    export FREETALON_CLONE_SOURCE=${FREETALON_CLONE_SOURCE:-$FREETALON_REPO_ROOT}
     export FREETALON_HELDOUT_DIR=${FREETALON_HELDOUT_DIR:-$FREETALON_WS/tools/heldout}
     export FREETALON_CRITIC_ENV=${FREETALON_CRITIC_ENV:-$FREETALON_WS/critic.env}
     export FREETALON_OLLAMA_BASE_URL=${FREETALON_OLLAMA_BASE_URL:-http://localhost:11434}
@@ -44,7 +45,10 @@ unset _s2_common_dir
 
 # Derived conveniences (all follow the resolved profile values).
 export FREETALON_TOOLS_DIR=${FREETALON_TOOLS_DIR:-$FREETALON_WS/tools}
-export FREETALON_VENV_PYTHON=${FREETALON_VENV_PYTHON:-$FREETALON_REPO_ROOT/.venv/bin/python}
+# BACKLOG #84: the venv python lives in the CLONE SOURCE checkout
+# (it must exist before any exam worktree is cloned); on seeker7 the
+# clone source resolves to the repo root, so this is unchanged there.
+export FREETALON_VENV_PYTHON=${FREETALON_VENV_PYTHON:-$FREETALON_CLONE_SOURCE/.venv/bin/python}
 
 gpu_probe() { $FREETALON_GPU_PROBE_CMD "$@"; }
 

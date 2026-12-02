@@ -25,6 +25,7 @@
 _freetalon_profile_pre=""
 if [ -n "${FREETALON_HOST_PROFILE:-}" ] && [ -f "$FREETALON_HOST_PROFILE" ]; then
     for _k in FREETALON_HOST_ID FREETALON_WS FREETALON_REPO_ROOT \
+              FREETALON_CLONE_SOURCE \
               FREETALON_HELDOUT_DIR FREETALON_CRITIC_ENV \
               FREETALON_OLLAMA_BASE_URL FREETALON_OLLAMA_MODEL \
               FREETALON_FAN_CMD FREETALON_GPU_PROBE_CMD; do
@@ -43,6 +44,12 @@ fi
 export FREETALON_HOST_ID=${FREETALON_HOST_ID:-seeker7}
 export FREETALON_WS=${FREETALON_WS:-/home/seeker/freetalon-workspace}
 export FREETALON_REPO_ROOT=${FREETALON_REPO_ROOT:-/home/seeker/projects/FreeTalon}
+# BACKLOG #84: clone source is separate from the grounding root
+# (FREETALON_REPO_ROOT). Default: the resolved repo root, so a fleet
+# profile pointing FREETALON_REPO_ROOT at the node's own checkout
+# clones from that checkout; an explicit FREETALON_CLONE_SOURCE wins.
+# Kept out of --print, whose nine lines are pinned by the S1 tests.
+export FREETALON_CLONE_SOURCE=${FREETALON_CLONE_SOURCE:-$FREETALON_REPO_ROOT}
 export FREETALON_HELDOUT_DIR=${FREETALON_HELDOUT_DIR:-$FREETALON_WS/tools/heldout}
 export FREETALON_CRITIC_ENV=${FREETALON_CRITIC_ENV:-$FREETALON_WS/critic.env}
 export FREETALON_OLLAMA_BASE_URL=${FREETALON_OLLAMA_BASE_URL:-http://localhost:11434}
