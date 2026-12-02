@@ -25,6 +25,9 @@ import json
 import os
 import subprocess
 import tempfile
+from dataclasses import dataclass
+
+from .media_info import image_dimensions
 
 # How many frames stand in for a video: the first frame plus
 # evenly spaced samples. Four is enough for the vision pass to
@@ -38,6 +41,21 @@ MAX_FRAME_WIDTH = 1280
 
 _PROBE_TIMEOUT_SECONDS = 60.0
 _EXTRACT_TIMEOUT_SECONDS = 120.0
+
+
+@dataclass
+class TimedFrame:
+    """One extracted frame plus what the site's frames route
+    records about it: its position in the source video (seconds)
+    and its pixel dimensions (None when the JPEG header does not
+    say). extract_frames() discards this metadata; the timed
+    variant keeps it so the claim loop can upload the frame under
+    the site-derived name (see queue_client.submit_frame)."""
+
+    timestamp_seconds: float
+    data: bytes
+    width: int | None = None
+    height: int | None = None
 
 
 def _ffmpeg_bin() -> str:
@@ -131,14 +149,15 @@ def _grab_frame(input_path: str, timestamp: float, out_path: str) -> bytes | Non
     return data
 
 
-def extract_frames(data: bytes) -> list[bytes]:
-    """Representative JPEG frames from one video's bytes, in
-    stream order. Raises on total failure - empty input, or not
-    one frame extractable (corrupt file, unsupported codec) - so
-    the caller can fall back to metadata-only drafting."""
+def extract_frames_timed(data: bytes) -> list[TimedFrame]:
+    """Representative frames from one video's bytes, in stream
+    order, each carrying its timestamp in the video and its pixel
+    dimensions. Same failure discipline as extract_frames: raises
+    on total failure - empty input, or not one frame extractable
+    (corrupt file, unsupported codec)."""
     if not data:
         raise ValueError("no video bytes to extract frames from")
-    frames: list[bytes] = []
+    frames: list[TimedFrame] = []
     with tempfile.TemporaryDirectory(prefix="freetalon-frames-") as tmp:
         input_path = os.path.join(tmp, "input")
         with open(input_path, "wb") as fh:
@@ -149,10 +168,26 @@ def extract_frames(data: bytes) -> list[bytes]:
                 input_path, timestamp, os.path.join(tmp, f"frame-{index}.jpg")
             )
             if frame is not None:
-                frames.append(frame)
+                dims = image_dimensions(frame)
+                frames.append(
+                    TimedFrame(
+                        timestamp_seconds=timestamp,
+                        data=frame,
+                        width=dims[0] if dims is not None else None,
+                        height=dims[1] if dims is not None else None,
+                    )
+                )
     if not frames:
         raise RuntimeError(
             "ffmpeg extracted no frames from the video "
             "(corrupt file or unsupported codec)"
         )
     return frames
+
+
+def extract_frames(data: bytes) -> list[bytes]:
+    """Representative JPEG frames from one video's bytes, in
+    stream order. Raises on total failure - empty input, or not
+    one frame extractable (corrupt file, unsupported codec) - so
+    the caller can fall back to metadata-only drafting."""
+    return [frame.data for frame in extract_frames_timed(data)]

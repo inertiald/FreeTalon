@@ -23,6 +23,20 @@ class ContentQueueError(RuntimeError):
     """Raised when the content queue API cannot serve a request."""
 
 
+def extracted_frame_filename(
+    video_filename: str, index: int, timestamp_seconds: float
+) -> str:
+    """Stored name for one frame extracted from a stored video:
+    the video's stem, a zero-padded frame index, and the frame's
+    timestamp, e.g. clip-frame-003-t12.50.jpg. This mirrors
+    extractedFrameFilenameFor in the site's src/lib/content-queue.ts
+    exactly - the site's frames route accepts only names this
+    derivation produces for one of the entry's own videos."""
+    dot = video_filename.rfind(".")
+    stem = video_filename[:dot] if dot > 0 else video_filename
+    return f"{stem}-frame-{max(0, int(index)):03d}-t{timestamp_seconds:.2f}.jpg"
+
+
 def _urllib_transport(
     method: str,
     url: str,
@@ -187,6 +201,44 @@ class ContentQueueClient:
             f"{urllib.parse.quote(filename, safe='')}"
         )
         return self._put_bytes(self._transport, path, "image/jpeg", data)
+
+    def submit_frame(
+        self,
+        entry_id: str,
+        video_filename: str,
+        index: int,
+        timestamp_seconds: float,
+        data: bytes,
+        *,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> dict[str, Any]:
+        """Upload one still frame extracted from one of the entry's
+        videos (frame-extraction wiring, CPU #42 follow-on). The
+        entry must be claimed ('processing'); the site stores the
+        bytes under the entry's frames/ folder and records them on
+        the video media item. The stored filename is derived from
+        the video filename, index, and timestamp
+        (extracted_frame_filename) - the only names the site's
+        frames route accepts. Timestamp and dimensions ride as
+        X-Frame-* headers, mirroring submit_video's metadata
+        headers; the site also parses the timestamp back out of
+        the filename when the header is absent."""
+        filename = extracted_frame_filename(
+            video_filename, index, timestamp_seconds
+        )
+        path = (
+            f"/api/internal/content/{entry_id}/frames/"
+            f"{urllib.parse.quote(filename, safe='')}"
+        )
+        extra: dict[str, str] = {
+            "X-Frame-Timestamp-Seconds": f"{timestamp_seconds:.2f}"
+        }
+        if width is not None:
+            extra["X-Frame-Width"] = str(width)
+        if height is not None:
+            extra["X-Frame-Height"] = str(height)
+        return self._put_bytes(self._transport, path, "image/jpeg", data, extra)
 
     def submit_video(
         self,

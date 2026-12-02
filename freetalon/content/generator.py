@@ -36,6 +36,15 @@ join onto the video item's 'vision' key, so the draft prompts
 cannot tell a described video from a described photo. Advisory
 in the same way as everything else here: an extraction or
 vision failure leaves the video item metadata-only.
+
+Frame upload: the timed frames behind that grounding also upload
+to the site through the frames route (queue_client.submit_frame,
+mirroring the site's extractedFrameFilenameFor derivation), so a
+submitted video's stills land in the entry's frames/ folder for
+admin review - the step the site shipped in CPU #42 and the claim
+loop never called until this wiring. Advisory in the same way as
+treated media and the generated video: an upload failure is
+logged loudly and the drafts still submit.
 """
 
 from __future__ import annotations
@@ -48,6 +57,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..orchestrator.intake import LLMSettings, _normalize_base_url, _post_json
+from .frames import TimedFrame
 from .media_info import image_dimensions
 from .prompts import PROMPT_BUILDERS, VOICE_SYSTEM_PROMPT
 from .queue_client import ContentQueueClient, ContentQueueError
@@ -71,10 +81,13 @@ PhotoFn = Callable[[bytes], "TreatedPhoto"]
 # out to ffmpeg) and injected here.
 VideoFn = Callable[[list[bytes], str], "RenderedVideo"]
 
-# extract(video_bytes) -> [frame JPEG bytes in stream order]. The
-# frames module is likewise imported lazily in main() (it shells
-# out to ffmpeg) and injected here.
-FramesFn = Callable[[bytes], list[bytes]]
+# extract(video_bytes) -> [frames in stream order]. The frames
+# module is likewise imported lazily in main() (it shells out to
+# ffmpeg) and injected here. Each frame is either plain JPEG bytes
+# (extract_frames - vision grounding only) or a TimedFrame
+# (extract_frames_timed - additionally uploadable to the site's
+# frames route, which needs the timestamp the bytes alone lack).
+FramesFn = Callable[[bytes], list]
 
 _DEFAULT_SITE_BASE_URL = "http://100.87.140.12:3000"
 _DEFAULT_MODEL = "qwen3.8:27b"
@@ -193,10 +206,17 @@ class ContentGenerator:
         a frame extractor and a vision callable are both
         configured, _describe_video fills the item's 'vision' key
         from the extracted frames. Unconfigured, a video item
-        passes through untouched - metadata-only, as before."""
+        passes through untouched - metadata-only, as before.
+
+        Also returns the timed frames extracted from the entry's
+        videos, keyed by video filename, for _submit_frames: only
+        TimedFrame results carry the timestamp the site's frames
+        route derives its stored names from, so a plain-bytes
+        extractor contributes grounding but nothing to upload."""
         enriched = dict(entry)
         media = []
         treated: dict[str, TreatedPhoto] = {}
+        extracted: dict[str, list[TimedFrame]] = {}
         for item in entry.get("media") or []:
             item = dict(item)
             if item.get("kind") == "image" and item.get("filename"):
@@ -218,15 +238,17 @@ class ContentGenerator:
                     if result is not None:
                         treated[item["filename"]] = result
             if item.get("kind") == "video" and item.get("filename"):
-                if self._frames is not None and self._vision is not None:
-                    description = self._describe_video(
+                if self._frames is not None:
+                    description, timed = self._describe_video(
                         entry["id"], item["filename"]
                     )
+                    if timed:
+                        extracted[item["filename"]] = timed
                     if description is not None:
                         item["vision"] = description
             media.append(item)
         enriched["media"] = media
-        return enriched, treated
+        return enriched, treated, extracted
 
     @staticmethod
     def _treat(
@@ -274,7 +296,9 @@ class ContentGenerator:
             return None
         return description.strip()
 
-    def _describe_video(self, entry_id: str, filename: str) -> str | None:
+    def _describe_video(
+        self, entry_id: str, filename: str
+    ) -> tuple[str | None, list[TimedFrame]]:
         """Vision grounding for one video item: fetch the bytes,
         extract representative frames, describe each through the
         same per-image path a photo gets (_describe), and join the
@@ -282,12 +306,18 @@ class ContentGenerator:
         Every failure - fetch, extraction, or vision on every
         frame - degrades the item to metadata-only, exactly like a
         photo whose vision call failed; a partial set of described
-        frames still grounds the item."""
+        frames still grounds the item.
+
+        Also returns the extraction's TimedFrame results (empty
+        when the configured extractor returns plain bytes, and on
+        any failure) for _submit_frames. Vision is not required
+        for that return: the frames upload stands on the timed
+        extractor alone."""
         try:
             raw = self._client.fetch_media(entry_id, filename)
         except ContentQueueError as exc:
             log.warning("media fetch failed for %s: %s", entry_id, exc)
-            return None
+            return None, []
         try:
             frames = self._frames(raw)
         except Exception as exc:  # extraction is advisory, never fatal
@@ -299,26 +329,31 @@ class ContentGenerator:
                 type(exc).__name__,
                 exc,
             )
-            return None
+            return None, []
+        timed = [frame for frame in frames if isinstance(frame, TimedFrame)]
         descriptions = []
-        for index, frame in enumerate(frames):
-            description = self._describe(
-                self._vision, entry_id, f"{filename} frame {index + 1}", frame
-            )
-            if description is not None:
-                descriptions.append(description)
+        if self._vision is not None:
+            for index, frame in enumerate(frames):
+                data = frame.data if isinstance(frame, TimedFrame) else frame
+                description = self._describe(
+                    self._vision, entry_id, f"{filename} frame {index + 1}", data
+                )
+                if description is not None:
+                    descriptions.append(description)
         if not descriptions:
-            return None
-        return " ".join(descriptions)
+            return None, timed
+        return " ".join(descriptions), timed
 
     def generate_drafts(
         self, entry: dict[str, Any]
-    ) -> tuple[dict[str, Any], dict[str, TreatedPhoto]]:
+    ) -> tuple[dict[str, Any], dict[str, TreatedPhoto], dict[str, list[TimedFrame]]]:
         """One chat call per selected output; raises on any failure so
         the caller can fail the whole entry back cleanly. Also returns
         the treated photos gathered during enrichment (possibly
-        empty), keyed by the media filename they came from."""
-        enriched, treated = self._enrich_media(entry)
+        empty), keyed by the media filename they came from, and the
+        timed frames extracted from the entry's videos, keyed by
+        video filename."""
+        enriched, treated, extracted = self._enrich_media(entry)
         drafts: dict[str, Any] = {}
         for output in entry.get("outputs") or []:
             builder = PROMPT_BUILDERS.get(output)
@@ -332,7 +367,7 @@ class ContentGenerator:
                 if not draft:
                     raise ContentQueueError(f"model returned an empty {output} draft")
                 drafts[output] = draft
-        return drafts, treated
+        return drafts, treated, extracted
 
     def process_entry(self, entry: dict[str, Any]) -> EntryResult:
         entry_id = str(entry.get("id", ""))
@@ -343,8 +378,9 @@ class ContentGenerator:
             log.info("skip %s: %s", entry_id, exc)
             return EntryResult(entry_id, "skipped", str(exc))
         try:
-            drafts, treated = self.generate_drafts(entry)
+            drafts, treated, extracted = self.generate_drafts(entry)
             self._submit_treated(entry_id, treated)
+            self._submit_frames(entry_id, extracted)
             self._submit_video(entry_id, entry, drafts, treated)
             self._client.submit_drafts(entry_id, drafts)
         except Exception as exc:  # one bad entry never wedges the queue
@@ -378,6 +414,51 @@ class ContentGenerator:
                         entry_id,
                         target,
                         look,
+                        type(exc).__name__,
+                        exc,
+                    )
+
+    def _submit_frames(
+        self, entry_id: str, extracted: dict[str, list[TimedFrame]]
+    ) -> None:
+        """Upload the timed frames extracted from the entry's
+        videos to the site's frames route, before the drafts land.
+        Advisory, exactly like _submit_treated: a failed upload is
+        logged loudly and the drafts still submit - the frames
+        enhance an entry, they never gate it. A client without
+        submit_frame (an older client, a test double) simply has
+        nowhere to send them; that is noted once, not treated as
+        an upload failure per frame."""
+        if not extracted:
+            return
+        submit = getattr(self._client, "submit_frame", None)
+        if submit is None:
+            log.warning(
+                "entry %s: %d extracted frame(s) not uploaded - "
+                "the queue client has no submit_frame",
+                entry_id,
+                sum(len(frames) for frames in extracted.values()),
+            )
+            return
+        for video_filename, frames in extracted.items():
+            for index, frame in enumerate(frames):
+                try:
+                    submit(
+                        entry_id,
+                        video_filename,
+                        index,
+                        frame.timestamp_seconds,
+                        frame.data,
+                        width=frame.width,
+                        height=frame.height,
+                    )
+                except Exception as exc:  # frame upload is advisory
+                    log.error(
+                        "frame upload failed for %s/%s frame %d (%s: %s); "
+                        "drafts still submit",
+                        entry_id,
+                        video_filename,
+                        index,
                         type(exc).__name__,
                         exc,
                     )
@@ -488,7 +569,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Deferred import: photos is the pipeline's only Pillow
     # consumer; the rest of the package imports without it.
-    from .frames import extract_frames
+    from .frames import extract_frames_timed
     from .photos import process_photo
     from .video import render_video
 
@@ -499,7 +580,7 @@ def main(argv: list[str] | None = None) -> int:
         vision=make_ollama_vision(vision_settings_from_env()),
         photos=process_photo,
         videos=render_video,
-        frames=extract_frames,
+        frames=extract_frames_timed,
     )
     try:
         results = generator.run_once()
