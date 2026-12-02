@@ -15,8 +15,8 @@ Pinned contract:
 * the shell twin declares the same defaults, fan_verify replaces the
   legacy direct nvidia-settings line, and a no-GPU profile's shell
   helpers resolve cleanly;
-* S0 stays undecided: the fleet template still carries the
-  REPLACE-MODEL-HOST placeholder.
+* S0 decided (2026-12-02): the fleet template points at the
+  seeker7 fleet-segment Ollama (10.50.0.1:11434).
 """
 from __future__ import annotations
 
@@ -244,11 +244,12 @@ class ShellTwinTests(unittest.TestCase):
         self.assertIn("THERMAL_OK", out.stdout)
 
 
-class S0PlaceholderTests(unittest.TestCase):
-    def test_fleet_template_keeps_model_host_placeholder(self) -> None:
+class S0DecisionTests(unittest.TestCase):
+    def test_fleet_template_points_at_seeker7_fleet_ollama(self) -> None:
         text = FLEET_TEMPLATE.read_text()
-        self.assertIn("REPLACE-MODEL-HOST", text)
-        self.assertIn("UNDECIDED", text)
+        self.assertIn("FREETALON_OLLAMA_BASE_URL=http://10.50.0.1:11434", text)
+        self.assertNotIn("REPLACE-MODEL-HOST", text)
+        self.assertIn("DECIDED (S0", text)
 
 
 if __name__ == "__main__":

@@ -81,7 +81,9 @@ launchers, and `tests/test_screening_s4_thermal.py`.
 - **S0 is untouched.** A GPU-less host resolves cleanly under both
   S0a (GPU node) and S0b (remote Ollama); under S0b the probes
   describe the screening host, and pointing them at a model host is
-  a profile change. The fleet template keeps REPLACE-MODEL-HOST.
+  a profile change. (S0 was decided 2026-12-02 after this slice:
+  the fleet template now points at the seeker7 fleet-segment Ollama,
+  10.50.0.1:11434.)
 - No screening run, no GPU load, no fan was actually driven by this
   slice's tests (probe runners are fakes; shell helpers were only
   exercised on no-GPU profiles and in --print/dump mode).

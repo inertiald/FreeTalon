@@ -16,8 +16,8 @@ layer. The adoption contract, pinned here:
 * the Ollama model is an override-able default, not a hard export
   (the audit flagged the hard export at run_heldout.sh:24 and the
   identical line in run_heldout_screen27.sh);
-* S0 stays undecided: the fleet-node template still carries the
-  REPLACE-MODEL-HOST placeholder, untouched by S2.
+* S0 decided (2026-12-02): the fleet-node template points at
+  the seeker7 fleet-segment Ollama (10.50.0.1:11434).
 """
 from __future__ import annotations
 
@@ -97,7 +97,7 @@ class ProfileOverrideTests(unittest.TestCase):
                 "FREETALON_HOST_ID=node1\n"
                 "FREETALON_WS=/home/node/freetalon-workspace\n"
                 "FREETALON_REPO_ROOT=/home/node/FreeTalon\n"
-                "FREETALON_OLLAMA_BASE_URL=http://REPLACE-MODEL-HOST:11434\n"
+                "FREETALON_OLLAMA_BASE_URL=http://10.50.0.1:11434\n"
             )
             got = run_dump(
                 {"FREETALON_DRY_RUN": "1", "FREETALON_HOST_PROFILE": str(profile)}
@@ -115,8 +115,8 @@ class ProfileOverrideTests(unittest.TestCase):
             "/home/node/freetalon-workspace/tools/set-gpu-fans.sh",
         )
         self.assertEqual(got["FREETALON_VENV_PYTHON"], "/home/node/FreeTalon/.venv/bin/python")
-        # S0 placeholder passes through unresolved -- not prejudged.
-        self.assertEqual(got["FREETALON_OLLAMA_BASE_URL"], "http://REPLACE-MODEL-HOST:11434")
+        # The profile value passes through resolution verbatim.
+        self.assertEqual(got["FREETALON_OLLAMA_BASE_URL"], "http://10.50.0.1:11434")
 
     def test_caller_env_beats_profile_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -137,11 +137,12 @@ class ProfileOverrideTests(unittest.TestCase):
         self.assertEqual(got["FREETALON_OLLAMA_MODEL"], "other:7b")
 
 
-class S0PlaceholderTests(unittest.TestCase):
-    def test_fleet_template_keeps_model_host_placeholder(self) -> None:
+class S0DecisionTests(unittest.TestCase):
+    def test_fleet_template_points_at_seeker7_fleet_ollama(self) -> None:
         text = FLEET_TEMPLATE.read_text()
-        self.assertIn("REPLACE-MODEL-HOST", text)
-        self.assertIn("UNDECIDED", text)
+        self.assertIn("FREETALON_OLLAMA_BASE_URL=http://10.50.0.1:11434", text)
+        self.assertNotIn("REPLACE-MODEL-HOST", text)
+        self.assertIn("DECIDED (S0", text)
 
 
 if __name__ == "__main__":
