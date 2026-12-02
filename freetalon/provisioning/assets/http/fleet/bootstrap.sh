@@ -113,6 +113,7 @@ fetch "$BASE/console/freetalon-boot-confirm.timer"   "$T/etc/systemd/system/free
 # reads rules.d at every evaluation, so installation is the whole
 # step — Pat, 2026-12-01).
 fetch "$BASE/console/49-freetalon-reboot.rules"      "$T/etc/polkit-1/rules.d/49-freetalon-reboot.rules"      0644
+fetch "$BASE/console/recovery-checklist.json"        "$T/etc/freetalon/recovery-checklist.json"              0644
 mkdir -p "$T/etc/systemd/system/timers.target.wants"
 ln -sf /etc/systemd/system/freetalon-boot-confirm.timer "$T/etc/systemd/system/timers.target.wants/freetalon-boot-confirm.timer" \
   && echo "recovery pack: freetalon-boot-confirm.timer enabled (offline symlink); sysctls apply on next boot via systemd-sysctl"

@@ -227,6 +227,26 @@ def verify_self_recovery(
     }
 
 
+def render_checklist(watchdog_available: bool = False) -> str:
+    """The exact bytes of the pack's recovery checklist file.
+
+    The checklist is the pack's join/verify template: which layers
+    this node shape carries and where they land. The default (no
+    watchdog device) is the live fleet shape — nodes #1/#3 (and #2
+    at survey time) expose no /dev/watchdog*, so the provisioning
+    asset pinned to this render records watchdog_device_expected
+    false honestly instead of claiming a layer that does not exist.
+    """
+    checklist = {
+        "pack": "self-recovery-r1",
+        "watchdog_device_expected": bool(watchdog_available),
+        "ramoops_cmdline": ramoops_cmdline(),
+        "sysctl_target": SYSCTL_TARGET,
+        "polkit_target": POLKIT_TARGET,
+    }
+    return json.dumps(checklist, indent=2) + "\n"
+
+
 def build_self_recovery_pack(
     *, watchdog_available: bool,
     watchdog_timeout: str = DEFAULT_WATCHDOG_TIMEOUT,
@@ -244,12 +264,5 @@ def build_self_recovery_pack(
     # The polkit rule is not hardware-dependent: every node gets
     # the operator's remote-reboot path.
     files[POLKIT_TARGET] = render_polkit_rules()
-    checklist = {
-        "pack": "self-recovery-r1",
-        "watchdog_device_expected": bool(watchdog_available),
-        "ramoops_cmdline": ramoops_cmdline(),
-        "sysctl_target": SYSCTL_TARGET,
-        "polkit_target": POLKIT_TARGET,
-    }
-    files[CHECKLIST_TARGET] = json.dumps(checklist, indent=2) + "\n"
-    return {"files": files, "checklist": checklist}
+    files[CHECKLIST_TARGET] = render_checklist(watchdog_available)
+    return {"files": files, "checklist": json.loads(files[CHECKLIST_TARGET])}

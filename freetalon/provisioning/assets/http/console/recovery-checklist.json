@@ -1,0 +1,7 @@
+{
+  "pack": "self-recovery-r1",
+  "watchdog_device_expected": false,
+  "ramoops_cmdline": "ramoops.mem_size=1048576 ramoops.record_size=16384 ramoops.console_size=16384",
+  "sysctl_target": "/etc/sysctl.d/60-freetalon-recovery.conf",
+  "polkit_target": "/etc/polkit-1/rules.d/49-freetalon-reboot.rules"
+}

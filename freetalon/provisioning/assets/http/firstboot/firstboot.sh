@@ -187,6 +187,11 @@ fi
 # cannot answer). polkitd picks up rules.d changes on its own --
 # there is no enable step to forget.
 install_recovery_asset 49-freetalon-reboot.rules /etc/polkit-1/rules.d/49-freetalon-reboot.rules 0644
+# Recovery checklist: the pack's join/verify record for this node.
+# The asset is the pack render for the no-watchdog fleet shape (see
+# freetalon.recovery.pack.render_checklist); it is a record, not a
+# config -- nothing reads it at runtime, it proves what was installed.
+install_recovery_asset recovery-checklist.json /etc/freetalon/recovery-checklist.json 0644
 
 # --- 7. Console on, marker down ------------------------------------------------
 systemctl enable freetalon-node-console.service 2>/dev/null || true

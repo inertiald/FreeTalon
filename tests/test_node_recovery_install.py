@@ -43,6 +43,7 @@ class InstallPlanTests(unittest.TestCase):
             "/etc/systemd/system/" + boot_confirm.SERVICE_NAME,
             "/etc/systemd/system/" + boot_confirm.TIMER_NAME,
             pack.POLKIT_TARGET,
+            pack.CHECKLIST_TARGET,
         })
 
     def test_plan_polkit_rule_is_unconditional(self) -> None:
@@ -58,6 +59,20 @@ class InstallPlanTests(unittest.TestCase):
             self.assertEqual(steps[0]["asset"], install.POLKIT_ASSET)
             self.assertEqual(install.ASSET_TARGETS[install.POLKIT_ASSET],
                              pack.POLKIT_TARGET)
+
+    def test_plan_checklist_is_unconditional(self) -> None:
+        # The checklist is a record, not a hardware layer: it ships
+        # with or without a watchdog device, and it is never the
+        # excluded step.
+        for available in (True, False):
+            plan = install.build_install_plan(watchdog_available=available)
+            steps = [s for s in plan["steps"]
+                     if s.get("target") == pack.CHECKLIST_TARGET]
+            self.assertEqual(len(steps), 1)
+            self.assertEqual(steps[0]["kind"], "install-file")
+            self.assertEqual(steps[0]["asset"], install.CHECKLIST_ASSET)
+            self.assertEqual(install.ASSET_TARGETS[install.CHECKLIST_ASSET],
+                             pack.CHECKLIST_TARGET)
 
     def test_plan_without_watchdog_excludes_dropin_honestly(self) -> None:
         # Live nodes #1/#3: no /dev/watchdog* — no watchdog layer.
@@ -111,6 +126,9 @@ class ScriptWiringTests(unittest.TestCase):
         self.assertIn("49-freetalon-reboot.rules", src)
         self.assertIn("/etc/polkit-1/rules.d/49-freetalon-reboot.rules",
                       src)
+        # Recovery checklist installed to its /etc/freetalon target.
+        self.assertIn("recovery-checklist.json", src)
+        self.assertIn("/etc/freetalon/recovery-checklist.json", src)
 
     def test_bootstrap_installs_pack_and_enables_timer_offline(self) -> None:
         src = (assets_root() / "http/fleet/bootstrap.sh").read_text()
@@ -123,6 +141,8 @@ class ScriptWiringTests(unittest.TestCase):
         self.assertIn("49-freetalon-reboot.rules", src)
         self.assertIn("/etc/polkit-1/rules.d/49-freetalon-reboot.rules",
                       src)
+        self.assertIn("recovery-checklist.json", src)
+        self.assertIn("/etc/freetalon/recovery-checklist.json", src)
 
 
 def _load_console():

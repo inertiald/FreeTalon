@@ -50,10 +50,12 @@ ASSET_TARGETS: dict[str, str] = {
     "freetalon-boot-confirm.timer": (
         "/etc/systemd/system/" + boot_confirm.TIMER_NAME),
     "49-freetalon-reboot.rules": pack.POLKIT_TARGET,
+    "recovery-checklist.json": pack.CHECKLIST_TARGET,
 }
 
 WATCHDOG_ASSET = "60-freetalon-watchdog.conf"
 POLKIT_ASSET = "49-freetalon-reboot.rules"
+CHECKLIST_ASSET = "recovery-checklist.json"
 
 # The sysctl apply step (firstboot, on the node's own running
 # system). Bootstrap deliberately has no equivalent live step.

@@ -210,6 +210,9 @@ class BootConfirmAssetTests(unittest.TestCase):
         self.assertEqual(
             (root / "49-freetalon-reboot.rules").read_text(),
             pack.render_polkit_rules())
+        self.assertEqual(
+            (root / "recovery-checklist.json").read_text(),
+            pack.render_checklist())
 
 
 def _entry(name, driver, carrier="1", addr=(), route=False):
