@@ -224,6 +224,26 @@ class RepoIndex:
     # this inventory.
     docs: dict[str, int] = field(default_factory=dict)
 
+    def module_relpath(self, dotted: str) -> str | None:
+        """The indexed rel-path a dotted module name resolves to, or None.
+
+        Exact dotted-path resolution against this index's own tree:
+        ``freetalon.notes.store`` resolves only to
+        ``freetalon/notes/store.py`` (or the notes package's
+        ``__init__.py``) when THIS tree carries it. When the tree has
+        no such module the answer is None — never a same-stem file
+        from a different package. The stem map (``index.modules``)
+        answers "which files share this basename"; it is an
+        inventory for duplicate detection, not a resolver, and
+        grounding must not ground a dotted import on it (fleet gate
+        2026-12-02: a profile repo without freetalon/notes grounded
+        freetalon.notes.store on freetalon/pairing/store.py).
+        """
+        for rel in dotted_module_relpaths(dotted):
+            if rel in self.files:
+                return rel
+        return None
+
     def route_names(self) -> set[str]:
         """First path segment of each route ("health", "tasks", ...)."""
         names = set()
@@ -232,6 +252,19 @@ class RepoIndex:
             if segment:
                 names.add(segment)
         return names
+
+
+def dotted_module_relpaths(dotted: str) -> tuple[str, str]:
+    """Repo-relative .py paths a dotted module name may mean.
+
+    The two exact spellings only: ``a.b.c`` is ``a/b/c.py`` or the
+    package ``a/b/c/__init__.py``. There is deliberately no stem /
+    basename candidate: a module named by its full dotted path must
+    never resolve to a same-stem file in a different package
+    (``freetalon.notes.store`` is not ``freetalon/pairing/store.py``).
+    """
+    base = dotted.replace(".", "/")
+    return (f"{base}.py", f"{base}/__init__.py")
 
 
 def resolve_repo_root(explicit: str | Path | None = None) -> Path:

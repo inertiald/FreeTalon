@@ -56,6 +56,7 @@ from .intake import (
 )
 from .repo_index import (
     build_repo_index,
+    dotted_module_relpaths,
     resolve_repo_root,
     duplicate_scaffold_error,
     existing_file_inventory,
@@ -5144,7 +5145,21 @@ def _resolve_plan_target(target: str, root: Path) -> Path:
     fixture's absolute seeker7 path reads this checkout's copy in CI
     (disk-independent, like _repo_relative_target); other absolute paths
     read as-is; relative paths resolve against the repo root.
+
+    One exception, fleet gate 2026-12-02: an absolute target that
+    EXISTS on disk as-is is honored as-is, never transplanted into
+    ``root``. An exam target lives in the exam worktree (a different
+    checkout from the repo root the grounding was configured with —
+    on a fleet host, the node's profile repo); transplanting it by
+    its repo-relative tail grounded every read of the target on the
+    wrong tree (the profile repo, which may not even carry the
+    target's package). The transplant survives only for paths that
+    do not exist as-is — the CI fixture case above, where the named
+    checkout is absent by construction.
     """
+    candidate = Path(target)
+    if candidate.is_absolute() and candidate.exists():
+        return candidate
     rel = _repo_relative_target(target, root)
     if rel is not None:
         return root / rel
@@ -14017,6 +14032,33 @@ def _fill_import_grounding_errors(
     """
     root = resolve_repo_root(repo_root)
     resolved_target = _resolve_plan_target(target, root)
+    # Fleet gate 2026-12-02: the fill's grounding must judge imports
+    # against the tree the fill actually writes to. When the target
+    # resolves outside ``root`` (an exam worktree target while the
+    # configured root is the node's profile repo), the target's own
+    # tree is searched FIRST for the imported module — package-local
+    # resolution in the tree under construction — and ``root`` only
+    # as the standing fallback. A dotted module is always resolved
+    # by its full dotted path; there is no basename fallback, so a
+    # module the target's tree does not carry can never silently
+    # ground on a same-stem file from a different package (the
+    # profile repo's freetalon/pairing/store.py stood in for
+    # freetalon.notes.store exactly that way).
+    search_roots: list[Path] = [root]
+    target_rel = _repo_relative_target(target, root)
+    if target_rel is not None:
+        # The tree the target NAMES: for an absolute target, its own
+        # ancestor minus the repo-relative tail — derived from the
+        # target path itself, not from the resolved path, because a
+        # create target does not exist yet and its resolved form is
+        # the transplanted one. For a relative target the resolved
+        # path under ``root`` is the only tree there is.
+        named = Path(target) if Path(target).is_absolute() else resolved_target
+        implied = named
+        for _part in target_rel.split("/"):
+            implied = implied.parent
+        if implied != root:
+            search_roots.insert(0, implied)
     known_sources: dict[str, str] = {}
     for item in dicts:
         item_inputs = item.get("inputs") or {}
@@ -14037,12 +14079,29 @@ def _fill_import_grounding_errors(
                 planned_paths.add(str(_resolve_plan_target(written, root)))
     disk_cache: dict[str, str | None] = {}
 
-    def module_paths(dotted: str) -> tuple[Path, Path]:
+    def module_paths(dotted: str) -> list[Path]:
         parts = dotted.split(".")
-        return (
-            root.joinpath(*parts).with_suffix(".py"),
-            root.joinpath(*parts, "__init__.py"),
-        )
+        paths: list[Path] = []
+        for search_root in search_roots:
+            paths.append(search_root.joinpath(*parts).with_suffix(".py"))
+            paths.append(search_root.joinpath(*parts, "__init__.py"))
+        return paths
+
+    def _known_by_rel_tail(dotted: str) -> str | None:
+        """A plan-known source for ``dotted`` matched by full rel path.
+
+        Plan fills key known_sources by their resolved target path,
+        whose tree may differ from every search root (a fill spelled
+        with a relative target, resolved under ``root``, for a module
+        the target tree carries). The match is on the module's FULL
+        repo-relative path (``freetalon/notes/store.py``), as a path
+        tail — package-local by construction, never a basename match.
+        """
+        for rel in dotted_module_relpaths(dotted):
+            for key, source in known_sources.items():
+                if key == rel or key.endswith("/" + rel):
+                    return source
+        return None
 
     def resolve_module(dotted: str) -> str | None:
         for candidate_path in module_paths(dotted):
@@ -14058,12 +14117,18 @@ def _fill_import_grounding_errors(
                     disk_cache[key] = None
             if disk_cache[key] is not None:
                 return disk_cache[key]
-        return None
+        return _known_by_rel_tail(dotted)
 
     def module_planned(dotted: str) -> bool:
-        return any(
+        if any(
             str(candidate_path) in planned_paths
             for candidate_path in module_paths(dotted)
+        ):
+            return True
+        return any(
+            planned == rel or planned.endswith("/" + rel)
+            for rel in dotted_module_relpaths(dotted)
+            for planned in planned_paths
         )
 
     importer_package: tuple[str, ...] | None = None
