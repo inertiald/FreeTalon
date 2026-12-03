@@ -1,0 +1,49 @@
+"""Capability-ladder holdout machinery (rungs 1-2).
+
+Grading-side tooling for the screening ladder: structured task
+definitions, contract/test rendering, procedural mutation operators,
+diff auditing, and base-vs-mutated run reporting. The task *data*
+(definitions, rung-2 contracts and tests) lives in the held-out area
+outside the repo (tools/heldout/holdout_data/), never in a run
+worktree: the loop sees exactly one rendered CONTRACT.md per run,
+and the hidden acceptance tests are rendered grading-side only.
+
+See stewbert/tracking/capability-ladder-plan-2026-12-03.md for the
+ladder design this implements.
+"""
+
+from .diffaudit import AuditResult, Violation, audit_worktree
+from .model import (
+    Action,
+    Aggregate,
+    Computed,
+    Field,
+    LatencyClause,
+    ListSpec,
+    TaskDefinition,
+    load_definition,
+)
+from .mutate import Mutation, apply_mutation, mutate_definition
+from .render import render_contract, render_tests
+from .report import build_report, failure_class_distribution
+
+__all__ = [
+    "Action",
+    "Aggregate",
+    "AuditResult",
+    "Computed",
+    "Field",
+    "LatencyClause",
+    "ListSpec",
+    "Mutation",
+    "TaskDefinition",
+    "Violation",
+    "apply_mutation",
+    "audit_worktree",
+    "build_report",
+    "failure_class_distribution",
+    "load_definition",
+    "mutate_definition",
+    "render_contract",
+    "render_tests",
+]
