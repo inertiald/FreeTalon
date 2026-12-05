@@ -1,4 +1,4 @@
-"""Node console root-LV grow tests (console 3.7).
+"""Node console root-LV grow tests (console 3.8).
 
 The grow hook is exercised end to end against a fake LVM: an
 injectable command runner stands in for findmnt/lvs/vgs/lvextend/
@@ -51,7 +51,7 @@ class FakeLvm:
 
     def __init__(self, lv_size=SMALL_LV, vg_size=VG_SIZE,
                  fstype="ext4", source=SOURCE, lvextend_rc=0,
-                 resize_rc=0, grow_fs=True):
+                 resize_rc=0, grow_fs=True, fs_overhead_frac=0.0):
         self.lv_size = lv_size
         self.vg_size = vg_size
         self.fstype = fstype
@@ -59,8 +59,14 @@ class FakeLvm:
         self.lvextend_rc = lvextend_rc
         self.resize_rc = resize_rc
         self.grow_fs = grow_fs
-        self.fs_total = lv_size - GIB // 2
+        self.fs_overhead_frac = fs_overhead_frac
+        self.fs_total = self._fs_for(lv_size)
         self.calls = []
+
+    def _fs_for(self, lv_size):
+        if self.fs_overhead_frac:
+            return int(lv_size * (1 - self.fs_overhead_frac))
+        return lv_size - GIB // 2
 
     def __call__(self, argv):
         self.calls.append(list(argv))
@@ -81,7 +87,7 @@ class FakeLvm:
             if self.resize_rc != 0:
                 return self.resize_rc, "simulated fs grow failure"
             if self.grow_fs:
-                self.fs_total = self.lv_size - GIB // 2
+                self.fs_total = self._fs_for(self.lv_size)
             return 0, "filesystem resized"
         raise AssertionError("unexpected command: %r" % (argv,))
 
@@ -260,6 +266,17 @@ class NodeConsoleGrowTests(unittest.TestCase):
         fake2 = FakeLvm(lv_size=target)
         self.assertEqual(self._cycle(fake2), "done")
         self.assertEqual(fake2.calls, [])
+
+    def test_cycle_grows_with_ext4_scale_overhead(self) -> None:
+        # Regression (live, 2026-12-04): on the fleet's 1 TB disks
+        # the grown ext4 reports ~1.6% under its LV (15.3 GiB on
+        # 941 GiB) — a fixed 2 GiB verification slack rejected a
+        # grow that had in fact succeeded. The slack scales with
+        # the LV; this overhead shape must verify as grown.
+        self._flag()
+        fake = FakeLvm(fs_overhead_frac=0.0163)
+        self.assertEqual(self._cycle(fake), "grown")
+        self.assertIsNotNone(self._marker())
 
     def test_cycle_xfs_uses_xfs_growfs_on_mountpoint(self) -> None:
         self._flag()

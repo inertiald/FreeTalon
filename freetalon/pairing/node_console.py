@@ -60,7 +60,7 @@ NODE_USER = "node"
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.7"
+CONSOLE_VERSION = "3.8"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -611,8 +611,11 @@ GROW_RESERVE_BYTES = 10 * 1024 ** 3
 # An LV within this of the target counts as already sized (PE
 # rounding lands within a few MiB of the requested size).
 GROW_TOLERANCE_BYTES = 512 * 1024 ** 2
-# A grown filesystem reports slightly under its LV (metadata); the
-# verification read-back allows this much slack between the two.
+# A grown filesystem reports under its LV by its metadata
+# overhead — small in absolute terms on a small LV, ~1.6% of the
+# LV at the fleet's ~1 TB scale (measured live 2026-12-04: a
+# 15.3 GiB gap on a 941 GiB ext4). The verification read-back
+# therefore allows the larger of a fixed floor and 1/32 of the LV.
 GROW_FS_SLACK_BYTES = 2 * 1024 ** 3
 _GROW_LOGGED_SKIPS = set()
 
@@ -794,8 +797,9 @@ def _grow_root_cycle(runner=None, statvfs=None):
         return "unverified"
     vfs = (statvfs or os.statvfs)("/")
     fs_total = vfs.f_blocks * vfs.f_frsize
+    fs_slack = max(GROW_FS_SLACK_BYTES, after["lv_size"] // 32)
     if (after["lv_size"] >= target - GROW_TOLERANCE_BYTES
-            and fs_total >= target - GROW_FS_SLACK_BYTES):
+            and fs_total >= after["lv_size"] - fs_slack):
         _grow_mark_done(after, target, fs_total)
         _update_log(
             "grow-root: verified: %s lv_size=%d fs_total=%d "
