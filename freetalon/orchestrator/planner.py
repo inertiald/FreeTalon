@@ -14368,7 +14368,26 @@ def _fill_payload_shape(
     ]
 
 
-def _fill_shape_repair_block(intent: str, defects: list[str]) -> str:
+#: BACKLOG #94: character budgets for a truncation repair, by
+#: escalation level. A fill that truncated at the generation
+#: limit (num_predict) is re-asked first at the level-1 budget —
+#: comfortably under every observed truncation cliff (55-66K
+#: chars) and over every observed accepted prose fill — and a
+#: second truncation escalates to the level-2 budget, so the
+#: repair prompt MATERIALLY changes between attempts instead of
+#: repeating the schema sentence that already failed.
+_FILL_TRUNCATION_BUDGETS = (12000, 4000)
+
+
+def _fill_truncation_budget(level: int) -> int:
+    """The content character budget for truncation repair ``level``."""
+    idx = min(max(level, 1), len(_FILL_TRUNCATION_BUDGETS)) - 1
+    return _FILL_TRUNCATION_BUDGETS[idx]
+
+
+def _fill_shape_repair_block(
+    intent: str, defects: list[str], *, truncation_level: int = 0
+) -> str:
     """The schema-explicit repair block after a shape failure.
 
     Names the previous payload's defect, spells the exact required
@@ -14376,6 +14395,17 @@ def _fill_shape_repair_block(intent: str, defects: list[str]) -> str:
     example of the envelope — the three things the pre-build-#8
     repair prompt (the bare validator sentence, repeated) never
     gave the model.
+
+    BACKLOG #94: when the failure was a TRUNCATION (the payload
+    was cut off at the generation limit and never finished, so
+    it could not parse — a length failure, not a shape failure),
+    ``truncation_level`` is >= 1 and the block additionally
+    carries an escalating brevity budget. The pre-#94 block only
+    restated the schema and demanded the whole file with no
+    elisions, which steers a truncating model to produce the
+    same over-long payload again — in the r2-02 postfix run the
+    second and third DECISIONS.md attempts were byte-identical
+    truncations and the fill-stall detector aborted the plan.
     """
     lines = [
         "Your previous payload for this node was REJECTED — it "
@@ -14383,6 +14413,23 @@ def _fill_shape_repair_block(intent: str, defects: list[str]) -> str:
         *(f"  - {defect}" for defect in defects),
         "",
     ]
+    if truncation_level:
+        budget = _fill_truncation_budget(truncation_level)
+        lines += [
+            "Your previous payload was TRUNCATED: it hit the "
+            "generation limit and stopped mid-JSON, so it never "
+            "finished and could not be parsed. LENGTH is the "
+            "defect, not shape. Return a COMPLETE payload whose "
+            f'"content" is at most {budget} characters. Cut '
+            "verbosity, commentary, and repetition to fit: for "
+            "prose, one short entry per point actually raised, "
+            "and no hypothetical questions the spec does not "
+            "raise; for code, keep every required definition "
+            "but drop non-essential comments and docstrings. A "
+            "shorter complete file is a valid answer; a longer "
+            "unfinished one is not.",
+            "",
+        ]
     if intent in ("create", "whole_file"):
         lines += [
             f"The required payload shape for this node "
@@ -14394,7 +14441,13 @@ def _fill_shape_repair_block(intent: str, defects: list[str]) -> str:
             'An empty object ({}), a missing "content", and an '
             'empty "content" string are NOT valid answers: '
             '"content" must carry the whole file, every '
-            "definition, no elisions, no placeholders.",
+            "definition, no elisions, no placeholders."
+            if not truncation_level
+            else 'An empty object ({}), a missing "content", and an '
+            'empty "content" string are NOT valid answers: '
+            '"content" must carry the complete file — concise '
+            "under the character budget above, with every "
+            "required point/definition present, no placeholders.",
             "Return a corrected payload only.",
         ]
     else:
@@ -14987,6 +15040,24 @@ def _fill_node_payload(
             "the whole file, every definition, no elisions, no "
             "placeholders."
         )
+        if target.lower().endswith(".md"):
+            # BACKLOG #94: a prose file's content is bounded only
+            # by what the model decides to enumerate, and the
+            # waitlist CONTRACT's open-ended "record each choice"
+            # instruction made DECISIONS.md fills enumerate
+            # hypothetical silences until the generation limit
+            # truncated them mid-JSON (55-66K chars, every
+            # r2-02 run). Code fills are bounded by the API they
+            # implement; prose fills get an explicit conciseness
+            # bound in the first-attempt form instead.
+            form += (
+                " This target is a prose document: keep it "
+                "concise — one short entry per point the spec "
+                "actually raises, a few lines each, and do not "
+                "enumerate hypothetical questions the spec does "
+                "not raise. Target a complete file well under "
+                "12,000 characters."
+            )
     else:
         form = (
             'Return EITHER {"edits": [{"search": "<text copied '
@@ -15018,6 +15089,11 @@ def _fill_node_payload(
     errors_block = ""
     last_errors: list[str] = []
     last_defects: list[str] = []
+    # BACKLOG #94: how many attempts of this fill have truncated
+    # so far, and whether the CURRENT attempt truncated — the
+    # repair block escalates its brevity budget per truncation.
+    truncation_count = 0
+    attempt_truncated = False
     anchor_retry_armed = _anchor_retry_enabled()
     # Fill stagnation (2026-11-30): behind
     # FREETALON_FILL_STAGNATION_ENABLED (default off), a
@@ -15076,12 +15152,34 @@ def _fill_node_payload(
             payload = parse_json_object(response_text)
         except Exception as exc:  # noqa: BLE001 — named to the repair
             payload = None
-            last_defects = [
-                f"your previous payload was not a JSON object: {exc}"
-            ]
+            attempt_truncated = False
+            # BACKLOG #94: the build-#31 truncation diagnosis,
+            # applied to fills. A payload cut off at the
+            # generation limit is a LENGTH failure: name it as
+            # such, so the repair block below can steer on
+            # brevity instead of only restating the schema (the
+            # pre-#94 defect text was the bare parse sentence
+            # for truncations and shape failures alike).
+            truncation = json_truncation_diagnosis(response_text)
+            if truncation is not None:
+                attempt_truncated = True
+                truncation_count += 1
+                last_defects = [
+                    "your previous payload was not a JSON object: "
+                    f"it was truncated ({truncation}) at "
+                    f"{len(response_text)} characters — the output "
+                    "hit the generation limit before the JSON "
+                    f"object completed, so this is a length "
+                    f"failure, not a shape failure: {exc}"
+                ]
+            else:
+                last_defects = [
+                    f"your previous payload was not a JSON object: {exc}"
+                ]
         fields: dict[str, Any] = {}
         fill_notes: list[str] = []
         if payload is not None:
+            attempt_truncated = False
             fields, last_defects = _fill_payload_shape(
                 payload, "scoped_edits" if repair_patch else intent
             )
@@ -15258,7 +15356,13 @@ def _fill_node_payload(
             errors_block = "\n\n" + (
                 _repair_patch_shape_repair_block(last_defects)
                 if repair_patch
-                else _fill_shape_repair_block(intent, last_defects)
+                else _fill_shape_repair_block(
+                    intent,
+                    last_defects,
+                    truncation_level=(
+                        truncation_count if attempt_truncated else 0
+                    ),
+                )
             )
         else:
             errors_block = (
