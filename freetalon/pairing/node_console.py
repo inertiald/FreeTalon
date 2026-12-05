@@ -60,7 +60,7 @@ NODE_USER = "node"
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.6"
+CONSOLE_VERSION = "3.7"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -586,6 +586,227 @@ def run_link_guardian_cycle(now=None, report=None, guardian=None,
     result = dict(out)
     result["report"] = report
     return result
+
+
+# --------------------------------------------------------------------------
+# Root LV grow (fleet sizing standard): the root LV spans its volume
+# group minus a 10 GiB reserve. Autoinstalls land with the Ubuntu
+# default layout (a 100 GiB root LV on a 1 TB disk, the rest of the
+# VG unallocated) because the grow was a hand step in the first three
+# joins and existed nowhere in the automation. New installs grow
+# themselves in firstboot.sh; a node that predates that (or missed
+# it) is fixed by shipping the flag file /etc/freetalon/grow-root —
+# an allowed bundle target — after which one poll cycle grows the
+# LV and the filesystem online, verifies by read-back, and drops
+# the done-marker /var/lib/freetalon/grow-root.done. The marker is
+# written ONLY on verified success; any failure logs loudly and
+# leaves the flag for a later cycle. Nothing here may take the
+# console down: the poll loop guards the call, and the cycle itself
+# never raises.
+# --------------------------------------------------------------------------
+
+GROW_FLAG = os.path.join(ETC, "grow-root")
+GROW_DONE = os.path.join(VAR, "grow-root.done")
+GROW_RESERVE_BYTES = 10 * 1024 ** 3
+# An LV within this of the target counts as already sized (PE
+# rounding lands within a few MiB of the requested size).
+GROW_TOLERANCE_BYTES = 512 * 1024 ** 2
+# A grown filesystem reports slightly under its LV (metadata); the
+# verification read-back allows this much slack between the two.
+GROW_FS_SLACK_BYTES = 2 * 1024 ** 3
+_GROW_LOGGED_SKIPS = set()
+
+
+def _grow_target_bytes(vg_size, reserve=GROW_RESERVE_BYTES):
+    """Target root-LV size for a VG of vg_size bytes, or None when
+    the VG cannot hold the reserve and still be worth growing into
+    (a tiny or odd VG is not ours to resize)."""
+    if vg_size is None or vg_size <= reserve:
+        return None
+    return vg_size - reserve
+
+
+def _grow_decision(lv_size, vg_size):
+    """Pure sizing decision. Returns ("grow", target) when the LV
+    is below target by more than the tolerance, ("sized", target)
+    when it is already there, and ("skip", reason) when no safe
+    target exists. Growing is the only mutation ever chosen — an
+    LV at or above target is "sized", never shrunk."""
+    target = _grow_target_bytes(vg_size)
+    if target is None:
+        return ("skip", "vg-too-small")
+    if lv_size >= target - GROW_TOLERANCE_BYTES:
+        return ("sized", target)
+    return ("grow", target)
+
+
+def _grow_run(argv, runner=None):
+    """Run one command, returning (rc, combined output). The runner
+    is injectable so tests never touch a real system."""
+    if runner is not None:
+        return runner(argv)
+    import subprocess
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=180)
+        return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return 1, "command failed to run: %r" % (exc,)
+
+
+def _probe_root_lv(runner=None):
+    """Read back the root filesystem's LV layout, or None when the
+    layout is not the fleet standard one (root not on LVM, probe
+    tools missing, output unparseable). Returning None is the safe
+    answer everywhere it happens: the grow skips, never guesses."""
+    rc, out = _grow_run(["findmnt", "-no", "SOURCE,FSTYPE", "/"],
+                        runner=runner)
+    if rc != 0:
+        return None
+    fields = out.split()
+    if len(fields) < 2 or not fields[0].startswith("/dev/mapper/"):
+        return None
+    lv_path, fstype = fields[0], fields[1]
+    rc, out = _grow_run(
+        ["lvs", "--noheadings", "--units", "B", "--nosuffix",
+         "-o", "lv_size,vg_name", lv_path], runner=runner)
+    if rc != 0:
+        return None
+    fields = out.split()
+    if len(fields) < 2:
+        return None
+    try:
+        lv_size = int(fields[0])
+    except ValueError:
+        return None
+    vg_name = fields[1]
+    rc, out = _grow_run(
+        ["vgs", "--noheadings", "--units", "B", "--nosuffix",
+         "-o", "vg_size", vg_name], runner=runner)
+    if rc != 0:
+        return None
+    try:
+        vg_size = int(out.split()[0])
+    except (ValueError, IndexError):
+        return None
+    return {"lv_path": lv_path, "fstype": fstype, "lv_size": lv_size,
+            "vg_name": vg_name, "vg_size": vg_size}
+
+
+def _grow_skip_once(key, message):
+    """Log a permanent skip once per console run, not once per poll:
+    a layout that cannot be grown will still be un-growable in five
+    minutes, and the update log should say so once, loudly."""
+    if key in _GROW_LOGGED_SKIPS:
+        return
+    _GROW_LOGGED_SKIPS.add(key)
+    _update_log(message)
+
+
+def _grow_mark_done(probe, target, fs_total):
+    record = {
+        "lv_path": probe["lv_path"],
+        "vg_name": probe["vg_name"],
+        "lv_size": probe["lv_size"],
+        "vg_size": probe["vg_size"],
+        "target": target,
+        "fs_total": fs_total,
+        "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    try:
+        os.makedirs(VAR, exist_ok=True)
+        done_path = _target_path(GROW_DONE)
+        tmp = done_path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(record, fh, indent=2)
+        os.replace(tmp, done_path)
+    except OSError as exc:
+        _update_log("grow-root: done-marker write failed: %r" % (exc,))
+
+
+def run_grow_root_cycle(runner=None, statvfs=None):
+    """One grow step of the poll loop. Never raises. Returns a short
+    outcome word: sandboxed / done / no-flag / skip-layout /
+    skip-fstype / skip / grown / sized / unverified / failed /
+    error."""
+    try:
+        return _grow_root_cycle(runner=runner, statvfs=statvfs)
+    except Exception as exc:  # weather, not an error worth dying for
+        _update_log("grow-root: cycle failed: %r" % (exc,))
+        return "error"
+
+
+def _grow_root_cycle(runner=None, statvfs=None):
+    if _UPDATE_SANDBOXED:
+        return "sandboxed"
+    if os.path.exists(_target_path(GROW_DONE)):
+        return "done"
+    if not os.path.exists(_target_path(GROW_FLAG)):
+        return "no-flag"
+    probe = _probe_root_lv(runner=runner)
+    if probe is None:
+        _grow_skip_once(
+            "layout",
+            "grow-root: root filesystem is not on a standard LVM "
+            "layout; skipping (flag left in place)")
+        return "skip-layout"
+    action, target = _grow_decision(probe["lv_size"], probe["vg_size"])
+    if action == "skip":
+        _grow_skip_once(
+            "target:%s" % (target,),
+            "grow-root: no safe grow target (%s, vg_size=%d); "
+            "skipping (flag left in place)" % (target, probe["vg_size"]))
+        return "skip"
+    if probe["fstype"] not in ("ext2", "ext3", "ext4", "xfs"):
+        _grow_skip_once(
+            "fstype:%s" % (probe["fstype"],),
+            "grow-root: unsupported root filesystem %s; skipping "
+            "(flag left in place)" % (probe["fstype"],))
+        return "skip-fstype"
+    if action == "grow":
+        _update_log(
+            "grow-root: growing %s from %d to %d bytes (VG %s is %d, "
+            "reserve %d)" % (probe["lv_path"], probe["lv_size"], target,
+                             probe["vg_name"], probe["vg_size"],
+                             GROW_RESERVE_BYTES))
+        rc, out = _grow_run(
+            ["lvextend", "--size", "%dB" % (target,), probe["lv_path"]],
+            runner=runner)
+        if rc != 0:
+            _update_log("grow-root: lvextend failed (rc=%d): %s"
+                        % (rc, out.strip()))
+            return "failed"
+        if probe["fstype"] == "xfs":
+            rc, out = _grow_run(["xfs_growfs", "/"], runner=runner)
+        else:
+            rc, out = _grow_run(["resize2fs", probe["lv_path"]],
+                                runner=runner)
+        if rc != 0:
+            _update_log("grow-root: filesystem grow failed (rc=%d): %s"
+                        % (rc, out.strip()))
+            return "failed"
+    # Verify by read-back before claiming anything: the LV must be
+    # at target and the mounted filesystem must have grown with it.
+    after = _probe_root_lv(runner=runner)
+    if after is None:
+        _update_log("grow-root: verification probe failed; will "
+                    "retry on a later cycle")
+        return "unverified"
+    vfs = (statvfs or os.statvfs)("/")
+    fs_total = vfs.f_blocks * vfs.f_frsize
+    if (after["lv_size"] >= target - GROW_TOLERANCE_BYTES
+            and fs_total >= target - GROW_FS_SLACK_BYTES):
+        _grow_mark_done(after, target, fs_total)
+        _update_log(
+            "grow-root: verified: %s lv_size=%d fs_total=%d "
+            "target=%d; done-marker written"
+            % (after["lv_path"], after["lv_size"], fs_total, target))
+        return "grown" if action == "grow" else "sized"
+    _update_log(
+        "grow-root: verification failed: lv_size=%d fs_total=%d "
+        "target=%d; will retry on a later cycle"
+        % (after["lv_size"], fs_total, target))
+    return "unverified"
 
 
 # --------------------------------------------------------------------------
@@ -1394,6 +1615,12 @@ def run_update_cycle():
         # step per poll. It must never take the updater down.
         try:
             run_link_guardian_cycle()
+        except Exception:
+            pass
+        # Root LV grow: one flagged, self-verifying step per poll.
+        # It must never take the updater down either.
+        try:
+            run_grow_root_cycle()
         except Exception:
             pass
         state = _load_update_state()

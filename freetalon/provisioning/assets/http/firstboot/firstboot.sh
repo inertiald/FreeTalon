@@ -20,7 +20,9 @@
 #      and the polkit rule that lets the node account reboot /
 #      power off its own node without an interactive prompt
 #      (remote recovery over SSH -- Pat, 2026-12-01).
-#   7. Enable the node console; drop the done-marker.
+#   7. Grow the root LV to the fleet sizing standard (the VG
+#      minus a 10 GiB reserve) and resize the filesystem online.
+#   8. Enable the node console; drop the done-marker.
 set -u
 exec >>/var/log/freetalon-firstboot.log 2>&1
 echo "=== firstboot $(date -Is) ==="
@@ -193,7 +195,55 @@ install_recovery_asset 49-freetalon-reboot.rules /etc/polkit-1/rules.d/49-freeta
 # config -- nothing reads it at runtime, it proves what was installed.
 install_recovery_asset recovery-checklist.json /etc/freetalon/recovery-checklist.json 0644
 
-# --- 7. Console on, marker down ------------------------------------------------
+# --- 7. Root LV grow (fleet sizing standard) -----------------------------------
+# The root LV spans its VG minus a 10 GiB reserve. The autoinstall
+# default leaves a 100 GiB LV on a 1 TB disk with the rest of the VG
+# unallocated; the first three nodes were grown by hand and the step
+# lived nowhere in the automation. Idempotent, online, never
+# shrinks, and — like every step here — logs and defers instead of
+# failing the boot. A node that misses this (imaged before it
+# existed) is grown later by the console's grow-root flag instead.
+grow_root_lv() {
+  local src fstype lv_size vg_name vg_size target
+  src=$(findmnt -no SOURCE / 2>/dev/null || true)
+  fstype=$(findmnt -no FSTYPE / 2>/dev/null || true)
+  case "$src" in
+    /dev/mapper/*) ;;
+    *) echo "grow-root: root is not on LVM (${src:-unknown}); skipping"; return 0 ;;
+  esac
+  lv_size=$(lvs --noheadings --units B --nosuffix -o lv_size "$src" 2>/dev/null | tr -d ' ' || true)
+  vg_name=$(lvs --noheadings -o vg_name "$src" 2>/dev/null | tr -d ' ' || true)
+  if [ -z "${lv_size:-}" ] || [ -z "${vg_name:-}" ]; then
+    echo "grow-root: cannot read LV/VG identity; deferred"
+    return 0
+  fi
+  vg_size=$(vgs --noheadings --units B --nosuffix -o vg_size "$vg_name" 2>/dev/null | tr -d ' ' || true)
+  if [ -z "${vg_size:-}" ]; then
+    echo "grow-root: cannot read VG size; deferred"
+    return 0
+  fi
+  target=$((vg_size - 10737418240))
+  if [ "$lv_size" -ge $((target - 536870912)) ]; then
+    echo "grow-root: root LV already at the standard size (lv=$lv_size target=$target)"
+    return 0
+  fi
+  case "$fstype" in
+    ext2|ext3|ext4|xfs) ;;
+    *) echo "grow-root: unsupported root filesystem ${fstype:-unknown}; skipping"; return 0 ;;
+  esac
+  echo "grow-root: growing $src from $lv_size to $target (VG $vg_name is $vg_size, reserve 10 GiB)"
+  lvextend --size "${target}B" "$src" \
+    || { echo "grow-root: lvextend failed; deferred"; return 0; }
+  if [ "$fstype" = "xfs" ]; then
+    xfs_growfs / || { echo "grow-root: xfs_growfs failed; deferred"; return 0; }
+  else
+    resize2fs "$src" || { echo "grow-root: resize2fs failed; deferred"; return 0; }
+  fi
+  echo "grow-root: done; root filesystem total is now $(df -B1 / | awk 'NR==2 {print $2}') bytes"
+}
+grow_root_lv
+
+# --- 8. Console on, marker down ------------------------------------------------
 systemctl enable freetalon-node-console.service 2>/dev/null || true
 touch "$FT_VAR/firstboot.done"
 echo "=== firstboot complete $(date -Is) ==="
