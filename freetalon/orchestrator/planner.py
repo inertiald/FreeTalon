@@ -11986,6 +11986,12 @@ def _rejection_signature(
             if text is not None:
                 payloads[view.id] = normalize_payload(text)
     def _payload_component(record: PlanError) -> str | None:
+        if record.code == "clause_coverage":
+            # BACKLOG #92: key on the specific clause defect, not
+            # the code alone (see _clause_coverage_defect_key).
+            defect = _clause_coverage_defect_key(record.message)
+            if defect is not None:
+                return defect
         if record.node_id:
             return payloads.get(record.node_id)
         if record.code == "response_truncated":
@@ -12007,6 +12013,38 @@ def _rejection_signature(
         (record.code, record.node_id, _payload_component(record))
         for record in records
     )
+
+
+_CLAUSE_ID_IN_MESSAGE_RE = re.compile(r"\b(C\d+(?:-[A-Za-z0-9_]+)*)\b")
+
+
+def _clause_coverage_defect_key(message: str) -> str | None:
+    """The specific defect a clause_coverage record names.
+
+    BACKLOG #92: clause-coverage errors are plan-level records
+    (node_id is None and no node payload can be extracted), so the
+    stuck detector keyed them on the error CODE alone -- three
+    DIFFERENT clause gaps (C01 verifies -> C09 implements -> C01
+    verifies, the r2-01 oscillation) collapsed to one signature
+    and the detector killed runs whose repairs were in fact
+    changing the defect each round. Key such a record on the
+    defect it actually names: the clause id plus the side
+    (implementation / verification) that is missing. Identical
+    defect text still keys identically, so a genuinely repeated
+    clause gap trips the detector exactly as before; a record
+    whose message names no clause keeps the historical None.
+    """
+    match = _CLAUSE_ID_IN_MESSAGE_RE.search(message or "")
+    if match is None:
+        return None
+    text = message or ""
+    if "verification node" in text or '"verifies"' in text:
+        side = "verifies"
+    elif "implementation node" in text or '"implements"' in text:
+        side = "implements"
+    else:
+        side = "other"
+    return f"clause:{match.group(1)}:{side}"
 
 
 def _stuck_repair_error(

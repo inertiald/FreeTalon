@@ -138,6 +138,19 @@ def _version_rank_key(outcome: dict[str, Any]) -> tuple[int, int, int, int]:
     )
 
 
+# BACKLOG #90: the terminal PlanStatus a goal verdict implies.
+# PASS means the run's checks (measures, contract probes, clause
+# verification) all stand green; PARTIAL / INCONCLUSIVE / FAIL mean
+# they do not, whatever the last executor pass left on the plan.
+# UNMEASURABLE is deliberately absent: it is not a check outcome.
+_STATUS_FOR_VERDICT: dict[str, PlanStatus] = {
+    VERDICT_PASS: PlanStatus.COMPLETED,
+    VERDICT_PARTIAL: PlanStatus.FAILED,
+    VERDICT_INCONCLUSIVE: PlanStatus.FAILED,
+    VERDICT_FAIL: PlanStatus.FAILED,
+}
+
+
 def _best_version_outcome(
     outcomes: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
@@ -393,6 +406,16 @@ class LoopRunner:
         # version (retry) overwrites its own entry with the newest
         # records, exactly as its measurements accumulate.
         version_outcomes: dict[int, dict[str, Any]] = {}
+        # BACKLOG #90: clause ids verified or waived by ANY version
+        # of this run. A re-plan's delta plan replaces the node list,
+        # so judging clauses against the final version's nodes alone
+        # discards every earlier version's passing verification --
+        # the shipped tree is cumulative across versions, and the
+        # verdict (and with it the plan label) must be too. The
+        # final version's probe results still judge the final tree:
+        # promotion in _evaluate_goal never overrides a clause the
+        # final evidence marks failed.
+        verified_clause_ids: set[str] = set()
         version_measurements_map: dict[int, list[dict[str, Any]]] = {}
         version_probe_results: dict[int, list[dict[str, Any]]] = {}
         version_snapshots: dict[int, dict[str, bytes | None]] = {}
@@ -593,6 +616,16 @@ class LoopRunner:
                 dict(record) for record in probe_results_list
             ]
             version_measurements_map[version] = list(version_measurements)
+            _clauses_now = clauses_from_metadata(plan.metadata)
+            if _clauses_now:
+                _states_now = clause_states(
+                    _clauses_now, plan.nodes, probe_results_list
+                )
+                verified_clause_ids.update(
+                    cid
+                    for cid, info in _states_now.items()
+                    if info["state"] in ("verified", "waived")
+                )
             version_outcomes[version] = {
                 "version": version,
                 "probe_green": sum(
@@ -1184,6 +1217,7 @@ class LoopRunner:
             started_at=started_at,
             shipping=shipping,
             lineage_recorder=lineage_recorder,
+            prior_verified_clause_ids=verified_clause_ids,
         )
 
     def _critic_review(
@@ -1314,6 +1348,7 @@ class LoopRunner:
         started_at: str,
         shipping: dict[str, Any] | None = None,
         lineage_recorder: LineageRecorder | None = None,
+        prior_verified_clause_ids: set[str] | None = None,
     ) -> RunResult:
         """Evaluate the goal, write the summary, and build the result."""
         measurements = self._run_store.read_measurements(run_id)
@@ -1322,8 +1357,38 @@ class LoopRunner:
 
         elapsed_s = time.monotonic() - started
         goal_verdict, goal_detail = self._evaluate_goal(
-            contract, plan, measurements, elapsed_s, escalation
+            contract,
+            plan,
+            measurements,
+            elapsed_s,
+            escalation,
+            prior_verified_clause_ids=prior_verified_clause_ids,
         )
+        # BACKLOG #90: the terminal plan status follows the judged
+        # verdict -- the run's checks -- not the raw executor status
+        # of the last (often partial delta) version. Before this, a
+        # run could end PARTIAL with plan COMPLETED, or PASS its
+        # clause verification with plan FAILED, and every consumer
+        # of the run record read the stale label. UNMEASURABLE is
+        # not a check outcome (a gate pause, a missing measure), so
+        # it leaves the status exactly as it was.
+        reconciled = _STATUS_FOR_VERDICT.get(goal_verdict)
+        if (
+            reconciled is not None
+            and plan.status != reconciled
+            and plan.status != PlanStatus.AWAITING_APPROVAL
+        ):
+            self._log(
+                "loop.plan_status.reconciled",
+                run_id=run_id,
+                plan_id=plan.plan_id,
+                from_status=plan.status.value,
+                to_status=reconciled.value,
+                goal_verdict=goal_verdict,
+            )
+            plan.status = reconciled
+            plan.touch()
+            self._store.save(plan)
         summary_path = str(
             self._write_summary(
                 run_id,
@@ -2244,6 +2309,8 @@ class LoopRunner:
         measurements: list[dict[str, Any]],
         elapsed_s: float,
         escalation: str | None,
+        *,
+        prior_verified_clause_ids: set[str] | None = None,
     ) -> tuple[str, str]:
         """Evaluate the goal: base measures, then the clause gate.
 
@@ -2260,6 +2327,7 @@ class LoopRunner:
         verdict, detail, kind = self._evaluate_goal_base(
             contract, plan, measurements, elapsed_s, escalation
         )
+        _prior_verified = prior_verified_clause_ids or set()
         clauses = clauses_from_metadata(plan.metadata)
         if not clauses:
             return verdict, detail
@@ -2272,6 +2340,20 @@ class LoopRunner:
             probe_results if isinstance(probe_results, list) else [],
             waivers,
         )
+        # BACKLOG #90: a clause an earlier version of this same run
+        # verified (or that was waived) and that the final version's
+        # evidence does not mark failed stays verified -- the delta
+        # plan that replaced the node list did not un-verify work
+        # the run already checked. Promotion is from "unverified"
+        # only: a clause the final probes or final verification
+        # nodes fail stays failed.
+        for _cid in _prior_verified:
+            _info = states.get(_cid)
+            if _info is not None and _info["state"] == "unverified":
+                _info["state"] = "verified"
+                _info["reasons"] = list(_info.get("reasons") or []) + [
+                    "verified by an earlier plan version of this run"
+                ]
         verified = sorted(
             cid for cid, info in states.items() if info["state"] == "verified"
         )
@@ -2300,6 +2382,21 @@ class LoopRunner:
                 return VERDICT_FAIL, detail
             return VERDICT_PARTIAL, detail
         if verdict == VERDICT_FAIL and kind in ("escalation", "plan_failed"):
+            if not failed and not unverified:
+                # BACKLOG #90: every clause stands verified or
+                # waived and the final probes do not fail any of
+                # them -- the run's checks are green, so a terminal
+                # escalation (a spent re-plan budget, a re-planner
+                # failure after the work was verified) does not
+                # override the completed verification. The label
+                # follows the checks.
+                return (
+                    VERDICT_PASS,
+                    detail
+                    + " -- every contract clause verified or waived; "
+                    "the terminal escalation does not override the "
+                    "completed verification",
+                )
             if kind == "escalation" and not failed and unverified:
                 return (
                     VERDICT_INCONCLUSIVE,
