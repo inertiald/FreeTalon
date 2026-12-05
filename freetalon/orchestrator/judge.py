@@ -188,6 +188,13 @@ def timeout_diagnostics(
                 "timeout_s": node.timeout_s,
                 "observed_duration_s": measurement.get("duration_s"),
                 "attempts": judge.retries_by_node.get(node.id, 0) + 1,
+                # BACKLOG #93: the diagnostics excerpt (partial output
+                # the handler captured before the kill, or the
+                # executor's timeout note) and the node's error text.
+                # Without these the record named the wall but carried
+                # nothing a re-plan could act on.
+                "diagnostics": _failure_diagnostics(node),
+                "error": node.error,
             }
         )
     return records
@@ -224,7 +231,21 @@ def _failure_diagnostics(node: PlanNode) -> str:
             text = value
             break
     if not text:
-        return ""
+        # BACKLOG #93: a node that captured no output (a timeout whose
+        # handler never returned, an executor-recorded failure) still
+        # carries its failure reason on node.error. Falling back to it
+        # keeps such a node diagnosable -- r2-01's node-8 reached the
+        # local-repair gate as "no diagnostics excerpt" while its
+        # error field already said it had timed out.
+        error = getattr(node, "error", None)
+        if (
+            isinstance(error, str)
+            and error.strip()
+            and "timed out" in error.lower()
+        ):
+            text = error
+        else:
+            return ""
     lines = [line.rstrip() for line in text.strip("\n").splitlines()]
     while lines and not lines[-1]:
         lines.pop()

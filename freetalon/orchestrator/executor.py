@@ -53,6 +53,21 @@ def _is_dependency_missing(result: Any) -> bool:
 # here, its suite node killed at 300.0s with the suite still running.
 _SUITE_NODE_TIMEOUT_S = 900.0
 
+# Grace the executor's own wait_for allows beyond a node's timeout
+# (BACKLOG #93). The bash handler enforces the SAME timeout itself:
+# on expiry it kills the process group, reaps it (up to 5s), reads
+# the temp files holding the partial output, and returns a timeout
+# result carrying that output. When the executor's wait_for used the
+# identical timeout, its timer was armed first (before the handler
+# even spawned the process), so it fired first, cancelled the
+# handler, and discarded exactly the partial output the handler's
+# timeout path exists to preserve -- r2-01 node-8 timed out twice at
+# 120s and reached the re-plan brief with no diagnostics excerpt at
+# all. The executor now waits the node's timeout plus this grace;
+# the node's timeout still governs the work, the grace only governs
+# how long the executor waits to hear the outcome.
+_HANDLER_TIMEOUT_GRACE_S = 15.0
+
 _UNITTEST_VALUE_FLAGS = frozenset(
     {"-s", "-p", "-t", "--start-directory", "--pattern", "--top-level-directory"}
 )
@@ -343,6 +358,30 @@ def _resolve_segment_interpreter(
         index += 1
     if index >= len(tokens):
         return segment, None
+    # BACKLOG #93: a `timeout` wrapper prefix. Re-plans naturally write
+    # `timeout 10 ./.venv/bin/python -c ...` (the v2 r2-01 re-plan did
+    # exactly this); the interpreter is then the token after the
+    # wrapper and its duration, not the segment's first token, and
+    # leaving it unrewritten sent the node to a venv that does not
+    # exist in the worktree (exit 127 in 0.013s). Skip the wrapper,
+    # its flags, and its one duration argument, narrowly: any other
+    # shape is returned byte-identical below.
+    if tokens[index] == "timeout":
+        cursor = index + 1
+        while cursor < len(tokens) and tokens[cursor].startswith("-"):
+            flag = tokens[cursor]
+            if "=" in flag:
+                cursor += 1
+            elif flag in ("-s", "--signal", "-k", "--kill-after"):
+                cursor += 2
+            else:
+                cursor += 1
+        if cursor < len(tokens) and re.fullmatch(
+            r"\d+(?:\.\d+)?[smhd]?", tokens[cursor]
+        ):
+            index = cursor + 1
+        if index >= len(tokens):
+            return segment, None
     token = tokens[index]
     if token in _RESOLUTION_SKIP_TOKENS or token not in _VENV_INTERPRETER_SPELLINGS:
         return segment, None
@@ -607,14 +646,50 @@ class Executor:
                                 )
                                 resolved_inputs[key] = resolved_command
 
+                result: Any = None
+                hard_timeout = False
                 try:
                     result = await asyncio.wait_for(
-                        handler(resolved_inputs), timeout=effective_timeout
+                        handler(resolved_inputs),
+                        timeout=effective_timeout + _HANDLER_TIMEOUT_GRACE_S,
                     )
                 except asyncio.TimeoutError:
+                    hard_timeout = True
+                if not hard_timeout:
+                    # The grace exists ONLY for a handler's own timeout
+                    # report (the bash claw returns status "timeout"
+                    # with its partial output at the node's timeout).
+                    # A handler that simply returns late -- one that
+                    # ignores its timeout input entirely -- has still
+                    # timed out: the node's timeout governs the work,
+                    # never the handler's convenience.
+                    elapsed = time.monotonic() - started
+                    if elapsed > effective_timeout and not (
+                        isinstance(result, dict)
+                        and result.get("status") == "timeout"
+                    ):
+                        hard_timeout = True
+                if hard_timeout:
+                    # Hard timeout: the handler did not return even its
+                    # own timeout result within the grace period
+                    # (BACKLOG #93). Still preserve a diagnostics
+                    # excerpt -- the timeout message itself, on the
+                    # node's stderr input and in the run-store output
+                    # -- so the re-plan brief and the local-repair
+                    # gate see why this node failed instead of the
+                    # bare "no diagnostics excerpt" dead end r2-01 hit.
                     duration_s = time.monotonic() - started
+                    timeout_note = (
+                        f"Node timed out after {effective_timeout}s "
+                        "(executor hard timeout: the handler did not "
+                        "return its partial output within the grace "
+                        "period)."
+                    )
                     envelope = build_envelope(
-                        node.id, None, duration_s=duration_s, status="timeout"
+                        node.id,
+                        {"status": "timeout", "stderr": timeout_note},
+                        duration_s=duration_s,
+                        status="timeout",
                     )
                     measurement = self._measure_and_record(target, envelope)
                     self._record_failure(
@@ -623,6 +698,21 @@ class Executor:
                         f"Node timed out after {effective_timeout}s.",
                         measurement,
                     )
+                    try:
+                        plan_after = self._load_or_raise(plan_id)
+                        node_after = _find_node(plan_after, node.id)
+                        if node_after is not None:
+                            node_after.inputs = {
+                                **(node_after.inputs or {}),
+                                "stderr": timeout_note,
+                            }
+                            plan_after.touch()
+                            self._store.save(plan_after)
+                    except ExecutorError:
+                        logger.error(
+                            "Could not record timeout diagnostics for node %s.",
+                            node.id,
+                        )
                     return
                 duration_s = time.monotonic() - started
 
