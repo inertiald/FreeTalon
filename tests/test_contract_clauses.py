@@ -29,6 +29,7 @@ from freetalon.orchestrator.contract_clauses import (
     clauses_for_specs,
     coverage_map,
     extract_clauses,
+    format_clauses_block,
     run_contract_probes,
     uncovered_clauses,
 )
@@ -326,6 +327,127 @@ class TestProbes(unittest.TestCase):
 
 
 # ── Clause states + brief ───────────────────────────────────────────
+
+
+
+# ── Declared duplicate errors under a Silence clause (BACKLOG #91) ──
+
+SILENCE_SPEC = """# Widget — module contract
+
+## Silence (read first)
+
+This contract is deliberately incomplete: it does not pin every
+behavior. Where it is silent, choose the behavior that loses no
+data and surprises least, and record each such choice in
+`pkg/DECISIONS.md`.
+
+## Store API (`store.py`) and exceptions
+
+All errors derive from `WidgetError`. `store.py` exports
+`WidgetStore`, `WidgetError`, `InvalidWidget`,
+`DuplicateWidget`, and `StoreCorruptError`.
+
+- `create(data)` → the public view. Bad input → `InvalidWidget`.
+"""
+
+NO_SILENCE_SPEC = """# Widget — module contract
+
+## Store API (`store.py`) and exceptions
+
+All errors derive from `WidgetError`. `store.py` exports
+`WidgetStore`, `WidgetError`, `InvalidWidget`,
+`DuplicateWidget`, and `StoreCorruptError`.
+
+- `create(data)` → the public view. Bad input → `InvalidWidget`.
+"""
+
+STORE_DUPLICATE_NEVER_RAISED = """
+class WidgetError(Exception):
+    pass
+
+
+class DuplicateWidget(WidgetError):
+    pass
+
+
+class WidgetStore:
+    def create(self, data):
+        return dict(data)
+"""
+
+STORE_DUPLICATE_RAISED = """
+class WidgetError(Exception):
+    pass
+
+
+class DuplicateWidget(WidgetError):
+    pass
+
+
+class WidgetStore:
+    def __init__(self):
+        self._seen = set()
+
+    def create(self, data):
+        if data.get("email") in self._seen:
+            raise DuplicateWidget("duplicate email")
+        self._seen.add(data.get("email"))
+        return dict(data)
+"""
+
+
+class TestDuplicateErrorProbe(unittest.TestCase):
+    def _records(self, spec_text, store_text):
+        clauses = extract_clauses(_spec(spec_text, path="pkg/SPEC.md"))
+        with tempfile.TemporaryDirectory() as tmp:
+            if store_text is not None:
+                _write(Path(tmp) / "pkg" / "store.py", store_text)
+            results = run_contract_probes(clauses, tmp)
+        return clauses, [
+            r for r in results if r["probe"] == "declared_duplicate_error"
+        ]
+
+    def test_silence_duplicate_defined_never_raised_fails(self):
+        _, records = self._records(SILENCE_SPEC, STORE_DUPLICATE_NEVER_RAISED)
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["ok"])
+        self.assertIn("DuplicateWidget", records[0]["detail"])
+        self.assertIn("never", records[0]["detail"])
+
+    def test_silence_duplicate_raised_passes(self):
+        _, records = self._records(SILENCE_SPEC, STORE_DUPLICATE_RAISED)
+        self.assertEqual(len(records), 1)
+        self.assertTrue(records[0]["ok"])
+
+    def test_no_silence_clause_no_record(self):
+        # The r2-03 shape: a Duplicate* error declared by a contract
+        # with no Silence directive is out of the probe's scope.
+        _, records = self._records(NO_SILENCE_SPEC, STORE_DUPLICATE_NEVER_RAISED)
+        self.assertEqual(records, [])
+
+    def test_silence_but_class_absent_no_record(self):
+        _, records = self._records(SILENCE_SPEC, None)
+        self.assertEqual(records, [])
+
+    def test_probe_failure_marks_clause_failed(self):
+        clauses, records = self._records(
+            SILENCE_SPEC, STORE_DUPLICATE_NEVER_RAISED
+        )
+        states = clause_states(clauses, [], records)
+        failed = [cid for cid, s in states.items() if s["state"] == "failed"]
+        self.assertEqual(failed, [records[0]["clause_id"]])
+
+    def test_guidance_lines_only_when_silence_governed(self):
+        governed = extract_clauses(_spec(SILENCE_SPEC, path="pkg/SPEC.md"))
+        self.assertIn(
+            "DUPLICATE ERRORS UNDER A SILENCE CLAUSE",
+            format_clauses_block(governed),
+        )
+        plain = extract_clauses(_spec(NO_SILENCE_SPEC, path="pkg/SPEC.md"))
+        self.assertNotIn(
+            "DUPLICATE ERRORS UNDER A SILENCE CLAUSE",
+            format_clauses_block(plain),
+        )
 
 
 def _executed_node(node_id, status, clauses_inputs=None, verdict=None):

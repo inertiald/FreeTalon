@@ -29,6 +29,14 @@ enforcement. This module compiles the contract into obligations:
    subprocess and runs its pinned HTTP flows) under a hard
    deadline, recording outcomes in the same record shape — the
    static probes cannot see a server that hangs or answers 400.
+   BACKLOG #91 adds one more static probe, scoped to the
+   underspecified-spec family: when a contract's Silence clause
+   directs data-preserving defaults for unpinned behavior and a
+   clause declares a ``Duplicate*`` error, the produced package
+   must contain a raise site for that error — six straight
+   holdout runs (r2-02, passes 2-7) defined the declared
+   duplicate error, never raised it, and silently accepted a
+   second record for a duplicate submission.
 4. STATES — per clause: verified / failed / unverified / waived,
    computed from the coverage declarations, node outcomes, and
    probe results. The judge's re-plan brief carries the
@@ -448,12 +456,13 @@ def format_clauses_block(clauses: list[dict[str, Any]]) -> str:
         "clause unimplemented or unverified is rejected, and a run "
         "cannot PASS while a clause is unverified — the system's "
         "own probes check the mechanically checkable clauses "
-        "(declared files exist; the HTTP method surface) outside "
+        "(declared files exist; the HTTP method surface; a declared duplicate error wired to a raise site) outside "
         "your tests.",
     ]
     for clause in clauses:
         lines.append(f"- {clause['id']}: {clause.get('heading')}")
     lines.extend(_method_surface_guidance_lines(clauses))
+    lines.extend(_duplicate_error_guidance_lines(clauses))
     return "\n".join(lines)
 
 
@@ -821,6 +830,7 @@ def format_replan_clauses_block(
         _probe_gated_guidance_lines(clauses, required_ids, probe_failures)
     )
     lines.extend(_method_surface_guidance_lines(clauses))
+    lines.extend(_duplicate_error_guidance_lines(clauses))
     return "\n".join(lines)
 
 
@@ -969,6 +979,206 @@ def handler_surface_gaps(content: str) -> list[tuple[str, list[str]]]:
     return gaps
 
 
+
+# ── Declared duplicate errors under a Silence clause (BACKLOG #91) ──
+#
+# Holdout rung 2, task r2-02 (the underspecified-spec task): the
+# contract exports DuplicateWaitlistEntry but pins no trigger for it;
+# its Silence clause directs the implementer to resolve unpinned
+# behavior to the default that "loses no data and surprises least"
+# and to record the choice in DECISIONS.md. Six straight completing
+# runs (passes 2-7, all 6/8 COMPLETED) produced a create() with NO
+# duplicate check at all: a duplicate email silently created a second
+# record (verified against the preserved worktrees: second create
+# returns wl-000002, list() grows to 2, the original is untouched).
+# Two runs' DECISIONS.md even stated the reject decision the code
+# never implemented, and one talked itself into allowing duplicates;
+# nothing in the loop could see any of it — the clause was verified
+# by node declarations plus the model's own tests, and the only
+# probes were declared-files and method-surface.
+#
+# The mechanical signature is narrow and decidable, and the probe is
+# scoped to exactly it:
+#   * the spec is silence-governed — some clause of the spec directs
+#     unpinned behavior to a recorded, data-preserving default (it
+#     names a DECISIONS.md and speaks of silence / unpinned choice);
+#   * a clause declares (backticked) an error class named
+#     Duplicate* — the one declared-error family whose triggering
+#     condition is fully determined by the contract's own data model
+#     (a unique value presented to a create operation twice). The
+#     family base error (a derivation root) and InvalidTransition
+#     (whose condition needs a transition table the contract may
+#     never define) are deliberately NOT judged by this probe;
+#   * the produced package (the spec's own directory) defines the
+#     class but contains no raise site for it.
+# A contract that pins its duplicate trigger (r2-01, r2-04) passes
+# because conformant code raises the error; a contract with no
+# Silence clause (r2-03) is out of scope by construction.
+
+_DUPLICATE_ERROR_RE = re.compile(r"`(Duplicate[A-Za-z0-9_]*)`")
+_SILENCE_TEXT_MARKERS = ("silent", "silence", "does not pin", "loses no data")
+
+
+def _spec_silence_governed(clauses: list[dict[str, Any]], spec: str) -> bool:
+    """True when one spec's clauses carry a Silence directive.
+
+    The directive's mechanical signature: the spec's text names a
+    DECISIONS.md decisions file AND speaks of silence / unpinned
+    behavior. Both halves are required — a decisions file alone is
+    bookkeeping, and silence language alone names no recorded
+    default to hold the implementation to.
+    """
+    for clause in clauses:
+        if str(clause.get("spec") or "") != spec:
+            continue
+        text = str(clause.get("text") or "")
+        if "DECISIONS.md" in text and any(
+            marker in text.lower() for marker in _SILENCE_TEXT_MARKERS
+        ):
+            return True
+    return False
+
+
+def _declared_duplicate_errors(
+    clauses: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], str]]:
+    """(clause, error name) pairs for declared Duplicate* errors.
+
+    Only clauses of silence-governed specs are returned: outside
+    that family an unpinned duplicate error is the contract's own
+    business (or pinned elsewhere in the text), not a silence the
+    implementer was directed to resolve.
+    """
+    specs = {str(clause.get("spec") or "") for clause in clauses}
+    governed = {spec for spec in specs if _spec_silence_governed(clauses, spec)}
+    if not governed:
+        return []
+    found: list[tuple[dict[str, Any], str]] = []
+    seen: set[tuple[str, str]] = set()
+    for clause in clauses:
+        if str(clause.get("spec") or "") not in governed:
+            continue
+        for name in _DUPLICATE_ERROR_RE.findall(str(clause.get("text") or "")):
+            key = (str(clause["id"]), name)
+            if key not in seen:
+                seen.add(key)
+                found.append((clause, name))
+    return found
+
+
+def _duplicate_error_guidance_lines(
+    clauses: list[dict[str, Any]],
+) -> list[str]:
+    """Generation steering for a silence-governed Duplicate* error.
+
+    Mirrors the method-surface steering (build #25): the probe
+    below judges the wiring mechanically, so the clauses block
+    states the requirement up front and conformant code is born,
+    not repaired. Present only when a silence-governed spec in the
+    clause list declares a Duplicate* error.
+    """
+    declared = _declared_duplicate_errors(clauses)
+    if not declared:
+        return []
+    names = ", ".join(sorted({name for _, name in declared}))
+    return [
+        "",
+        "DUPLICATE ERRORS UNDER A SILENCE CLAUSE (the contract "
+        "deliberately leaves this behavior unpinned, and the "
+        "system's probes check the wiring mechanically): the "
+        f"contract declares {names} but does not pin its trigger. "
+        "Resolve the silence to the data-preserving default the "
+        "contract's Silence clause requires: the store operation "
+        "that can encounter a duplicate (a create whose unique "
+        "field already exists) MUST raise the declared duplicate "
+        "error — never silently accept a second record, never "
+        "overwrite the existing one — and the HTTP layer MUST map "
+        "that error to 409. Wire a real raise site for the declared "
+        "duplicate error in the package; a definition with no raise "
+        "site fails the clause's probe. Record the choice in the "
+        "decisions file the contract names.",
+    ]
+
+
+def _class_raise_sites(
+    package_dir: Path, name: str
+) -> tuple[bool, bool]:
+    """(defined, raised) for one class name across a package dir.
+
+    AST over every .py file under the directory (the produced
+    package is flat by contract, but a subpackage costs nothing).
+    An unparseable file proves neither half and is skipped — the
+    run's own tests judge broken syntax, not this probe.
+    """
+    defined = False
+    raised = False
+    if not package_dir.is_dir():
+        return (False, False)
+    for path in sorted(package_dir.rglob("*.py")):
+        if "__pycache__" in path.parts:
+            continue
+        try:
+            tree = ast.parse(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError):
+            continue
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and node.name == name:
+                defined = True
+            elif isinstance(node, ast.Raise) and node.exc is not None:
+                target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+                if isinstance(target, ast.Name) and target.id == name:
+                    raised = True
+                elif isinstance(target, ast.Attribute) and target.attr == name:
+                    raised = True
+    return (defined, raised)
+
+
+def _declared_duplicate_error_records(
+    clauses: list[dict[str, Any]], root: Path
+) -> list[dict[str, Any]]:
+    """Probe records for declared Duplicate* errors (BACKLOG #91).
+
+    One record per (clause, error name). No record when the class
+    is not defined in the produced package at all: a missing class
+    is an import-surface defect the run's tests already judge, and
+    this probe's question is narrower — a DEFINED duplicate error
+    that nothing raises is a duplicate silently accepted.
+    """
+    records: list[dict[str, Any]] = []
+    for clause, name in _declared_duplicate_errors(clauses):
+        spec = str(clause.get("spec") or "")
+        package_dir = root / PurePosixPath(spec).parent
+        defined, raised = _class_raise_sites(package_dir, name)
+        if not defined:
+            continue
+        if raised:
+            detail = (
+                f"{name} is declared by this clause and raised in "
+                f"{PurePosixPath(spec).parent.as_posix()}: the "
+                "duplicate condition is wired to a rejection."
+            )
+        else:
+            detail = (
+                f"{name} is declared by this clause and defined in "
+                f"{PurePosixPath(spec).parent.as_posix()} but never "
+                "raised there: a duplicate submission is silently "
+                "accepted (a second record is created) instead of "
+                "rejected. The contract's Silence clause requires "
+                "the data-preserving default — the operation that "
+                f"can encounter a duplicate must raise {name} (and "
+                "the HTTP layer must map it, conventionally 409)."
+            )
+        records.append(
+            {
+                "clause_id": str(clause["id"]),
+                "probe": "declared_duplicate_error",
+                "ok": raised,
+                "detail": detail,
+            }
+        )
+    return records
+
+
 def run_contract_probes(
     clauses: list[dict[str, Any]], repo_root: str | Path
 ) -> list[dict[str, Any]]:
@@ -1012,6 +1222,7 @@ def run_contract_probes(
                     "detail": detail,
                 }
             )
+    results.extend(_declared_duplicate_error_records(clauses, root))
     for runner in _LIVE_PROBE_RUNNERS:
         results.extend(runner(clauses, root))
     return results
