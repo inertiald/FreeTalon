@@ -38,6 +38,8 @@ from freetalon.orchestrator.planner import (
     _fill_node_payload,
     _is_prose_fill_target,
     _prose_chunk_payload_shape,
+    _prose_chunk_salvage,
+    _split_prose_chunk,
 )
 
 CHUNK_1 = json.dumps(
@@ -324,6 +326,101 @@ class ChunkedFillLoopTests(unittest.TestCase):
         self.assertIsNotNone(exc)
         self.assertIsNone(candidate)
         self.assertIn("prose chunk 2 failed", str(exc))
+
+    def test_split_prose_chunk_cuts_at_boundary(self) -> None:
+        # BACKLOG #104 (fix 3): the split lands at the last
+        # paragraph boundary inside the bound; the remainder is
+        # the untouched tail, in order.
+        section_a = "## A\n\n" + ("alpha. " * 260) + "\n\n"
+        section_b = "## B\n\n" + ("beta. " * 260) + "\n"
+        content = section_a + section_b
+        self.assertGreater(len(content), _PROSE_CHUNK_MAX_CHARS)
+        split = _split_prose_chunk(content)
+        self.assertIsNotNone(split)
+        head, remainder = split
+        self.assertLessEqual(len(head), _PROSE_CHUNK_MAX_CHARS)
+        self.assertTrue(head.rstrip().endswith("## B"))
+        self.assertTrue(remainder.startswith("beta."))
+
+    def test_split_prose_chunk_refuses_unbroken_text(self) -> None:
+        # No usable boundary: salvage must not mid-token cut.
+        self.assertIsNone(
+            _split_prose_chunk("x" * (_PROSE_CHUNK_MAX_CHARS + 1))
+        )
+        self.assertIsNone(
+            _prose_chunk_salvage(
+                {"content": "x" * (_PROSE_CHUNK_MAX_CHARS + 1),
+                 "done": True}
+            )
+        )
+
+    def test_salvage_only_for_valid_except_bound(self) -> None:
+        good = "## A\n\n" + ("alpha. " * 260) + "\n\n## B\n\n" + (
+            "beta. " * 260
+        )
+        self.assertIsNotNone(
+            _prose_chunk_salvage({"content": good, "done": True})
+        )
+        self.assertIsNone(
+            _prose_chunk_salvage({"content": good, "done": "yes"})
+        )
+        self.assertIsNone(
+            _prose_chunk_salvage({"content": "short", "done": True})
+        )
+        self.assertIsNone(_prose_chunk_salvage({"done": True}))
+
+    def test_oversize_valid_payload_is_salvaged_not_retried(self) -> None:
+        # The exact 53a26fa attempt-1 shape: a complete, valid,
+        # done=true payload over the bound. Fix 3 lands it as
+        # chunk 1 + the carried remainder, in ONE LLM turn, with
+        # every character preserved in order.
+        section_a = "## A\n\n" + ("alpha decision text. " * 90) + "\n\n"
+        section_b = "## B\n\n" + ("beta decision text. " * 90) + "\n"
+        full = section_a + section_b
+        self.assertGreater(len(full), _PROSE_CHUNK_MAX_CHARS)
+        payload = json.dumps({"content": full, "done": True})
+        target = Path(self.root) / "DECISIONS.md"
+        _p, _r, candidate, attempts, exc = self._run_fill(
+            target, [payload]
+        )
+        self.assertIsNone(exc)
+        self.assertEqual(attempts, 1)
+        self.assertEqual(len(self.last_settings), 1)
+        assembled = candidate["inputs"]["content"]
+        self.assertIn("alpha decision text", assembled)
+        self.assertIn("beta decision text", assembled)
+        self.assertLess(
+            assembled.index("alpha"), assembled.index("beta")
+        )
+        self.assertEqual(
+            assembled.replace("\n\n", "\n"), full.replace("\n\n", "\n")
+        )
+
+    def test_salvaged_remainder_then_model_continues(self) -> None:
+        # done=false oversize: head + remainder land first, then
+        # the next LLM turn continues the file.
+        section_a = "## A\n\n" + ("alpha decision text. " * 90) + "\n\n"
+        section_b = "## B\n\n" + ("beta decision text. " * 90) + "\n"
+        payload = json.dumps(
+            {"content": section_a + section_b, "done": False}
+        )
+        target = Path(self.root) / "DECISIONS.md"
+        _p, _r, candidate, attempts, exc = self._run_fill(
+            target, [payload, CHUNK_2]
+        )
+        self.assertIsNone(exc)
+        self.assertEqual(attempts, 2)
+        assembled = candidate["inputs"]["content"]
+        self.assertIn("beta decision text", assembled)
+        self.assertIn("duplicate: DuplicateWaitlistEntry", assembled)
+
+    def test_chunk_cap_token_budget_cannot_reach_old_runaway(self) -> None:
+        # BACKLOG #104: at the measured ~4.6 raw chars/token from
+        # the 53a26fa run (6,918 chars at 1500), the tightened cap
+        # keeps a runaway far under the pre-#102 61-68K family and
+        # leaves headroom over a compliant full chunk (~700 tok).
+        self.assertLessEqual(_PROSE_CHUNK_NUM_PREDICT, 1000)
+        self.assertGreaterEqual(_PROSE_CHUNK_NUM_PREDICT, 700)
 
     def test_code_fill_is_not_chunked(self) -> None:
         target = Path(self.root) / "mod.py"

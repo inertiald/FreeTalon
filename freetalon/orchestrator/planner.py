@@ -14955,16 +14955,27 @@ _PROSE_CHUNK_MAX_CHARS = 3000
 _PROSE_CHUNK_MAX_COUNT = 8
 
 #: Generation ceiling for ONE prose chunk turn (Ollama
-#: num_predict), BACKLOG #102. #97 bounded chunk content only
-#: after the fact, so a non-compliant chunk turn still generated
-#: to the full fill ceiling (observed 68,260 / 61,767 chars,
-#: truncated mid-string). 1500 tokens is ample for a
-#: _PROSE_CHUNK_MAX_CHARS chunk plus its JSON envelope, and cuts
-#: a runaway chunk turn to ~5-6K chars. A caller-set num_predict
-#: already below this cap is respected (kept); anything higher
-#: (including the _content_fill_settings planner default) is
-#: capped for chunk turns only.
-_PROSE_CHUNK_NUM_PREDICT = 1500
+#: num_predict), BACKLOG #102, tightened BACKLOG #104. #97
+#: bounded chunk content only after the fact, so a non-compliant
+#: chunk turn still generated to the full fill ceiling (observed
+#: 68,260 / 61,767 chars, truncated mid-string). #102 capped the
+#: turn at 1500, and the live 53a26fa confirmation run proved the
+#: cap IS passed and IS honoured (runaways fell to 6,550 / 6,918
+#: raw chars) -- but 1500 tokens cannot imply the 3,000-char
+#: content bound: the capped run measured ~4.6 raw chars per
+#: token (6,918 raw chars at the 1500 ceiling; JSON escaping
+#: inflates every newline/quote, and prose tokenizes at roughly
+#: 4-5 chars per token), so a capped turn still overshoots the
+#: bound by more than 2x and dies mid-string. 1000 tokens leaves
+#: headroom over a compliant chunk (a full 3,000-char chunk plus
+#: envelope measures ~700 tokens at that rate) while cutting a
+#: runaway to ~4.6K raw chars. The binding fix for oversize-but-
+#: valid payloads is salvage (_split_prose_chunk below), not
+#: this cap: no token cap can guarantee a character bound. A
+#: caller-set num_predict already below this cap is respected
+#: (kept); anything higher (including the _content_fill_settings
+#: planner default) is capped for chunk turns only.
+_PROSE_CHUNK_NUM_PREDICT = 1000
 
 
 def _is_prose_fill_target(target: str) -> bool:
@@ -15040,6 +15051,57 @@ def _prose_chunk_payload_shape(
     return content, done, []
 
 
+def _split_prose_chunk(
+    content: str,
+) -> tuple[str, str] | None:
+    """Split oversize prose at a boundary (BACKLOG #104, fix 3).
+
+    Returns (head, remainder) with head at most
+    _PROSE_CHUNK_MAX_CHARS, cut at the last paragraph/line
+    boundary inside the bound, or None when no usable boundary
+    exists (an unbroken run of text stays a defect -- splitting
+    it mid-token would corrupt the file). The boundary must sit
+    in the second half of the window, so a salvaged head is a
+    substantial chunk, not a sliver.
+    """
+    if len(content) <= _PROSE_CHUNK_MAX_CHARS:
+        return content, ""
+    window = content[:_PROSE_CHUNK_MAX_CHARS]
+    cut = max(window.rfind("\n\n"), window.rfind("\n"))
+    if cut < _PROSE_CHUNK_MAX_CHARS // 2:
+        return None
+    head = content[:cut]
+    remainder = content[cut:].lstrip("\n")
+    if not head.strip() or not remainder.strip():
+        return None
+    return head, remainder
+
+
+def _prose_chunk_salvage(
+    payload: dict[str, Any],
+) -> tuple[str, bool] | None:
+    """(content, done) when a payload is salvageable (fix 3).
+
+    Salvageable means: shape-valid except for the bound --
+    "content" is a non-empty string, "done" is a bool (or
+    absent, the legacy done case), the content exceeds
+    _PROSE_CHUNK_MAX_CHARS, and it splits at a usable boundary.
+    Anything else returns None and the ordinary defect path
+    judges it.
+    """
+    content = payload.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return None
+    done = payload.get("done", True)
+    if not isinstance(done, bool):
+        return None
+    if len(content) <= _PROSE_CHUNK_MAX_CHARS:
+        return None
+    if _split_prose_chunk(content) is None:
+        return None
+    return content, done
+
+
 def _fill_prose_node_payload_chunked(
     node: PlanNode,
     intent: str,
@@ -15085,7 +15147,44 @@ def _fill_prose_node_payload_chunked(
     total_attempts = 0
     done = False
     chunk_index = 0
+    # BACKLOG #104 (fix 3): content carried over from a salvaged
+    # oversize payload, emitted as the next chunk(s) locally --
+    # the model already wrote this text, in order; re-asking for
+    # it is what produced the runaway retries at c2c8961/53a26fa.
+    pending_content = ""
+    pending_done = False
     while not done:
+        if pending_content:
+            chunk_index += 1
+            if chunk_index > _PROSE_CHUNK_MAX_COUNT:
+                record_fill_outcome(
+                    phase=attempt_phase,
+                    attempt=total_attempts,
+                    node_id=node.id,
+                    target=target,
+                    intent=intent,
+                    outcome="failed",
+                    errors=[
+                        f"prose fill exceeded {_PROSE_CHUNK_MAX_COUNT} "
+                        "chunks without a chunk signalling completion"
+                    ],
+                )
+                raise LLMResponseError(
+                    f"Content fill for planner node '{node.id}' "
+                    f"(target {target!r}, intent {intent!r}) failed: "
+                    f"prose fill exceeded {_PROSE_CHUNK_MAX_COUNT} "
+                    "bounded chunks without completing the file. "
+                    "No partial content was applied."
+                )
+            split = _split_prose_chunk(pending_content)
+            if split is None:
+                head, pending_content = pending_content, ""
+            else:
+                head, pending_content = split
+            chunks.append(head)
+            if not pending_content:
+                done = pending_done
+            continue
         chunk_index += 1
         if chunk_index > _PROSE_CHUNK_MAX_COUNT:
             record_fill_outcome(
@@ -15197,6 +15296,34 @@ def _fill_prose_node_payload_chunked(
             is_done = False
             defects: list[str] = []
             if payload is not None:
+                salvage = _prose_chunk_salvage(payload)
+                if salvage is not None:
+                    raw_content, raw_done = salvage
+                    split = _split_prose_chunk(raw_content)
+                    assert split is not None  # checked by salvage
+                    head, remainder = split
+                    pending_content = remainder
+                    pending_done = raw_done
+                    chunk_content = head
+                    chunk_done = False
+                    _record_planner_attempt(
+                        phase=attempt_phase,
+                        attempt=total_attempts,
+                        outcome="accepted",
+                        response_text=response_text,
+                        node_id=node.id,
+                        target=target,
+                        intent=intent,
+                        fill_notes=[
+                            f"BACKLOG #104: prose chunk {chunk_index} "
+                            f"salvaged an oversize payload "
+                            f"({len(raw_content)} chars): accepted "
+                            f"{len(head)} chars at a boundary, "
+                            f"{len(remainder)} chars carried to the "
+                            "next chunk"
+                        ],
+                    )
+                    break
                 content, is_done, defects = _prose_chunk_payload_shape(
                     payload
                 )
