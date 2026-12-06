@@ -242,6 +242,73 @@ _VENV_INTERPRETER_SPELLINGS = ("./.venv/bin/python", ".venv/bin/python")
 # imported here — it imports this module).
 _RESOLUTION_SEGMENT_SPLIT_RE = re.compile(r"(\n|&&|\|\||;|\|)")
 
+
+def _split_resolution_segments(command: str) -> list[str]:
+    """Split a bash command on segment separators, quote-aware.
+
+    BACKLOG #116: the regex split above is NOT quote-aware — it
+    split at the ``;`` inside a quoted ``-c "..."`` string (the
+    Task C v3 impact-check commands in C1/C2), the first segment's
+    unterminated quote made shlex raise in
+    _resolve_segment_interpreter, and the interpreter token was
+    silently left unrewritten: the node died in 0.01s with
+    ``./.venv/bin/python: not found`` (phantom exit 127) and the
+    judge misclassified a resolver miss as an unfixable
+    environment failure. Separators (newline, &&, ||, ;, |) now
+    split only OUTSIDE single/double quotes; escapes are honored
+    outside quotes and inside double quotes, single quotes are
+    literal until the closing quote. Parts alternate
+    segment/separator exactly like re.split with a capture group,
+    so the caller reassembles the command byte-identically apart
+    from rewritten tokens.
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    index = 0
+    quote: str | None = None
+    while index < len(command):
+        char = command[index]
+        if quote == "'":
+            buf.append(char)
+            if char == "'":
+                quote = None
+            index += 1
+            continue
+        if quote == '"':
+            if char == "\\" and index + 1 < len(command):
+                buf.append(command[index : index + 2])
+                index += 2
+                continue
+            buf.append(char)
+            if char == '"':
+                quote = None
+            index += 1
+            continue
+        if char in "'\"":
+            quote = char
+            buf.append(char)
+            index += 1
+            continue
+        if char == "\\" and index + 1 < len(command):
+            buf.append(command[index : index + 2])
+            index += 2
+            continue
+        separator: str | None = None
+        if command.startswith("&&", index) or command.startswith("||", index):
+            separator = command[index : index + 2]
+        elif char in "\n;|":
+            separator = char
+        if separator is not None:
+            parts.append("".join(buf))
+            parts.append(separator)
+            buf = []
+            index += len(separator)
+            continue
+        buf.append(char)
+        index += 1
+    parts.append("".join(buf))
+    return parts
+
 # Heredoc detection for span protection: same `cat > target <<MARKER`
 # shape the planner's normalization protects
 # (planner._STRIP_HEREDOC_RE) — a heredoc body is file content, not
@@ -415,7 +482,7 @@ def _resolve_grounded_interpreter(
     if not fallback:
         return command, []
     protected = _resolution_heredoc_spans(command)
-    parts = _RESOLUTION_SEGMENT_SPLIT_RE.split(command)
+    parts = _split_resolution_segments(command)
     out: list[str] = []
     substitutions: list[tuple[str, str]] = []
     offset = 0
@@ -432,7 +499,29 @@ def _resolve_grounded_interpreter(
         out.append(resolved)
         if substitution is not None:
             substitutions.append(substitution)
-    return "".join(out), substitutions
+    resolved_command = "".join(out)
+    # BACKLOG #116: never fail silently into a 127 again — when a
+    # venv interpreter token survives resolution outside the
+    # protected heredoc bodies (a shape the resolver does not
+    # cover: a skip-token segment, an unparseable segment), warn
+    # loudly at execution instead of letting the node die with
+    # "not found" and no trace of the resolver's miss.
+    unprotected = resolved_command
+    for begin, end in sorted(protected, reverse=True):
+        unprotected = unprotected[:begin] + unprotected[end:]
+    if re.search(
+        r"(?<![\w/.-])(?:\./\.venv/bin/python|\.venv/bin/python)\b",
+        unprotected,
+    ):
+        logger.warning(
+            "Grounded interpreter token %s survived resolution "
+            "against repo root %s (no .venv there); the command "
+            "will likely fail with exit 127: %s",
+            _VENV_INTERPRETER_SPELLINGS[0],
+            repo_root,
+            resolved_command[:200],
+        )
+    return resolved_command, substitutions
 
 
 class ExecutorError(RuntimeError):

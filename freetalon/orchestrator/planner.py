@@ -29,6 +29,7 @@ from .contract_clauses import (
     delta_clause_coverage,
     format_clauses_block,
     format_replan_clauses_block,
+    handler_construction_gaps,
     handler_surface_gaps,
     node_clause_declaration,
     normalize_clause_id_declarations,
@@ -1344,6 +1345,28 @@ def _method_surface_records(
                         "Define the missing handlers or dispatch "
                         "every method explicitly "
                         "(handle_one_request / __getattr__)."
+                    ),
+                    node_id=node.id,
+                )
+            )
+        # BACKLOG #116: the handler-construction probe at the
+        # same gate — a pre-filled handler whose store binding
+        # follows a broken pattern (kwargs.pop("store"), a
+        # pre-super() self.server read, an unbound _store) is
+        # declined here instead of breaking every request at
+        # execution (Task C at 57c7643, #115 diagnosis §1/§2).
+        for class_name, problems in handler_construction_gaps(content):
+            records.append(
+                PlanError(
+                    code="handler_construction",
+                    message=(
+                        f"Planner node '{node.id}': handler class "
+                        f"{class_name} binds its store through a "
+                        f"broken construction pattern — "
+                        f"{'; '.join(problems)}. Use the canonical "
+                        "pattern: no custom __init__, handler "
+                        "methods read self.server.store, and "
+                        "make_server assigns server.store = store."
                     ),
                     node_id=node.id,
                 )
@@ -14112,6 +14135,16 @@ def _fill_method_surface_errors(
             "or dispatch every method explicitly "
             "(handle_one_request / __getattr__)."
         )
+    # BACKLOG #116: the fill-level half of the construction gate.
+    for class_name, problems in handler_construction_gaps(content):
+        errors.append(
+            "the filled content binds the handler store through "
+            f"a broken construction pattern: handler class "
+            f"{class_name} in {target} — {'; '.join(problems)}. "
+            "Use the canonical pattern: no custom __init__, "
+            "handler methods read self.server.store, and "
+            "make_server assigns server.store = store."
+        )
     return errors
 
 
@@ -19174,6 +19207,24 @@ def _try_local_repair(
     grounding = edit_grounding_violations(content, new_content)
     if grounding:
         return decline("ungrounded_reference", "; ".join(grounding))
+    # BACKLOG #116 (#115 diagnosis §2): the repair-acceptance
+    # probe — the seam that rewrote LogStreamHandler.__init__
+    # accepted its own equally broken repair because its only
+    # acceptance check for the node was file_exists. A repair
+    # candidate for a handler definition that still trips the
+    # handler-construction probe is declined, not accepted: the
+    # whole-task re-plan gets the failure instead of a shipped
+    # re-break.
+    construction = dict(handler_construction_gaps(new_content))
+    target_class = target.qualified_name.split(".")[0]
+    if (
+        target.qualified_name == target_class
+        or target.qualified_name.endswith(".__init__")
+    ) and construction.get(target_class):
+        return decline(
+            "handler_construction_probe",
+            "; ".join(construction[target_class]),
+        )
     nodes = _local_repair_candidate_nodes(plan, target, new_content)
     workspace = (plan.intent.constraints or {}).get("workspace")
     records, _cheap = _collect_plan_error_records(

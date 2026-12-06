@@ -505,6 +505,10 @@ def _method_surface_guidance_lines(
         "route table does not define for a known route answers "
         "with the contract's response for that route — never the "
         "stdlib 501.",
+        "HANDLER CONSTRUCTION + DISPATCH (probed): no custom "
+        "__init__ (requests serve inside super().__init__()); "
+        "read self.server.store; make_server sets server.store; "
+        "known path + wrong method = 405, not 404.",
     ]
 
 
@@ -1065,6 +1069,384 @@ def handler_surface_gaps(content: str) -> list[tuple[str, list[str]]]:
         missing = [m for m in _EXTRA_METHOD_HANDLERS if m not in methods]
         if missing:
             gaps.append((name, missing))
+    return gaps
+
+
+# ── Handler construction + cross-method dispatch (BACKLOG #116) ──
+#
+# Task C at 57c7643 (#115 diagnosis): all four runs' v1 servers
+# broke the handler↔store binding, and the local-repair seam
+# re-broke it the same way — the seam's acceptance check was
+# file_exists only, so an equally broken repair was accepted.
+# The binding is fragile for a structural reason:
+# BaseHTTPRequestHandler.__init__ serves the request *inside*
+# super().__init__(), so any store capture that runs before
+# super() sees no self.server, and any that runs after it is too
+# late for the request being served. The decidable signatures:
+#   * kwargs.pop("store") in a handler __init__ — make_server
+#     never passes a store kwarg (the handler is constructed by
+#     the server, not by make_server): KeyError on every request,
+#     or None with the defaulted form;
+#   * a read of self.server before the super().__init__() call —
+#     the attribute does not exist yet: AttributeError;
+#   * self.<store attr> assigned None in __init__ and never bound
+#     from anywhere else;
+#   * handler methods reading a channel make_server never binds
+#     (it binds server.<attr>, or a class attribute via type(...),
+#     while the methods read the other one).
+# The canonical pattern — no custom __init__, methods read
+# self.server.store, make_server assigns server.store = store —
+# reports no gaps, as does the class-attribute pattern (methods
+# read self.<attr>, the class or a type(...) binding provides it).
+
+
+def _class_base_names(class_node: ast.ClassDef) -> list[str]:
+    names: list[str] = []
+    for base in class_node.bases:
+        if isinstance(base, ast.Name):
+            names.append(base.id)
+        elif isinstance(base, ast.Attribute):
+            names.append(base.attr)
+    return names
+
+
+def _is_handler_class(
+    classes: dict[str, ast.ClassDef], class_node: ast.ClassDef, seen: frozenset
+) -> bool:
+    for name in _class_base_names(class_node):
+        if name.endswith("RequestHandler"):
+            return True
+        parent = classes.get(name)
+        if parent is not None and name not in seen:
+            if _is_handler_class(classes, parent, seen | {name}):
+                return True
+    return False
+
+
+def _effective_methods(
+    classes: dict[str, ast.ClassDef], class_node: ast.ClassDef, seen: frozenset
+) -> dict[str, ast.FunctionDef | ast.AsyncFunctionDef]:
+    methods: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for name in _class_base_names(class_node):
+        parent = classes.get(name)
+        if parent is not None and name not in seen:
+            methods.update(_effective_methods(classes, parent, seen | {name}))
+    for stmt in class_node.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            methods[stmt.name] = stmt
+    return methods
+
+
+def _make_server_bindings(tree: ast.Module) -> set[tuple[str, str]] | None:
+    """The store channels make_server binds, or None if absent.
+
+    ("server", attr) for ``server.<attr> = ...`` assignments,
+    ("class", key) for ``type("Bound", ..., {"key": ...})``
+    class-attribute bindings.
+    """
+    bindings: set[tuple[str, str]] = set()
+    found = False
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.FunctionDef) and node.name == "make_server"):
+            continue
+        found = True
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Assign):
+                for target in sub.targets:
+                    if isinstance(target, ast.Attribute):
+                        bindings.add(("server", target.attr))
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "type"
+            ):
+                for arg in sub.args:
+                    if isinstance(arg, ast.Dict):
+                        for key in arg.keys:
+                            if isinstance(key, ast.Constant) and isinstance(
+                                key.value, str
+                            ):
+                                bindings.add(("class", key.value))
+    return bindings if found else None
+
+
+def handler_construction_gaps(content: str) -> list[tuple[str, list[str]]]:
+    """Per-class handler-construction defects in one file's source.
+
+    Returns (class name, problems) for every request-handler
+    class whose store binding follows one of the broken patterns
+    in the section comment above. Unparseable content and the
+    canonical patterns report no gaps.
+    """
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    classes = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
+    if not classes:
+        return []
+    bindings = _make_server_bindings(tree)
+    gaps: list[tuple[str, list[str]]] = []
+    for name, class_node in classes.items():
+        if not _is_handler_class(classes, class_node, frozenset({name})):
+            continue
+        problems: list[str] = []
+        methods = _effective_methods(classes, class_node, frozenset({name}))
+        class_attrs = {
+            target.id
+            for stmt in class_node.body
+            if isinstance(stmt, ast.Assign)
+            for target in stmt.targets
+            if isinstance(target, ast.Name)
+        }
+        init = methods.get("__init__")
+        init_store_attrs: set[str] = set()
+        if init is not None:
+            super_index = len(init.body)
+            for idx, stmt in enumerate(init.body):
+                if any(
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "__init__"
+                    and isinstance(sub.func.value, ast.Call)
+                    and isinstance(sub.func.value.func, ast.Name)
+                    and sub.func.value.func.id == "super"
+                    for sub in ast.walk(stmt)
+                ):
+                    super_index = idx
+                    break
+            for sub in ast.walk(init):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "pop"
+                    and isinstance(sub.func.value, ast.Name)
+                    and sub.func.value.id == "kwargs"
+                    and sub.args
+                    and isinstance(sub.args[0], ast.Constant)
+                    and sub.args[0].value == "store"
+                ):
+                    defaulted = len(sub.args) > 1 or bool(sub.keywords)
+                    problems.append(
+                        "handler __init__ captures the store via "
+                        "kwargs.pop('store'"
+                        + (", None)" if defaulted else ")")
+                        + " — make_server never passes a store kwarg "
+                        "(the server constructs the handler), so the "
+                        "store is "
+                        + ("None" if defaulted else "a KeyError")
+                        + " on every request"
+                    )
+                if isinstance(sub, ast.Attribute) and isinstance(
+                    sub.value, ast.Name
+                ) and sub.value.id == "self":
+                    init_store_attrs.add(sub.attr)
+            for stmt in init.body[:super_index]:
+                if any(
+                    isinstance(sub, ast.Attribute)
+                    and isinstance(sub.value, ast.Name)
+                    and sub.value.id == "self"
+                    and sub.attr == "server"
+                    for sub in ast.walk(stmt)
+                ):
+                    problems.append(
+                        "handler __init__ reads self.server before "
+                        "super().__init__() — the attribute does not "
+                        "exist yet (AttributeError on every request)"
+                    )
+                    break
+            none_attrs = {
+                target.attr
+                for sub in ast.walk(init)
+                if isinstance(sub, ast.Assign)
+                and isinstance(sub.value, ast.Constant)
+                and sub.value.value is None
+                for target in sub.targets
+                if isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+                and "store" in target.attr
+            }
+            bound_attrs = {
+                target.attr
+                for sub in ast.walk(init)
+                if isinstance(sub, ast.Assign)
+                and not (
+                    isinstance(sub.value, ast.Constant) and sub.value.value is None
+                )
+                for target in sub.targets
+                if isinstance(target, ast.Attribute)
+                and isinstance(target.value, ast.Name)
+                and target.value.id == "self"
+            }
+            for attr in sorted(none_attrs - bound_attrs):
+                problems.append(
+                    f"handler __init__ assigns self.{attr} = None and "
+                    "never binds it from the server — every "
+                    "store-backed route raises AttributeError"
+                )
+        read_store_attrs: set[str] = set()
+        server_read_attrs: set[str] = set()
+        for method_name, method in methods.items():
+            if method_name == "__init__":
+                continue
+            for sub in ast.walk(method):
+                if not isinstance(sub, ast.Attribute):
+                    continue
+                if (
+                    isinstance(sub.value, ast.Attribute)
+                    and isinstance(sub.value.value, ast.Name)
+                    and sub.value.value.id == "self"
+                    and sub.value.attr == "server"
+                ):
+                    server_read_attrs.add(sub.attr)
+                elif (
+                    isinstance(sub.value, ast.Name)
+                    and sub.value.id == "self"
+                    and "store" in sub.attr
+                ):
+                    read_store_attrs.add(sub.attr)
+        for attr in sorted(read_store_attrs):
+            if attr in class_attrs:
+                continue  # the class-attribute channel works
+            if attr in init_store_attrs and not any(
+                attr in problem for problem in problems
+            ):
+                problems.append(
+                    f"handler methods read self.{attr}, which is "
+                    "captured only in __init__ — the request is "
+                    "served inside super().__init__(), so the "
+                    "capture is missing or too late; read "
+                    "self.server.store instead (no custom __init__)"
+                )
+        if bindings is not None:
+            for attr in sorted(server_read_attrs):
+                if ("server", attr) not in bindings:
+                    problems.append(
+                        f"handler methods read self.server.{attr} but "
+                        f"make_server never binds it (it binds "
+                        f"{sorted(bindings) or 'nothing'}) — the "
+                        "binding channel and the read channel differ"
+                    )
+        if problems:
+            gaps.append((name, problems))
+    return gaps
+
+
+def _dispatch_served_paths(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Path literals one dispatch method serves.
+
+    Literals compared against the request path, plus startswith
+    prefixes, normalized without a trailing slash.
+    """
+    paths: set[str] = set()
+    for sub in ast.walk(func):
+        if isinstance(sub, ast.Compare):
+            for operand in [sub.left, *sub.comparators]:
+                if (
+                    isinstance(operand, ast.Constant)
+                    and isinstance(operand.value, str)
+                    and operand.value.startswith("/")
+                ):
+                    paths.add(operand.value.rstrip("/") or "/")
+        if (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and sub.func.attr == "startswith"
+            and sub.args
+            and isinstance(sub.args[0], ast.Constant)
+            and isinstance(sub.args[0].value, str)
+            and sub.args[0].value.startswith("/")
+        ):
+            paths.add(sub.args[0].value.rstrip("/") or "/")
+    return paths
+
+
+def cross_method_dispatch_gaps(
+    content: str,
+) -> list[tuple[str, str, list[str]]]:
+    """Per-dispatch 405 gaps in one file's source text (BACKLOG #116).
+
+    Returns (class name, method name, known-but-unserved paths)
+    for every do_*/_handle_* dispatch that neither serves nor
+    answers 405 for a path some other dispatch of the same
+    handler serves: a known path with the wrong method must
+    answer 405, not fall through to the dispatch's 404 branch
+    (Task C at 57c7643: POST /stats and GET /ingest answered 404;
+    the one passing run carried explicit 405 branches in both
+    dispatches). A dispatch containing a 405 response answers
+    for the wrong-method case and reports no gap.
+    """
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    classes = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
+    gaps: list[tuple[str, str, list[str]]] = []
+    for name, class_node in classes.items():
+        if not _is_handler_class(classes, class_node, frozenset({name})):
+            continue
+        methods = _effective_methods(classes, class_node, frozenset({name}))
+        dispatches = {
+            method_name: method
+            for method_name, method in methods.items()
+            if method_name.startswith("do_") or method_name.startswith("_handle_")
+        }
+        served = {
+            method_name: _dispatch_served_paths(method)
+            for method_name, method in dispatches.items()
+        }
+        has_405 = {
+            method_name: any(
+                isinstance(sub, ast.Constant) and sub.value == 405
+                for sub in ast.walk(method)
+            )
+            for method_name, method in dispatches.items()
+        }
+        # Delegation: do_GET commonly forwards to a _handle_get
+        # helper — the delegating method serves (and 405s) what
+        # its target serves. Resolve to a fixpoint.
+        delegates = {
+            method_name: {
+                sub.func.attr
+                for sub in ast.walk(method)
+                if isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "self"
+                and sub.func.attr in dispatches
+            }
+            for method_name, method in dispatches.items()
+        }
+        changed = True
+        while changed:
+            changed = False
+            for method_name, targets in delegates.items():
+                for target in targets:
+                    if not served[target] <= served[method_name]:
+                        served[method_name] |= served[target]
+                        changed = True
+                    if has_405[target] and not has_405[method_name]:
+                        has_405[method_name] = True
+                        changed = True
+        known: set[str] = set()
+        for paths in served.values():
+            known |= paths
+        for method_name, method in dispatches.items():
+            missing = sorted(known - served[method_name])
+            if not missing:
+                continue
+            if has_405[method_name]:
+                continue
+            gaps.append((name, method_name, missing))
     return gaps
 
 
