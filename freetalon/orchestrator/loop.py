@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .contract_clauses import (
+    CLAUSES_METADATA_KEY,
     PROBE_RESULTS_METADATA_KEY,
     WAIVERS_METADATA_KEY,
     clause_states,
@@ -935,6 +936,15 @@ class LoopRunner:
                 pinned_contract = plan.metadata.get("module_contract")
                 if pinned_contract:
                     brief["module_contract"] = pinned_contract
+                # BACKLOG #113 Fix A: the accepted plan's frozen
+                # clause list rides the same metadata -> brief
+                # channel, so the re-plan judges the SAME clause
+                # ids the verdict gate will — re-extracting specs
+                # against the current worktree drifts every id
+                # when the run created a goal-named file (#112).
+                pinned_clauses = plan.metadata.get(CLAUSES_METADATA_KEY)
+                if pinned_clauses:
+                    brief[CLAUSES_METADATA_KEY] = pinned_clauses
                 # Campaign build #6: the current version's clause-
                 # probe failures ride every re-plan brief verbatim
                 # (clause id, probe kind, detail) — the judge's
@@ -2403,6 +2413,14 @@ class LoopRunner:
         clauses = clauses_from_metadata(plan.metadata)
         if not clauses:
             return verdict, detail
+        # BACKLOG #113 Fix C: when the clause gate decides the
+        # verdict, the base PASS headline "no success measures
+        # declared" mislabels the driver — measures are
+        # structurally empty for bash/scaffold plans (#112).
+        # Suppress the phrase; the clause accounting below names
+        # the real driver. No measures are synthesized.
+        if detail == "plan completed; no success measures declared":
+            detail = "plan completed"
         waivers_raw = (plan.metadata or {}).get(WAIVERS_METADATA_KEY)
         waivers = waivers_raw if isinstance(waivers_raw, dict) else None
         probe_results = (plan.metadata or {}).get(PROBE_RESULTS_METADATA_KEY)

@@ -25,6 +25,7 @@ from .contract_clauses import (
     clause_coverage_errors,
     clause_delta_errors,
     clauses_for_specs,
+    clauses_from_metadata,
     delta_clause_coverage,
     format_clauses_block,
     format_replan_clauses_block,
@@ -18085,7 +18086,17 @@ def _replan_from_brief(
     # per-version and unchanged: the verdict gate and the next
     # brief recompute every clause's state from the new version's
     # own nodes, so a dropped clause re-opens instead of passing.
-    clauses = clauses_for_specs(specs)
+    # BACKLOG #113 Fix A: the frozen list is the one stamped into
+    # the accepted plan's metadata and carried on the brief by the
+    # loop — NOT a re-extraction against the current worktree. A
+    # run that creates a goal-named file (v1 wrote DECISIONS.md)
+    # otherwise turns a single-spec contract into a multi-spec one
+    # at re-plan time and every clause id gains a stem prefix, so
+    # the verdict gate (which judges the stamped bare list) finds
+    # no coverage at all (#112). Fall back to re-extraction only
+    # when no stamped list rides the brief.
+    stamped_clauses = clauses_from_metadata(brief)
+    clauses = stamped_clauses if stamped_clauses else clauses_for_specs(specs)
     required_clause_ids = _replan_required_clause_ids(brief, clauses)
     clauses_section = ""
     if clauses:

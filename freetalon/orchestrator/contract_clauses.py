@@ -235,6 +235,35 @@ def node_clause_declaration(node: "PlanNode") -> tuple[list[str], list[str], str
     return parsed["implements"], parsed["verifies"], None
 
 
+def _clause_has_probes(clause: dict[str, Any]) -> bool:
+    """True when the system's probes mechanically check this clause.
+
+    Mirrors run_contract_probes' static surface: a clause with
+    declared files or a pinned method surface produces probe
+    records; a clause with neither rides its verification node
+    alone (BACKLOG #113, Fix B).
+    """
+    return bool(clause.get("declared_files")) or bool(
+        clause.get("method_surface")
+    )
+
+
+def _node_is_presence_only(node: "PlanNode") -> bool:
+    """True when a node's criteria are ALL presence/content checks.
+
+    The #96 rule from clause_states.node_passed, mirrored for
+    plan-time validation (BACKLOG #113, Fix B): file_exists /
+    file_matches prove the artifact exists, never the behaviour.
+    A node with no criteria is not presence-only.
+    """
+    criteria = node.criteria or []
+    return bool(criteria) and all(
+        isinstance(c, dict)
+        and str(c.get("type", "")) in _PRESENCE_ONLY_CRITERION_TYPES
+        for c in criteria
+    )
+
+
 def _clause_number_token(clause_id: str) -> str | None:
     """The C<NN> token an id carries, or None (build #28).
 
@@ -295,6 +324,18 @@ def normalize_clause_id_declarations(
                         for frozen_id in frozen
                         if frozen_id.startswith(item)
                     ]
+                    if len(candidates) != 1:
+                        # BACKLOG #113 defense in depth: a
+                        # multi-spec re-extraction prefixes a frozen
+                        # bare id with a spec stem (contract-C01-...
+                        # for C01-...); an emitted id whose tail after
+                        # a "<stem>-" prefix uniquely equals one
+                        # frozen id names that clause unambiguously.
+                        candidates = [
+                            frozen_id
+                            for frozen_id in frozen
+                            if item.endswith("-" + frozen_id)
+                        ]
                     if len(candidates) == 1:
                         records.append(
                             {
@@ -390,6 +431,7 @@ def clause_coverage_errors(
                     _unknown_clause_id_error(node.id, clause_id, clauses)
                 )
     coverage = coverage_map(nodes)
+    nodes_by_id = {node.id: node for node in nodes}
     for clause in clauses:
         clause_id = str(clause["id"])
         entry = coverage.get(clause_id) or {"implement": [], "verify": []}
@@ -406,6 +448,25 @@ def clause_coverage_errors(
                 "has no verification node — declare it in the "
                 '"verifies" list of the node whose tests or checks '
                 "prove it (inputs.clauses)"
+            )
+        elif entry["verify"] and not _clause_has_probes(clause) and all(
+            _node_is_presence_only(nodes_by_id[nid])
+            for nid in entry["verify"]
+            if nid in nodes_by_id
+        ):
+            # BACKLOG #113 Fix B (mirrors #96 at acceptance time):
+            # a presence-only node cannot satisfy "verifies" for a
+            # probe-less clause — the verdict side already refuses
+            # it, so the plan is rejected here, naming the fix.
+            errors.append(
+                f"contract clause {clause_id} ({clause.get('heading')}) "
+                "is verified only by presence-only node(s) "
+                f"({', '.join(entry['verify'])}): a node whose "
+                "criteria are all file_exists/file_matches proves "
+                "the artifact exists, not the behaviour, and this "
+                "clause has no system probe — declare it in the "
+                '"verifies" list of the node that runs the tests '
+                "or checks that prove it (inputs.clauses)"
             )
     return errors
 
@@ -640,6 +701,8 @@ def clause_delta_errors(
                     _unknown_clause_id_error(node.id, clause_id, clauses)
                 )
     coverage = coverage_map(nodes)
+    delta_nodes_by_id = {node.id: node for node in nodes}
+    clauses_by_id = {str(c["id"]): c for c in clauses}
     probe_by_clause = _failed_probes_by_clause(probe_failures)
     for clause_id in required:
         entry = coverage.get(clause_id) or {"implement": [], "verify": []}
@@ -668,6 +731,27 @@ def clause_delta_errors(
             if records:
                 message += _probe_gate_verifies_suffix(records)
             errors.append(message)
+        elif entry["verify"] and not _clause_has_probes(
+            clauses_by_id.get(clause_id) or {}
+        ) and all(
+            _node_is_presence_only(delta_nodes_by_id[nid])
+            for nid in entry["verify"]
+            if nid in delta_nodes_by_id
+        ):
+            # BACKLOG #113 Fix B, delta form: same #96 mirror as
+            # clause_coverage_errors — a presence-only verifier
+            # does not verify a probe-less open clause.
+            errors.append(
+                f"open contract clause {clause_id} "
+                f"({headings.get(clause_id)}) is verified only by "
+                "presence-only node(s) "
+                f"({', '.join(entry['verify'])}): a node whose "
+                "criteria are all file_exists/file_matches proves "
+                "the artifact exists, not the behaviour, and this "
+                "clause has no system probe — declare it in the "
+                '"verifies" list of the node that runs the tests '
+                "or checks that prove it (inputs.clauses)"
+            )
     return errors
 
 
