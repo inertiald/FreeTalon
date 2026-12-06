@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import os
 import re
 import signal
@@ -258,6 +259,136 @@ def _process_group_members(pgid: int) -> dict[int, int]:
     return members
 
 
+
+def _proc_starttime(pid: int) -> int | None:
+    """The /proc starttime (field 22) of *pid*, or None if it is gone."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        rest = stat.rsplit(")", 1)[1].split()
+        return int(rest[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def default_pgid_registry_path() -> Path:
+    """Where the durable in-flight process-group registry lives."""
+    env = os.environ.get("FREETALON_PGID_REGISTRY")
+    if env:
+        return Path(env)
+    return Path(tempfile.gettempdir()) / "freetalon-pgid-registry.jsonl"
+
+
+class DurableProcessGroupRegistry:
+    """On-disk registry of in-flight bash process groups (INTAKE #31 fix D).
+
+    The bash claw spawns shells with ``start_new_session=True``, so each
+    shell is its own process-group leader. Before this registry, an
+    in-flight group was recorded nowhere durable: if the exam/loop
+    process was SIGKILLed, its record of the group died with it and the
+    orphaned shell (reparented to init) was unreapable. The bash handler
+    now registers each group here at spawn and removes the entry when
+    the shell exits with no survivors, so a later, separate reaper
+    process can find and terminate groups whose owner died.
+    """
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+
+    def register(self, entry: dict[str, Any]) -> None:
+        """Append one spawn entry (single O_APPEND write)."""
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            line = json.dumps(entry) + "\n"
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+            try:
+                os.write(fd, line.encode())
+            finally:
+                os.close(fd)
+        except OSError:
+            pass  # best effort: registration must never break the node
+
+    def entries(self) -> list[dict[str, Any]]:
+        """All registry entries (latest per pgid wins)."""
+        latest: dict[int, dict[str, Any]] = {}
+        try:
+            lines = self.path.read_text().splitlines()
+        except OSError:
+            return []
+        for line in lines:
+            try:
+                entry = json.loads(line)
+                latest[int(entry["pgid"])] = entry
+            except (ValueError, KeyError, TypeError):
+                continue
+        return list(latest.values())
+
+    def unregister(self, pgid: int) -> None:
+        """Drop *pgid*'s entry (rewrite without it)."""
+        remaining = [e for e in self.entries() if int(e["pgid"]) != pgid]
+        self._rewrite(remaining)
+
+    def reap(self, *, grace_s: float = 2.0) -> int:
+        """Terminate every registered group that still has live members.
+
+        Safety: a group is signalled only when its recorded leader is
+        either still present with the recorded starttime, or already
+        dead while the group lives on (orphaned members). If the leader
+        pid is present with a DIFFERENT starttime, the id was recycled
+        by an unrelated process and the entry is dropped unsignalled.
+        Returns the number of groups terminated. Callers must only reap
+        registries whose owning run is known dead.
+        """
+        reaped = 0
+        for entry in self.entries():
+            pgid = int(entry["pgid"])
+            members = _process_group_members(pgid)
+            if not members:
+                continue
+            leader_start = members.get(int(entry.get("pid", pgid)))
+            if leader_start is not None and leader_start != entry.get("starttime"):
+                continue  # recycled leader id: not our group anymore
+            reaped += 1
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                continue
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                if not _process_group_members(pgid):
+                    break
+                time.sleep(0.05)
+            if _process_group_members(pgid):
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except OSError:
+                    pass
+        self._rewrite([])
+        return reaped
+
+    def _rewrite(self, entries: list[dict[str, Any]]) -> None:
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            tmp.write_text("".join(json.dumps(e) + "\n" for e in entries))
+            tmp.replace(self.path)
+        except OSError:
+            pass
+
+
+def reap_orphaned_process_groups(
+    registry_path: Path | str | None = None, *, grace_s: float = 2.0
+) -> int:
+    """Reap groups left in the durable registry by a dead owner process.
+
+    This is the entry point a startup/keeper sweeper (a DIFFERENT process
+    from the one that died) calls: it reads the on-disk registry, verifies
+    each group against /proc, terminates the orphans, and clears their
+    entries. Returns the number of groups terminated.
+    """
+    path = Path(registry_path) if registry_path else default_pgid_registry_path()
+    return DurableProcessGroupRegistry(path).reap(grace_s=grace_s)
+
+
 class _DetachedProcessGroups:
     """Process groups that outlived the bash node that spawned them.
 
@@ -335,7 +466,17 @@ class _DetachedProcessGroups:
 
 
 class ToolRegistry:
-    def __init__(self, *, strict: bool = True, scaffolder: Any | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        strict: bool = True,
+        scaffolder: Any | None = None,
+        pgid_registry_path: Path | str | None = None,
+    ) -> None:
+        self._pgid_registry_path = (
+            Path(pgid_registry_path) if pgid_registry_path else None
+        )
+        self._active_pgid_registry: DurableProcessGroupRegistry | None = None
         self._strict = strict
         self._handlers: dict[str, AsyncHandler] = {}
         self._scaffolder = scaffolder
@@ -376,6 +517,24 @@ class ToolRegistry:
     ) -> None:
         """Register a Docker-run handler for *capability*."""
         self._handlers[capability] = _make_docker_handler(image, extra_args, timeout)
+
+    def _pgid_registry_for(self, inputs: dict[str, Any]) -> DurableProcessGroupRegistry:
+        """Registry for one bash invocation: explicit path wins, then the
+        run dir, then the node workdir, then the default durable path."""
+        if self._pgid_registry_path is not None:
+            registry = DurableProcessGroupRegistry(self._pgid_registry_path)
+        elif inputs.get("run_dir"):
+            registry = DurableProcessGroupRegistry(
+                Path(str(inputs["run_dir"])) / "pgid-registry.jsonl"
+            )
+        elif inputs.get("workdir"):
+            registry = DurableProcessGroupRegistry(
+                Path(str(inputs["workdir"])) / ".pgid-registry.jsonl"
+            )
+        else:
+            registry = DurableProcessGroupRegistry(default_pgid_registry_path())
+        self._active_pgid_registry = registry
+        return registry
 
     def _register_default_claws(self) -> None:
         """Register essential built-in capabilities."""
@@ -470,6 +629,21 @@ class ToolRegistry:
                     cwd=workdir or None,
                     start_new_session=True,
                 )
+                # INTAKE #31 fix D: record the in-flight group on disk
+                # AT SPAWN. If this process is SIGKILLed, the entry
+                # survives and a later reaper can find the orphan.
+                pgid_registry = self._pgid_registry_for(inputs)
+                pgid_registry.register(
+                    {
+                        "pgid": proc.pid,
+                        "pid": proc.pid,
+                        "starttime": _proc_starttime(proc.pid),
+                        "workdir": workdir,
+                        "run_id": inputs.get("run_id"),
+                        "command": str(cmd)[:200],
+                        "spawned_at": time.time(),
+                    }
+                )
                 timed_out = False
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=timeout)
@@ -480,12 +654,22 @@ class ToolRegistry:
                         await asyncio.wait_for(proc.wait(), timeout=5)
                     except Exception:  # noqa: BLE001 - best effort reap
                         pass
+                if timed_out:
+                    # The group was just killed; its registry entry is
+                    # spent.
+                    pgid_registry.unregister(proc.pid)
                 if not timed_out:
                     # The shell exited on its own; anything it
                     # backgrounded is still alive in its process group
                     # (the shell's pid). Record survivors so the
                     # executor reaps them at run end.
                     self._detached_groups.record(proc.pid)
+                    if not _process_group_members(proc.pid):
+                        # Nothing survived the shell: normal exit, so
+                        # the durable entry is cleaned here. If members
+                        # survive, the entry STAYS so a reaper can find
+                        # the group even if this process dies first.
+                        pgid_registry.unregister(proc.pid)
                 out_file.seek(0)
                 err_file.seek(0)
                 stdout = out_file.read()
@@ -542,7 +726,12 @@ class ToolRegistry:
         were terminated; 0 when nothing was backgrounded or everything
         already exited on its own.
         """
-        return self._detached_groups.sweep()
+        pending_pgids = list(self._detached_groups.pending())
+        swept = self._detached_groups.sweep()
+        if self._active_pgid_registry is not None:
+            for pgid in pending_pgids:
+                self._active_pgid_registry.unregister(pgid)
+        return swept
 
     def resolve(self, capability: str, node_inputs: dict[str, Any] | None = None) -> AsyncHandler:
         """Return the handler for capability, scaffolding dynamically if missing."""
