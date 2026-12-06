@@ -60,7 +60,7 @@ NODE_USER = "node"
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.6"
+CONSOLE_VERSION = "3.7"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -1154,15 +1154,80 @@ def _metrics_sample():
     }
 
 
+
+# Root of the PCI sysfs tree, a module constant so tests can point
+# the enumeration at a fixture tree; production reads the real one.
+_PCI_SYSFS_ROOT = "/sys/bus/pci/devices"
+
+_PCI_HEX_DIGITS = frozenset("0123456789abcdef")
+
+
+def _pci_hex(path):
+    """One sysfs PCI attribute (vendor / device / class) as its
+    normalized "0x..." string, or None when unreadable or malformed."""
+    try:
+        with open(path) as fh:
+            raw = fh.read().strip().lower()
+    except OSError:
+        return None
+    digits = raw[2:] if raw.startswith("0x") else ""
+    if not digits or any(c not in _PCI_HEX_DIGITS for c in digits):
+        return None
+    return raw
+
+
+def _pci_devices(root=None):
+    """Enumerate PCI devices from sysfs: one {"address", "vendor",
+    "device", "class"} entry per device, sorted by address. A device
+    whose attributes cannot be read is skipped -- a partial inventory
+    is honest; a fabricated entry is not."""
+    base_root = root or _PCI_SYSFS_ROOT
+    try:
+        names = sorted(os.listdir(base_root))
+    except OSError:
+        return []
+    devices = []
+    for name in names:
+        base = os.path.join(base_root, name)
+        vendor = _pci_hex(os.path.join(base, "vendor"))
+        device = _pci_hex(os.path.join(base, "device"))
+        klass = _pci_hex(os.path.join(base, "class"))
+        if vendor is None or device is None or klass is None:
+            continue
+        devices.append(
+            {"address": name, "vendor": vendor, "device": device, "class": klass}
+        )
+    return devices
+
+
+def _is_gpu_class(klass):
+    """Display-class PCI devices (class 0x03xxxx -- VGA, XGA, 3D and
+    other display controllers) are the fleet's GPUs."""
+    return isinstance(klass, str) and klass.startswith("0x03")
+
+
+def _hardware_inventory(root=None):
+    """The node's hardware inventory for the fleet report (BACKLOG
+    #120): every PCI device, with the display-class subset broken
+    out as "gpus". Sampled fresh on each report like the metrics, so
+    a card fitted at a maintenance stop appears without a console
+    restart; the control side keeps the latest inventory per node."""
+    devices = _pci_devices(root)
+    return {
+        "pci": devices,
+        "gpus": [entry for entry in devices if _is_gpu_class(entry["class"])],
+    }
+
+
 def report_update_state(result=None, bundle_version=None):
     """Tell the control side who this node is and where its updates
     stand. Best effort and silent on failure — the next poll retries,
     and the fleet state on the control side is informational.
 
-    Every report also carries a metrics sample (see _metrics_sample);
-    the updater thread reports once per poll cycle even when nothing
-    was applied, which is what keeps the dashboard's per-node metrics
-    live."""
+    Every report also carries a metrics sample (see _metrics_sample)
+    and a hardware inventory (see _hardware_inventory); the updater
+    thread reports once per poll cycle even when nothing was applied,
+    which is what keeps the dashboard's per-node metrics live."""
     state = _load_update_state()
     if result is not None:
         state["last_result"] = result
@@ -1171,6 +1236,10 @@ def report_update_state(result=None, bundle_version=None):
         metrics = _metrics_sample()
     except Exception:
         metrics = None
+    try:
+        hardware = _hardware_inventory()
+    except Exception:
+        hardware = None
     payload = {
         "machine_id": _machine_id(),
         "hostname": node_name(),
@@ -1183,6 +1252,7 @@ def report_update_state(result=None, bundle_version=None):
         "last_detail": state.get("last_detail"),
         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "metrics": metrics,
+        "hardware": hardware,
     }
     status, _body = _http_json("%s/fleet/report" % UPDATE_BASE.rstrip("/"),
                                 payload=payload)

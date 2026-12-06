@@ -86,6 +86,64 @@ def _clean_metrics(raw: Any) -> dict[str, Any] | None:
     return out
 
 
+
+# The hardware-inventory contract (BACKLOG #120): a report may carry
+# a "hardware" object -- the node's PCI enumeration, sampled by the
+# console (3.7+). Entries are stored only in one exact shape (sysfs
+# address + 0x-prefixed hex fields), so the fleet state keeps one
+# trustworthy inventory per node; anything else a node sends is
+# dropped. The GPU subset is re-derived here from the class field
+# rather than trusted from the report, so the stored "gpus" list can
+# never disagree with the stored "pci" list.
+_HARDWARE_MAX_DEVICES = 256
+_PCI_ADDRESS_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
+_PCI_HEX_RES = {
+    "vendor": re.compile(r"^0x[0-9a-f]{4}$"),
+    "device": re.compile(r"^0x[0-9a-f]{4}$"),
+    "class": re.compile(r"^0x[0-9a-f]{6}$"),
+}
+
+
+def _clean_pci_entry(raw: Any) -> dict[str, str] | None:
+    """One PCI entry in the stored shape, or None when malformed."""
+    if not isinstance(raw, dict):
+        return None
+    address = raw.get("address")
+    if not isinstance(address, str) or not _PCI_ADDRESS_RE.fullmatch(
+        address.lower()
+    ):
+        return None
+    entry = {"address": address.lower()}
+    for key, pattern in _PCI_HEX_RES.items():
+        value = raw.get(key)
+        if not isinstance(value, str) or not pattern.fullmatch(value.lower()):
+            return None
+        entry[key] = value.lower()
+    return entry
+
+
+def _clean_hardware(raw: Any) -> dict[str, Any] | None:
+    """Whitelist + type-check a report's hardware inventory.
+
+    Returns None when the report carries no hardware object at all.
+    Malformed entries are dropped individually; the GPU list is
+    re-derived from the surviving entries' class fields."""
+    if not isinstance(raw, dict):
+        return None
+    raw_pci = raw.get("pci")
+    if not isinstance(raw_pci, list):
+        return None
+    devices = []
+    for item in raw_pci[:_HARDWARE_MAX_DEVICES]:
+        entry = _clean_pci_entry(item)
+        if entry is not None:
+            devices.append(entry)
+    return {
+        "pci": devices,
+        "gpus": [d for d in devices if d["class"].startswith("0x03")],
+    }
+
+
 class FleetError(Exception):
     """Base class for fleet update channel errors."""
 
@@ -319,6 +377,7 @@ class FleetStore:
         if not _MACHINE_ID_RE.fullmatch(machine_id or ""):
             raise InvalidBundle("machine_id must be 32 lowercase hex characters")
         metrics = _clean_metrics(report.get("metrics"))
+        hardware = _clean_hardware(report.get("hardware"))
         entry = {
             "machine_id": machine_id,
             "hostname": report.get("hostname"),
@@ -337,6 +396,12 @@ class FleetStore:
                 # reports) must not erase the last known sample.
                 metrics = node.get("metrics")
             entry["metrics"] = metrics
+            if hardware is None:
+                # Same rule as metrics: a report with no hardware
+                # (pre-3.7 consoles) must not erase the last known
+                # inventory.
+                hardware = node.get("hardware")
+            entry["hardware"] = hardware
             outcome_changed = not node or any(
                 entry[key] != node.get(key)
                 for key in ("bundle_version", "last_result", "last_detail")
@@ -357,7 +422,7 @@ class FleetStore:
             for key in (
                 "machine_id", "hostname", "mac", "console_version",
                 "bundle_version", "last_result", "last_detail",
-                "reported_at", "received_at", "metrics",
+                "reported_at", "received_at", "metrics", "hardware",
             )
         }
 

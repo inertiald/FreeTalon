@@ -208,6 +208,17 @@ node's own account of its console/bundle versions and last apply
 outcome — informational, on a sealed segment, following the same
 unauthenticated node posture as `register`.
 
+Hardware inventory (backlog #120): consoles 3.7+ also carry a
+"hardware" object on every report -- the node's PCI enumeration
+({"pci": [{"address", "vendor", "device", "class"}], "gpus": [...]},
+hex fields in sysfs form). `updates.py` stores it per node in the
+fleet state under the same keep-last-known rule as metrics: entries
+are shape-checked individually, the "gpus" subset (display class
+0x03xxxx) is re-derived server-side from the class field, and a
+report without hardware never erases the stored inventory. The
+operator view (`GET /fleet`) exposes it as the node's "hardware"
+key, alongside "metrics".
+
 Off-node guided help (backlog #100): the `/fleet/help` routes serve
 the guided-diagnostics flows for symptoms a person at the affected
 node cannot possibly read on that node -- `screen-blank` ("Screen is

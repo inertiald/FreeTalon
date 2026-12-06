@@ -256,6 +256,110 @@ class FleetStoreTests(unittest.TestCase):
         )
         self.assertEqual(view["metrics"]["cpu_load"], 0.9)
 
+    def test_report_with_hardware_round_trip(self) -> None:
+        pci = [
+            {"address": "0000:00:00.0", "vendor": "0x8086",
+             "device": "0x9a14", "class": "0x060000"},
+            {"address": "0000:01:00.0", "vendor": "0x10de",
+             "device": "0x1b38", "class": "0x030000"},
+            {"address": "0000:02:00.0", "vendor": "0x1002",
+             "device": "0x6939", "class": "0x030200"},
+        ]
+        view = self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-9c42",
+                "console_version": "3.7",
+                "bundle_version": "2026.12.06-2",
+                "last_result": "applied",
+                "at": "2026-12-06T23:20:00Z",
+                # The node's own "gpus" claim is not trusted; the
+                # stored subset is re-derived from the class fields.
+                "hardware": {"pci": pci, "gpus": []},
+            },
+        )
+        self.assertEqual(view["hardware"]["pci"], pci)
+        self.assertEqual(view["hardware"]["gpus"], pci[1:])
+        fleet = self.store.fleet_view()
+        self.assertEqual(fleet["nodes"][0]["hardware"]["gpus"], pci[1:])
+        again = FleetStore(self.root / "fleet")
+        self.assertEqual(
+            again.fleet_view()["nodes"][0]["hardware"]["pci"], pci
+        )
+
+    def test_hardware_entries_are_shape_checked(self) -> None:
+        view = self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-9c42",
+                "hardware": {
+                    "pci": [
+                        {"address": "0000:01:00.0", "vendor": "0X10DE",
+                         "device": "0x1B38", "class": "0x030000",
+                         "driver": "nvidia"},       # extra key dropped
+                        {"address": "0000:02:00.0", "vendor": "1002",
+                         "device": "0x6939", "class": "0x030200"},
+                        # ^ vendor missing the 0x prefix -> dropped
+                        {"address": "pci:03:00.0", "vendor": "0x8086",
+                         "device": "0x1234", "class": "0x060000"},
+                        # ^ malformed address -> dropped
+                        {"address": "0000:04:00.0", "vendor": "0x8086",
+                         "device": "0x1234", "class": "0x0600"},
+                        # ^ class too short -> dropped
+                        "not-a-dict",
+                    ],
+                    "gpus": [{"address": "0000:09:00.0"}],  # ignored
+                },
+            },
+        )
+        self.assertEqual(
+            view["hardware"],
+            {
+                "pci": [
+                    {"address": "0000:01:00.0", "vendor": "0x10de",
+                     "device": "0x1b38", "class": "0x030000"},
+                ],
+                "gpus": [
+                    {"address": "0000:01:00.0", "vendor": "0x10de",
+                     "device": "0x1b38", "class": "0x030000"},
+                ],
+            },
+        )
+
+    def test_report_without_hardware_keeps_stored_inventory(self) -> None:
+        pci = [
+            {"address": "0000:01:00.0", "vendor": "0x10de",
+             "device": "0x1b38", "class": "0x030000"},
+        ]
+        self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-9c42",
+                "last_result": "applied",
+                "hardware": {"pci": pci, "gpus": pci},
+            },
+        )
+        view = self.store.record_report(
+            MACHINE,
+            {
+                "machine_id": MACHINE,
+                "hostname": "freetalon-9c42",
+                "last_result": "applied",
+                "at": "2026-12-06T23:25:00Z",
+            },
+        )
+        self.assertEqual(view["hardware"]["pci"], pci)
+
+    def test_node_without_hardware_reports_none(self) -> None:
+        view = self.store.record_report(
+            MACHINE,
+            {"machine_id": MACHINE, "hostname": "freetalon-6438"},
+        )
+        self.assertIsNone(view["hardware"])
+
     def test_state_file_mode_0640_and_view_read_back(self) -> None:
         self.store.record_report(
             MACHINE,
