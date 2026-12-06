@@ -46,6 +46,17 @@ MODE_ENFORCE = "enforce"
 GATED_NAMESPACES = ("autoinstall", "firstboot")
 
 _KEY_SEGMENT = re.compile(r"^k-(.+)$")
+_KEY_SEGMENT_IN_PATH = re.compile(r"/k-[^/]*")
+
+
+def redact_key_segment(path: str) -> str:
+    """A request path with any stick-key segment masked.
+
+    Keyed seed URLs carry the key in the path, so raw request paths
+    must never reach a log (the handler logs method+path for every
+    request). Everything else about the path is safe to log.
+    """
+    return _KEY_SEGMENT_IN_PATH.sub("/k-REDACTED", path)
 _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
 PHONE_HOME_PATH = "/seedgate/phone-home"
@@ -309,7 +320,7 @@ class SeedGate:
             decision.reason,
             source_ip,
             mac or "-",
-            path,
+            redact_key_segment(path),
         )
         return decision
 

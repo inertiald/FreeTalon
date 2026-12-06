@@ -20,7 +20,7 @@ import threading
 import unittest
 from pathlib import Path
 
-from freetalon.pairing.seedgate import ExpectedNodes, SeedGate
+from freetalon.pairing.seedgate import ExpectedNodes, SeedGate, redact_key_segment
 from freetalon.pairing.server import PairingServerConfig, make_server
 from freetalon.pairing.store import PairingStore
 
@@ -207,6 +207,19 @@ class SeedGateTests(unittest.TestCase):
         self.assertEqual(json.loads(data), {"recorded": True})
         self.assertEqual(len(self.gate.phone_home_events), 1)
         self.assertEqual(self.gate.phone_home_events[0]["mac"], UNKNOWN_MAC)
+
+
+class RedactKeySegmentTests(unittest.TestCase):
+    def test_keyed_path_is_masked(self) -> None:
+        self.assertEqual(
+            redact_key_segment("/autoinstall/k-abc123/user-data"),
+            "/autoinstall/k-REDACTED/user-data",
+        )
+
+    def test_unkeyed_path_unchanged(self) -> None:
+        self.assertEqual(
+            redact_key_segment("/firstboot/firstboot.sh"), "/firstboot/firstboot.sh"
+        )
 
 
 class SeedGateConfigTests(unittest.TestCase):

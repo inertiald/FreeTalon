@@ -35,7 +35,7 @@ from urllib.parse import unquote, urlparse
 
 from ..security import authorize
 from .remote_help import remote_flow_payload, remote_help_index
-from .seedgate import PHONE_HOME_PATH, ExpectedNodes, SeedGate
+from .seedgate import PHONE_HOME_PATH, ExpectedNodes, SeedGate, redact_key_segment
 from .updates import FleetStore, InvalidBundle as FleetInvalidBundle
 from .store import (
     CodeAlreadyClaimed,
@@ -170,7 +170,7 @@ class _PairingHandler(BaseHTTPRequestHandler):
         # Method/path/status only, via logging. Never headers or bodies:
         # a claiming poll's response carries credentials, and the
         # operator token must never reach a log.
-        logger.info("%s %s", self.command, self.path)
+        logger.info("%s %s", self.command, redact_key_segment(self.path))
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         body = json.dumps(payload).encode("utf-8")
