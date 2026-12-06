@@ -199,12 +199,30 @@ bundle files directly; there is no HTTP publish route.
 | `GET /fleet/updates/<machine-id>` | node  | `200` → the published bundle record (`manifest`, `manifest_canonical`, `signature`, `files`) | `404` no bundle published for that node |
 | `POST /fleet/report`           | node     | `200` `{"ok": true, "node": <public view>}` | `400` invalid machine-id |
 | `GET /fleet`                   | operator | `200` `{"nodes": [public views], "published": {machine-id: version}}` | `401` unauthorized |
+| `GET /fleet/help`              | node     | `200` `{"flows": [{"slug", "title", "url"}]}` -- the off-node guided-help index | -- |
+| `GET /fleet/help/<slug>`       | node     | `200` one off-node flow (`slug`, `title`, `start`, `steps`, `outcomes` with `code`/`text`) | `404` no such slug |
 
 A machine-id is 32 lowercase hex characters (the node's
 `/etc/machine-id`); anything else names no bundle. Reports are the
 node's own account of its console/bundle versions and last apply
 outcome — informational, on a sealed segment, following the same
-unauthenticated node posture as `register`. With no fleet directory
+unauthenticated node posture as `register`.
+
+Off-node guided help (backlog #100): the `/fleet/help` routes serve
+the guided-diagnostics flows for symptoms a person at the affected
+node cannot possibly read on that node -- `screen-blank` ("Screen is
+blank") and `wont-turn-on` ("Node will not turn on"). The flows live
+in `remote_help.py` (`remote_help_index`, `remote_flow_payload`) and
+keep the console's state-machine shape and outcome codes, so a
+person at a surviving node's screen or the control screen can walk
+them at the dark node. The node's own GUIDED HELP menu
+(`node_console.py`'s `FLOWS`) carries only symptoms visible from a
+working screen. Help content is static and non-sensitive, so the
+help routes follow the unauthenticated node posture above; with no
+fleet directory configured they are the same plain `404` as every
+other `/fleet` path.
+
+With no fleet directory
 configured (the default) the channel is off and every `/fleet` path is
 the plain `404` above; a known `/fleet` path with the wrong method is
 a `405`, exactly like the pairing routes.

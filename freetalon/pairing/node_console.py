@@ -1463,6 +1463,13 @@ def updater_thread():
 # Guided diagnostics. Plain language. Each flow is a small state machine:
 # a step says something, optionally asks a yes/no question, and branches.
 # An outcome ends the flow with a code to read out to the control side.
+#
+# ONLY symptoms a person at a WORKING screen can have belong here
+# (backlog #100, Pat 2026-12-05): "Screen is blank" and "Node will
+# not turn on" were removed from this menu -- a person with either
+# problem cannot see this screen at all. Those flows live off-node
+# in freetalon/pairing/remote_help.py, served by the control side
+# at /fleet/help for reading on a surviving screen.
 # --------------------------------------------------------------------------
 
 FLOWS = {
@@ -1555,105 +1562,6 @@ FLOWS = {
             "bad_heat": ("HEAT-4", "Vents are clear and the room is fine, but "
                                    "the node is still hot or loud. A fan may be "
                                    "failing. Tell the control screen: HEAT-4"),
-        },
-    },
-    "3": {
-        "title": "Screen is blank",
-        "start": "s1",
-        "steps": {
-            "s1": {
-                "say": ["Look at the monitor (the screen itself)."],
-                "ask": "Is the monitor's power light ON?",
-                "yes": "s2",
-                "no": "s3",
-            },
-            "s2": {
-                "say": [
-                    "The screen may just be asleep. Press any key on",
-                    "the keyboard once — the SPACE bar is a good one —",
-                    "and wait 5 seconds.",
-                ],
-                "ask": "Did the picture come back?",
-                "yes": "fixed_screen",
-                "no": "s4",
-            },
-            "s3": {
-                "say": [
-                    "Check the monitor's power cable at both ends and",
-                    "press its power button once.",
-                ],
-                "ask": "Did the power light come ON?",
-                "yes": "s2",
-                "no": "bad_screen",
-            },
-            "s4": {
-                "say": [
-                    "Check the picture cable between the node and the",
-                    "monitor. Push it in firmly at BOTH ends.",
-                ],
-                "ask": "Did the picture come back?",
-                "yes": "fixed_screen",
-                "no": "bad_screen",
-            },
-        },
-        "outcomes": {
-            "fixed_screen": ("SCR-FIXED", "Fixed — the screen is back. "
-                                          "Nothing else to do."),
-            "bad_screen": ("SCR-3", "The monitor has power but no picture, and "
-                                    "the cable is seated. Tell the control "
-                                    "screen: SCR-3"),
-        },
-    },
-    "4": {
-        "title": "Node will not turn on",
-        "start": "s1",
-        "steps": {
-            "s1": {
-                "say": [
-                    "Check the power cable: pushed in firmly at the",
-                    "back of the node, and plugged in at the wall or",
-                    "power strip.",
-                ],
-                "ask": "Is the cable firmly in at both ends?",
-                "yes": "s2",
-                "no": "s2_fix",
-            },
-            "s2_fix": {
-                "say": ["Push it in firmly at both ends now."],
-                "ask": "Done?",
-                "yes": "s2",
-                "no": "s2",
-            },
-            "s2": {
-                "say": [
-                    "Look at the power strip or outlet: is the strip",
-                    "switched ON? Try something you know works — a",
-                    "phone charger — in the same outlet.",
-                ],
-                "ask": "Does the outlet have power?",
-                "yes": "s3",
-                "no": "bad_power",
-            },
-            "s3": {
-                "say": [
-                    "On the back of the node, near the power cable,",
-                    "there may be a small rocker switch. It should",
-                    "be at | (on), not O (off). Set it to |, then",
-                    "press the power button on the front.",
-                ],
-                "ask": "Did the node start up (fans, lights)?",
-                "yes": "fixed_power",
-                "no": "bad_power2",
-            },
-        },
-        "outcomes": {
-            "fixed_power": ("PWR-FIXED", "Fixed — the node is starting. Wait "
-                                         "for this console to appear."),
-            "bad_power": ("PWR-2", "No power at the outlet or strip. Tell the "
-                                   "control screen: PWR-2"),
-            "bad_power2": ("PWR-3", "Power is reaching the node but it will not "
-                                    "start. Tell the control screen: PWR-3 — "
-                                    "do not open the case."),
         },
     },
 }
@@ -2312,7 +2220,12 @@ def diag_menu(ui):
                  "wrong answers — just say what you see.", ""]
         for num in sorted(FLOWS):
             lines.append("[%s] %s" % (num, FLOWS[num]["title"]))
-        lines += ["", "[B] Back"]
+        lines += ["",
+                  "Helping with ANOTHER node whose screen is",
+                  "blank, or that will not turn on? Those steps",
+                  "live on the control screen (fleet help), so",
+                  "they can be read while that node is dark.",
+                  "", "[B] Back"]
         key = ui.screen(lines, "Choose a number, or B for back")
         if key.lower() == "b" or key == "q":
             return

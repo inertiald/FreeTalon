@@ -34,6 +34,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from ..security import authorize
+from .remote_help import remote_flow_payload, remote_help_index
 from .updates import FleetStore, InvalidBundle as FleetInvalidBundle
 from .store import (
     CodeAlreadyClaimed,
@@ -129,7 +130,8 @@ def _route_kind(path: str) -> str | None:
 def _fleet_route_kind(path: str) -> str | None:
     """Which fleet-channel route a path names, regardless of method.
 
-    One of "view", "updates", "report" -- or None. Same dispatch
+    One of "view", "updates", "report", "help", "help-flow" -- or
+    None. Same dispatch
     discipline as _route_kind: known path with the wrong method is a
     405, anything else falls through (to the static root or a 404).
     """
@@ -137,6 +139,11 @@ def _fleet_route_kind(path: str) -> str | None:
         return "view"
     if path == "/fleet/report":
         return "report"
+    if path == "/fleet/help":
+        return "help"
+    if path.startswith("/fleet/help/"):
+        slug = path[len("/fleet/help/"):]
+        return "help-flow" if slug and "/" not in slug else None
     if path.startswith("/fleet/updates/"):
         machine_id = path[len("/fleet/updates/"):]
         return "updates" if machine_id and "/" not in machine_id else None
@@ -226,6 +233,10 @@ class _PairingHandler(BaseHTTPRequestHandler):
             self._handle_fleet_updates(path[len("/fleet/updates/"):])
         elif fkind == "view":
             self._handle_fleet_view()
+        elif fkind == "help":
+            self._handle_fleet_help()
+        elif fkind == "help-flow":
+            self._handle_fleet_help_flow(path[len("/fleet/help/"):])
         elif fkind is not None:
             self._send_json(405, {"error": "method not allowed"})
         elif self.server.pairing_static_root is not None:
@@ -445,6 +456,30 @@ class _PairingHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": str(exc)})
             return
         self._send_json(200, {"ok": True, "node": view})
+
+    # -- off-node guided help (backlog #100) ---------------------------
+    # The blank-screen / won't-turn-on flows cannot live on the node
+    # they describe (its screen is the thing that is broken), so the
+    # fleet channel serves them here for a person at a surviving
+    # screen. Static, non-sensitive content in remote_help.py; same
+    # unauthenticated node posture as updates/report, and the same
+    # channel-off 404 when no fleet directory is configured.
+
+    def _handle_fleet_help(self) -> None:
+        if self.server.fleet_store is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        self._send_json(200, remote_help_index())
+
+    def _handle_fleet_help_flow(self, slug: str) -> None:
+        if self.server.fleet_store is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        payload = remote_flow_payload(slug)
+        if payload is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        self._send_json(200, payload)
 
     def _handle_fleet_view(self) -> None:
         if self.server.fleet_store is None:
