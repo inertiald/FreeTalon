@@ -253,9 +253,45 @@ directory listings. Other methods never fall through. With no static
 root configured (the default) the fallthrough is off and every
 non-route path is the plain `404` above.
 
+### Seed gate (QUEUE #119)
+
+Design note: `stewbert/tracking/gated-join-design-2026-12-06.md` in
+the operator workspace. When a `SeedGate` is attached (`seed_gate` on
+`make_server`; the standalone entry always builds one), GET/HEAD
+requests in the install namespaces -- first path segment exactly
+`autoinstall` or `firstboot` -- are evaluated before the fallthrough
+serves anything:
+
+- The requester presents the per-stick key as a `k-<KEY>` path
+  segment (`/autoinstall/k-<KEY>/user-data`); the gate strips the
+  segment before serving. The key is compared with
+  `freetalon.security.authorize` and is never logged or returned.
+- The requester's MAC is resolved from the server's own vantage
+  (local interface table, kernel ARP, dnsmasq leases -- never
+  anything the requester asserts) and matched against the
+  expected-node registry (`ExpectedNodes`, a JSON file of
+  `{mac, port, note}` entries keyed on the switch-learned MAC).
+- **Matched** (valid key AND registered MAC): served exactly as the
+  plain fallthrough serves.
+- **Unmatched**, in `enforce` mode: the phone-home-only response --
+  `.../user-data` returns 200 with a minimal cloud-config whose only
+  action is an early-command calling `GET /seedgate/phone-home` and
+  powering off (it declares no storage and installs nothing);
+  `.../meta-data` returns 200 with a minimal meta-data
+  (`instance-id: seedgate-unregistered`); any other gated path
+  returns `403 {"error": "seed gate: not an expected node",
+  "phone_home": "/seedgate/phone-home"}`.
+- In `observe` mode (the default) the gate evaluates and logs every
+  decision but serves exactly as the plain fallthrough does.
+- `GET /seedgate/phone-home` records the unknown-device event
+  (source IP + resolved MAC, via `SeedGate.record_phone_home`) and
+  returns `200 {"recorded": true}`; with no gate attached it is the
+  plain `404`.
+- Pairing routes and the fleet channel are never gated.
+
 ## Server construction (`server.py`)
 
-- `make_server(store, token, host="127.0.0.1", port=0, static_root=None)` → a threaded
+- `make_server(store, token, host="127.0.0.1", port=0, static_root=None, fleet_dir=None, seed_gate=None)` → a threaded
   `http.server` instance, already bound to `(host, port)`. The caller
   runs `serve_forever()` (typically in a thread) and stops it with
   `shutdown()` + `server_close()`; `port=0` binds an ephemeral port,
@@ -283,6 +319,10 @@ Read by `PairingServerConfig.from_env`.
 | `FREETALON_PAIRING_PORT` | `8080` | bind port |
 | `FREETALON_PAIRING_STATIC_ROOT` | *(unset → static fallthrough off)* | directory served for non-`/pairing` GET/HEAD (see "Static fallthrough") |
 | `FREETALON_FLEET_DIR` | *(unset → fleet channel off)* | directory holding update bundles + fleet state (see "Fleet update channel") |
+| `FREETALON_SEEDGATE_MODE` | `observe` | seed gate mode: `observe` or `enforce` (see "Seed gate") |
+| `FREETALON_SEED_STICK_KEY` | *(unset → no key validates)* | per-stick seed key, presented as a `k-<KEY>` path segment |
+| `FREETALON_SEEDGATE_REGISTRY_PATH` | `expected-nodes.json` beside the pairing store | expected-node registry file |
+| `FREETALON_SEEDGATE_LEASE_PATH` | `/var/lib/misc/dnsmasq.leases` | dnsmasq lease file used for MAC resolution |
 
 Production note: the node console's default base is
 `http://10.40.0.1` (port 80), so in Pat's session the control plane

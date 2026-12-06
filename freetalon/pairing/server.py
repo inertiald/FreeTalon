@@ -35,6 +35,7 @@ from urllib.parse import unquote, urlparse
 
 from ..security import authorize
 from .remote_help import remote_flow_payload, remote_help_index
+from .seedgate import PHONE_HOME_PATH, ExpectedNodes, SeedGate
 from .updates import FleetStore, InvalidBundle as FleetInvalidBundle
 from .store import (
     CodeAlreadyClaimed,
@@ -75,6 +76,10 @@ class PairingServerConfig:
     token: str | None = None
     static_root: str | None = None
     fleet_dir: str | None = None
+    seedgate_mode: str = "observe"
+    seed_stick_key: str | None = None
+    seedgate_registry_path: str | None = None
+    seedgate_lease_path: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "PairingServerConfig":
@@ -93,6 +98,11 @@ class PairingServerConfig:
             token=token,
             static_root=env.get("FREETALON_PAIRING_STATIC_ROOT") or None,
             fleet_dir=env.get("FREETALON_FLEET_DIR") or None,
+            seedgate_mode=env.get("FREETALON_SEEDGATE_MODE") or "observe",
+            seed_stick_key=env.get("FREETALON_SEED_STICK_KEY") or None,
+            seedgate_registry_path=env.get("FREETALON_SEEDGATE_REGISTRY_PATH")
+            or None,
+            seedgate_lease_path=env.get("FREETALON_SEEDGATE_LEASE_PATH") or None,
         )
 
 
@@ -239,12 +249,14 @@ class _PairingHandler(BaseHTTPRequestHandler):
             self._handle_fleet_help_flow(path[len("/fleet/help/"):])
         elif fkind is not None:
             self._send_json(405, {"error": "method not allowed"})
+        elif path == PHONE_HOME_PATH:
+            self._handle_phone_home()
         elif self.server.pairing_static_root is not None:
-            self._serve_static(head=False)
+            self._serve_static_gated(head=False)
         else:
             self._send_json(404, {"error": "not found"})
 
-    def _serve_static(self, head: bool) -> None:
+    def _serve_static(self, head: bool, override_path: str | None = None) -> None:
         """Serve one file from the configured static root.
 
         The request path is percent-decoded and resolved under the
@@ -255,7 +267,7 @@ class _PairingHandler(BaseHTTPRequestHandler):
         fallthrough").
         """
         root = Path(self.server.pairing_static_root or "").resolve()
-        decoded = unquote(urlparse(self.path).path)
+        decoded = unquote(urlparse(override_path or self.path).path)
         parts = [p for p in decoded.split("/") if p not in ("", ".")]
         try:
             candidate = root.joinpath(*parts).resolve()
@@ -285,6 +297,65 @@ class _PairingHandler(BaseHTTPRequestHandler):
                 shutil.copyfileobj(handle, self.wfile, 256 * 1024)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the client went away mid-download; nothing to answer
+
+    # -- seed gate (QUEUE #119; design note in stewbert/tracking) ------
+
+    def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command != "HEAD":  # a HEAD response carries no body
+            self.wfile.write(body)
+
+    def _serve_static_gated(self, head: bool) -> None:
+        """Static fallthrough with the seed gate in front of it.
+
+        The gate owns the install namespaces (/autoinstall/*,
+        /firstboot/*): matched+keyed requests are served exactly as
+        before (key segment stripped); unmatched requests in enforce
+        mode get the phone-home-only response. Non-gated paths and a
+        missing gate fall through untouched.
+        """
+        gate = self.server.seed_gate
+        if gate is None:
+            self._serve_static(head)
+            return
+        path = urlparse(self.path).path
+        decision = gate.decide(path, self.client_address[0])
+        if decision is None:
+            self._serve_static(head)
+            return
+        if not decision.allowed:
+            self._send_seedgate_refusal(path)
+            return
+        self._serve_static(head, override_path=decision.serve_path)
+
+    def _send_seedgate_refusal(self, path: str) -> None:
+        host = self.headers.get("Host") or "10.40.0.1"
+        phone_home_url = f"http://{host}{PHONE_HOME_PATH}"
+        if path.endswith("/user-data"):
+            self._send_bytes(
+                200, SeedGate.phone_home_user_data(phone_home_url), "text/plain"
+            )
+        elif path.endswith("/meta-data"):
+            self._send_bytes(200, SeedGate.phone_home_meta_data(), "text/plain")
+        else:
+            self._send_json(
+                403,
+                {
+                    "error": "seed gate: not an expected node",
+                    "phone_home": PHONE_HOME_PATH,
+                },
+            )
+
+    def _handle_phone_home(self) -> None:
+        gate = self.server.seed_gate
+        if gate is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        gate.record_phone_home(self.client_address[0])
+        self._send_json(200, {"recorded": True})
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path
@@ -324,7 +395,7 @@ class _PairingHandler(BaseHTTPRequestHandler):
         if _route_kind(path) is not None or _fleet_route_kind(path) is not None:
             self._send_json(405, {"error": "method not allowed"})
         elif self.server.pairing_static_root is not None:
-            self._serve_static(head=True)
+            self._serve_static_gated(head=True)
         else:
             self._send_json(404, {"error": "not found"})
 
@@ -495,6 +566,7 @@ class _PairingHTTPServer(_ThreadingHTTPServer):
     pairing_token: str | None
     pairing_static_root: str | None = None
     fleet_store: FleetStore | None = None
+    seed_gate: SeedGate | None = None
 
 
 def make_server(
@@ -504,12 +576,14 @@ def make_server(
     port: int = 0,
     static_root: str | None = None,
     fleet_dir: str | None = None,
+    seed_gate: SeedGate | None = None,
 ) -> _PairingHTTPServer:
     httpd = _PairingHTTPServer((host, port), _PairingHandler)
     httpd.pairing_store = store
     httpd.pairing_token = token or None
     httpd.pairing_static_root = static_root or None
     httpd.fleet_store = FleetStore(fleet_dir) if fleet_dir else None
+    httpd.seed_gate = seed_gate
     return httpd
 
 
@@ -517,6 +591,15 @@ def main() -> int:
     logging.basicConfig(level=logging.INFO)
     config = PairingServerConfig.from_env()
     store = PairingStore(config.store_path, ttl_seconds=config.ttl_seconds)
+    seed_gate = SeedGate(
+        mode=config.seedgate_mode,
+        stick_key=config.seed_stick_key,
+        registry=ExpectedNodes(
+            config.seedgate_registry_path
+            or str(Path(config.store_path).parent / "expected-nodes.json")
+        ),
+        lease_path=config.seedgate_lease_path or "/var/lib/misc/dnsmasq.leases",
+    )
     httpd = make_server(
         store,
         config.token,
@@ -524,6 +607,13 @@ def main() -> int:
         port=config.port,
         static_root=config.static_root,
         fleet_dir=config.fleet_dir,
+        seed_gate=seed_gate,
+    )
+    logger.info(
+        "seed gate: mode=%s, registry %s, stick key %s",
+        seed_gate.mode,
+        seed_gate.registry.path,
+        "configured" if config.seed_stick_key else "NOT configured",
     )
     logger.info(
         "pairing server listening on %s:%d (store %s, operator API %s, "
