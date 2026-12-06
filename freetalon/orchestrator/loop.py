@@ -37,6 +37,7 @@ from .judge import (
     Decision,
     Judge,
     JudgeDecision,
+    _is_timeout,
     assess_approach_repeat,
     check_states,
     regressed_checks,
@@ -149,6 +150,32 @@ _STATUS_FOR_VERDICT: dict[str, PlanStatus] = {
     VERDICT_INCONCLUSIVE: PlanStatus.FAILED,
     VERDICT_FAIL: PlanStatus.FAILED,
 }
+
+# BACKLOG #96 (fix B, minimal form): criterion types whose
+# execution exercises behaviour, as opposed to presence/content
+# checks. A node is behavioural when it carries one of these
+# criteria or a command input.
+_BEHAVIOURAL_CRITERION_TYPES = frozenset(
+    {"exit_code", "tests_pass", "custom_check"}
+)
+
+
+def _node_is_behavioural(node: Any) -> bool:
+    if (node.inputs or {}).get("command"):
+        return True
+    return any(
+        isinstance(c, dict)
+        and str(c.get("type", "")) in _BEHAVIOURAL_CRITERION_TYPES
+        for c in (node.criteria or [])
+    )
+
+
+def _node_behaviourally_passed(node: Any) -> bool:
+    return (
+        node.status == PlanStatus.COMPLETED
+        and _node_is_behavioural(node)
+        and (node.measurement or {}).get("verdict") != "FAIL"
+    )
 
 
 def _best_version_outcome(
@@ -416,6 +443,15 @@ class LoopRunner:
         # promotion in _evaluate_goal never overrides a clause the
         # final evidence marks failed.
         verified_clause_ids: set[str] = set()
+        # BACKLOG #96: behavioural nodes that timed out, per
+        # version, and versions in which a behavioural node
+        # completed successfully. A timed-out behavioural check
+        # that no later version re-ran successfully must not let
+        # the run reach COMPLETED (r2-03: the only test-run node
+        # timed out twice, was dropped from the re-plan scope,
+        # and the run still completed on presence checks).
+        behavioural_timeouts: list[tuple[int, str]] = []
+        behavioural_pass_versions: set[int] = set()
         version_measurements_map: dict[int, list[dict[str, Any]]] = {}
         version_probe_results: dict[int, list[dict[str, Any]]] = {}
         version_snapshots: dict[int, dict[str, bytes | None]] = {}
@@ -616,6 +652,15 @@ class LoopRunner:
                 dict(record) for record in probe_results_list
             ]
             version_measurements_map[version] = list(version_measurements)
+            for _node in plan.nodes:
+                if (
+                    _node.status == PlanStatus.FAILED
+                    and _is_timeout(_node)
+                    and _node_is_behavioural(_node)
+                ):
+                    behavioural_timeouts.append((version, _node.id))
+                if _node_behaviourally_passed(_node):
+                    behavioural_pass_versions.add(version)
             _clauses_now = clauses_from_metadata(plan.metadata)
             if _clauses_now:
                 _states_now = clause_states(
@@ -1218,6 +1263,15 @@ class LoopRunner:
             shipping=shipping,
             lineage_recorder=lineage_recorder,
             prior_verified_clause_ids=verified_clause_ids,
+            unresolved_behavioural_timeouts=sorted(
+                {
+                    _nid
+                    for _ver, _nid in behavioural_timeouts
+                    if not any(
+                        _pv >= _ver for _pv in behavioural_pass_versions
+                    )
+                }
+            ),
         )
 
     def _critic_review(
@@ -1349,6 +1403,7 @@ class LoopRunner:
         shipping: dict[str, Any] | None = None,
         lineage_recorder: LineageRecorder | None = None,
         prior_verified_clause_ids: set[str] | None = None,
+        unresolved_behavioural_timeouts: list[str] | None = None,
     ) -> RunResult:
         """Evaluate the goal, write the summary, and build the result."""
         measurements = self._run_store.read_measurements(run_id)
@@ -1363,6 +1418,7 @@ class LoopRunner:
             elapsed_s,
             escalation,
             prior_verified_clause_ids=prior_verified_clause_ids,
+            unresolved_behavioural_timeouts=unresolved_behavioural_timeouts,
         )
         # BACKLOG #90: the terminal plan status follows the judged
         # verdict -- the run's checks -- not the raw executor status
@@ -2311,6 +2367,7 @@ class LoopRunner:
         escalation: str | None,
         *,
         prior_verified_clause_ids: set[str] | None = None,
+        unresolved_behavioural_timeouts: list[str] | None = None,
     ) -> tuple[str, str]:
         """Evaluate the goal: base measures, then the clause gate.
 
@@ -2327,6 +2384,21 @@ class LoopRunner:
         verdict, detail, kind = self._evaluate_goal_base(
             contract, plan, measurements, elapsed_s, escalation
         )
+        # BACKLOG #96 (fix B, minimal form): a behavioural
+        # verification node timed out in some version and no
+        # behavioural node completed successfully in that version
+        # or later -- the behaviour was never checked, so a PASS
+        # is not available no matter what presence checks say.
+        # INCONCLUSIVE maps to FAILED under #90 reconciliation.
+        if verdict == VERDICT_PASS and unresolved_behavioural_timeouts:
+            return (
+                VERDICT_INCONCLUSIVE,
+                detail
+                + " — behavioural verification timed out and was "
+                "never successfully re-run (nodes: "
+                + ", ".join(unresolved_behavioural_timeouts)
+                + "); the run cannot complete on presence checks alone",
+            )
         _prior_verified = prior_verified_clause_ids or set()
         clauses = clauses_from_metadata(plan.metadata)
         if not clauses:

@@ -69,6 +69,11 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from .models import PlanNode
     from .repo_index import SpecDocument
 
+# BACKLOG #96: criterion types that check presence/content only,
+# never behaviour. A verification node carrying only these cannot
+# verify a clause (see clause_states.node_passed).
+_PRESENCE_ONLY_CRITERION_TYPES = frozenset({"file_exists", "file_matches"})
+
 CLAUSES_METADATA_KEY = "contract_clauses"
 PROBE_RESULTS_METADATA_KEY = "contract_probe_results"
 WAIVERS_METADATA_KEY = "contract_clause_waivers"
@@ -2876,7 +2881,26 @@ def clause_states(
         if node is None or node.status != PlanStatus.COMPLETED:
             return False
         measurement = node.measurement or {}
-        return measurement.get("verdict") != "FAIL"
+        if measurement.get("verdict") == "FAIL":
+            return False
+        # BACKLOG #96 (fix B, minimal form): a verification node
+        # whose criteria are ALL presence/content checks
+        # (file_exists / file_matches) proves the artifact exists,
+        # not that the behaviour works -- it cannot verify a
+        # clause. r2-03 at a5adc2f reached COMPLETED with C01-C07
+        # "verified" by a file_exists probe of the test module
+        # while the behavioural test run timed out and was
+        # dropped. Nodes with no criteria, or any execution
+        # criterion (exit_code / tests_pass / custom_check /
+        # metric), keep the historical behaviour.
+        criteria = node.criteria or []
+        if criteria and all(
+            str(c.get("type", "")) in _PRESENCE_ONLY_CRITERION_TYPES
+            for c in criteria
+            if isinstance(c, dict)
+        ) and all(isinstance(c, dict) for c in criteria):
+            return False
+        return True
 
     def node_failed(node_id: str) -> bool:
         node = by_id.get(node_id)

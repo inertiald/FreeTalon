@@ -40,8 +40,18 @@ Classification precedence (first match wins):
 5. ``plan-failed`` -- a FAILED/INCONCLUSIVE plan with no more
    specific evidence available.
 
-COMPLETED (and any non-failure) plans keep the historical
-shape exactly: both fields are ``None``.
+COMPLETED plans keep the historical shape exactly -- both
+fields ``None`` -- ONLY while their external score is clean
+(BACKLOG #96, fix A): a COMPLETED plan whose score carries
+failed or errored tests is classified ``test-failure`` with
+notes naming the count and the tests, so the discordance is
+machine-visible in every record instead of structurally
+indistinguishable from a clean COMPLETED (r2-03 at a5adc2f:
+score 1/7, plan COMPLETED, classification None).
+
+Fix C lives here too: ``label_flag_for_record`` returns
+``"MISLABELLED"`` for exactly that discordant shape so report
+generators flag the row instead of silently absorbing it.
 """
 
 from __future__ import annotations
@@ -68,6 +78,8 @@ _TIMEOUT_TEXT_MARKERS = (
     "timed-out nodes exhausted their retries",
     "timed out nodes exhausted their retries",
 )
+
+LABEL_FLAG_MISLABELLED = "MISLABELLED"
 
 FAILURE_CLASSIFICATION_TIMEOUT = "timeout_retries_exhausted"
 FAILURE_CLASSIFICATION_TEST_FAILURE = "test-failure"
@@ -121,16 +133,35 @@ def failure_record_fragment(
     """
     status = _status_name(plan_status)
     verdict = str(goal_verdict or "").strip().upper()
+    score = score or {}
+    failed_tests = list(score.get("failed_tests") or ())
+    error_tests = list(score.get("error_tests") or ())
+
+    # BACKLOG #96 fix A: a COMPLETED plan whose external score
+    # carries failed/errored tests is NOT the historical clean
+    # shape -- classify it test-failure and name the evidence.
+    # plan_status itself is untouched (it is the loop's label);
+    # this makes the label/score discordance machine-visible.
+    if status == "COMPLETED" and (failed_tests or error_tests):
+        bad = failed_tests + error_tests
+        notes = (
+            f"plan COMPLETED but external score reports "
+            f"{len(failed_tests)} failed, {len(error_tests)} errored "
+            f"test(s): {', '.join(str(t) for t in bad)}"
+        )
+        if len(notes) > _NOTES_CAP:
+            notes = notes[: _NOTES_CAP - 1].rstrip() + "…"
+        return {
+            "failure_classification": FAILURE_CLASSIFICATION_TEST_FAILURE,
+            "classification_notes": notes,
+        }
+
     failed_plan = status == "FAILED" or verdict == "INCONCLUSIVE"
     if not failed_plan:
         return {"failure_classification": None, "classification_notes": None}
 
     texts = _outcome_texts(escalation, goal_detail, decision_history)
     joined = "\n".join(texts).lower()
-
-    score = score or {}
-    failed_tests = list(score.get("failed_tests") or ())
-    error_tests = list(score.get("error_tests") or ())
 
     if any(marker in joined for marker in _TIMEOUT_TEXT_MARKERS):
         classification = FAILURE_CLASSIFICATION_TIMEOUT
@@ -159,3 +190,33 @@ def failure_record_fragment(
     if len(notes) > _NOTES_CAP:
         notes = notes[: _NOTES_CAP - 1].rstrip() + "…"
     return {"failure_classification": classification, "classification_notes": notes}
+
+
+def label_flag_for_record(
+    plan_status: Any,
+    score: Optional[dict[str, Any]] = None,
+) -> Optional[str]:
+    """Report-layer flag (BACKLOG #96, fix C).
+
+    Returns ``"MISLABELLED"`` when a record's plan label says
+    COMPLETED while its external score is below full (any failed
+    or errored test, or passed < total when both are reported);
+    ``None`` otherwise. Report generators print this flag on the
+    record's row so aggregates never silently absorb a sub-full
+    COMPLETED.
+    """
+    if _status_name(plan_status) != "COMPLETED":
+        return None
+    score = score or {}
+    if score.get("failed_tests") or score.get("error_tests"):
+        return LABEL_FLAG_MISLABELLED
+    total = score.get("total")
+    passed = score.get("passed")
+    if (
+        isinstance(total, int)
+        and isinstance(passed, int)
+        and total > 0
+        and passed < total
+    ):
+        return LABEL_FLAG_MISLABELLED
+    return None
