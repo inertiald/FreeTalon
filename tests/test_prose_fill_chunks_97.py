@@ -27,12 +27,13 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from freetalon.orchestrator.intake import LLMResponseError
+from freetalon.orchestrator.intake import LLMResponseError, LLMSettings
 from freetalon.orchestrator.lineage import drain_pending_lineage
 from freetalon.orchestrator.models import PlanNode
 from freetalon.orchestrator.planner import (
     _PROSE_CHUNK_MAX_CHARS,
     _PROSE_CHUNK_MAX_COUNT,
+    _PROSE_CHUNK_NUM_PREDICT,
     _assemble_prose_chunks,
     _fill_node_payload,
     _is_prose_fill_target,
@@ -146,16 +147,22 @@ class ChunkedFillLoopTests(unittest.TestCase):
         drain_pending_lineage(lambda record: None)
         self._tmp.cleanup()
 
-    def _run_fill(self, target: Path, responses, node_id="node-6"):
+    def _run_fill(self, target: Path, responses, node_id="node-6", settings=None):
         prompts: list[str] = []
         records: list[dict] = []
+        self.last_settings: list = []
+        self.last_outcomes: list[dict] = []
 
         def fake_call(system, prompt, settings=None):
             prompts.append(prompt)
+            self.last_settings.append(settings)
             return responses[min(len(prompts) - 1, len(responses) - 1)]
 
         def fake_record(**kwargs):
             records.append(kwargs)
+
+        def fake_outcome(**kwargs):
+            self.last_outcomes.append(kwargs)
 
         with patch(
             "freetalon.orchestrator.planner.call_llm",
@@ -163,12 +170,15 @@ class ChunkedFillLoopTests(unittest.TestCase):
         ), patch(
             "freetalon.orchestrator.planner._record_planner_attempt",
             side_effect=fake_record,
+        ), patch(
+            "freetalon.orchestrator.planner.record_fill_outcome",
+            side_effect=fake_outcome,
         ):
             try:
                 candidate, attempts = _fill_node_payload(
                     _node(target, node_id),
                     "create",
-                    settings=None,
+                    settings=settings,
                     skeleton_json="[]",
                     obligations="",
                     spec_section="",
@@ -246,6 +256,55 @@ class ChunkedFillLoopTests(unittest.TestCase):
         self.assertIsNone(candidate)
         self.assertIn("prose chunk 1 failed after 3 attempts", str(exc))
         self.assertIn("No partial content was applied", str(exc))
+        # BACKLOG #102 (fix 1): the Last-errors text must carry the
+        # real per-attempt errors, not the empty "Last errors: ."
+        # the cleared list used to produce, and the recorded fill
+        # outcome must carry them too.
+        self.assertIn("Last errors: ", str(exc))
+        self.assertNotIn("Last errors: .", str(exc))
+        self.assertIn("chunk bound", str(exc))
+        failed = [
+            o for o in self.last_outcomes if o.get("outcome") == "failed"
+        ]
+        self.assertTrue(failed)
+        self.assertTrue(failed[-1].get("errors"))
+        self.assertIn("chunk bound", "; ".join(failed[-1]["errors"]))
+
+    def test_chunk_turns_are_generation_capped(self) -> None:
+        # BACKLOG #102 (fix 2): with no caller num_predict, chunk
+        # turns run at the chunk cap, not the full fill ceiling.
+        target = Path(self.root) / "DECISIONS.md"
+        _p, _r, candidate, _a, exc = self._run_fill(
+            target, [CHUNK_1, CHUNK_2]
+        )
+        self.assertIsNone(exc)
+        self.assertIsNotNone(candidate)
+        self.assertEqual(len(self.last_settings), 2)
+        for st in self.last_settings:
+            self.assertIsNotNone(st)
+            self.assertEqual(st.num_predict, _PROSE_CHUNK_NUM_PREDICT)
+
+    def test_chunk_cap_respects_lower_caller_num_predict(self) -> None:
+        target = Path(self.root) / "DECISIONS.md"
+        low = LLMSettings(num_predict=500)
+        _p, _r, candidate, _a, exc = self._run_fill(
+            target, [SINGLE_DONE], settings=low
+        )
+        self.assertIsNone(exc)
+        self.assertIsNotNone(candidate)
+        self.assertEqual(self.last_settings[0].num_predict, 500)
+
+    def test_chunk_cap_overrides_higher_caller_num_predict(self) -> None:
+        target = Path(self.root) / "DECISIONS.md"
+        high = LLMSettings(num_predict=16384)
+        _p, _r, candidate, _a, exc = self._run_fill(
+            target, [SINGLE_DONE], settings=high
+        )
+        self.assertIsNone(exc)
+        self.assertIsNotNone(candidate)
+        self.assertEqual(
+            self.last_settings[0].num_predict, _PROSE_CHUNK_NUM_PREDICT
+        )
 
     def test_never_done_fill_hits_the_chunk_cap(self) -> None:
         target = Path(self.root) / "DECISIONS.md"

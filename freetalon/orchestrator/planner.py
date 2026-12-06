@@ -14954,6 +14954,18 @@ _PROSE_CHUNK_MAX_CHARS = 3000
 #: signals completion.
 _PROSE_CHUNK_MAX_COUNT = 8
 
+#: Generation ceiling for ONE prose chunk turn (Ollama
+#: num_predict), BACKLOG #102. #97 bounded chunk content only
+#: after the fact, so a non-compliant chunk turn still generated
+#: to the full fill ceiling (observed 68,260 / 61,767 chars,
+#: truncated mid-string). 1500 tokens is ample for a
+#: _PROSE_CHUNK_MAX_CHARS chunk plus its JSON envelope, and cuts
+#: a runaway chunk turn to ~5-6K chars. A caller-set num_predict
+#: already below this cap is respected (kept); anything higher
+#: (including the _content_fill_settings planner default) is
+#: capped for chunk turns only.
+_PROSE_CHUNK_NUM_PREDICT = 1500
+
 
 def _is_prose_fill_target(target: str) -> bool:
     """True when ``target`` is a prose document filled in chunks."""
@@ -15057,6 +15069,18 @@ def _fill_prose_node_payload_chunked(
     nothing — the fill is atomic, no partial prose is applied.
     """
     target = _node_write_target(node) or ""
+    # BACKLOG #102 (fix 2): chunk turns run under a chunk-sized
+    # generation ceiling, not the caller's full fill settings.
+    chunk_base = settings if settings is not None else LLMSettings.from_env()
+    if (
+        chunk_base.num_predict is None
+        or chunk_base.num_predict > _PROSE_CHUNK_NUM_PREDICT
+    ):
+        chunk_settings = dataclass_replace(
+            chunk_base, num_predict=_PROSE_CHUNK_NUM_PREDICT
+        )
+    else:
+        chunk_settings = chunk_base
     chunks: list[str] = []
     total_attempts = 0
     done = False
@@ -15087,6 +15111,12 @@ def _fill_prose_node_payload_chunked(
         tail = written_so_far[-800:] if written_so_far else ""
         errors_block = ""
         last_errors: list[str] = []
+        # BACKLOG #102 (fix 1): the rejection branch clears
+        # last_errors to build the retry prompt, which used to
+        # leave the final record/raise reading an empty list.
+        # chunk_errors preserves the most recent rejection's
+        # errors for the exhaustion record/raise below.
+        chunk_errors: list[str] = []
         chunk_content: str | None = None
         chunk_done = False
         for _chunk_attempt in range(1, _CONTENT_FILL_MAX_ATTEMPTS + 1):
@@ -15139,7 +15169,7 @@ def _fill_prose_node_payload_chunked(
                 existing_source=None,
             )
             response_text = call_llm(
-                _CONTENT_FILL_SYSTEM_PROMPT, prompt, settings=settings
+                _CONTENT_FILL_SYSTEM_PROMPT, prompt, settings=chunk_settings
             )
             response_text = sanitize_llm_output(response_text)
             try:
@@ -15195,6 +15225,7 @@ def _fill_prose_node_payload_chunked(
                     )
                     + "\nReturn a corrected chunk payload only."
                 )
+                chunk_errors = list(last_errors)
                 last_errors = []
                 continue
             chunk_content = content
@@ -15215,6 +15246,7 @@ def _fill_prose_node_payload_chunked(
             )
             break
         if chunk_content is None:
+            final_errors = chunk_errors or last_errors
             record_fill_outcome(
                 phase=attempt_phase,
                 attempt=total_attempts,
@@ -15222,14 +15254,14 @@ def _fill_prose_node_payload_chunked(
                 target=target,
                 intent=intent,
                 outcome="failed",
-                errors=last_errors,
+                errors=final_errors,
             )
             raise LLMResponseError(
                 f"Content fill for planner node '{node.id}' "
                 f"(target {target!r}, intent {intent!r}) failed: "
                 f"prose chunk {chunk_index} failed after "
                 f"{_CONTENT_FILL_MAX_ATTEMPTS} attempts. Last "
-                "errors: " + "; ".join(last_errors)
+                "errors: " + "; ".join(final_errors)
                 + ". No partial content was applied."
             )
         chunks.append(chunk_content)
