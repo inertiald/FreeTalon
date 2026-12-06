@@ -1105,20 +1105,37 @@ def _duplicate_error_guidance_lines(
     ]
 
 
-def _class_raise_sites(
+def _handler_references(node: ast.AST, name: str) -> bool:
+    """True when an except-handler type expression names ``name``."""
+    if isinstance(node, ast.Name):
+        return node.id == name
+    if isinstance(node, ast.Attribute):
+        return node.attr == name
+    if isinstance(node, ast.Tuple):
+        return any(_handler_references(elt, name) for elt in node.elts)
+    return False
+
+
+def _class_sites(
     package_dir: Path, name: str
-) -> tuple[bool, bool]:
-    """(defined, raised) for one class name across a package dir.
+) -> tuple[bool, bool, bool, list[Path]]:
+    """(defined, raised, handled, defining files) for one class.
 
     AST over every .py file under the directory (the produced
     package is flat by contract, but a subpackage costs nothing).
-    An unparseable file proves neither half and is skipped — the
+    An unparseable file proves nothing and is skipped — the
     run's own tests judge broken syntax, not this probe.
+    ``handled`` is True when some ``except`` handler in the
+    package names the class (BACKLOG #108 Fix 3: the HTTP layer
+    that must map the error, conventionally to 409, is ungated
+    by a raise-site check alone).
     """
     defined = False
     raised = False
+    handled = False
+    defining: list[Path] = []
     if not package_dir.is_dir():
-        return (False, False)
+        return (False, False, False, [])
     for path in sorted(package_dir.rglob("*.py")):
         if "__pycache__" in path.parts:
             continue
@@ -1129,12 +1146,25 @@ def _class_raise_sites(
         for node in ast.walk(tree):
             if isinstance(node, ast.ClassDef) and node.name == name:
                 defined = True
+                if path not in defining:
+                    defining.append(path)
             elif isinstance(node, ast.Raise) and node.exc is not None:
                 target = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
                 if isinstance(target, ast.Name) and target.id == name:
                     raised = True
                 elif isinstance(target, ast.Attribute) and target.attr == name:
                     raised = True
+            elif isinstance(node, ast.ExceptHandler) and node.type is not None:
+                if _handler_references(node.type, name):
+                    handled = True
+    return (defined, raised, handled, defining)
+
+
+def _class_raise_sites(
+    package_dir: Path, name: str
+) -> tuple[bool, bool]:
+    """(defined, raised) for one class name across a package dir."""
+    defined, raised, _handled, _files = _class_sites(package_dir, name)
     return (defined, raised)
 
 
@@ -1153,16 +1183,18 @@ def _declared_duplicate_error_records(
     for clause, name in _declared_duplicate_errors(clauses):
         spec = str(clause.get("spec") or "")
         package_dir = root / PurePosixPath(spec).parent
-        defined, raised = _class_raise_sites(package_dir, name)
+        defined, raised, handled, defining = _class_sites(package_dir, name)
         if not defined:
             continue
-        if raised:
+        ok = raised and handled
+        if ok:
             detail = (
                 f"{name} is declared by this clause and raised in "
-                f"{PurePosixPath(spec).parent.as_posix()}: the "
+                f"{PurePosixPath(spec).parent.as_posix()}, and an "
+                "except handler in the package references it: the "
                 "duplicate condition is wired to a rejection."
             )
-        else:
+        elif not raised:
             detail = (
                 f"{name} is declared by this clause and defined in "
                 f"{PurePosixPath(spec).parent.as_posix()} but never "
@@ -1173,14 +1205,31 @@ def _declared_duplicate_error_records(
                 f"can encounter a duplicate must raise {name} (and "
                 "the HTTP layer must map it, conventionally 409)."
             )
-        records.append(
-            {
-                "clause_id": str(clause["id"]),
-                "probe": "declared_duplicate_error",
-                "ok": raised,
-                "detail": detail,
-            }
-        )
+        else:
+            detail = (
+                f"{name} is declared by this clause and raised in "
+                f"{PurePosixPath(spec).parent.as_posix()} but no "
+                "except handler in the package references it: the "
+                "HTTP layer does not map it (conventionally 409), "
+                "so a duplicate surfaces as an unhandled error "
+                "instead of a conflict rejection."
+            )
+        record: dict[str, Any] = {
+            "clause_id": str(clause["id"]),
+            "probe": "declared_duplicate_error",
+            "ok": ok,
+            "detail": detail,
+        }
+        # BACKLOG #108 Fix 1: name the defining file when exactly
+        # one file defines the class, so probe_suspect_map and the
+        # repair seams can target it (a static-probe record with
+        # no "file" key left every seam declining).
+        if len(defining) == 1:
+            try:
+                record["file"] = defining[0].relative_to(root).as_posix()
+            except ValueError:
+                pass
+        records.append(record)
     return records
 
 

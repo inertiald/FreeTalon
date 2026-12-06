@@ -252,3 +252,37 @@ class TestReplanEndToEnd(PairingTreeCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScopedEditGroundingBlock(unittest.TestCase):
+    """BACKLOG #108 Fix 2: not_found retry carries verbatim content."""
+
+    def _response(self, target):
+        return json.dumps({"nodes": [{
+            "id": "step_1", "assigned_claw": "scaffold",
+            "inputs": {"file_path": target, "edits": [{"search": "x", "replace": "y"}]},
+        }]})
+
+    def test_block_carries_verbatim_current_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rootp = Path(tmp)
+            _write(rootp / "pkg" / "store.py", "def create(self, data):\n    return 1\n")
+            block = planner_module._scoped_edit_grounding_block(
+                self._response("pkg/store.py"),
+                "scoped edits for 'pkg/store.py' that do not apply (not_found): x",
+                {"scoped_edit"},
+                rootp,
+            )
+            self.assertIn("SCOPED-EDIT GROUNDING", block)
+            self.assertIn("def create(self, data):", block)
+
+    def test_block_empty_for_other_rejections(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            block = planner_module._scoped_edit_grounding_block(
+                self._response("pkg/store.py"),
+                "some other rejection",
+                {"criteria"},
+                Path(tmp),
+            )
+            self.assertEqual(block, "")
+

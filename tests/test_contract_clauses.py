@@ -393,6 +393,33 @@ class WidgetStore:
             raise DuplicateWidget("duplicate email")
         self._seen.add(data.get("email"))
         return dict(data)
+
+
+def handle_create(store, data):
+    try:
+        return 201, store.create(data)
+    except DuplicateWidget:
+        return 409, {"error": "duplicate"}
+"""
+
+STORE_DUPLICATE_RAISED_NO_HANDLER = """
+class WidgetError(Exception):
+    pass
+
+
+class DuplicateWidget(WidgetError):
+    pass
+
+
+class WidgetStore:
+    def __init__(self):
+        self._seen = set()
+
+    def create(self, data):
+        if data.get("email") in self._seen:
+            raise DuplicateWidget("duplicate email")
+        self._seen.add(data.get("email"))
+        return dict(data)
 """
 
 
@@ -418,6 +445,73 @@ class TestDuplicateErrorProbe(unittest.TestCase):
         _, records = self._records(SILENCE_SPEC, STORE_DUPLICATE_RAISED)
         self.assertEqual(len(records), 1)
         self.assertTrue(records[0]["ok"])
+
+    def test_record_names_defining_file(self):
+        # BACKLOG #108 Fix 1: a uniquely-defined class names its file.
+        _, records = self._records(SILENCE_SPEC, STORE_DUPLICATE_NEVER_RAISED)
+        self.assertEqual(records[0].get("file"), "pkg/store.py")
+
+    def test_raised_without_handler_fails(self):
+        # BACKLOG #108 Fix 3: raise alone no longer passes — the
+        # HTTP layer handler is part of the probe.
+        _, records = self._records(
+            SILENCE_SPEC, STORE_DUPLICATE_RAISED_NO_HANDLER
+        )
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["ok"])
+        self.assertIn("no except handler", records[0]["detail"])
+
+    def test_preserved_r2_02_shape_names_waitlist_store(self):
+        # Regression fixture mirroring the preserved cdb64a5
+        # r2-02 worktree: DuplicateWaitlistEntry defined in
+        # freetalon/waitlist/store.py, never raised; server.py
+        # imports it but has no handler for it.
+        spec_text = SILENCE_SPEC.replace("DuplicateWidget", "DuplicateWaitlistEntry").replace("Widget", "Waitlist")
+        clauses = extract_clauses(
+            _spec(spec_text, path="freetalon/waitlist/CONTRACT.md")
+        )
+        store_text = (
+            "class WaitlistError(Exception):\n    pass\n\n\n"
+            "class DuplicateWaitlistEntry(WaitlistError):\n"
+            '    """Raised when a duplicate entry is detected."""\n\n\n'
+            "class WaitlistStore:\n"
+            "    def create(self, data):\n        return dict(data)\n"
+        )
+        server_text = (
+            "from .store import DuplicateWaitlistEntry\n\n\n"
+            "def handle(data):\n    return 201, data\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            _write(Path(tmp) / "freetalon" / "waitlist" / "store.py", store_text)
+            _write(Path(tmp) / "freetalon" / "waitlist" / "server.py", server_text)
+            results = run_contract_probes(clauses, tmp)
+        records = [
+            r for r in results if r["probe"] == "declared_duplicate_error"
+        ]
+        self.assertEqual(len(records), 1)
+        self.assertFalse(records[0]["ok"])
+        self.assertEqual(
+            records[0].get("file"), "freetalon/waitlist/store.py"
+        )
+        # The suspect map now resolves, so the repair seams get a
+        # diagnostics block instead of declining no_diagnostics.
+        from freetalon.orchestrator.contract_clauses import (
+            probe_suspect_map,
+        )
+
+        suspect = probe_suspect_map(records)
+        self.assertIsNotNone(suspect)
+        self.assertEqual(suspect["file"], "freetalon/waitlist/store.py")
+        brief = {"contract_probe_failures": records}
+        block, suspect_map, failing = planner_module._probe_repair_diagnostics(
+            brief, has_spec=False
+        )
+        self.assertTrue(block)
+        self.assertTrue(failing)
+        self.assertEqual(
+            [v["modules"] for v in suspect_map.values()],
+            [["freetalon/waitlist/store.py"]],
+        )
 
     def test_no_silence_clause_no_record(self):
         # The r2-03 shape: a Duplicate* error declared by a contract

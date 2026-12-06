@@ -13035,6 +13035,77 @@ def _truncation_steering_block(
     return "\n".join(lines) + "\n"
 
 
+def _scoped_edit_grounding_block(
+    response_text: str,
+    error_text: str,
+    codes,
+    repo_root=None,
+) -> str:
+    """Verbatim current content for a scoped-edit not_found retry (#108).
+
+    BACKLOG #106 diagnosis (b): re-plan attempts 2 and 3 carried a
+    byte-identical fabricated anchor because the retry prompt
+    repeated the copy-character-for-character instruction without
+    supplying any characters to copy. On a scoped_edit not_found
+    rejection this block appends the verbatim current content of
+    each file the rejected output tried to edit (read from disk,
+    the text validation will judge), so attempt N+1 differs from
+    attempt N by construction. Returns "" for any other rejection.
+    """
+    if "scoped_edit" not in codes:
+        return ""
+    if "not_found" not in error_text and "do not apply" not in error_text:
+        return ""
+    targets: list[str] = []
+    try:
+        payload = parse_json_object(sanitize_llm_output(response_text))
+    except Exception:
+        payload = None
+    if isinstance(payload, dict):
+        raw_nodes = payload.get("nodes")
+        if isinstance(raw_nodes, list):
+            for raw in raw_nodes:
+                if not isinstance(raw, dict):
+                    continue
+                inputs = raw.get("inputs")
+                if not isinstance(inputs, dict) or "edits" not in inputs:
+                    continue
+                outputs = raw.get("outputs")
+                cand = (
+                    inputs.get("file_path")
+                    or inputs.get("path")
+                    or (outputs[0] if isinstance(outputs, list) and outputs else None)
+                )
+                if isinstance(cand, str) and cand and cand not in targets:
+                    targets.append(cand)
+    if not targets:
+        import re as _re
+
+        for m in _re.finditer(r"for\s+['\"]?([A-Za-z0-9_./-]+\.py)['\"]?", error_text):
+            if m.group(1) not in targets:
+                targets.append(m.group(1))
+    if not targets:
+        return ""
+    root_resolved = resolve_repo_root(repo_root)
+    blocks: list[str] = []
+    for target in targets:
+        try:
+            content = _resolve_plan_target(target, root_resolved).read_text(
+                encoding="utf-8"
+            )
+        except OSError:
+            continue
+        shown = content[:12000]
+        blocks.append(
+            f"\nSCOPED-EDIT GROUNDING — {target} as it NOW stands "
+            "(verbatim current content; copy every search text "
+            "character-for-character from THIS text, do not reuse "
+            "the missed search text):\n"
+            f"```python\n{shown}\n```\n"
+        )
+    return "".join(blocks)
+
+
 def _call_llm_with_repair(
     system_prompt: str,
     user_prompt: str,
@@ -13650,6 +13721,9 @@ def _call_llm_with_repair(
             materialization_block = _materialization_steering_block(
                 response_text, error_codes, repo_root
             )
+            grounding_block = _scoped_edit_grounding_block(
+                response_text, str(exc), error_codes, repo_root
+            )
             # Campaign build #11: the skeleton target-facts block
             # — deterministic existence facts for the rejected
             # skeleton's write targets (exists on disk / created
@@ -13725,6 +13799,7 @@ def _call_llm_with_repair(
                 steering_block = ""
                 extension_block = ""
                 materialization_block = ""
+                grounding_block = ""
                 existence_block = ""
                 anchoring_block = ""
                 skeleton_block = ""
@@ -13758,6 +13833,7 @@ def _call_llm_with_repair(
                 f"{steering_block}"
                 f"{extension_block}"
                 f"{materialization_block}"
+                f"{grounding_block}"
                 f"{existence_block}"
                 f"{anchoring_block}"
                 f"\nNODE SHAPE — {_NODE_SHAPE_EXAMPLE}\n"
