@@ -35,10 +35,12 @@ from freetalon.orchestrator.planner import (
     _PROSE_CHUNK_MAX_COUNT,
     _PROSE_CHUNK_NUM_PREDICT,
     _assemble_prose_chunks,
+    _extract_truncated_content_string,
     _fill_node_payload,
     _is_prose_fill_target,
     _prose_chunk_payload_shape,
     _prose_chunk_salvage,
+    _prose_truncation_recovery,
     _split_prose_chunk,
 )
 
@@ -137,6 +139,62 @@ class AssemblyTests(unittest.TestCase):
     def test_empty_assembly_is_empty(self) -> None:
         self.assertEqual(_assemble_prose_chunks([]), "")
         self.assertEqual(_assemble_prose_chunks(["\n\n"]), "")
+
+
+
+def _truncated_mid_string(content: str, cut: int = 100) -> str:
+    """A payload cut mid-string, shaped like the #117 run.
+
+    json.dumps(content) is the quoted content string; dropping
+    its tail leaves the enclosing object unterminated inside
+    the string, exactly the generation-ceiling shape.
+    """
+    return '{"content": ' + json.dumps(content)[: -cut]
+
+
+def _recoverable_content() -> str:
+    section_a = "## A\n\n" + ("alpha decision text. " * 90) + "\n\n"
+    section_b = "## B\n\n" + ("beta decision text. " * 90) + "\n\n"
+    section_c = "## C\n\n" + ("gamma decision text. " * 90) + "\n"
+    return section_a + section_b + section_c
+
+
+class TruncatedRecoveryUnitTests(unittest.TestCase):
+    def test_extractor_decodes_escapes_and_drops_incomplete_tail(self):
+        raw = '{"content": "line1\\nline2 \\"q\\" tail\\'
+        self.assertEqual(
+            _extract_truncated_content_string(raw),
+            'line1\nline2 "q" tail',
+        )
+        self.assertIsNone(
+            _extract_truncated_content_string('{"done": true')
+        )
+        self.assertIsNone(
+            _extract_truncated_content_string('{"content": 5')
+        )
+
+    def test_recovery_splits_recovered_text_at_a_boundary(self):
+        full = _recoverable_content()
+        self.assertGreater(len(full), _PROSE_CHUNK_MAX_CHARS + 500)
+        recovery = _prose_truncation_recovery(_truncated_mid_string(full))
+        self.assertIsNotNone(recovery)
+        head, recovered, discarded = recovery
+        self.assertLessEqual(len(head), _PROSE_CHUNK_MAX_CHARS)
+        self.assertIn("alpha decision text", head)
+        self.assertGreater(discarded, 0)
+        self.assertTrue(recovered.startswith(head))
+        self.assertGreater(len(recovered), len(head) + discarded)
+        # No usable boundary (unbroken run) recovers nothing.
+        self.assertIsNone(
+            _prose_truncation_recovery(
+                _truncated_mid_string("x" * 5000, cut=10)
+            )
+        )
+        # At/under the bound recovers nothing: the ordinary
+        # rejection path still judges a short truncated chunk.
+        self.assertIsNone(
+            _prose_truncation_recovery(_truncated_mid_string("short."))
+        )
 
 
 class ChunkedFillLoopTests(unittest.TestCase):
@@ -271,6 +329,61 @@ class ChunkedFillLoopTests(unittest.TestCase):
         self.assertTrue(failed)
         self.assertTrue(failed[-1].get("errors"))
         self.assertIn("chunk bound", "; ".join(failed[-1]["errors"]))
+
+
+    def test_truncated_payload_recovered_then_chunk_two_continues(self):
+        # BACKLOG #118: the #117 shape -- a >=4K payload cut
+        # mid-string on chunk 1. Recovery accepts the head at a
+        # boundary (done=false, remainder discarded, NOT carried)
+        # in ONE attempt; the next model turn continues the file.
+        target = Path(self.root) / "DECISIONS.md"
+        truncated = _truncated_mid_string(_recoverable_content())
+        self.assertGreater(len(truncated), 4000)
+        prompts, records, candidate, attempts, exc = self._run_fill(
+            target, [truncated, CHUNK_2]
+        )
+        self.assertIsNone(exc)
+        self.assertEqual(attempts, 2)
+        self.assertIn("PROSE FILL CHUNK 2", prompts[1])
+        assembled = candidate["inputs"]["content"]
+        self.assertIn("alpha decision text", assembled)
+        self.assertIn("duplicate: DuplicateWaitlistEntry", assembled)
+        # The discarded remainder never lands in the file.
+        self.assertNotIn("beta decision text", assembled)
+        self.assertNotIn("gamma decision text", assembled)
+        notes = [
+            note
+            for record in records
+            for note in record.get("fill_notes", [])
+        ]
+        self.assertTrue(
+            any("BACKLOG #118" in n and "recovered" in n for n in notes),
+            notes,
+        )
+        accepted = [r for r in records if r.get("outcome") == "accepted"]
+        self.assertTrue(accepted)
+
+    def test_truncated_without_boundary_still_rejects_and_retries(self):
+        target = Path(self.root) / "DECISIONS.md"
+        truncated = _truncated_mid_string("x" * 5000, cut=10)
+        prompts, _r, candidate, attempts, exc = self._run_fill(
+            target, [truncated, SINGLE_DONE]
+        )
+        self.assertIsNone(exc)
+        self.assertEqual(attempts, 2)
+        self.assertIn("truncated", prompts[1])
+        self.assertIn("length failure", prompts[1])
+        self.assertIn("position: only entry", candidate["inputs"]["content"])
+
+    def test_unrecoverable_truncation_exhaustion_text_unchanged(self):
+        target = Path(self.root) / "DECISIONS.md"
+        truncated = _truncated_mid_string("x" * 5000, cut=10)
+        _p, _r, candidate, _a, exc = self._run_fill(target, [truncated])
+        self.assertIsNotNone(exc)
+        self.assertIsNone(candidate)
+        self.assertIn("prose chunk 1 failed after 3 attempts", str(exc))
+        self.assertIn("No partial content was applied", str(exc))
+        self.assertIn("truncated", str(exc))
 
     def test_chunk_turns_are_generation_capped(self) -> None:
         # BACKLOG #102 (fix 2): with no caller num_predict, chunk

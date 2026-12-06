@@ -15212,6 +15212,88 @@ def _prose_chunk_salvage(
     return content, done
 
 
+def _extract_truncated_content_string(response_text: str) -> str | None:
+    """Partial ``content`` string from a truncated payload (#118).
+
+    A chunk payload cut off by the generation ceiling looks like
+    ``{"content": "<text...`` with the string unterminated: the
+    JSON never parses, so no payload-level check can see the text
+    the model did write. Decode that string prefix incrementally,
+    honouring JSON escapes and stopping at the truncation point
+    (an incomplete trailing escape is dropped, never guessed).
+    Returns None when no ``"content"`` string opens in the text.
+    """
+    marker = response_text.find('"content"')
+    if marker < 0:
+        return None
+    idx = response_text.find(":", marker + len('"content"'))
+    if idx < 0:
+        return None
+    idx += 1
+    while idx < len(response_text) and response_text[idx] in " \t\r\n":
+        idx += 1
+    if idx >= len(response_text) or response_text[idx] != '"':
+        return None
+    idx += 1
+    out: list[str] = []
+    simple = {'"': '"', "\\": "\\", "/": "/", "b": "\b",
+              "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+    while idx < len(response_text):
+        char = response_text[idx]
+        if char == '"':
+            break
+        if char != "\\":
+            out.append(char)
+            idx += 1
+            continue
+        if idx + 1 >= len(response_text):
+            break  # incomplete escape at the cut: drop it
+        esc = response_text[idx + 1]
+        if esc == "u":
+            digits = response_text[idx + 2: idx + 6]
+            if len(digits) < 4 or any(
+                c not in "0123456789abcdefABCDEF" for c in digits
+            ):
+                break  # incomplete \u escape at the cut: drop it
+            out.append(chr(int(digits, 16)))
+            idx += 6
+            continue
+        if esc not in simple:
+            break  # invalid escape: not a decodable string prefix
+        out.append(simple[esc])
+        idx += 2
+    return "".join(out)
+
+
+def _prose_truncation_recovery(
+    response_text: str,
+) -> tuple[str, str, int] | None:
+    """(head, recovered, discarded) for a truncated payload (#118).
+
+    Recovery -- the truncated sibling of #104 salvage -- applies
+    only where today is a certain rejection: the recovered text
+    exceeds the chunk bound and splits at a usable boundary via
+    _split_prose_chunk. The head is accepted as the chunk with
+    done=false; the remainder is DISCARDED, not carried as
+    pending_content -- it ends mid-section, and the next chunk
+    turn already re-prompts with the assembled tail as its
+    continuation context. No usable boundary returns None and
+    the ordinary rejection path judges the attempt unchanged.
+    """
+    recovered = _extract_truncated_content_string(response_text)
+    if not recovered or not recovered.strip():
+        return None
+    if len(recovered) <= _PROSE_CHUNK_MAX_CHARS:
+        return None
+    split = _split_prose_chunk(recovered)
+    if split is None:
+        return None
+    head, remainder = split
+    if not remainder.strip():
+        return None
+    return head, recovered, len(remainder)
+
+
 def _fill_prose_node_payload_chunked(
     node: PlanNode,
     intent: str,
@@ -15381,11 +15463,16 @@ def _fill_prose_node_payload_chunked(
                 _CONTENT_FILL_SYSTEM_PROMPT, prompt, settings=chunk_settings
             )
             response_text = sanitize_llm_output(response_text)
+            trunc_recovery = None
             try:
                 payload = parse_json_object(response_text)
             except Exception as exc:  # noqa: BLE001 — named to repair
                 payload = None
                 truncation = json_truncation_diagnosis(response_text)
+                if truncation is not None:
+                    trunc_recovery = _prose_truncation_recovery(
+                        response_text
+                    )
                 if truncation is not None:
                     last_errors = [
                         "your previous chunk payload was not a "
@@ -15402,6 +15489,29 @@ def _fill_prose_node_payload_chunked(
                         "your previous chunk payload was not a "
                         f"JSON object: {exc}"
                     ]
+            if payload is None and trunc_recovery is not None:
+                rec_head, rec_text, rec_discarded = trunc_recovery
+                chunk_content = rec_head
+                chunk_done = False
+                _record_planner_attempt(
+                    phase=attempt_phase,
+                    attempt=total_attempts,
+                    outcome="accepted",
+                    response_text=response_text,
+                    node_id=node.id,
+                    target=target,
+                    intent=intent,
+                    fill_notes=[
+                        f"BACKLOG #118: prose chunk {chunk_index} "
+                        f"recovered a truncated payload "
+                        f"({len(response_text)} raw chars, "
+                        f"{len(rec_text)} chars recovered): accepted "
+                        f"{len(rec_head)} chars at a boundary with "
+                        f"done=false, discarded {rec_discarded} chars "
+                        "of incomplete remainder"
+                    ],
+                )
+                break
             content = ""
             is_done = False
             defects: list[str] = []

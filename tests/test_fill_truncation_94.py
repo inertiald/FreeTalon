@@ -177,21 +177,34 @@ class FillLoopTruncationTests(unittest.TestCase):
         # (3,000 chars), not at the #94 12,000/4,000 budgets. The
         # #94 diagnosis + repair-block units above still pin the
         # mechanism for the non-chunked path.
+        # BACKLOG #118 supersedes the first step again:
+        # TRUNCATED_A's recovered text exceeds the bound and
+        # splits at a boundary, so it is RECOVERED as chunk 1
+        # (accepted, done=false, remainder discarded) instead of
+        # rejected. TRUNCATED_B recovers only ~2K chars -- at the
+        # bound there is nothing to split -- so chunk 2 still
+        # takes the #97 rejection/repair path, and GOOD_MD lands
+        # it. Attempts and the landing are unchanged.
         target = Path(self.root) / "DECISIONS.md"
         prompts, records, candidate, attempts, exc = self._run_fill(
             target, [TRUNCATED_A, TRUNCATED_B, GOOD_MD]
         )
         self.assertIsNone(exc)
         self.assertEqual(attempts, 3)
-        self.assertIn("it was truncated", prompts[1])
-        self.assertIn("length failure", prompts[1])
-        self.assertIn("3000", prompts[1])
-        self.assertIn("PROSE FILL CHUNK 1", prompts[1])
+        self.assertIn("PROSE FILL CHUNK 2", prompts[1])
+        self.assertIn("it was truncated", prompts[2])
+        self.assertIn("length failure", prompts[2])
+        self.assertIn("3000", prompts[2])
+        self.assertIn("PROSE FILL CHUNK 2", prompts[2])
         self.assertEqual(
             [r["outcome"] for r in records],
-            ["rejected", "rejected", "accepted"],
+            ["accepted", "rejected", "accepted"],
         )
         self.assertIn("position", candidate["inputs"]["content"])
+        self.assertIn(
+            "a silence the contract does not name",
+            candidate["inputs"]["content"],
+        )
 
     def test_md_first_attempt_form_carries_conciseness_bound(self) -> None:
         target = Path(self.root) / "DECISIONS.md"
