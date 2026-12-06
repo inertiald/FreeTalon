@@ -14918,6 +14918,365 @@ _ANCHOR_RETRY_FILL_NOTE = (
 )
 
 
+
+# ── BACKLOG #97: bounded-chunk prose fill ─────────────────────
+#
+# The #94 fix steered prose fills with prompt-text brevity budgets
+# (12,000 then 4,000 chars); the live r2-02 re-evaluation at
+# a5adc2f proved the model ignores them — DECISIONS.md fills still
+# truncated at 66,542 / 71,618 / 69,560 chars and the plan died in
+# planning (r2-02-collapse-diagnosis-2026-12-05.md). Prompt text
+# does not bind this model on this contract, so the length
+# decision is taken out of its discretion structurally, the same
+# way chunked emission bounds plan emission: a prose fill is no
+# longer ONE unbounded generation. It is a sequence of bounded
+# chunk turns — each chunk at most _PROSE_CHUNK_MAX_CHARS, each
+# ending at a section boundary, each carrying an explicit
+# done flag — reassembled in order into the file. A chunk that
+# truncates, overshoots the bound, or fails shape spends only
+# that chunk's bounded attempts; a chunk that exhausts them
+# fails the fill atomically (no partial content is returned),
+# exactly the chunked-emission line. Code fills are unchanged:
+# they are bounded by the API surface they implement.
+
+#: Prose target suffixes routed through the chunked fill.
+_PROSE_FILL_SUFFIXES = (".md", ".markdown")
+
+#: Hard bound for ONE prose chunk turn, in characters of the
+#: chunk's content. Far under every observed truncation cliff
+#: (55-72K chars) and in the range of fills that land (the
+#: accepted r2-01/r2-04 DECISIONS.md fills were 0.9-4K chars).
+_PROSE_CHUNK_MAX_CHARS = 3000
+
+#: Most chunks one prose fill may emit. At the chunk bound this
+#: still allows a ~24K-char prose file — far beyond any observed
+#: legitimate DECISIONS.md — while capping a model that never
+#: signals completion.
+_PROSE_CHUNK_MAX_COUNT = 8
+
+
+def _is_prose_fill_target(target: str) -> bool:
+    """True when ``target`` is a prose document filled in chunks."""
+    return target.lower().endswith(_PROSE_FILL_SUFFIXES)
+
+
+def _assemble_prose_chunks(chunks: list[str]) -> str:
+    """Reassemble chunk contents into the file, in emission order.
+
+    Chunks are joined at section boundaries: each chunk's outer
+    blank lines are normalized away and chunks are separated by
+    exactly one blank line; the file ends with a single newline.
+    """
+    parts = [chunk.strip("\n") for chunk in chunks if chunk.strip("\n")]
+    if not parts:
+        return ""
+    return "\n\n".join(parts) + "\n"
+
+
+def _prose_chunk_payload_shape(
+    payload: dict[str, Any],
+) -> tuple[str, bool, list[str]]:
+    """Split one prose-chunk payload into (content, done, defects).
+
+    The chunk envelope is {"content": "<this chunk only>",
+    "done": true|false}. A payload with no "done" key is a
+    complete single-chunk file (the pre-#97 envelope) and is
+    treated as done — back-compatibility for compliant models,
+    judged against the same chunk bound.
+    """
+    if "content" not in payload:
+        if not payload:
+            return "", False, [
+                "your previous chunk payload was an empty JSON "
+                'object ({}) — it carried no "content" at all'
+            ]
+        keys = ", ".join(sorted(str(key) for key in payload))
+        return "", False, [
+            'your previous chunk payload carried no "content" '
+            f"string (keys present: {keys}) — this chunk's text "
+            'must ride in "content"'
+        ]
+    content = payload["content"]
+    if not isinstance(content, str):
+        return "", False, [
+            'your previous chunk payload\'s "content" was '
+            f"{_json_type_name(content)}, not a string"
+        ]
+    if not content.strip():
+        return "", False, [
+            'your previous chunk payload\'s "content" was an '
+            "empty string — a chunk must carry the next part of "
+            "the file, or the previous chunk must have been the "
+            "last one (\"done\": true)"
+        ]
+    done = payload.get("done", True)
+    if not isinstance(done, bool):
+        return "", False, [
+            'your previous chunk payload\'s "done" was '
+            f"{_json_type_name(done)}, not a boolean — \"done\" "
+            "must be true only when this chunk completes the file"
+        ]
+    if len(content) > _PROSE_CHUNK_MAX_CHARS:
+        return "", False, [
+            f"your previous chunk was {len(content)} characters, "
+            f"over the {_PROSE_CHUNK_MAX_CHARS}-character chunk "
+            "bound — a chunk is ONE section of the file, not the "
+            "whole file: return only the next section, ending at "
+            "a section boundary, and let later chunks carry the "
+            "rest"
+        ]
+    return content, done, []
+
+
+def _fill_prose_node_payload_chunked(
+    node: PlanNode,
+    intent: str,
+    *,
+    settings: LLMSettings,
+    skeleton_json: str,
+    obligations: str,
+    spec_section: str,
+    inventory_section: str,
+    prior_dicts: list[dict[str, Any]],
+    repo_root: str | Path | None,
+    goal_text: str | None,
+    attempt_phase: str = "content_fill",
+    plan_written: set[str] | None = None,
+    clauses: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Fill one prose write node as bounded chunks (BACKLOG #97).
+
+    Each chunk is its own LLM turn with its own bounded repair
+    budget (_CONTENT_FILL_MAX_ATTEMPTS, with the #94 truncation
+    diagnosis naming a cut-off chunk a length failure). Returns
+    (candidate node dict, total attempts used) once a chunk
+    signals done and the ASSEMBLED file passes the ordinary
+    per-node validators. Any chunk exhausting its attempts, a
+    fill exceeding _PROSE_CHUNK_MAX_COUNT chunks, or an assembled
+    file failing validation raises LLMResponseError and returns
+    nothing — the fill is atomic, no partial prose is applied.
+    """
+    target = _node_write_target(node) or ""
+    chunks: list[str] = []
+    total_attempts = 0
+    done = False
+    chunk_index = 0
+    while not done:
+        chunk_index += 1
+        if chunk_index > _PROSE_CHUNK_MAX_COUNT:
+            record_fill_outcome(
+                phase=attempt_phase,
+                attempt=total_attempts,
+                node_id=node.id,
+                target=target,
+                intent=intent,
+                outcome="failed",
+                errors=[
+                    f"prose fill exceeded {_PROSE_CHUNK_MAX_COUNT} "
+                    "chunks without a chunk signalling completion"
+                ],
+            )
+            raise LLMResponseError(
+                f"Content fill for planner node '{node.id}' "
+                f"(target {target!r}, intent {intent!r}) failed: "
+                f"prose fill exceeded {_PROSE_CHUNK_MAX_COUNT} "
+                "bounded chunks without completing the file. "
+                "No partial content was applied."
+            )
+        written_so_far = _assemble_prose_chunks(chunks)
+        tail = written_so_far[-800:] if written_so_far else ""
+        errors_block = ""
+        last_errors: list[str] = []
+        chunk_content: str | None = None
+        chunk_done = False
+        for _chunk_attempt in range(1, _CONTENT_FILL_MAX_ATTEMPTS + 1):
+            total_attempts += 1
+            form = (
+                f"PROSE FILL CHUNK {chunk_index} of at most "
+                f"{_PROSE_CHUNK_MAX_COUNT} — this node writes the "
+                f"prose file {target} in bounded chunks (BACKLOG "
+                "#97). Write ONLY the next part of the file: at "
+                f"most {_PROSE_CHUNK_MAX_CHARS} characters, ending "
+                "at a section or paragraph boundary. Do NOT write "
+                "or repeat any part already written. Return "
+                '{"content": "<this chunk only>", "done": true} '
+                "when this chunk COMPLETES the file, otherwise "
+                '{"content": "<this chunk only>", "done": false} '
+                "and the next chunk turn will continue it. One "
+                "short entry per point the spec actually raises; "
+                "do not enumerate hypothetical questions the spec "
+                "does not raise."
+            )
+            prompt = (
+                f"CONTENT FILL — node '{node.id}' writes {target} "
+                f"(content_intent: {intent}).\n\n"
+                f"Goal: {goal_text or ''}\n\n"
+                f"Accepted plan skeleton (compact):\n{skeleton_json}\n\n"
+                f"This node's objective: {node.objective}\n"
+                + (f"{obligations}\n" if obligations else "")
+                + f"{spec_section}"
+                + f"{inventory_section}"
+                + (
+                    "\n\nAlready written (the file so far — "
+                    "continue from its end, do not repeat it):\n"
+                    + tail
+                    if tail
+                    else "\n\nNothing of this file is written yet; "
+                    "this chunk opens it."
+                )
+                + f"{errors_block}\n\n"
+                f"{form}\n"
+                "JSON Output:"
+            )
+            record_fill_prompt(
+                phase=attempt_phase,
+                attempt=total_attempts,
+                node_id=node.id,
+                target=target,
+                intent=intent,
+                prompt=prompt,
+                system_prompt=_CONTENT_FILL_SYSTEM_PROMPT,
+                existing_source=None,
+            )
+            response_text = call_llm(
+                _CONTENT_FILL_SYSTEM_PROMPT, prompt, settings=settings
+            )
+            response_text = sanitize_llm_output(response_text)
+            try:
+                payload = parse_json_object(response_text)
+            except Exception as exc:  # noqa: BLE001 — named to repair
+                payload = None
+                truncation = json_truncation_diagnosis(response_text)
+                if truncation is not None:
+                    last_errors = [
+                        "your previous chunk payload was not a "
+                        "JSON object: it was truncated "
+                        f"({truncation}) at {len(response_text)} "
+                        "characters — the chunk hit the generation "
+                        "limit before the JSON object completed, so "
+                        f"this is a length failure: return a chunk "
+                        f"of at most {_PROSE_CHUNK_MAX_CHARS} "
+                        f"characters: {exc}"
+                    ]
+                else:
+                    last_errors = [
+                        "your previous chunk payload was not a "
+                        f"JSON object: {exc}"
+                    ]
+            content = ""
+            is_done = False
+            defects: list[str] = []
+            if payload is not None:
+                content, is_done, defects = _prose_chunk_payload_shape(
+                    payload
+                )
+            if payload is not None and defects:
+                last_errors = defects
+            if last_errors:
+                _record_planner_attempt(
+                    phase=attempt_phase,
+                    attempt=total_attempts,
+                    outcome="rejected",
+                    response_text=response_text,
+                    errors=last_errors,
+                    node_id=node.id,
+                    target=target,
+                    intent=intent,
+                    fill_notes=[
+                        f"BACKLOG #97: prose chunk {chunk_index} "
+                        "rejected"
+                    ],
+                )
+                errors_block = (
+                    "\n\nYour previous chunk payload for this node "
+                    "was REJECTED:\n"
+                    + "\n".join(
+                        f"  - {error}" for error in last_errors
+                    )
+                    + "\nReturn a corrected chunk payload only."
+                )
+                last_errors = []
+                continue
+            chunk_content = content
+            chunk_done = is_done
+            _record_planner_attempt(
+                phase=attempt_phase,
+                attempt=total_attempts,
+                outcome="accepted",
+                response_text=response_text,
+                node_id=node.id,
+                target=target,
+                intent=intent,
+                fill_notes=[
+                    f"BACKLOG #97: prose chunk {chunk_index} "
+                    f"accepted ({len(content)} chars, "
+                    f"done={is_done})"
+                ],
+            )
+            break
+        if chunk_content is None:
+            record_fill_outcome(
+                phase=attempt_phase,
+                attempt=total_attempts,
+                node_id=node.id,
+                target=target,
+                intent=intent,
+                outcome="failed",
+                errors=last_errors,
+            )
+            raise LLMResponseError(
+                f"Content fill for planner node '{node.id}' "
+                f"(target {target!r}, intent {intent!r}) failed: "
+                f"prose chunk {chunk_index} failed after "
+                f"{_CONTENT_FILL_MAX_ATTEMPTS} attempts. Last "
+                "errors: " + "; ".join(last_errors)
+                + ". No partial content was applied."
+            )
+        chunks.append(chunk_content)
+        done = chunk_done
+    candidate = node.model_dump(mode="json")
+    candidate_inputs = dict(candidate.get("inputs") or {})
+    candidate_inputs.pop("content_intent", None)
+    candidate_inputs["content"] = _assemble_prose_chunks(chunks)
+    candidate["inputs"] = candidate_inputs
+    validation_errors = _filled_candidate_errors(
+        candidate,
+        prior_dicts,
+        repo_root,
+        goal_text,
+        plan_written=plan_written,
+        clauses=clauses,
+    )
+    if validation_errors:
+        record_fill_outcome(
+            phase=attempt_phase,
+            attempt=total_attempts,
+            node_id=node.id,
+            target=target,
+            intent=intent,
+            outcome="failed",
+            errors=validation_errors,
+        )
+        raise LLMResponseError(
+            f"Content fill for planner node '{node.id}' (target "
+            f"{target!r}, intent {intent!r}) failed: the "
+            f"assembled prose file ({len(chunks)} chunks) failed "
+            "validation. Last errors: "
+            + "; ".join(validation_errors)
+        )
+    record_fill_outcome(
+        phase=attempt_phase,
+        attempt=total_attempts,
+        node_id=node.id,
+        target=target,
+        intent=intent,
+        outcome="accepted",
+        candidate_inputs=candidate_inputs,
+        existing_source=None,
+    )
+    return candidate, total_attempts
+
+
 def _fill_node_payload(
     node: PlanNode,
     intent: str,
@@ -15009,6 +15368,31 @@ def _fill_node_payload(
     this function changes.
     """
     target = _node_write_target(node) or ""
+    # BACKLOG #97: a prose create/whole_file fill (never a repair
+    # patch fill) is emitted as bounded chunks, not one unbounded
+    # generation — see _fill_prose_node_payload_chunked.
+    if (
+        intent in ("create", "whole_file")
+        and _is_prose_fill_target(target)
+        and not _is_repair_patch_fill(
+            node, intent, existing_source, attempt_phase
+        )
+    ):
+        return _fill_prose_node_payload_chunked(
+            node,
+            intent,
+            settings=settings,
+            skeleton_json=skeleton_json,
+            obligations=obligations,
+            spec_section=spec_section,
+            inventory_section=inventory_section,
+            prior_dicts=prior_dicts,
+            repo_root=repo_root,
+            goal_text=goal_text,
+            attempt_phase=attempt_phase,
+            plan_written=plan_written,
+            clauses=clauses,
+        )
     repair_patch = _is_repair_patch_fill(
         node, intent, existing_source, attempt_phase
     )

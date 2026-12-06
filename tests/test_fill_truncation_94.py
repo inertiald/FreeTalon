@@ -170,19 +170,23 @@ class FillLoopTruncationTests(unittest.TestCase):
                 return prompts, records, None, 0, exc
 
     def test_truncation_repairs_escalate_then_fill_lands(self) -> None:
+        # BACKLOG #97 supersedes the prompt-budget steering this
+        # test originally pinned for .md fills: a prose fill is
+        # now emitted as bounded chunks, so a truncated chunk is
+        # named a length failure and re-asked at the chunk bound
+        # (3,000 chars), not at the #94 12,000/4,000 budgets. The
+        # #94 diagnosis + repair-block units above still pin the
+        # mechanism for the non-chunked path.
         target = Path(self.root) / "DECISIONS.md"
         prompts, records, candidate, attempts, exc = self._run_fill(
             target, [TRUNCATED_A, TRUNCATED_B, GOOD_MD]
         )
         self.assertIsNone(exc)
         self.assertEqual(attempts, 3)
-        # First repair: truncation named, level-1 budget.
         self.assertIn("it was truncated", prompts[1])
-        self.assertIn("length failure, not a shape failure", prompts[1])
-        self.assertIn("12000 characters", prompts[1])
-        # Second repair: prompt materially changed, budget tightened.
-        self.assertIn("4000 characters", prompts[2])
-        self.assertNotEqual(prompts[1], prompts[2])
+        self.assertIn("length failure", prompts[1])
+        self.assertIn("3000", prompts[1])
+        self.assertIn("PROSE FILL CHUNK 1", prompts[1])
         self.assertEqual(
             [r["outcome"] for r in records],
             ["rejected", "rejected", "accepted"],
@@ -196,8 +200,16 @@ class FillLoopTruncationTests(unittest.TestCase):
         )
         self.assertIsNone(exc)
         self.assertEqual(attempts, 1)
-        self.assertIn("prose document: keep it concise", prompts[0])
-        self.assertIn("well under 12,000 characters", prompts[0])
+        # BACKLOG #97: the first-attempt .md form is the bounded
+        # chunk form — a hard 3,000-char chunk bound plus the
+        # conciseness instruction, replacing the #94 advisory
+        # "well under 12,000 characters" steering.
+        self.assertIn("PROSE FILL CHUNK 1", prompts[0])
+        self.assertIn("at most 3000 characters", prompts[0])
+        self.assertIn(
+            "One short entry per point the spec actually raises",
+            prompts[0],
+        )
 
     def test_py_first_attempt_form_has_no_prose_bound(self) -> None:
         target = Path(self.root) / "mod.py"
@@ -216,7 +228,10 @@ class FillLoopTruncationTests(unittest.TestCase):
         self.assertIsNone(exc)
         self.assertEqual(attempts, 2)
         self.assertNotIn("TRUNCATED", prompts[1])
-        self.assertIn("did not match the required payload shape", prompts[1])
+        # BACKLOG #97: the chunked path's repair block names the
+        # chunk defect directly.
+        self.assertIn("Your previous chunk payload", prompts[1])
+        self.assertIn("was REJECTED", prompts[1])
 
 
 if __name__ == "__main__":
