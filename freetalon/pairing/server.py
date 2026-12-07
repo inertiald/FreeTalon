@@ -80,6 +80,7 @@ class PairingServerConfig:
     seed_stick_key: str | None = None
     seedgate_registry_path: str | None = None
     seedgate_lease_path: str | None = None
+    fleet_pubkey_path: str | None = None
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> "PairingServerConfig":
@@ -103,6 +104,7 @@ class PairingServerConfig:
             seedgate_registry_path=env.get("FREETALON_SEEDGATE_REGISTRY_PATH")
             or None,
             seedgate_lease_path=env.get("FREETALON_SEEDGATE_LEASE_PATH") or None,
+            fleet_pubkey_path=env.get("FREETALON_FLEET_PUBKEY_PATH") or None,
         )
 
 
@@ -113,6 +115,59 @@ def _bearer_token(header: str | None) -> str | None:
     if scheme.lower() != "bearer" or not token.strip():
         return None
     return token.strip()
+
+
+class FleetKeyUnavailable(Exception):
+    """The configured fleet public key cannot be read or parsed, so a
+    confirm right now would strand the node without operator access."""
+
+
+def read_fleet_pubkey(path: str) -> str:
+    """Read and validate the fleet control public key line."""
+    try:
+        with open(path) as fh:
+            line = fh.read().strip()
+    except OSError as exc:
+        raise FleetKeyUnavailable(
+            "fleet public key at %s is unreadable: %s" % (path, exc)
+        ) from exc
+    fields = line.split()
+    if len(fields) < 2 or not fields[0].startswith("ssh-"):
+        raise FleetKeyUnavailable("fleet public key at %s is malformed" % path)
+    return line
+
+
+def _key_material(key_line: str) -> list[str]:
+    return key_line.split()[:2]
+
+
+def with_fleet_key(credentials: Any, pubkey_line: str) -> dict[str, Any]:
+    """Confirm credentials with the fleet control key guaranteed in.
+
+    The claim bundle is the only channel that installs the fleet key
+    on a node (the console's apply_bundle writes
+    credentials.ssh_authorized_keys to the node user's
+    authorized_keys), and the store accepts any non-empty credentials
+    object -- so a confirm composed without the key silently strands
+    the node with no operator SSH access (the three 2026-12-06 joins,
+    TRACKER #127). The server merges the key in itself:
+    operator-supplied keys are preserved, and the fleet key is not
+    duplicated when already present (same type + material, any
+    comment).
+    """
+    merged: dict[str, Any] = (
+        dict(credentials) if isinstance(credentials, dict) else {}
+    )
+    keys = merged.get("ssh_authorized_keys")
+    if not isinstance(keys, list):
+        keys = []
+    material = _key_material(pubkey_line)
+    if not any(
+        isinstance(k, str) and _key_material(k) == material for k in keys
+    ):
+        keys = [*keys, pubkey_line]
+    merged["ssh_authorized_keys"] = keys
+    return merged
 
 
 def _route_kind(path: str) -> str | None:
@@ -473,8 +528,17 @@ class _PairingHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         if body is None:
             return
+        credentials = body.get("credentials")
+        if self.server.fleet_pubkey_path:
+            try:
+                pubkey_line = read_fleet_pubkey(self.server.fleet_pubkey_path)
+            except FleetKeyUnavailable as exc:
+                logger.error("confirm refused for %s: %s", code, exc)
+                self._send_json(500, {"error": str(exc)})
+                return
+            credentials = with_fleet_key(credentials, pubkey_line)
         try:
-            view = self.server.pairing_store.confirm(code, body.get("credentials"))
+            view = self.server.pairing_store.confirm(code, credentials)
         except InvalidBundle as exc:
             self._send_json(400, {"error": str(exc)})
             return
@@ -567,6 +631,7 @@ class _PairingHTTPServer(_ThreadingHTTPServer):
     pairing_static_root: str | None = None
     fleet_store: FleetStore | None = None
     seed_gate: SeedGate | None = None
+    fleet_pubkey_path: str | None = None
 
 
 def make_server(
@@ -577,6 +642,7 @@ def make_server(
     static_root: str | None = None,
     fleet_dir: str | None = None,
     seed_gate: SeedGate | None = None,
+    fleet_pubkey_path: str | None = None,
 ) -> _PairingHTTPServer:
     httpd = _PairingHTTPServer((host, port), _PairingHandler)
     httpd.pairing_store = store
@@ -584,6 +650,7 @@ def make_server(
     httpd.pairing_static_root = static_root or None
     httpd.fleet_store = FleetStore(fleet_dir) if fleet_dir else None
     httpd.seed_gate = seed_gate
+    httpd.fleet_pubkey_path = fleet_pubkey_path
     return httpd
 
 
@@ -608,12 +675,17 @@ def main() -> int:
         static_root=config.static_root,
         fleet_dir=config.fleet_dir,
         seed_gate=seed_gate,
+        fleet_pubkey_path=config.fleet_pubkey_path,
     )
     logger.info(
         "seed gate: mode=%s, registry %s, stick key %s",
         seed_gate.mode,
         seed_gate.registry.path,
         "configured" if config.seed_stick_key else "NOT configured",
+    )
+    logger.info(
+        "fleet key injection at confirm: %s",
+        config.fleet_pubkey_path or "NOT configured",
     )
     logger.info(
         "pairing server listening on %s:%d (store %s, operator API %s, "

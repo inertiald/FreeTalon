@@ -80,7 +80,10 @@ the single claiming poll.
   the stripped text.
 - A credential bundle must be a non-empty JSON object, JSON-serializable,
   ≤ 32768 bytes serialized. The server never inspects bundle contents
-  (per §6: a Tailscale auth key + SSH management key material).
+  (per §6: a Tailscale auth key + SSH management key material) -- the
+  one exception is the confirm-time fleet-key merge, which adds the
+  fleet control key without reading operator keys (Server
+  construction).
 
 ## Clock seam
 
@@ -149,7 +152,7 @@ only — never headers, never bodies, never the token.
 |------------------------------|----------|---------|--------|
 | `POST /pairing/register`     | node     | `201` new, `200` idempotent → public view | `400` invalid, `409` conflict |
 | `GET /pairing/<code>`        | node     | see poll table below | — |
-| `POST /pairing/<code>/confirm` | operator | `200` → public view | `400` invalid bundle, `401` unauthorized, `404` unknown, `409` already confirmed, `410` expired or claimed |
+| `POST /pairing/<code>/confirm` | operator | `200` → public view | `400` invalid bundle, `401` unauthorized, `404` unknown, `409` already confirmed, `410` expired or claimed, `500` fleet key configured but unreadable (see Configuration) |
 | `GET /pairing`               | operator | `200` `{"records": [public views]}` | `401` unauthorized |
 
 Poll (`GET /pairing/<code>`, the §6 poll the node console performs):
@@ -291,7 +294,7 @@ serves anything:
 
 ## Server construction (`server.py`)
 
-- `make_server(store, token, host="127.0.0.1", port=0, static_root=None, fleet_dir=None, seed_gate=None)` → a threaded
+- `make_server(store, token, host="127.0.0.1", port=0, static_root=None, fleet_dir=None, seed_gate=None, fleet_pubkey_path=None)` → a threaded
   `http.server` instance, already bound to `(host, port)`. The caller
   runs `serve_forever()` (typically in a thread) and stops it with
   `shutdown()` + `server_close()`; `port=0` binds an ephemeral port,
@@ -299,6 +302,16 @@ serves anything:
   bearer token: `token=None` (or empty) closes the operator API —
   every operator request is `401` — while the node endpoints keep
   working.
+- Fleet key injection (TRACKER #127): when `fleet_pubkey_path` is set
+  (`FREETALON_FLEET_PUBKEY_PATH` for the standalone entry), the confirm
+  handler merges the fleet control public key into the credentials via
+  `with_fleet_key(credentials, pubkey_line)` before the store sees
+  them. `read_fleet_pubkey(path)` reads and validates the key line; it
+  raises `FleetKeyUnavailable` when the file is unreadable or
+  malformed, and the confirm is then refused `500` -- the one case
+  where the server does not pass a bundle through untouched, because
+  a bundle without the fleet key strands the node with no operator
+  SSH access.
 - `python -m freetalon.pairing` runs `server.main()`: the standalone
   entry. Configuration comes from the environment only (next section);
   it constructs the store at the configured path and serves via
@@ -323,6 +336,7 @@ Read by `PairingServerConfig.from_env`.
 | `FREETALON_SEED_STICK_KEY` | *(unset → no key validates)* | per-stick seed key, presented as a `k-<KEY>` path segment |
 | `FREETALON_SEEDGATE_REGISTRY_PATH` | `expected-nodes.json` beside the pairing store | expected-node registry file |
 | `FREETALON_SEEDGATE_LEASE_PATH` | `/var/lib/misc/dnsmasq.leases` | dnsmasq lease file used for MAC resolution |
+| `FREETALON_FLEET_PUBKEY_PATH` | *(unset → injection off)* | fleet control public key file; when set, every confirm's credentials gain this key under `ssh_authorized_keys` (merged, never duplicated), and a confirm is refused `500` when the file is unreadable or malformed — a confirm that would strand the node without operator SSH access must not pass silently (TRACKER #127) |
 
 Production note: the node console's default base is
 `http://10.40.0.1` (port 80), so in Pat's session the control plane

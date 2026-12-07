@@ -16,7 +16,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from freetalon.pairing.server import make_server
+from freetalon.pairing.server import (
+    FleetKeyUnavailable,
+    make_server,
+    read_fleet_pubkey,
+    with_fleet_key,
+)
 from freetalon.pairing.store import PairingStore
 
 CODE = "KESTREL-4821"
@@ -287,6 +292,138 @@ class PairingServerTests(unittest.TestCase):
              "hostname": "x" * 70000},
         )
         self.assertEqual(status, 413)
+
+
+FLEET_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTFLEETKEYMATERIAL0000"
+    " freetalon-fleet-control"
+)
+OPERATOR_KEY = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITESTOPERATORKEYMATERIAL0 operator"
+)
+
+
+class PairingFleetKeyTests(unittest.TestCase):
+    """Confirm-time fleet key injection (TRACKER #127): with
+    FREETALON_FLEET_PUBKEY_PATH configured (make_server's
+    fleet_pubkey_path), every confirm's claim bundle carries the
+    fleet control key, whatever the operator composed."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(self._tmp.name)
+        self.pubkey_path = tmp / "fleet-control-key.pub"
+        self.pubkey_path.write_text(FLEET_KEY + "\n")
+        self.clock = FakeClock()
+        self.store = PairingStore(
+            tmp / "store.json", ttl_seconds=600, now_fn=self.clock
+        )
+        self.httpd = make_server(
+            self.store,
+            TOKEN,
+            host="127.0.0.1",
+            port=0,
+            fleet_pubkey_path=str(self.pubkey_path),
+        )
+        self.addCleanup(self.httpd.server_close)
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever, daemon=True
+        )
+        self.thread.start()
+        self.addCleanup(self.httpd.shutdown)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.client = PairingServerTests.__new__(PairingServerTests)
+        self.client.base = self.base
+
+    # reuse the tiny client from PairingServerTests
+    def request(self, *args, **kwargs):
+        return PairingServerTests.request(self.client, *args, **kwargs)
+
+    def register(self, code=CODE):
+        return PairingServerTests.register(self.client, code=code)
+
+    def confirm_and_claim(self, credentials):
+        status, _ = self.register()
+        self.assertIn(status, (200, 201))
+        status, view = self.request(
+            "POST",
+            f"/pairing/{CODE}/confirm",
+            {"credentials": credentials},
+            token=TOKEN,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(view["status"], "confirmed")
+        status, body = self.request("GET", f"/pairing/{CODE}")
+        self.assertEqual(status, 200)
+        return body["credentials"]
+
+    def test_confirm_injects_fleet_key(self) -> None:
+        creds = self.confirm_and_claim({"attestation": "operator-was-here"})
+        self.assertEqual(creds["attestation"], "operator-was-here")
+        self.assertEqual(creds["ssh_authorized_keys"], [FLEET_KEY])
+
+    def test_confirm_merges_operator_keys(self) -> None:
+        creds = self.confirm_and_claim(
+            {"ssh_authorized_keys": [OPERATOR_KEY]}
+        )
+        self.assertEqual(
+            creds["ssh_authorized_keys"], [OPERATOR_KEY, FLEET_KEY]
+        )
+
+    def test_confirm_without_credentials_gets_fleet_key(self) -> None:
+        status, _ = self.register()
+        self.assertIn(status, (200, 201))
+        status, view = self.request(
+            "POST", f"/pairing/{CODE}/confirm", {}, token=TOKEN
+        )
+        self.assertEqual(status, 200)
+        status, body = self.request("GET", f"/pairing/{CODE}")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            body["credentials"]["ssh_authorized_keys"], [FLEET_KEY]
+        )
+
+    def test_confirm_does_not_duplicate_fleet_key(self) -> None:
+        same_material = FLEET_KEY.rsplit(" ", 1)[0] + " another-comment"
+        creds = self.confirm_and_claim(
+            {"ssh_authorized_keys": [same_material]}
+        )
+        self.assertEqual(creds["ssh_authorized_keys"], [same_material])
+
+    def test_missing_pubkey_file_refuses_confirm(self) -> None:
+        self.httpd.fleet_pubkey_path = str(
+            Path(self._tmp.name) / "does-not-exist.pub"
+        )
+        status, _ = self.register()
+        self.assertIn(status, (200, 201))
+        status, body = self.request(
+            "POST",
+            f"/pairing/{CODE}/confirm",
+            {"credentials": {"attestation": "x"}},
+            token=TOKEN,
+        )
+        self.assertEqual(status, 500)
+        self.assertIn("error", body)
+        status, body = self.request("GET", f"/pairing/{CODE}")
+        self.assertEqual((status, body["status"]), (404, "pending"))
+
+    def test_with_fleet_key_and_reader_units(self) -> None:
+        self.assertEqual(
+            with_fleet_key(None, FLEET_KEY),
+            {"ssh_authorized_keys": [FLEET_KEY]},
+        )
+        self.assertEqual(
+            with_fleet_key({"ssh_authorized_keys": "not-a-list"}, FLEET_KEY),
+            {"ssh_authorized_keys": [FLEET_KEY]},
+        )
+        self.assertEqual(read_fleet_pubkey(str(self.pubkey_path)), FLEET_KEY)
+        bad = Path(self._tmp.name) / "bad.pub"
+        bad.write_text("not a key\n")
+        with self.assertRaises(FleetKeyUnavailable):
+            read_fleet_pubkey(str(bad))
+        with self.assertRaises(FleetKeyUnavailable):
+            read_fleet_pubkey(str(Path(self._tmp.name) / "absent.pub"))
 
 
 if __name__ == "__main__":
