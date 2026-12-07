@@ -21,6 +21,8 @@ from typing import Any, Callable, Collection
 from pydantic import ValidationError
 
 from .contract_clauses import (
+    _CLOSED_METHODS,
+    _EXTRA_METHOD_HANDLERS,
     CLAUSES_METADATA_KEY,
     clause_coverage_errors,
     clause_delta_errors,
@@ -14137,6 +14139,161 @@ def _node_clause_obligations(
     return "\n".join(lines)
 
 
+# ── BACKLOG #139: contract-first fill prompt for the 405 probe ──
+#
+# #137 diagnosis: #135 wired cross_method_dispatch_gaps +
+# blanket_405_dispatch_gaps into _fill_method_surface_errors as a
+# hard gate, but the fill prompt never carried the dispatch
+# contract, so attempt 1 deterministically burned and fills could
+# not converge in 3 attempts. The fix renders the contract INTO
+# the fill prompt from attempt 1, from the SAME source the probes
+# check: the closed method set is contract_clauses._CLOSED_METHODS
+# (the live method matrix's set) and the extra handlers are
+# contract_clauses._EXTRA_METHOD_HANDLERS (handler_surface_gaps'
+# set); the known paths and per-path methods are extracted from
+# the method_surface clauses' own text — the text whose "405"
+# pins the method_surface flag the gate keys on. The gate itself
+# is unchanged, exactly as hard; retry diagnosis is unchanged.
+
+_DISPATCH_ROUTE_RE = re.compile(
+    r"\b(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+`?(/[A-Za-z0-9_.\-/<>]+)"
+)
+_DISPATCH_PATH_RE = re.compile(
+    r"(?<![\w.\-/])(/[A-Za-z][A-Za-z0-9_.\-]*(?:/[A-Za-z0-9_.\-<>]+)*)"
+)
+
+
+def _dispatch_route_table(
+    clauses: Collection[dict[str, Any]] | None,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """(per-path serving methods, known paths) from clause text.
+
+    Only method_surface clauses contribute — the same clauses
+    _clauses_require_method_surface gates on. A path is known
+    when the clause text names it; its serving methods are the
+    ones the text pairs with it in `METHOD /path` form (the
+    contract tables' own shape). Paths are normalized the way
+    the probes normalize them (no trailing slash, root kept).
+    """
+    routes: dict[str, set[str]] = {}
+    known: set[str] = set()
+    for clause in clauses or []:
+        if not isinstance(clause, dict) or not clause.get("method_surface"):
+            continue
+        text = "\n".join(
+            str(clause.get(key) or "") for key in ("heading", "text")
+        )
+        for method, raw_path in _DISPATCH_ROUTE_RE.findall(text):
+            path = raw_path.rstrip("/") or "/"
+            routes.setdefault(path, set()).add(method)
+            known.add(path)
+        for raw_path in _DISPATCH_PATH_RE.findall(text):
+            path = raw_path.rstrip("/") or "/"
+            if path != "/":
+                known.add(path)
+    return (
+        {path: sorted(methods) for path, methods in sorted(routes.items())},
+        sorted(known),
+    )
+
+
+def _fill_dispatch_contract_block(
+    clauses: Collection[dict[str, Any]] | None,
+) -> str:
+    """The normative dispatch contract for a method_surface fill.
+
+    Empty when no clause is method_surface-flagged (byte-identical
+    prompts for every other fill). Otherwise the block names the
+    known paths, the closed method set, and ONE canonical shape —
+    every do_* delegating to a single _handle_request helper that
+    discriminates on the path (known path + wrong method -> 405,
+    unknown path -> 404). The helper is named _handle_* because
+    the dispatch probes resolve delegation only through do_* /
+    _handle_* methods: a fill in this shape passes
+    handler_surface_gaps, cross_method_dispatch_gaps, and
+    blanket_405_dispatch_gaps by construction, and a mechanical
+    probe will judge the dispatch at this fill's gate.
+    """
+    if not _clauses_require_method_surface(clauses):
+        return ""
+    routes, known = _dispatch_route_table(clauses)
+    lines = [
+        "DISPATCH CONTRACT — this file is judged by a mechanical "
+        "dispatch probe at this fill's gate (BACKLOG #139). The "
+        "probe is a hard gate, not advice: a fill whose dispatch "
+        "does not discriminate on the path is REJECTED. Follow "
+        "this contract from this attempt:",
+        f"Closed method set: {', '.join(_CLOSED_METHODS)}. Define "
+        "an explicit handler for EVERY method in the set ("
+        + ", ".join(f"do_{method}" for method in _CLOSED_METHODS)
+        + ") — a method with no handler falls through to the "
+        "standard library's default 501, which the contract "
+        "forbids.",
+    ]
+    if known:
+        lines.append(
+            "Known paths (from the contract text — these, and only "
+            "these, may answer 405): " + ", ".join(known) + "."
+        )
+    else:
+        lines.append(
+            "Known paths: every path the route table in the "
+            "contract text / spec above serves — those, and only "
+            "those, may answer 405."
+        )
+    if routes:
+        lines.append("Dispatch table (path -> methods that serve it):")
+        for path, methods in routes.items():
+            lines.append(f"  {path}: {', '.join(methods)}")
+        served_pairs = ", ".join(
+            f'({method!r}, {path!r})'
+            for path, methods in routes.items()
+            for method in methods
+        )
+        known_tuple = "(" + ", ".join(f"{path!r}" for path in known) + ",)"
+        shape = (
+            "Canonical shape — ONE delegating helper; every do_* "
+            "calls it, and route bodies live inside it, "
+            "discriminated by (method, path) equality:\n"
+            f"  KNOWN_PATHS = {known_tuple}\n"
+            f"  SERVED = {{{served_pairs}}}\n"
+            "  def _handle_request(self, method):\n"
+            "      if self.path not in KNOWN_PATHS:\n"
+            "          self._send(404, {}); return\n"
+            "      if (method, self.path) not in SERVED:\n"
+            "          self._send(405, {}); return\n"
+            "      # route bodies here, one branch per SERVED pair,\n"
+            "      # each comparing self.path to its literal path\n"
+            "  def do_GET(self): self._handle_request(\"GET\")\n"
+            "  ... and do_POST / do_PUT / do_DELETE / do_PATCH / "
+            "do_HEAD / do_OPTIONS likewise, each delegating to "
+            "_handle_request with its own method name."
+        )
+        lines.append(shape)
+    else:
+        lines.append(
+            "Canonical shape — ONE delegating helper: every do_* "
+            "(and every extra-method handler) delegates to a single "
+            "_handle_request(self, method) helper that FIRST "
+            "checks the path: a path the route table serves, with "
+            "a method that does not serve it, answers 405; a path "
+            "the route table does not serve answers 404, whatever "
+            "the method; route bodies run only for a (method, "
+            "path) pair the table serves, each branch comparing "
+            "self.path to its literal path. Never answer 405 "
+            "without checking the path first (a blanket 405 is "
+            "rejected), and never let a known path fall through "
+            "to 404 under the wrong method (a cross-method gap "
+            "is rejected)."
+        )
+    lines.append(
+        "For a parameterized known path (e.g. /pairing/<code>), "
+        "discriminate on its literal prefix with startswith — the "
+        "405 decision is by path shape, before any store lookup."
+    )
+    return "\n".join(lines) + "\n"
+
+
 def _filled_candidate_errors(
     candidate: dict[str, Any],
     prior_dicts: list[dict[str, Any]],
@@ -16063,6 +16220,14 @@ def _fill_node_payload(
     # under test (see _code_under_test_block) — a create has no
     # standing content of its own to anchor it, and the screening
     # measured tests written against imagined APIs without it.
+    # BACKLOG #139: the dispatch contract rides EVERY attempt of
+    # a method_surface .py fill, attempt 1 included — see
+    # _fill_dispatch_contract_block. Empty for all other fills.
+    dispatch_block = (
+        _fill_dispatch_contract_block(clauses)
+        if target.endswith(".py")
+        else ""
+    )
     code_under_test_block = ""
     if _is_test_file_target(target):
         code_under_test_block = _code_under_test_block(
@@ -16104,6 +16269,7 @@ def _fill_node_payload(
             + f"{inventory_section}"
             + f"{existing_block}"
             + f"{code_under_test_block}"
+            + (f"{dispatch_block}" if dispatch_block else "")
             + f"{errors_block}\n\n"
             f"{form}\n"
             "JSON Output:"
