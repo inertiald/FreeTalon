@@ -1220,15 +1220,95 @@ def _effective_methods(
     return methods
 
 
+def _subclass_bindings(
+    classes: dict[str, ast.ClassDef], call: ast.Call
+) -> set[tuple[str, str]]:
+    """Bindings from a same-module class constructed by make_server.
+
+    Walks the class __init__ for ``self.<attr> = <param>`` (also
+    AnnAssign / setattr(self, ...) forms) where <param> is an
+    __init__ parameter make_server actually supplies, positionally
+    or by keyword. A param that is never supplied does not bind.
+    """
+    if isinstance(call.func, ast.Name):
+        cls_name = call.func.id
+    elif isinstance(call.func, ast.Attribute):
+        cls_name = call.func.attr
+    else:
+        return set()
+    class_node = classes.get(cls_name)
+    if class_node is None:
+        return set()
+    methods = _effective_methods(classes, class_node, frozenset({cls_name}))
+    init = methods.get("__init__")
+    if init is None:
+        return set()
+    params = [a.arg for a in (*init.args.posonlyargs, *init.args.args)]
+    if params and params[0] == "self":
+        params = params[1:]
+    supplied: set[str] = set()
+    if any(isinstance(arg, ast.Starred) for arg in call.args):
+        supplied.update(params)
+    else:
+        supplied.update(params[: len(call.args)])
+    for kw in call.keywords:
+        if kw.arg is None:
+            supplied.update(params)
+            supplied.update(a.arg for a in init.args.kwonlyargs)
+        else:
+            supplied.add(kw.arg)
+    out: set[tuple[str, str]] = set()
+    for sub in ast.walk(init):
+        if isinstance(sub, ast.Assign) and isinstance(sub.value, ast.Name):
+            if sub.value.id not in supplied:
+                continue
+            for target in sub.targets:
+                if (
+                    isinstance(target, ast.Attribute)
+                    and isinstance(target.value, ast.Name)
+                    and target.value.id == "self"
+                ):
+                    out.add(("server", target.attr))
+        elif isinstance(sub, ast.AnnAssign) and isinstance(sub.value, ast.Name):
+            if sub.value.id in supplied and (
+                isinstance(sub.target, ast.Attribute)
+                and isinstance(sub.target.value, ast.Name)
+                and sub.target.value.id == "self"
+            ):
+                out.add(("server", sub.target.attr))
+        elif (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Name)
+            and sub.func.id == "setattr"
+            and len(sub.args) >= 3
+            and isinstance(sub.args[0], ast.Name)
+            and sub.args[0].id == "self"
+            and isinstance(sub.args[1], ast.Constant)
+            and isinstance(sub.args[1].value, str)
+            and isinstance(sub.args[2], ast.Name)
+            and sub.args[2].id in supplied
+        ):
+            out.add(("server", sub.args[1].value))
+    return out
+
+
 def _make_server_bindings(tree: ast.Module) -> set[tuple[str, str]] | None:
     """The store channels make_server binds, or None if absent.
 
     ("server", attr) for ``server.<attr> = ...`` assignments,
     ("class", key) for ``type("Bound", ..., {"key": ...})``
-    class-attribute bindings.
+    class-attribute bindings, and ("server", attr) for a
+    same-module server subclass whose __init__ binds
+    ``self.<attr>`` from a parameter make_server supplies when
+    it constructs that subclass (the Task B baseline pattern).
     """
     bindings: set[tuple[str, str]] = set()
     found = False
+    classes = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
     for node in ast.walk(tree):
         if not (isinstance(node, ast.FunctionDef) and node.name == "make_server"):
             continue
@@ -1238,6 +1318,16 @@ def _make_server_bindings(tree: ast.Module) -> set[tuple[str, str]] | None:
                 for target in sub.targets:
                     if isinstance(target, ast.Attribute):
                         bindings.add(("server", target.attr))
+            if isinstance(sub, ast.Call):
+                if (
+                    isinstance(sub.func, ast.Name)
+                    and sub.func.id == "setattr"
+                    and len(sub.args) >= 2
+                    and isinstance(sub.args[1], ast.Constant)
+                    and isinstance(sub.args[1].value, str)
+                ):
+                    bindings.add(("server", sub.args[1].value))
+                bindings.update(_subclass_bindings(classes, sub))
             if (
                 isinstance(sub, ast.Call)
                 and isinstance(sub.func, ast.Name)

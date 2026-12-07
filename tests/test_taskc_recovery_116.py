@@ -179,6 +179,125 @@ def make_server(store):
 """
 
 
+SUBCLASS_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self._send(200, {"notes": self.server.store.list_notes()})
+
+    def _send(self, code, payload):
+        pass
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address, store):
+        super().__init__(address, _Handler)
+        self.store = store
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    return _Server((host, port), store)
+"""
+
+SUBCLASS_MISSING_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self._send(200, {"notes": self.server.store.list_notes()})
+
+    def _send(self, code, payload):
+        pass
+
+
+class _Server(ThreadingHTTPServer):
+    def __init__(self, address, store):
+        super().__init__(address, _Handler)
+        self.cache = {}
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    return _Server((host, port), store)
+"""
+
+SUBCLASS_UNSUPPLIED_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self._send(200, {"notes": self.server.store.list_notes()})
+
+    def _send(self, code, payload):
+        pass
+
+
+class _Server(ThreadingHTTPServer):
+    def __init__(self, address, store=None):
+        super().__init__(address, _Handler)
+        self.store = store
+
+
+def make_server(host="127.0.0.1", port=0):
+    return _Server((host, port))
+"""
+
+SUBCLASS_KEYWORD_SERVER = SUBCLASS_SERVER.replace(
+    "return _Server((host, port), store)",
+    "return _Server(address=(host, port), store=store)",
+)
+
+SUBCLASS_SETATTR_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self._send(200, {"notes": self.server.store.list_notes()})
+
+    def _send(self, code, payload):
+        pass
+
+
+class _Server(ThreadingHTTPServer):
+    def __init__(self, address, store):
+        super().__init__(address, _Handler)
+        setattr(self, "store", store)
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    return _Server((host, port), store)
+"""
+
+SUBCLASS_ANNASSIGN_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self._send(200, {"notes": self.server.store.list_notes()})
+
+    def _send(self, code, payload):
+        pass
+
+
+class _Server(ThreadingHTTPServer):
+    def __init__(self, address, store):
+        super().__init__(address, _Handler)
+        self.store: object = store
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    return _Server((host, port), store)
+"""
+
+
 class TestHandlerConstructionProbe(unittest.TestCase):
     def test_pop_variant_flagged(self) -> None:
         gaps = dict(handler_construction_gaps(POP_SERVER))
@@ -210,6 +329,38 @@ class TestHandlerConstructionProbe(unittest.TestCase):
 
     def test_unparseable_clean(self) -> None:
         self.assertEqual(handler_construction_gaps("def broken(:"), [])
+
+    def test_subclass_constructor_pattern_clean(self) -> None:
+        # Exact Task B baseline shape (#125): _Server subclass
+        # __init__ binds self.store, make_server returns it.
+        self.assertEqual(handler_construction_gaps(SUBCLASS_SERVER), [])
+
+    def test_subclass_missing_assignment_flagged(self) -> None:
+        gaps = dict(handler_construction_gaps(SUBCLASS_MISSING_SERVER))
+        self.assertIn("_Handler", gaps)
+        self.assertTrue(
+            any("never binds" in p for p in gaps["_Handler"])
+        )
+
+    def test_subclass_unsupplied_param_flagged(self) -> None:
+        gaps = dict(handler_construction_gaps(SUBCLASS_UNSUPPLIED_SERVER))
+        self.assertIn("_Handler", gaps)
+        self.assertTrue(
+            any("never binds" in p for p in gaps["_Handler"])
+        )
+
+    def test_subclass_keyword_supply_clean(self) -> None:
+        self.assertEqual(
+            handler_construction_gaps(SUBCLASS_KEYWORD_SERVER), []
+        )
+
+    def test_subclass_setattr_clean(self) -> None:
+        self.assertEqual(handler_construction_gaps(SUBCLASS_SETATTR_SERVER), [])
+
+    def test_subclass_annassign_clean(self) -> None:
+        self.assertEqual(
+            handler_construction_gaps(SUBCLASS_ANNASSIGN_SERVER), []
+        )
 
 
 class TestCrossMethodDispatchProbe(unittest.TestCase):
