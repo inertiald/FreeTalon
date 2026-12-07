@@ -213,6 +213,15 @@ class RunResult:
     # behavior is exactly as before.
     shipped_version: int | None = None
     shipping: dict[str, Any] | None = None
+    # BACKLOG #141: the honest terminal label for THIS finished
+    # call. A gate pause leaves plan.status AWAITING_APPROVAL --
+    # a non-terminal state the stored plan must keep so
+    # resume_run can reload and resume it -- but a run that
+    # finishes in _finish_run without being resumed must not be
+    # recorded under that non-terminal label: its terminal_status
+    # is "gate_unresolved". For every other finish it is the
+    # plan's own status value.
+    terminal_status: str | None = None
 
 
 class LoopRunner:
@@ -1443,6 +1452,39 @@ class LoopRunner:
             prior_verified_clause_ids=prior_verified_clause_ids,
             unresolved_behavioural_timeouts=unresolved_behavioural_timeouts,
         )
+        # BACKLOG #141 (from the #140 diagnosis): a gate pause
+        # that reaches _finish_run is finishing in this call --
+        # resume is a separate entry point that reloads the plan
+        # from the store, and the stored plan / plan.nodes keep
+        # their AWAITING_APPROVAL state for exactly that path
+        # (the #90 reconciliation below already exempts it).
+        # What changes here is only the finished call's own
+        # record: its terminal label is the distinct terminal
+        # "gate_unresolved" (never the non-terminal
+        # AWAITING_APPROVAL), and its verdict is the existing
+        # judge-inconclusive classification, since verification
+        # never completed.
+        # Only a node still paused at a gate counts: resume_run's
+        # denied/void finishes reach here with the plan status
+        # still AWAITING_APPROVAL but the node already FAILED --
+        # those are honest FAIL finishes, not gate_unresolved.
+        gate_unresolved = any(
+            n.status == PlanStatus.AWAITING_APPROVAL for n in plan.nodes
+        )
+        terminal_status = (
+            "gate_unresolved" if gate_unresolved else None
+        )
+        if gate_unresolved:
+            marker = (
+                "gate_unresolved: run finished without a gate "
+                "decision; terminal label is gate_unresolved, "
+                "not awaiting_approval"
+            )
+            if goal_verdict != VERDICT_INCONCLUSIVE:
+                goal_verdict = VERDICT_INCONCLUSIVE
+                goal_detail = f"{goal_detail} \u2014 {marker}"
+            elif "gate_unresolved" not in goal_detail:
+                goal_detail = f"{goal_detail} \u2014 {marker}"
         # BACKLOG #90: the terminal plan status follows the judged
         # verdict -- the run's checks -- not the raw executor status
         # of the last (often partial delta) version. Before this, a
@@ -1468,6 +1510,8 @@ class LoopRunner:
             plan.status = reconciled
             plan.touch()
             self._store.save(plan)
+        if terminal_status is None:
+            terminal_status = plan.status.value
         summary_path = str(
             self._write_summary(
                 run_id,
@@ -1483,6 +1527,7 @@ class LoopRunner:
                 decision_history=decision_history,
                 escalation=escalation,
                 shipping=shipping,
+                terminal_status=terminal_status,
             )
         )
         self._log(
@@ -1524,6 +1569,7 @@ class LoopRunner:
                 shipping.get("shipped_version") if shipping is not None else None
             ),
             shipping=shipping,
+            terminal_status=terminal_status,
         )
 
     # ── Approval gates (M4) ──────────────────────────────────────────────
@@ -2586,6 +2632,7 @@ class LoopRunner:
         decision_history: list[dict[str, Any]],
         escalation: str | None,
         shipping: dict[str, Any] | None = None,
+        terminal_status: str | None = None,
     ) -> Path:
         lines = [
             f"# Run {run_id}",
@@ -2597,6 +2644,7 @@ class LoopRunner:
             f"- Plan: {plan.plan_id} (status {plan.status.value}, "
             f"{plan_versions} version(s))",
             f"- Goal verdict: **{goal_verdict}** — {goal_detail}",
+            *([f"- Terminal status: **{terminal_status}**"] if terminal_status is not None else []),
             "",
             "## Attempts",
             "",

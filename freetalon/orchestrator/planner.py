@@ -1437,6 +1437,7 @@ def parse_planner_response(
     pinned_contract: list[dict[str, Any]] | None = None,
     clauses: list[dict[str, Any]] | None = None,
     skeleton: bool = False,
+    irreversible_actions: Collection[str] | None = None,
     clause_mode: str = "full",
     clause_required: Collection[str] | None = None,
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
@@ -1687,6 +1688,24 @@ def parse_planner_response(
         workspace=workspace,
         id_labels=id_labels,
     )
+
+    # BACKLOG #141 (from the #140 diagnosis): the planner LLM's
+    # free-emitted ``reversible`` flag is not trusted. A node is
+    # irreversible only when its action -- the same action string
+    # the gate callback computes (inputs.action, else the claw,
+    # else the node id) -- is named in the goal contract's
+    # ``irreversible_actions``. Every other node is forced
+    # reversible, so a read-only test-run node the model happens
+    # to mark ``reversible: false`` can never pause a run at the
+    # approval gate. Hand-built plans bypass this function, so a
+    # system/human-built plan may still declare a node
+    # irreversible directly on the PlanNode.
+    _irreversible = {str(a) for a in irreversible_actions or ()}
+    for _node in nodes:
+        _action = str(
+            _node.inputs.get("action") or _node.assigned_claw or _node.id
+        )
+        _node.reversible = _action not in _irreversible
 
     # Planner hardening: an invented claw name or an unmeasurable node is a
     # plan error here, where the repair retry can fix it — not at execution
@@ -11715,8 +11734,14 @@ def plan_envelope_schema(*, require_contract: bool = False) -> dict[str, Any]:
     rest, and an over-tight grammar would only trade repairable
     rejections for degenerate compliance.
 
-    ``status``, ``responds_to`` and ``differs_by`` are deliberately
-    absent: all three are system-owned. Status is forced to DRAFT at
+    ``status``, ``responds_to``, ``differs_by`` and ``reversible``
+    are deliberately absent: all four are system-owned. In
+    particular (BACKLOG #141) the model is no longer asked for
+    ``reversible``: parse sets it deterministically from the goal
+    contract's ``irreversible_actions`` (see
+    parse_planner_response), because a free-emitted false on a
+    read-only node paused unattended runs at a gate no caller
+    could ever resume. Status is forced to DRAFT at
     materialization; responds_to / differs_by are written only by
     the repair path (the node-local repair in this module) as the
     system's own repair note, and the repeat checks read them as
@@ -11774,7 +11799,6 @@ def plan_envelope_schema(*, require_contract: bool = False) -> dict[str, Any]:
         "outputs": {"type": "array", "items": {"type": "string"}},
         "acceptance": {"type": "array", "items": {"type": "string"}},
         "criteria": {"type": "array", "items": {"type": "object"}},
-        "reversible": {"type": "boolean"},
         "timeout_s": {"type": "number"},
         "max_retries": {"type": "integer"},
         "hypothesis": {"type": "string"},
@@ -13311,6 +13335,7 @@ def _call_llm_with_repair(
     clauses: list[dict[str, Any]] | None = None,
     formatter: FormatterSettings | None = None,
     skeleton: bool = False,
+    irreversible_actions: Collection[str] | None = None,
     clause_mode: str = "full",
     clause_required: Collection[str] | None = None,
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
@@ -13621,6 +13646,7 @@ def _call_llm_with_repair(
                 pinned_contract=pinned_contract,
                 clauses=clauses,
                 skeleton=skeleton,
+                irreversible_actions=irreversible_actions,
                 clause_mode=clause_mode,
                 clause_required=clause_required,
                 clause_probe_failures=clause_probe_failures,

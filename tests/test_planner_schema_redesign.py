@@ -83,6 +83,10 @@ class TestSystemOwnedDeltaFields(unittest.TestCase):
         self.assertNotIn("status", properties)
         self.assertNotIn("responds_to", properties)
         self.assertNotIn("differs_by", properties)
+        # BACKLOG #141: reversible is system-owned too -- set by
+        # parse from the contract's irreversible_actions, never
+        # free-emitted by the model.
+        self.assertNotIn("reversible", properties)
         # The contract fields stay — they are the work.
         for kept in (
             "id",
@@ -91,7 +95,6 @@ class TestSystemOwnedDeltaFields(unittest.TestCase):
             "assigned_claw",
             "inputs",
             "criteria",
-            "reversible",
             "timeout_s",
             "max_retries",
             "hypothesis",
@@ -99,7 +102,7 @@ class TestSystemOwnedDeltaFields(unittest.TestCase):
             self.assertIn(kept, properties)
         # The PlanNode fields themselves stay: system-owned state,
         # populated by the repair path, read by the repeat checks.
-        for field in ("status", "responds_to", "differs_by"):
+        for field in ("status", "responds_to", "differs_by", "reversible"):
             self.assertIn(field, PlanNode.model_fields)
 
     def test_parse_strips_model_emitted_delta_fields(self) -> None:
