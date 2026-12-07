@@ -289,6 +289,22 @@ class ConsoleInstallStepsTests(unittest.TestCase):
         self.assertIn("sysctl-apply", intents)
         self.assertIn("timer-enable", intents)
 
+    def test_authorized_keys_bundle_records_ssh_install_step(self) -> None:
+        manifest = {"version": "v-ssh-test", "files": [
+            {"name": "authorized_keys",
+             "path": self.console.AUTHORIZED_KEYS_PATH}]}
+        files = {"authorized_keys":
+                 b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITEST test\n"}
+        with mock.patch.object(self.console, "report_update_state",
+                               lambda *a, **k: True):
+            result = self.console.apply_update_bundle(manifest, files)
+        self.assertEqual(result, "applied")
+        landed = self.root / self.console.AUTHORIZED_KEYS_PATH.lstrip("/")
+        self.assertEqual(landed.read_bytes(), files["authorized_keys"])
+        self.assertEqual(landed.stat().st_mode & 0o777, 0o600)
+        intents = self.console._load_update_state().get("intents", [])
+        self.assertIn("ssh-keys-install", intents)
+
     def test_unrelated_bundle_runs_no_install_steps(self) -> None:
         manifest = {"version": "v-plain-test", "files": [
             {"name": "note", "path": "/etc/freetalon/mode-note"}]}

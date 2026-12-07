@@ -55,12 +55,13 @@ PAIRING_BASE = os.environ.get("FREETALON_PAIRING_BASE", "http://10.40.0.1")
 BUNDLE_FILE = os.path.join(VAR, "bundle.json")
 NODE_HOME = os.environ.get("FREETALON_NODE_HOME", "/home/node")
 NODE_USER = "node"
+AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 
 # --------------------------------------------------------------------------
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.7"
+CONSOLE_VERSION = "3.10"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -878,6 +879,12 @@ def _allowed_target(path):
         rest = path[len("/etc/polkit-1/rules.d/"):]
         return (rest.endswith(".rules") and "freetalon" in rest
                 and "/" not in rest)
+    # Fleet access path (TRACKER #127, 2026-12-06): the node user's
+    # authorized_keys -- exactly this one path, nothing else in any
+    # home directory -- so a signed bundle can install or repair the
+    # fleet control key on a node whose claim bundle carried none.
+    if path == AUTHORIZED_KEYS_PATH:
+        return True
     return False
 
 
@@ -1100,10 +1107,56 @@ def _enable_timer(name):
             _update_log("timer enable errored: %r" % (exc,))
 
 
+def _install_authorized_keys():
+    """Live step for a bundle-delivered authorized_keys.
+
+    sshd's StrictModes refuses a key file with loose permissions or
+    the wrong owner, so the written file gets the node user's
+    ownership and its directory mode 0700 (the file itself was
+    swapped in at 0600), and ssh is enabled + started -- the same end
+    state apply_bundle produces at claim time, reachable on a node
+    whose claim bundle carried no key. Sandboxed, the step lands as a
+    recorded intent, like the recovery steps beside it.
+    """
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(), "ssh-keys-install")
+        return
+    ssh_dir = os.path.dirname(AUTHORIZED_KEYS_PATH)
+    try:
+        os.chmod(ssh_dir, 0o700)
+    except OSError:
+        pass
+    try:
+        import pwd
+
+        entry = pwd.getpwnam(NODE_USER)
+        for path in (NODE_HOME, ssh_dir, AUTHORIZED_KEYS_PATH):
+            try:
+                os.chown(path, entry.pw_uid, entry.pw_gid)
+            except OSError:
+                pass
+    except (KeyError, OSError):
+        pass
+    import subprocess
+
+    for args in (["systemctl", "enable", "ssh"],
+                 ["systemctl", "start", "ssh"]):
+        try:
+            proc = subprocess.run(args, capture_output=True, text=True,
+                                  timeout=30)
+            if proc.returncode != 0:
+                _update_log("ssh enable/start failed (%s): %s"
+                            % (" ".join(args), proc.stderr.strip()[:200]))
+        except Exception as exc:
+            _update_log("ssh enable/start errored: %r" % (exc,))
+
+
 def _run_recovery_install_steps(written_targets):
     """The install plan's live steps for the targets just written."""
     if _RECOVERY_SYSCTL_TARGET in written_targets:
         _sysctl_apply()
+    if AUTHORIZED_KEYS_PATH in written_targets:
+        _install_authorized_keys()
     for path in sorted(written_targets):
         if path.startswith("/etc/systemd/system/") \
                 and path.endswith(".timer"):
@@ -1358,6 +1411,8 @@ def apply_update_bundle(manifest, files):
         if target.startswith("/usr/local/lib/freetalon/"):
             os.chmod(tmp, 0o755)
         elif target.startswith("/etc/netplan/"):
+            os.chmod(tmp, 0o600)
+        elif target == AUTHORIZED_KEYS_PATH:
             os.chmod(tmp, 0o600)
         else:
             os.chmod(tmp, 0o644)

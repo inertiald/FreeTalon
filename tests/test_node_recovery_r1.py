@@ -330,6 +330,22 @@ class ConsoleAllowlistTests(unittest.TestCase):
         ):
             self.assertTrue(self.console._allowed_target(path), path)
 
+    def test_authorized_keys_target_allowed_exactly(self) -> None:
+        # The fleet access path (TRACKER #127): exactly the node
+        # user's authorized_keys is a bundle target; every neighbour
+        # stays refused.
+        self.assertTrue(
+            self.console._allowed_target("/home/node/.ssh/authorized_keys"))
+        for path in (
+            "/home/node/.ssh/config",
+            "/home/node/.ssh/authorized_keys.bak",
+            "/home/node/.ssh/sub/authorized_keys",
+            "/home/other/.ssh/authorized_keys",
+            "/home/node/authorized_keys",
+            "/root/.ssh/authorized_keys",
+        ):
+            self.assertFalse(self.console._allowed_target(path), path)
+
     def test_allowlist_still_confined(self) -> None:
         for path in (
             "/etc/systemd/system/sshd.service",
