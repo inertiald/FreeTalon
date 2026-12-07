@@ -160,6 +160,80 @@ def apply_scoped_edits(content: str, edits: list[ScopedEdit]) -> str:
     return result
 
 
+def collect_scoped_edit_errors(
+    content: str, edits: list[ScopedEdit]
+) -> list[ScopedEditError]:
+    """Every violation in an edit set, identity failures LAST.
+
+    ``apply_scoped_edits`` raises on the FIRST violation and tests
+    identity before occurrence, so a set whose searches are both
+    fabricated AND identity-shaped reports only ``no_op_edit`` --
+    the run-4 attempt-2 masking (#142 D): 4 of its 5 searches
+    occurred nowhere in the real file and the rejection named
+    none of them. This collector reports per-edit errors in a
+    fixed order -- empty_search, not_found, ambiguous, overlap --
+    with identity (no_op_edit) errors appended after all of them,
+    so a caller can name every bad edit in one rejection. An
+    identity edit over absent text earns BOTH its not_found and
+    its no_op_edit error. An empty return means the set applies
+    exactly as ``apply_scoped_edits`` would apply it (the
+    no_change outcome of a set whose spans cancel out is not a
+    per-edit defect and is not reported here).
+    """
+    if not edits:
+        return [
+            ScopedEditError("the edit set is empty", kind="empty_set")
+        ]
+    errors: list[ScopedEditError] = []
+    identity_errors: list[ScopedEditError] = []
+    spans: list[tuple[int, int]] = []
+    for edit in edits:
+        if not edit.search:
+            errors.append(
+                ScopedEditError(
+                    "an edit's search text is empty", kind="empty_search"
+                )
+            )
+            continue
+        if edit.search == edit.replace:
+            identity_errors.append(
+                ScopedEditError(
+                    "an edit's replacement is identical to its search text",
+                    kind="no_op_edit",
+                )
+            )
+        first = content.find(edit.search)
+        if first == -1:
+            errors.append(
+                ScopedEditError(
+                    "a search text does not occur in the content: "
+                    + repr(edit.search[:80]),
+                    kind="not_found",
+                )
+            )
+            continue
+        if content.find(edit.search, first + 1) != -1:
+            errors.append(
+                ScopedEditError(
+                    "a search text occurs more than once in the content: "
+                    + repr(edit.search[:80]),
+                    kind="ambiguous",
+                )
+            )
+            continue
+        spans.append((first, first + len(edit.search)))
+    spans.sort(key=lambda span: span[0])
+    for previous, current in zip(spans, spans[1:]):
+        if current[0] < previous[1]:
+            errors.append(
+                ScopedEditError(
+                    "two edits' search spans overlap", kind="overlap"
+                )
+            )
+            break
+    return errors + identity_errors
+
+
 def python_syntax_error(content: str) -> str | None:
     """The SyntaxError message for unparseable Python, else None."""
     try:

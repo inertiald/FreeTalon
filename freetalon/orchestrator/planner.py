@@ -50,6 +50,7 @@ from .scoped_edits import (
     ScopedEdit,
     ScopedEditError,
     apply_scoped_edits,
+    collect_scoped_edit_errors,
     parse_scoped_edits,
     python_syntax_error,
 )
@@ -1442,6 +1443,7 @@ def parse_planner_response(
     clause_required: Collection[str] | None = None,
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
     clause_verify_only: Collection[str] | None = None,
+    replan_skeleton: bool = False,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Validate raw planner output into normalized PlanNodes plus metadata.
 
@@ -1661,7 +1663,13 @@ def parse_planner_response(
     # the current module here, on the raw dicts, so the schema check,
     # every content check, and the executor see the full-content
     # nodes they see today.
-    _materialize_plan_edits(nodes_raw, repo_root)
+    identity_edit_declarations: list[dict[str, Any]] = []
+    _materialize_plan_edits(
+        nodes_raw,
+        repo_root,
+        identity_amnesty=replan_skeleton,
+        declarations=identity_edit_declarations,
+    )
 
     # Payload channel (cycle 2): a sole heredoc .py write whose
     # payload fails to parse but is deterministically repairable is
@@ -1853,6 +1861,15 @@ def parse_planner_response(
     if clause_id_normalizations:
         metadata[CLAUSE_ID_NORMALIZATIONS_METADATA_KEY] = (
             clause_id_normalizations
+        )
+    # The identity-edit declarations key is system-owned the same
+    # way (bundle #143): stamped from this parse's own re-plan
+    # skeleton amnesty — a model-supplied value under it never
+    # survives, and a parse that declared nothing carries none.
+    metadata.pop(IDENTITY_EDIT_DECLARATIONS_METADATA_KEY, None)
+    if identity_edit_declarations:
+        metadata[IDENTITY_EDIT_DECLARATIONS_METADATA_KEY] = (
+            identity_edit_declarations
         )
 
     return nodes, metadata
@@ -3072,6 +3089,9 @@ def _materialize_scoped_edit(
     inputs: dict[str, Any],
     repo_root: str | Path | None,
     sources: dict[Path, str],
+    *,
+    identity_amnesty: bool = False,
+    declarations: list[dict[str, Any]] | None = None,
 ) -> tuple[str, bool] | None:
     """Materialize one node's scoped-edit form in place.
 
@@ -3159,6 +3179,69 @@ def _materialize_scoped_edit(
                 "'edits'.",
                 False,
             )
+    if identity_amnesty:
+        # Bundle #143 (diagnosis #142 A): the re-plan SKELETON path
+        # gets the fill path's identity-edit amnesty (build #17).
+        # A condemned set mixing real edits with identity trailers
+        # (run 3 attempt 3: 3 real edits + the __main__ trailer
+        # copied unchanged) was rejected wholesale as no_op_edit;
+        # here the identity edits that occur exactly once are
+        # dropped as no-change declarations and recorded, and the
+        # real edits are judged on their own. An all-identity set
+        # is a no_change_declaration outcome — the node completes
+        # as no-change, exactly as an all-declaration fill does —
+        # never a no_op_edit rejection. Authored plans do NOT get
+        # this: they are parsed without the amnesty and an identity
+        # edit still rejects as no_op_edit (build #17's guard).
+        real_dicts, declared = _split_identity_edits(
+            [
+                {"search": edit.search, "replace": edit.replace}
+                for edit in edits
+            ],
+            source,
+        )
+        if declared:
+            if declarations is not None:
+                for entry in declared:
+                    declarations.append(
+                        {
+                            "node": label,
+                            "target": target,
+                            "search_prefix": str(entry["search"])[:60],
+                        }
+                    )
+            if not real_dicts:
+                inputs["content"] = source
+                inputs.pop("edits", None)
+                inputs["_materialized_from"] = "no_change"
+                sources[resolved] = source
+                return None
+            edits = [
+                ScopedEdit(
+                    search=entry["search"], replace=entry["replace"]
+                )
+                for entry in real_dicts
+            ]
+    # Bundle #143 (diagnosis #142 D): collect EVERY per-edit error
+    # instead of raising on the first, with identity errors last —
+    # apply_scoped_edits tests identity before occurrence, so a
+    # set of fabricated searches wearing identity shape reported
+    # only no_op_edit and masked every not_found (run 4 att. 2).
+    edit_errors = collect_scoped_edit_errors(source, edits)
+    if edit_errors:
+        kinds = ", ".join(
+            dict.fromkeys(error.kind for error in edit_errors)
+        )
+        details = "; ".join(str(error) for error in edit_errors)
+        return (
+            f"Planner node '{label}' has scoped edits for {target!r} "
+            f"that do not apply ({kinds}): {details} — every search "
+            "text must be copied character-for-character from the "
+            "file as it stands and occur exactly once in it; widen "
+            "a search text with more surrounding lines until it is "
+            "unique, and never overlap two edits.",
+            False,
+        )
     try:
         materialized = apply_scoped_edits(source, edits)
     except ScopedEditError as exc:
@@ -3181,7 +3264,11 @@ def _materialize_scoped_edit(
 
 
 def _materialize_plan_edits(
-    nodes_raw: list[Any], repo_root: str | Path | None
+    nodes_raw: list[Any],
+    repo_root: str | Path | None,
+    *,
+    identity_amnesty: bool = False,
+    declarations: list[dict[str, Any]] | None = None,
 ) -> None:
     """Rewrite edit-form scaffold nodes to full-content nodes.
 
@@ -3237,7 +3324,12 @@ def _materialize_plan_edits(
                     prior_source = None
         if "edits" in inputs:
             outcome = _materialize_scoped_edit(
-                label, inputs, repo_root, sources
+                label,
+                inputs,
+                repo_root,
+                sources,
+                identity_amnesty=identity_amnesty,
+                declarations=declarations,
             )
             if outcome is not None:
                 errors.append((outcome[0], "scoped_edit"))
@@ -7493,6 +7585,7 @@ PLAN_EMISSION_METADATA_KEY = "plan_emission"
 #: stamps it from its own corrections and clears any value a
 #: model payload carried under it.
 INTENT_CORRECTIONS_METADATA_KEY = "intent_corrections"
+IDENTITY_EDIT_DECLARATIONS_METADATA_KEY = "identity_edit_declarations"
 IMPACT_CHECK_SYNTHESIS_METADATA_KEY = "impact_check_synthesis"
 
 #: Plan metadata key for the deterministic clause-id
@@ -13273,6 +13366,12 @@ def _scoped_edit_grounding_block(
 
 
 REPLAN_SKELETON_INLINE_PAYLOAD_CAP = 2000
+# Bundle #143 (diagnosis #142 B): a re-plan edit target at or
+# under this size rides in the re-plan prompt VERBATIM, not
+# just as signature lines — the measured fabrication rate
+# (run 3 att. 2: 2/2 searches occurring 0 times; run 4 att. 2:
+# 4/5) is what signature-only grounding produced.
+REPLAN_TARGET_BODY_CAP = 12 * 1024
 
 
 def _replan_skeleton_payload_error(response_text: str):
@@ -13651,6 +13750,7 @@ def _call_llm_with_repair(
                 clause_required=clause_required,
                 clause_probe_failures=clause_probe_failures,
                 clause_verify_only=clause_verify_only,
+                replan_skeleton=(attempt_phase == "replan_skeleton"),
             )
             if attempt_phase == "replan_skeleton":
                 payload_error = _replan_skeleton_payload_error(response_text)
@@ -18659,14 +18759,18 @@ def _replan_required_clause_split(
 
 
 def _replan_target_signature_block(brief: dict[str, Any], repo_root: str | Path | None) -> str:
-    """Anchored class/def signature lines for re-plan edit targets (#124B).
+    """Anchored signatures + verbatim bodies for re-plan targets.
 
     The scoped-edit fabrications (``class Handler`` for the real
     ``class LogStreamHandler``) happen because the re-plan prompt
-    never shows the target's real anchors. For each suspect /
-    probe-named file readable under the repo root, render its
-    top-level and class-level signature lines verbatim, so every
-    scoped-edit search text can be copied from a real anchor.
+    never shows the target's real anchors (#124B: signature lines).
+    Bundle #143 (diagnosis #142 B): signature lines alone still
+    left the model reconstructing bodies from memory — most
+    non-trivial search texts it emitted occurred 0 times in the
+    file as it stands. So a target at or under
+    REPLAN_TARGET_BODY_CAP (12 KB) now rides VERBATIM in full,
+    and every search text can be copied from the actual content;
+    larger targets keep the signature-lines grounding.
     """
     targets: list[str] = []
     suspect = brief.get("suspect_map") or {}
@@ -18701,6 +18805,14 @@ def _replan_target_signature_block(brief: dict[str, Any], repo_root: str | Path 
         if sigs:
             lines.append(f"Anchored signatures in {target} (copy search text from these lines exactly):")
             lines.extend(f"  {s}" for s in sigs[:40])
+        if len(text) <= REPLAN_TARGET_BODY_CAP:
+            lines.append(
+                f"Verbatim current content of {target} "
+                "(copy search text from this exactly):"
+            )
+            lines.append("---")
+            lines.append(text)
+            lines.append("---")
     return "\n".join(lines)
 
 
