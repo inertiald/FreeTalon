@@ -3802,3 +3802,62 @@ def uncovered_clauses(
         for clause_id, info in states.items()
         if info["state"] in ("unverified", "failed")
     ]
+
+
+def clause_system_facts(
+    clauses: list[dict[str, Any]],
+    nodes: list["PlanNode"],
+    probe_results: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """System-derived per-clause coverage facts (#143 Bundle 2).
+
+    Computed from the failed plan version's OWN clause declarations
+    (coverage_map over its nodes) and node outcomes — the same data
+    plan-vNNN.json preserves — never from brief-entry fields or
+    reasons strings. Diagnosis #142 (item C): the #135 collateral
+    split read verify-node membership and disqualifier reasons off
+    the brief's uncovered entries, in a shape it could not recognise
+    for Task C run 2 at ba672f1 (a shared verifier's failure left
+    the store clauses' entries in a form the string/field matching
+    missed), so C01-C07 stayed must-implement and both honest
+    declarations were rejected. These facts are the split's
+    system-side input: for each clause, its implementing and
+    verifying node ids (ALL declared verifiers, not an in-scope
+    subset), which verifiers FAILED, whether every implementation
+    node passed, and whether a probe failed the clause.
+    """
+    from .models import PlanStatus
+
+    coverage = coverage_map(nodes)
+    by_id = {node.id: node for node in nodes}
+
+    def _passed(node_id: str) -> bool:
+        node = by_id.get(node_id)
+        if node is None or node.status != PlanStatus.COMPLETED:
+            return False
+        return (node.measurement or {}).get("verdict") != "FAIL"
+
+    def _failed(node_id: str) -> bool:
+        node = by_id.get(node_id)
+        return node is not None and node.status == PlanStatus.FAILED
+
+    probe_failed = {
+        str(record.get("clause_id"))
+        for record in probe_results
+        if isinstance(record, dict) and not record.get("ok") and record.get("clause_id")
+    }
+    facts: dict[str, dict[str, Any]] = {}
+    for clause in clauses:
+        clause_id = str(clause["id"])
+        entry = coverage.get(clause_id) or {"implement": [], "verify": []}
+        implement = list(entry["implement"])
+        verify = list(entry["verify"])
+        facts[clause_id] = {
+            "implement_nodes": implement,
+            "verify_nodes": verify,
+            "failed_verify_nodes": [n for n in verify if _failed(n)],
+            "implement_passed": bool(implement)
+            and all(_passed(n) for n in implement),
+            "probe_failed": clause_id in probe_failed,
+        }
+    return facts

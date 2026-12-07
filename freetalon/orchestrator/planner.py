@@ -18669,6 +18669,21 @@ def _replan_required_clause_split(
     Task C at 99411ee runs 1/4 is why: one failing verifier stamped
     C08+C09+C10 failed; the repair declared C08 and the delta rule
     rejected the plan over collateral C09/C10.
+
+    BACKLOG #143 Bundle 2 (diagnosis #142, item C): the collateral
+    rule above trusts brief-entry fields (verify_nodes) and exact
+    reasons spellings, and Task C run 2 at ba672f1 arrived in a form
+    that matching does not recognise — C01-C07 stayed must-implement
+    although nothing had faulted the store's implementation, so an
+    honest verifies-only declaration was rejected and the honest
+    implements declaration (a store.py node) was rejected as
+    scope_widening. When the brief carries ``clause_system_facts``
+    (stamped by the judge from the failed plan version's own clause
+    declarations and node outcomes), classification is system-side:
+    a required clause whose implementation node(s) all PASSed,
+    which no probe failed, and whose failed verifier is shared with
+    another required clause is verify-only — regardless of the
+    reasons-string spelling or the entry's verify-node fields.
     """
     required = _replan_required_clause_ids(brief, clauses)
     probe_ids = {
@@ -18708,6 +18723,39 @@ def _replan_required_clause_split(
             continue
         if entry.get("state") in (None, "unverified") or "has not passed" in reasons or "never ran" in reasons or "timed out" in reasons:
             verify_only.append(clause_id)
+    # BACKLOG #143 Bundle 2: system-side classification from the
+    # judge-stamped clause_system_facts (see docstring). Runs before
+    # the #135 collateral pass, whose anchor logic then only sees
+    # clauses the facts did not already settle.
+    facts_raw = brief.get("clause_system_facts")
+    facts = facts_raw if isinstance(facts_raw, dict) else {}
+
+    def _fact(cid: str) -> dict[str, Any]:
+        entry = facts.get(cid)
+        return entry if isinstance(entry, dict) else {}
+
+    if facts:
+        for clause_id in required:
+            if clause_id in verify_only or clause_id in probe_ids:
+                continue
+            fact = _fact(clause_id)
+            failed_verifiers = {
+                str(n) for n in fact.get("failed_verify_nodes") or []
+            }
+            if (
+                not fact.get("implement_passed")
+                or fact.get("probe_failed")
+                or not failed_verifiers
+            ):
+                continue
+            shared = any(
+                other != clause_id
+                and failed_verifiers
+                & {str(n) for n in _fact(other).get("verify_nodes") or []}
+                for other in required
+            )
+            if shared:
+                verify_only.append(clause_id)
     # BACKLOG #135 collateral pass (see docstring): sole-disqualifier
     # clauses sharing a failed verifier with a must-implement sibling.
     def _verify_nodes(cid: str) -> set[str]:

@@ -997,6 +997,14 @@ class LoopRunner:
                     brief["timeout_diagnostics"] = (
                         conversion_timeout_diagnostics
                     )
+                # BACKLOG #143 Bundle 2: preserve the re-plan brief
+                # in the run dir BEFORE the re-planner runs.
+                # Diagnosis #142 found the brief unrecoverable
+                # post-hoc (no uncovered_clauses anywhere under the
+                # run dir), which made the re-plan split's inputs
+                # un-diagnosable; the brief as the judge built it is
+                # now part of the run record.
+                self._run_store.write_replan_brief(run_id, version, brief)
                 replan = replan_fn or (lambda b: replan_from_brief(b))
                 # Campaign build #29: which path produced the delta
                 # (the repair seams, the whole-task re-planner, or an

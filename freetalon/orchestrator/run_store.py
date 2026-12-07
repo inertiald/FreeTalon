@@ -6,6 +6,7 @@ Every run gets a directory Pat can inspect directly::
         contract.json        # the goal contract for this run
         plan-v001.json       # every plan version, numbered
         plan-v002.json
+        replan-brief-v001.json  # the judge's re-plan brief for that version (#143)
         nodes/<node-id>/     # stdout, stderr, artifacts per node
         measurements.jsonl   # one verdict record per node
         memory.jsonl         # experiment records (M2)
@@ -91,6 +92,26 @@ class RunStore:
         return path
 
     # ── Node outputs ─────────────────────────────────────────────────────
+
+    def write_replan_brief(
+        self, run_id: str, version: int, brief: dict[str, Any]
+    ) -> Path:
+        """Write the judge's re-plan brief for a plan version (#143 Bundle 2).
+
+        Diagnosis #142: the re-plan brief was never preserved in
+        the run dir, so the re-plan clause split's inputs were
+        unrecoverable post-hoc — only the rejection texts in
+        planner_attempts.jsonl survived. The loop writes the brief
+        BEFORE the re-planner runs, exactly as the judge built it;
+        planner write-backs made during the re-plan are not
+        retro-stamped into this copy.
+        """
+        path = self.run_dir(run_id) / f"replan-brief-v{version:03d}.json"
+        path.write_text(
+            json.dumps(brief, indent=2, sort_keys=True, default=json_default),
+            encoding="utf-8",
+        )
+        return path
 
     def write_node_output(
         self,

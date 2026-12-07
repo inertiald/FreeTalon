@@ -30,6 +30,7 @@ from typing import Any
 from .contract_clauses import (
     PROBE_RESULTS_METADATA_KEY,
     WAIVERS_METADATA_KEY,
+    clause_system_facts,
     clauses_from_metadata,
     uncovered_clauses,
 )
@@ -897,14 +898,25 @@ class Judge:
         if not clauses:
             return {}
         probe_results = (plan.metadata or {}).get(PROBE_RESULTS_METADATA_KEY)
+        probe_list = probe_results if isinstance(probe_results, list) else []
         waivers_raw = (plan.metadata or {}).get(WAIVERS_METADATA_KEY)
         return {
             "uncovered_clauses": uncovered_clauses(
                 clauses,
                 plan.nodes,
-                probe_results if isinstance(probe_results, list) else [],
+                probe_list,
                 waivers_raw if isinstance(waivers_raw, dict) else None,
-            )
+            ),
+            # BACKLOG #143 Bundle 2 (diagnosis #142, item C): the
+            # re-plan split's system-side classification input,
+            # computed here from this plan version's own clause
+            # declarations and node outcomes — the planner must not
+            # have to trust brief-entry fields or reasons spellings
+            # to tell a collateral verify-only clause from a clause
+            # that genuinely needs implementing.
+            "clause_system_facts": clause_system_facts(
+                clauses, plan.nodes, probe_list
+            ),
         }
 
     def _anchoring_fields(
