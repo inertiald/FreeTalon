@@ -384,6 +384,29 @@ def resolved_format_mode(
     return "schema" if settings.format_schema else "json"
 
 
+# BACKLOG #146 (Bundle 3): transport metadata from the most recent
+# backend call — Ollama's done_reason / eval_count /
+# prompt_eval_count. The planner records these on its attempt
+# records so a truncation is a measurement, not an inference from
+# text shape (diagnosis #145: skeleton attempts recorded none).
+_LAST_TRANSPORT_METADATA: dict[str, Any] = {}
+
+
+def last_transport_metadata() -> dict[str, Any]:
+    """Transport metadata of the most recent LLM call ({} if none)."""
+    return dict(_LAST_TRANSPORT_METADATA)
+
+
+def _record_transport_metadata(response: dict[str, Any]) -> None:
+    global _LAST_TRANSPORT_METADATA
+    metadata: dict[str, Any] = {}
+    for key in ("done_reason", "eval_count", "prompt_eval_count"):
+        value = response.get(key)
+        if value is not None:
+            metadata[key] = value
+    _LAST_TRANSPORT_METADATA = metadata
+
+
 def _call_ollama(settings: LLMSettings, system_prompt: str, user_prompt: str) -> str:
     payload = {
         "model": settings.model,
@@ -423,6 +446,7 @@ def _call_ollama(settings: LLMSettings, system_prompt: str, user_prompt: str) ->
         payload,
         timeout_seconds=settings.timeout_seconds,
     )
+    _record_transport_metadata(response)
     content = response.get("message", {}).get("content")
     if not isinstance(content, str) or not content.strip():
         raise LLMBackendError("Ollama response did not include message.content text.")
@@ -451,6 +475,7 @@ def _call_openai_compatible(
         timeout_seconds=settings.timeout_seconds,
         headers=headers,
     )
+    _record_transport_metadata(response)
     choices = response.get("choices")
     if not isinstance(choices, list) or not choices:
         raise LLMBackendError("OpenAI-compatible response did not include choices.")

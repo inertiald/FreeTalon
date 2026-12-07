@@ -1033,6 +1033,103 @@ def generated_test_safety_gaps(content: str) -> list[str]:
         tree = ast.parse(content)
     except (SyntaxError, ValueError):
         return []
+    # BACKLOG #146 (Bundle 3, diagnosis #145 run 3): a generated test
+    # whose helper unconditionally json-parses a response body breaks
+    # on HEAD responses — http.client treats HEAD as bodyless no
+    # matter what the server writes, so json.loads on the (empty)
+    # body raises JSONDecodeError before any assertion runs, and no
+    # server-side change can ever pass it. Flag it when the file
+    # issues a HEAD request (a "HEAD" literal or a do_HEAD / head
+    # test name) AND some function json-parses a .read() result —
+    # directly, or via a variable assigned from a .read() call —
+    # with no emptiness guard (an If / conditional expression
+    # mentioning that variable or the parse in the same function).
+    head_problems: list[str] = []
+    head_present = any(
+        isinstance(node, ast.Constant) and node.value == "HEAD"
+        for node in ast.walk(tree)
+    ) or any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and "head" in node.name.lower()
+        for node in ast.walk(tree)
+    )
+    if head_present:
+        for func in ast.walk(tree):
+            if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            read_vars: set[str] = set()
+            for node in ast.walk(func):
+                if (
+                    isinstance(node, ast.Assign)
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr == "read"
+                ):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            read_vars.add(target.id)
+            # A guard counts only when it actually conditions the
+            # parse: a json.loads inside a conditional expression,
+            # or an If whose TEST mentions a read variable (the
+            # emptiness check). An unrelated If in the same helper
+            # (the run-3 helper's `if body is not None:` request
+            # branch) is NOT a guard — that distinction is the
+            # whole run-3 lesson.
+            loads_in_ifexp: set[int] = set()
+            for node in ast.walk(func):
+                if isinstance(node, ast.IfExp):
+                    for sub in ast.walk(node):
+                        loads_in_ifexp.add(id(sub))
+            if_tests = [
+                node.test for node in ast.walk(func) if isinstance(node, ast.If)
+            ]
+            for node in ast.walk(func):
+                if not (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "loads"
+                    and isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "json"
+                    and node.args
+                ):
+                    continue
+                arg = node.args[0]
+                # Unwrap a .decode("utf-8") / .encode(...) call: the
+                # generated helpers parse read().decode(...) as often
+                # as they parse read() directly.
+                inner = arg
+                if (
+                    isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Attribute)
+                    and inner.func.attr in ("decode", "encode")
+                ):
+                    inner = inner.func.value
+                direct_read = (
+                    isinstance(inner, ast.Call)
+                    and isinstance(inner.func, ast.Attribute)
+                    and inner.func.attr == "read"
+                )
+                via_read_var = isinstance(inner, ast.Name) and inner.id in read_vars
+                guarded = id(node) in loads_in_ifexp or (
+                    via_read_var
+                    and any(
+                        isinstance(sub, ast.Name) and sub.id == inner.id
+                        for test in if_tests
+                        for sub in ast.walk(test)
+                    )
+                )
+                if (direct_read or via_read_var) and not guarded:
+                    head_problems.append(
+                        "a test helper json-parses a response body "
+                        "unconditionally, but this file issues HEAD "
+                        "requests: a HEAD response has no body by HTTP "
+                        "semantics (http.client returns an empty body "
+                        "regardless of what the server writes), so "
+                        "json.loads raises JSONDecodeError before any "
+                        "assertion runs and NO server change can pass "
+                        "the test — tolerate an empty body for HEAD "
+                        "(parse only when the body is non-empty)"
+                    )
     threaded_serve = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
@@ -1064,6 +1161,7 @@ def generated_test_safety_gaps(content: str) -> list[str]:
                     "handler hangs the test until the node timeout; "
                     "pass an explicit timeout (for example timeout=5)"
                 )
+    problems.extend(head_problems)
     return problems
 
 

@@ -60,6 +60,7 @@ from .intake import (
     LLMSettings,
     call_llm,
     json_truncation_diagnosis,
+    last_transport_metadata,
     parse_json_object,
 )
 from .repo_index import (
@@ -13064,6 +13065,8 @@ def _record_planner_attempt(
     intent: str | None = None,
     intent_corrections: Collection[dict[str, Any]] = (),
     fill_notes: Collection[str] = (),
+    transport: dict[str, Any] | None = None,
+    prompt_text: str | None = None,
 ) -> None:
     """Persist one planner attempt (see the section above).
 
@@ -13109,6 +13112,16 @@ def _record_planner_attempt(
         ]
     if fill_notes:
         record["fill_notes"] = [str(note) for note in fill_notes]
+    # BACKLOG #146 (Bundle 3): transport metadata (Ollama
+    # done_reason / eval_count / prompt_eval_count) and, for
+    # skeleton phases, the exact prompt sent — keys present only
+    # when the caller supplied them, so other phases' records keep
+    # their prior shape. Diagnosis #145: without these, a skeleton
+    # truncation was an inference, never a measurement.
+    if transport:
+        record["transport"] = dict(transport)
+    if prompt_text is not None:
+        record["prompt_text"] = prompt_text
     header = (
         f"phase={phase} attempt={attempt} outcome={outcome}"
         + (f" node={node_id}" if node_id else "")
@@ -13726,6 +13739,9 @@ def _call_llm_with_repair(
         response_text = call_llm(
             system_prompt, prompt, settings=effective_settings
         )
+        # BACKLOG #146: capture transport metadata NOW — a later
+        # formatter/parse call would overwrite the intake record.
+        attempt_transport = last_transport_metadata()
         attempt_no += 1
         if formatter is not None:
             # Steal #7 plumbing: the configured formatter pass
@@ -13851,6 +13867,8 @@ def _call_llm_with_repair(
                     INTENT_CORRECTIONS_METADATA_KEY
                 )
                 or (),
+                transport=attempt_transport or None,
+                prompt_text=prompt if skeleton else None,
             )
             return nodes, metadata
         except LLMResponseError as exc:
@@ -13897,6 +13915,8 @@ def _call_llm_with_repair(
                     exc, "intent_corrections", None
                 )
                 or (),
+                transport=attempt_transport or None,
+                prompt_text=prompt if skeleton else None,
             )
             if stagnation_stalled and stagnation_fp is not None:
                 stalled_error = StalledRepairError(
@@ -18494,12 +18514,120 @@ def _test_file_exercised_modules(
     return sorted(exercised)
 
 
+def _test_suspect_evidence(
+    brief: dict[str, Any],
+    test_path: Path,
+    test_rel: str,
+    modules: Collection[str],
+) -> str | None:
+    """Why the failing TEST itself is the suspect, or None (#146).
+
+    Two independent evidence shapes (diagnosis #145, run 3):
+    (1) traceback frames in the brief's captured diagnostics live
+    in the test file (its helper/assertion path) and NO frame
+    lives in any exercised produced module — the failure happened
+    inside the test, before the code under test could matter;
+    (2) the generated-test safety probe flags the test file (the
+    HEAD-body parse: json.loads on a body http.client never
+    delivers for HEAD). Either makes the test file a PRIMARY
+    suspect target, named before the re-plan, not only inside the
+    stagnation gate's terminal rejection.
+    """
+    try:
+        content = test_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        content = ""
+    if content:
+        for gap in generated_test_safety_gaps(content):
+            if "HEAD" in gap:
+                return f"generated-test safety probe: {gap}"
+    blob_parts: list[str] = []
+    for node in brief.get("failed_nodes") or []:
+        if isinstance(node, dict):
+            for key in ("diagnostics", "repeated_diagnostic", "error"):
+                value = node.get(key)
+                if isinstance(value, str) and value:
+                    blob_parts.append(value)
+    blob = "\n".join(blob_parts)
+    if not blob:
+        return None
+    frames = re.findall(r'File "([^"]+)", line \d+', blob)
+    if not frames:
+        return None
+
+    def _norm(path_text: str) -> str:
+        return path_text.replace("\\", "/").lstrip("./")
+
+    test_frames = [f for f in frames if _norm(f).endswith(test_rel)]
+    if not test_frames:
+        return None
+    module_set = {str(module) for module in modules}
+    module_frames = [
+        f for f in frames if any(_norm(f).endswith(m) for m in module_set)
+    ]
+    if module_frames:
+        return None
+    return (
+        "the failure traceback's frames live in the test file "
+        f"({test_rel}) and in none of the modules it exercises "
+        f"({', '.join(sorted(module_set)) or 'none'}) — the failure "
+        "is inside the test's own helper/assertion path"
+    )
+
+
+#: BACKLOG #146 (Bundle 3): the re-plan skeleton prompt budget.
+#: _PLANNER_NUM_CTX (12,288) minus a 2,048-token generation reserve
+#: — a skeleton prompt estimated above this is compacted BEFORE it
+#: is sent (diagnosis #145 run 1: prompt ~12,070/12,288 tokens left
+#: ~220 tokens of generation room and every skeleton attempt
+#: truncated). The falsifiable replay bar is prompt_eval_count
+#: <= 10,240 on every replan_skeleton attempt.
+_SKELETON_PROMPT_TOKEN_BUDGET = _PLANNER_NUM_CTX - 2048
+
+
+def _estimate_prompt_tokens(system_prompt: str, user_prompt: str) -> int:
+    """Conservative prompt-token estimate (chars / 3.5, rounded up).
+
+    Calibration: the planner's own Gemma measurements put dense
+    source at ~4.25 chars/token (api.py: 10,000 chars ~= 2,350
+    tokens, build #30 note); dividing by 3.5 over-estimates by
+    ~20% against that density, so a prompt that passes this gate
+    has margin against the real tokenizer. No tokenizer
+    dependency is taken: the models/ tokenizer is not importable
+    from every worktree this code runs in.
+    """
+    total = len(system_prompt) + len(user_prompt)
+    return -(-total * 2 // 7)
+
+
+def _brief_with_tail_diagnostics(
+    brief: dict[str, Any], *, tail_chars: int = 800
+) -> dict[str, Any]:
+    """A brief copy whose failed-node diagnostics keep only tails."""
+    trimmed = dict(brief)
+    nodes: list[Any] = []
+    for node in brief.get("failed_nodes") or []:
+        if isinstance(node, dict):
+            node = dict(node)
+            diagnostics = node.get("diagnostics")
+            if isinstance(diagnostics, str) and len(diagnostics) > tail_chars:
+                node["diagnostics"] = (
+                    "... [diagnostics compacted to the tail by the "
+                    "skeleton prompt budget gate]\n"
+                    + diagnostics[-tail_chars:]
+                )
+        nodes.append(node)
+    trimmed["failed_nodes"] = nodes
+    return trimmed
+
+
 def _replan_diagnostics(
     brief: dict[str, Any],
     root: Path,
     *,
     has_spec: bool,
     spec_paths: Collection[str] = (),
+    compact: bool = False,
 ) -> tuple[str, dict[str, dict[str, Any]]]:
     """The re-plan prompt's diagnostics block + the suspect map.
 
@@ -18531,7 +18659,12 @@ def _replan_diagnostics(
                 path, root, produced
             )
             lines.append(f"  defined in {entry['file']}:")
-            excerpt = _test_method_source(path, method)
+            # BACKLOG #146 budget gate, compaction level 4: the
+            # per-test method excerpts are the diagnostics block's
+            # largest component; a compact rebuild keeps the
+            # names, files, modules and suspect verdicts and drops
+            # the excerpts.
+            excerpt = None if compact else _test_method_source(path, method)
             if excerpt:
                 lines.extend(
                     f"    {line}" for line in excerpt.splitlines()
@@ -18541,6 +18674,35 @@ def _replan_diagnostics(
                 "  exercises produced modules: "
                 + (", ".join(modules) if modules else "(none identified)")
             )
+            # BACKLOG #146: surface a test-suspect BEFORE the
+            # re-plan (diagnosis #145 run 3: the guidance arrived
+            # only inside the terminal stagnation rejection, after
+            # two deltas aimed at a file that could never fix it).
+            suspect_reason = _test_suspect_evidence(
+                brief, path, entry["file"], modules
+            )
+            if suspect_reason is not None:
+                entry["test_suspect"] = True
+                entry["test_suspect_reason"] = suspect_reason
+                lines.append(
+                    f"  TEST SUSPECT (system): {entry['file']} is a "
+                    f"PRIMARY suspect target for this failure — "
+                    f"{suspect_reason}. Fix the test where it "
+                    "contradicts HTTP semantics / the governing "
+                    "spec; do not keep editing only the exercised "
+                    "module(s)."
+                )
+                lines.append(
+                    "  WIDEN-OR-DIE GATE RULE (system): the "
+                    "stagnation gate rejects a delta confined to "
+                    "the files the last change touched when the "
+                    "same tests keep failing. A delta that does "
+                    f"not include {entry['file']} (a never-revised "
+                    "suspect) risks terminal rejection as "
+                    "stagnation — widen the write set to include "
+                    "the test file, or carry a substantive change "
+                    "to a different suspect."
+                )
         else:
             lines.append(
                 "  (its source was not located in this repo — it may "
@@ -18806,7 +18968,12 @@ def _replan_required_clause_split(
     return must, verify_only
 
 
-def _replan_target_signature_block(brief: dict[str, Any], repo_root: str | Path | None) -> str:
+def _replan_target_signature_block(
+    brief: dict[str, Any],
+    repo_root: str | Path | None,
+    *,
+    include_bodies: bool = True,
+) -> str:
     """Anchored signatures + verbatim bodies for re-plan targets.
 
     The scoped-edit fabrications (``class Handler`` for the real
@@ -18853,7 +19020,7 @@ def _replan_target_signature_block(brief: dict[str, Any], repo_root: str | Path 
         if sigs:
             lines.append(f"Anchored signatures in {target} (copy search text from these lines exactly):")
             lines.extend(f"  {s}" for s in sigs[:40])
-        if len(text) <= REPLAN_TARGET_BODY_CAP:
+        if include_bodies and len(text) <= REPLAN_TARGET_BODY_CAP:
             lines.append(
                 f"Verbatim current content of {target} "
                 "(copy search text from this exactly):"
@@ -19120,28 +19287,118 @@ def _replan_from_brief(
     # last (after the node shape and the instruction), immediately
     # before "JSON Output:" — it is the decision, not preamble. The
     # seed block goes BEFORE the shape, so the shape stays last.
-    user_prompt = (
-        f"{context}{spec_section}{clauses_section}{inventory_section}\n\n{_format_brief_for_prompt(brief)}{diagnostics_block}{node_shape_block}\n\n"
-        "Produce a NEW delta plan DAG for the brief above. Do NOT repeat, "
-        "quote, or echo the brief — it is your input, not your output.\n"
-        "\nSPLIT EMISSION (campaign build #9): emit the delta SKELETON "
-        "only. Do NOT include any file \"content\", \"edits\", or "
-        "\"anchor\" in any node — file payloads are requested "
-        "separately, one node at a time, after the skeleton is "
-        "accepted. For each scaffold/file_writer node, declare "
-        "inputs \"content_intent\": \"create\" for a NEW file (filled "
-        "with its full content), \"edit\" for an EXISTING file "
-        "(filled with scoped/anchored edits), or \"whole_file\" for "
-        "an existing file that must be rewritten whole (which "
-        "requires the overwrite_justification + impact-check pair "
-        "the modify rules demand). Keep each node's file_path, "
-        "depends_on, criteria, and inputs.clauses declarations "
-        "exactly as a full delta plan would carry them. Bash/command "
-        "nodes keep their command in the skeleton as usual.\n"
-        f"{seed_block}"
-        f"{shape_block}\n\n"
-        "JSON Output:"
-    )
+    def _build_skeleton_prompt(
+        prompt_brief: dict[str, Any],
+        prompt_spec_section: str,
+        prompt_diagnostics_block: str,
+        prompt_context: str | None = None,
+        prompt_inventory: str | None = None,
+    ) -> str:
+        return (
+            f"{context if prompt_context is None else prompt_context}{prompt_spec_section}{clauses_section}{inventory_section if prompt_inventory is None else prompt_inventory}\n\n{_format_brief_for_prompt(prompt_brief)}{prompt_diagnostics_block}{node_shape_block}\n\n"
+            "Produce a NEW delta plan DAG for the brief above. Do NOT repeat, "
+            "quote, or echo the brief — it is your input, not your output.\n"
+            "\nSPLIT EMISSION (campaign build #9): emit the delta SKELETON "
+            "only. Do NOT include any file \"content\", \"edits\", or "
+            "\"anchor\" in any node — file payloads are requested "
+            "separately, one node at a time, after the skeleton is "
+            "accepted. For each scaffold/file_writer node, declare "
+            "inputs \"content_intent\": \"create\" for a NEW file (filled "
+            "with its full content), \"edit\" for an EXISTING file "
+            "(filled with scoped/anchored edits), or \"whole_file\" for "
+            "an existing file that must be rewritten whole (which "
+            "requires the overwrite_justification + impact-check pair "
+            "the modify rules demand). Keep each node's file_path, "
+            "depends_on, criteria, and inputs.clauses declarations "
+            "exactly as a full delta plan would carry them. Bash/command "
+            "nodes keep their command in the skeleton as usual.\n"
+            f"{seed_block}"
+            f"{shape_block}\n\n"
+            "JSON Output:"
+        )
+
+    user_prompt = _build_skeleton_prompt(brief, spec_section, diagnostics_block)
+    # BACKLOG #146 (Bundle 3): skeleton prompt budget gate +
+    # compaction. Diagnosis #145 run 1: the assembled skeleton
+    # prompt measured ~12,070 of 12,288 window tokens (verbatim
+    # target bodies + the full spec re-grounding on top of the
+    # brief), leaving ~220 tokens to generate with — every attempt
+    # truncated. Compact in the diagnosis's order until the
+    # conservative estimate fits the budget: (1) verbatim bodies
+    # -> signature lines only; (2) spec re-grounding -> the clause
+    # block only (spec_section dropped; clauses_section already
+    # carries the frozen list); (3) brief diagnostics -> tails.
+    # The gate's outcome is stamped into the brief so a run's
+    # record shows whether compaction engaged and to what level.
+    _skeleton_system = replan_system_prompt()
+    _estimated = _estimate_prompt_tokens(_skeleton_system, user_prompt)
+    _compaction_level = 0
+    if _estimated > _SKELETON_PROMPT_TOKEN_BUDGET:
+        _compaction_level = 1
+        _sig_compact = _replan_target_signature_block(
+            brief, repo_root, include_bodies=False
+        )
+        _diag_compact = (
+            f"\n\n{diagnostics_text}" if diagnostics_text else ""
+        )
+        if _sig_compact:
+            _diag_compact += "\n\n" + _sig_compact
+        user_prompt = _build_skeleton_prompt(brief, spec_section, _diag_compact)
+        _estimated = _estimate_prompt_tokens(_skeleton_system, user_prompt)
+    if _estimated > _SKELETON_PROMPT_TOKEN_BUDGET and _compaction_level == 1:
+        _compaction_level = 2
+        user_prompt = _build_skeleton_prompt(brief, "", _diag_compact)
+        _estimated = _estimate_prompt_tokens(_skeleton_system, user_prompt)
+    if _estimated > _SKELETON_PROMPT_TOKEN_BUDGET and _compaction_level == 2:
+        _compaction_level = 3
+        user_prompt = _build_skeleton_prompt(
+            _brief_with_tail_diagnostics(brief), "", _diag_compact
+        )
+        _estimated = _estimate_prompt_tokens(_skeleton_system, user_prompt)
+    if _estimated > _SKELETON_PROMPT_TOKEN_BUDGET and _compaction_level == 3:
+        # Level 4 (extension beyond the diagnosis's three steps,
+        # needed when many failing tests each carry an excerpt):
+        # diagnostics rebuilt compact — names/files/modules and
+        # the test-suspect verdicts, without method excerpts.
+        _compaction_level = 4
+        _diag_text_compact, _ = _replan_diagnostics(
+            brief,
+            resolve_repo_root(repo_root),
+            has_spec=bool(specs),
+            spec_paths=[spec.path for spec in specs],
+            compact=True,
+        )
+        _diag_compact = (
+            f"\n\n{_diag_text_compact}" if _diag_text_compact else ""
+        )
+        _sig_compact = _replan_target_signature_block(
+            brief, repo_root, include_bodies=False
+        )
+        if _sig_compact:
+            _diag_compact += "\n\n" + _sig_compact
+        user_prompt = _build_skeleton_prompt(
+            _brief_with_tail_diagnostics(brief), "", _diag_compact
+        )
+        _estimated = _estimate_prompt_tokens(_skeleton_system, user_prompt)
+    if _estimated > _SKELETON_PROMPT_TOKEN_BUDGET and _compaction_level == 4:
+        # Level 5: the repo context and existing-file inventory
+        # are grounding, not the delta's assignment — drop both;
+        # the brief, clauses and diagnostics carry the task.
+        _compaction_level = 5
+        user_prompt = _build_skeleton_prompt(
+            _brief_with_tail_diagnostics(brief),
+            "",
+            _diag_compact,
+            prompt_context="Repository context compacted by the "
+            "skeleton prompt budget gate.\n",
+            prompt_inventory="",
+        )
+        _estimated = _estimate_prompt_tokens(_skeleton_system, user_prompt)
+    brief["skeleton_prompt_budget"] = {
+        "estimated_tokens": _estimated,
+        "budget_tokens": _SKELETON_PROMPT_TOKEN_BUDGET,
+        "compaction_level": _compaction_level,
+    }
     nodes, metadata = _call_llm_with_repair(
         replan_system_prompt(),
         user_prompt,
