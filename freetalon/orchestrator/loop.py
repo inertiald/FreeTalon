@@ -74,6 +74,7 @@ from .planner import (
     replan_from_brief,
     try_local_repair,
     try_scoped_edit_repair,
+    _record_planner_attempt,
 )
 from .run_store import RunStore, new_run_id
 from .state_store import ExecutionPlanStateStore
@@ -1095,6 +1096,14 @@ class LoopRunner:
                     try:
                         new_nodes = replan(brief)
                     except Exception as exc:  # noqa: BLE001 - re-planner failure escalates
+                        # BACKLOG #124C: a terminal re-plan rejection
+                        # must land in planner_attempts.jsonl -- it
+                        # previously survived only as the lineage
+                        # escalation string, invisible to the trail.
+                        try:
+                            _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal re-plan failure: {exc}"])
+                        except Exception:  # noqa: BLE001 -- observability never fails a run
+                            pass
                         escalation = f"re-planner failed: {exc}"
                         break
                 rejection = judge.validate_delta_plan(
@@ -1117,6 +1126,10 @@ class LoopRunner:
                             rejection=rejection,
                             repair_declines=repair_declines,
                         )
+                    try:
+                        _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal delta rejection: {rejection}"])
+                    except Exception:  # noqa: BLE001 -- observability never fails a run
+                        pass
                     escalation = f"delta plan rejected: {rejection}"
                     break
                 version += 1

@@ -659,6 +659,7 @@ def clause_delta_errors(
     clauses: list[dict[str, Any]],
     required_ids: Any,
     probe_failures: Any = None,
+    verify_only_ids: Any = None,
 ) -> list[str]:
     """Plan errors for the re-plan delta coverage rule (build #7).
 
@@ -708,9 +709,27 @@ def clause_delta_errors(
     delta_nodes_by_id = {node.id: node for node in nodes}
     clauses_by_id = {str(c["id"]): c for c in clauses}
     probe_by_clause = _failed_probes_by_clause(probe_failures)
+    verify_only = set(verify_only_ids or ())
     for clause_id in required:
         entry = coverage.get(clause_id) or {"implement": [], "verify": []}
         records = probe_by_clause.get(clause_id) or []
+        if clause_id in verify_only:
+            # BACKLOG #124B: a clause unverified solely because its
+            # verification node timed out / never ran is a
+            # verify-only obligation -- a node that re-runs the
+            # verification satisfies it; no "implements" declaration
+            # is demanded for code that already implements it.
+            if not entry["verify"]:
+                errors.append(
+                    f"open contract clause {clause_id} "
+                    f"({headings.get(clause_id)}) is verify-only in "
+                    "this re-plan (its verification node timed out "
+                    "or never ran) -- declare it in the \"verifies\" "
+                    "list of the node that re-runs its verification "
+                    "(inputs.clauses); no \"implements\" declaration "
+                    "is required for it"
+                )
+            continue
         if not entry["implement"]:
             message = (
                 f"open contract clause {clause_id} "
@@ -865,6 +884,7 @@ def format_replan_clauses_block(
     clauses: list[dict[str, Any]],
     required_ids: Any,
     probe_failures: Any = None,
+    verify_only_ids: Any = None,
 ) -> str:
     """The CONTRACT CLAUSES block for a re-plan prompt (build #7).
 
@@ -918,6 +938,17 @@ def format_replan_clauses_block(
             "OPEN clauses this re-plan must address: none named by "
             "the brief — the per-node declaration rule above still "
             "applies to every node."
+        )
+    if verify_only_ids:
+        lines.append("")
+        lines.append(
+            "VERIFY-ONLY open clauses (unverified solely because "
+            "their verification node timed out or never ran -- the "
+            "standing code already implements them): "
+            + ", ".join(str(c) for c in verify_only_ids)
+            + ". For these, declare only \"verifies\" on the node "
+            "that re-runs the verification; do NOT declare or "
+            "attempt a re-implementation."
         )
     lines.extend(
         _probe_gated_guidance_lines(clauses, required_ids, probe_failures)
@@ -982,6 +1013,58 @@ def _handler_surface_ok(root: Path, spec_path: str) -> tuple[bool, str]:
             "default the contract forbids"
         )
     return False, "no request handler class found in the package"
+
+
+def generated_test_safety_gaps(content: str) -> list[str]:
+    """Deadlock / hang patterns in generated test source (#124A).
+
+    Returns human-readable problems: (1) a ``shutdown()`` call on a
+    server whose ``serve_forever`` loop was never started in a
+    thread -- ``BaseServer.shutdown()`` blocks until that loop sets
+    its event, so the test deadlocks until the node timeout; use
+    ``server_close()`` alone for a never-served server; (2) a
+    ``urlopen(...)`` call with no ``timeout=`` -- a wedged handler
+    then hangs the verification node instead of failing fast.
+    Unparseable content reports no gaps (syntax is other
+    validators domain). A threaded serve_forever (Thread target /
+    argument referencing serve_forever) is the pass pattern.
+    """
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    threaded_serve = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name == "Thread":
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Attribute) and sub.attr == "serve_forever":
+                        threaded_serve = True
+    problems: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        is_urlopen = (isinstance(func, ast.Attribute) and func.attr == "urlopen") or (isinstance(func, ast.Name) and func.id == "urlopen")
+        if isinstance(func, ast.Attribute) and func.attr == "shutdown":
+            if not threaded_serve:
+                problems.append(
+                    "shutdown() is called on a server whose serve_forever "
+                    "loop is never started in a thread -- shutdown() blocks "
+                    "forever waiting for that loop; call server_close() "
+                    "alone, or start serve_forever in a thread first"
+                )
+        if is_urlopen:
+            keywords = {kw.arg for kw in node.keywords}
+            if "timeout" not in keywords and None not in keywords:
+                problems.append(
+                    "urlopen() is called without timeout= -- a wedged "
+                    "handler hangs the test until the node timeout; "
+                    "pass an explicit timeout (for example timeout=5)"
+                )
+    return problems
 
 
 def handler_surface_gaps(content: str) -> list[tuple[str, list[str]]]:

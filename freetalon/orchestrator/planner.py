@@ -30,6 +30,7 @@ from .contract_clauses import (
     format_clauses_block,
     format_replan_clauses_block,
     handler_construction_gaps,
+    generated_test_safety_gaps,
     handler_surface_gaps,
     node_clause_declaration,
     normalize_clause_id_declarations,
@@ -1323,9 +1324,22 @@ def _method_surface_records(
     closed extra-method set undefined is rejected here, where the
     repair round can fix it, instead of at execution.
     """
-    if not _clauses_require_method_surface(clauses):
-        return []
     records: list[PlanError] = []
+    # BACKLOG #124A: the generated-test safety probe runs at this
+    # parse seam for test-shaped content even when no clause is
+    # method-surface flagged -- the deadlock pattern is a property
+    # of the test file, not of any one clause.
+    for node in nodes:
+        content = (node.inputs or {}).get("content")
+        if not isinstance(content, str) or not content.strip():
+            continue
+        target = _node_write_target(node) or ""
+        if "test" not in Path(target).name and "TestCase" not in content:
+            continue
+        for problem in generated_test_safety_gaps(content):
+            records.append(PlanError(code="generated_test_safety", message=f"Planner node '{node.id}': generated test safety defect in {target}: {problem}", node_id=node.id))
+    if not _clauses_require_method_surface(clauses):
+        return records
     for node in nodes:
         content = (node.inputs or {}).get("content")
         if not isinstance(content, str) or not content.strip():
@@ -1386,6 +1400,7 @@ def parse_planner_response(
     clause_mode: str = "full",
     clause_required: Collection[str] | None = None,
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
+    clause_verify_only: Collection[str] | None = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Validate raw planner output into normalized PlanNodes plus metadata.
 
@@ -1724,6 +1739,7 @@ def parse_planner_response(
         clause_mode=clause_mode,
         clause_required=clause_required,
         clause_probe_failures=clause_probe_failures,
+        clause_verify_only=clause_verify_only,
     )
     records = contract_records + records
     if skeleton:
@@ -7095,12 +7111,34 @@ def _contract_error_records(
                 )
             )
 
+    # BACKLOG #124C: an undeclared import that already stands in
+    # the importing file on disk (planted by an earlier unvalidated
+    # path) is pre-existing poison, not this plan's authorship --
+    # collecting it here fatally rejected a re-plan for a violation
+    # its nodes did not author (r2-02). Such names are skipped as
+    # hard records; they surface instead as a named repair
+    # obligation via _preexisting_contract_violations. A name the
+    # plan INTRODUCES is judged exactly as before.
+    standing_imports: dict[str, set[str]] = {}
+    for rel in sorted(imports_by_file):
+        try:
+            disk = _resolve_plan_target(rel, root).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if disk != contents[rel][0]:
+            standing_imports[rel] = {
+                name
+                for _t, names in _content_imports(disk, rel, known)
+                for name in names
+            }
     for rel in sorted(imports_by_file):
         for target, names in imports_by_file[rel]:
             entry = entries.get(target)
             if entry is None:
                 continue
             for name in names:
+                if name in standing_imports.get(rel, set()):
+                    continue
                 if name not in entry["defines"]:
                     records.append(
                         PlanError(
@@ -7149,6 +7187,44 @@ def _contract_error_records(
                         )
                     )
     return records
+
+
+def _preexisting_contract_violations(
+    nodes: list[PlanNode], contract: list[dict[str, Any]] | None, repo_root: str | Path | None
+) -> list[str]:
+    """Named repair obligations for standing contract poison (#124C).
+
+    Returns one sentence per undeclared import that stands on disk
+    in a file the plan also writes -- the brief/lineage name for a
+    violation the current plan did not author, so it can be tasked
+    as a repair instead of rejecting the delta that merely
+    inherited it.
+    """
+    if not contract:
+        return []
+    root = resolve_repo_root(repo_root)
+    contents = _plan_written_python_contents(nodes, root)
+    entries = {e["module"]: e for e in contract}
+    out: list[str] = []
+    for rel in sorted(contents):
+        try:
+            disk = _resolve_plan_target(rel, root).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if disk == contents[rel][0]:
+            continue
+        for target, names in _content_imports(disk, rel, set(contents)):
+            entry = entries.get(target)
+            if entry is None:
+                continue
+            for name in names:
+                if name not in entry["defines"]:
+                    out.append(
+                        f"pre-existing contract violation in {rel}: it imports "
+                        f"'{name}' from '{target}', which the module contract "
+                        f"does not declare (declares: {', '.join(entry['defines'])})"
+                    )
+    return out
 
 
 def _contract_parse_stage(
@@ -8134,6 +8210,7 @@ def _collect_plan_error_records(
     clause_mode: str = "full",
     clause_required: Collection[str] | None = None,
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
+    clause_verify_only: Collection[str] | None = None,
     extra_written: Collection[str] | None = None,
 ) -> tuple[list[PlanError], bool]:
     """Collect EVERY plan validation error as structured records.
@@ -8500,6 +8577,7 @@ def _collect_plan_error_records(
                 clauses,
                 clause_required or (),
                 probe_failures=clause_probe_failures,
+                verify_only_ids=clause_verify_only,
             )
         else:
             clause_errors = clause_coverage_errors(nodes, clauses)
@@ -13130,6 +13208,54 @@ def _scoped_edit_grounding_block(
     return "".join(blocks)
 
 
+REPLAN_SKELETON_INLINE_PAYLOAD_CAP = 2000
+
+
+def _replan_skeleton_payload_error(response_text: str):
+    """Cap inline payloads in a re-plan skeleton (#124D).
+
+    The initial path emits a skeleton with content_intent only and
+    fills payloads per node; a re-plan skeleton that inlines full
+    scoped-edit payloads is single-shot, unchunked, and truncates
+    (run 4: 18,464 chars mid-string on the last attempt). Any node
+    whose inline ``content``/``edits`` payload exceeds the cap is a
+    named rejection steering the payload through the existing
+    replan_content_fill channel. Returns an exception to raise, or
+    None when within the cap / unparseable (parse judges that).
+    """
+    try:
+        payload = parse_json_object(sanitize_llm_output(response_text))
+    except Exception:  # noqa: BLE001 -- parse owns unparseable output
+        return None
+    if not isinstance(payload, dict):
+        return None
+    for raw in payload.get("nodes") or []:
+        if not isinstance(raw, dict):
+            continue
+        inputs = raw.get("inputs") or {}
+        # Only scoped-edit payloads are capped: a pre-filled whole
+        # file ``content`` is the supported single-shot shape the
+        # re-plan path has always accepted (its nodes are judged
+        # whole at the skeleton phase); the run-4 truncation came
+        # from inlined search/replace edit blocks copied out of
+        # existing files, which the fill channel exists to carry.
+        size = 0
+        if isinstance(inputs.get("edits"), list):
+            size += len(json.dumps(inputs["edits"]))
+        if size > REPLAN_SKELETON_INLINE_PAYLOAD_CAP:
+            return _single_error_rejection(
+                "replan_payload_too_large",
+                f"Planner node '{raw.get('id')}': the re-plan skeleton "
+                f"inlines a {size}-character file payload, over the "
+                f"{REPLAN_SKELETON_INLINE_PAYLOAD_CAP}-character cap -- "
+                "emit content_intent only in the skeleton and let the "
+                "replan_content_fill phase carry the payload in its "
+                "own per-node call (chunked emission applies there).",
+                STAGE_SCHEMA,
+            )
+    return None
+
+
 def _call_llm_with_repair(
     system_prompt: str,
     user_prompt: str,
@@ -13148,6 +13274,7 @@ def _call_llm_with_repair(
     clause_mode: str = "full",
     clause_required: Collection[str] | None = None,
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
+    clause_verify_only: Collection[str] | None = None,
     attempt_phase: str = "plan",
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Call the LLM and parse the plan, repairing rejected output.
@@ -13422,6 +13549,7 @@ def _call_llm_with_repair(
     # cut off mid-JSON; the truncation block escalates on the
     # second (see _truncation_steering_block).
     truncation_count = 0
+    truncation_free_used = 0  # BACKLOG #124D: one free truncation retry
     # Campaign build #4: per-attempt plan-shape facts for the
     # anchoring block (see the section above this function). One
     # entry per rejected attempt, in order; the block is rebuilt
@@ -13456,7 +13584,12 @@ def _call_llm_with_repair(
                 clause_mode=clause_mode,
                 clause_required=clause_required,
                 clause_probe_failures=clause_probe_failures,
+                clause_verify_only=clause_verify_only,
             )
+            if attempt_phase == "replan_skeleton":
+                payload_error = _replan_skeleton_payload_error(response_text)
+                if payload_error is not None:
+                    raise payload_error
             if baseline_paths is not None:
                 # Steal #5 scope lock: a repair that parses is still
                 # a rejection when it leaves the endorsed scope —
@@ -13680,6 +13813,16 @@ def _call_llm_with_repair(
             if isinstance(exc, CheapRejectionError) and free_used < max_free_reprompts:
                 free_used += 1
                 spent_repair = False
+            elif (
+                attempt_phase == "replan_skeleton"
+                and error_codes == {"response_truncated"}
+                and truncation_free_used < 1
+            ):
+                # BACKLOG #124D: truncation is mechanical, not
+                # semantic -- a truncated re-plan attempt does not
+                # consume a repair attempt (one free retry per call).
+                truncation_free_used += 1
+                spent_repair = False
             elif repairs_used < max_repairs:
                 repairs_used += 1
                 spent_repair = True
@@ -13801,6 +13944,7 @@ def _call_llm_with_repair(
                             clauses,
                             clause_required,
                             clause_probe_failures,
+                            verify_only_ids=clause_verify_only,
                         )
                         + "\n"
                     )
@@ -14065,6 +14209,17 @@ def _filled_candidate_errors(
                     clauses,
                 )
             )
+            # BACKLOG #124A: generated-test safety probe at the
+            # same fill seam -- a test file that deadlocks on
+            # shutdown()-without-serve_forever or hangs on a
+            # no-timeout urlopen is declined here, not at the
+            # verification node's 120s timeout.
+            if "test" in Path(target).name:
+                for problem in generated_test_safety_gaps(materialized_content):
+                    errors.append(
+                        f"the filled content in {target} has a "
+                        f"generated-test safety defect: {problem}"
+                    )
     return errors
 
 
@@ -16592,6 +16747,66 @@ def _direct_repair_family_scope(
     return entries
 
 
+def _direct_repair_coherence_errors(
+    target: str, new_content: str, repo_root: str | Path
+) -> list[str]:
+    """Module-contract coherence for one direct-repair result (#124C).
+
+    The repair paths were the one validator bypass: a scoped edit
+    could plant an import of a name the source module does not
+    define (r2-02: ``_handle_store_error`` imported from a server
+    defining only ``main``/``make_server``), and the validated
+    re-plan path then fatally rejected its own repairs poison.
+    Judge the post-edit content here: every from-import naming a
+    project module resolvable under ``repo_root`` must name only
+    names that module defines (its on-disk content, or the edited
+    content itself for a self-import). Unresolvable / external
+    modules are never judged, mirroring fill grounding.
+    """
+    try:
+        tree = ast.parse(new_content)
+    except (SyntaxError, ValueError):
+        return []
+    root_path = Path(repo_root)
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom) or not node.module:
+            continue
+        parts = node.module.split(".")
+        candidate = root_path.joinpath(*parts).with_suffix(".py")
+        init_candidate = root_path.joinpath(*parts, "__init__.py")
+        source: str | None = None
+        rel: str | None = None
+        for cand in (candidate, init_candidate):
+            try:
+                rel = str(cand.relative_to(root_path))
+            except ValueError:
+                continue
+            if rel == target:
+                source = new_content
+                break
+            try:
+                if cand.is_file():
+                    source = cand.read_text(encoding="utf-8", errors="replace")
+                    break
+            except OSError:
+                continue
+        if source is None:
+            continue
+        defined = _content_defined_names(source)
+        for alias in node.names:
+            if alias.name != "*" and alias.name not in defined:
+                errors.append(
+                    f"the repair patch makes {target} import "
+                    f"'{alias.name}' from '{rel}', but that module "
+                    f"does not define it (defines: "
+                    f"{', '.join(sorted(defined))}) -- a direct "
+                    "repair may not plant an undeclared cross-module "
+                    "import the module contract does not carry"
+                )
+    return errors
+
+
 def _direct_repair_edits(
     fields: dict[str, Any],
 ) -> tuple[list[ScopedEdit] | None, list[str]]:
@@ -17044,6 +17259,11 @@ def _execute_direct_repair_obligation(
                         f"your repair patch leaves {target} "
                         f"unparseable Python: {syntax}"
                     ]
+                    new_content = None
+            if new_content is not None and target.endswith(".py"):
+                coherence = _direct_repair_coherence_errors(target, new_content, root)
+                if coherence:
+                    defects = coherence
                     new_content = None
             if new_content is not None and new_content == standing:
                 # apply_scoped_edits already refuses a no-change
@@ -18068,6 +18288,108 @@ def _probe_repair_diagnostics(
     return "\n".join(lines), suspect_map, failing
 
 
+def _replan_required_clause_split(
+    brief: dict[str, Any], clauses: list[dict[str, Any]]
+) -> tuple[list[str], list[str]]:
+    """Split the re-plan required set: (must-implement, verify-only) (#124B).
+
+    A clause is verify-only when it is open solely because its
+    verification never completed: its uncovered reasons carry no
+    probe failure, no missing implementation, and no all-verifiers-
+    failed signal, AND the brief carries timeout evidence (timeout
+    diagnostics, a converted escalation, or an explicitly stamped
+    ``verify_only_clauses`` / entry ``state == "unverified"``).
+    Probe-failed clauses are always must-implement. Without timeout
+    evidence the historical rule stands: everything must-implement.
+    """
+    required = _replan_required_clause_ids(brief, clauses)
+    probe_ids = {
+        str(r.get("clause_id"))
+        for r in brief.get("contract_probe_failures") or []
+        if isinstance(r, dict) and r.get("clause_id")
+    }
+    explicit = {
+        str(v) for v in brief.get("verify_only_clauses") or [] if isinstance(v, str)
+    }
+    has_timeout = bool(
+        brief.get("timeout_diagnostics")
+        or brief.get("escalation_conversion")
+        or explicit
+    )
+    entries = {
+        str(e.get("id")): e
+        for e in brief.get("uncovered_clauses") or []
+        if isinstance(e, dict) and e.get("id")
+    }
+    verify_only: list[str] = []
+    for clause_id in required:
+        if clause_id in probe_ids:
+            continue
+        if clause_id in explicit:
+            verify_only.append(clause_id)
+            continue
+        if not has_timeout:
+            continue
+        entry = entries.get(clause_id) or {}
+        reasons = " ".join(str(r) for r in entry.get("reasons") or [])
+        if (
+            "no implementation node" in reasons
+            or "probe" in reasons
+            or "every verification node failed" in reasons
+        ):
+            continue
+        if entry.get("state") in (None, "unverified") or "has not passed" in reasons or "never ran" in reasons or "timed out" in reasons:
+            verify_only.append(clause_id)
+    must = [c for c in required if c not in verify_only]
+    return must, verify_only
+
+
+def _replan_target_signature_block(brief: dict[str, Any], repo_root: str | Path | None) -> str:
+    """Anchored class/def signature lines for re-plan edit targets (#124B).
+
+    The scoped-edit fabrications (``class Handler`` for the real
+    ``class LogStreamHandler``) happen because the re-plan prompt
+    never shows the target's real anchors. For each suspect /
+    probe-named file readable under the repo root, render its
+    top-level and class-level signature lines verbatim, so every
+    scoped-edit search text can be copied from a real anchor.
+    """
+    targets: list[str] = []
+    suspect = brief.get("suspect_map") or {}
+    if isinstance(suspect, dict):
+        for entry in suspect.values():
+            if isinstance(entry, dict):
+                if isinstance(entry.get("file"), str):
+                    targets.append(entry["file"])
+                for mod in entry.get("modules") or []:
+                    if isinstance(mod, str):
+                        targets.append(mod)
+    probe_suspect = brief.get("probe_suspect") or {}
+    if isinstance(probe_suspect, dict) and isinstance(probe_suspect.get("file"), str):
+        targets.append(probe_suspect["file"])
+    root_path = resolve_repo_root(repo_root)
+    lines: list[str] = []
+    for target in dict.fromkeys(targets):
+        try:
+            text = _resolve_plan_target(target, root_path).read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(text)
+        except (OSError, SyntaxError, ValueError):
+            continue
+        sigs: list[str] = []
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef):
+                sigs.append(f"class {node.name}:")
+                for sub in node.body:
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        sigs.append(f"    def {sub.name}(...):")
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                sigs.append(f"def {node.name}(...):")
+        if sigs:
+            lines.append(f"Anchored signatures in {target} (copy search text from these lines exactly):")
+            lines.extend(f"  {s}" for s in sigs[:40])
+    return "\n".join(lines)
+
+
 def _replan_required_clause_ids(
     brief: dict[str, Any], clauses: list[dict[str, Any]]
 ) -> list[str]:
@@ -18241,6 +18563,12 @@ def _replan_from_brief(
     stamped_clauses = clauses_from_metadata(brief)
     clauses = stamped_clauses if stamped_clauses else clauses_for_specs(specs)
     required_clause_ids = _replan_required_clause_ids(brief, clauses)
+    # BACKLOG #124B: split into must-implement vs verify-only; the
+    # required set passed to the delta rule is unchanged, the
+    # verify-only subset relaxes only the implements demand.
+    _must_ids, verify_only_clause_ids = _replan_required_clause_split(brief, clauses)
+    if verify_only_clause_ids:
+        brief["replan_verify_only_clauses"] = list(verify_only_clause_ids)
     clauses_section = ""
     if clauses:
         clauses_section = (
@@ -18249,6 +18577,7 @@ def _replan_from_brief(
                 clauses,
                 required_clause_ids,
                 probe_failures=brief.get("contract_probe_failures"),
+                verify_only_ids=verify_only_clause_ids,
             )
         )
     # Existing-file inventory (campaign build #4), as in
@@ -18272,6 +18601,11 @@ def _replan_from_brief(
     if suspect_map:
         brief["suspect_map"] = suspect_map
     diagnostics_block = f"\n\n{diagnostics_text}" if diagnostics_text else ""
+    # BACKLOG #124B: anchored signature excerpts for the delta's
+    # edit targets, so scoped-edit search text copies real anchors.
+    _sig_block_text = _replan_target_signature_block(brief, repo_root)
+    if _sig_block_text:
+        diagnostics_block += "\n\n" + _sig_block_text
 
     shape = _route_goal_shape(_goal_text_from_brief(brief), repo_root)
     shape_block = f"\n\n{shape}" if shape else ""
@@ -18350,6 +18684,7 @@ def _replan_from_brief(
         clause_mode="delta",
         clause_required=required_clause_ids if clauses else None,
         clause_probe_failures=brief.get("contract_probe_failures"),
+        clause_verify_only=verify_only_clause_ids if clauses else None,
         attempt_phase="replan_skeleton",
     )
     # Campaign build #9, phase 2 + assembly: fill each content-less
@@ -18397,6 +18732,7 @@ def _replan_from_brief(
             clause_mode="delta",
             clause_required=required_clause_ids if clauses else None,
             clause_probe_failures=brief.get("contract_probe_failures"),
+            clause_verify_only=verify_only_clause_ids if clauses else None,
         )
         _restamp_no_change_nodes(assembled_nodes, filled_dicts)
         nodes = assembled_nodes
