@@ -17,6 +17,7 @@ from unittest import mock
 
 from freetalon.orchestrator import planner as planner_module
 from freetalon.orchestrator.contract_clauses import (
+    blanket_405_dispatch_gaps,
     cross_method_dispatch_gaps,
     format_clauses_block,
     handler_construction_gaps,
@@ -572,3 +573,148 @@ class TestLocalRepairConstructionProbe(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── BACKLOG #135: blanket-405 extension + probe seam wiring ─────
+# Fixtures preserve the 99411ee Task C worktree shapes in miniature:
+# runs 2/4 carried _handle_get/_handle_post ending in bare 404 plus
+# do_PUT/do_DELETE/do_PATCH answering 405 unconditionally.
+
+RUN2_STYLE_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class LogStreamHandler(BaseHTTPRequestHandler):
+    def _handle_get(self):
+        if self.path == "/health":
+            self._send(200, {})
+        elif self.path == "/stats":
+            self._send(200, {})
+        else:
+            self._send(404, {})
+
+    def _handle_post(self):
+        if self.path == "/ingest":
+            self._send(201, {})
+        else:
+            self._send(404, {})
+
+    def do_GET(self):
+        self._handle_get()
+
+    def do_POST(self):
+        self._handle_post()
+
+    def do_PUT(self):
+        self._send(405, {})
+
+    def do_DELETE(self):
+        self._send(405, {})
+
+
+def make_server(store):
+    return ThreadingHTTPServer(("127.0.0.1", 0), LogStreamHandler)
+"""
+
+DISCRIMINATING_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class LogStreamHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {})
+        else:
+            self._send(404, {})
+
+    def do_PUT(self):
+        if self.path in ("/health",):
+            self._send(405, {})
+        else:
+            self._send(404, {})
+
+
+def make_server(store):
+    return ThreadingHTTPServer(("127.0.0.1", 0), LogStreamHandler)
+"""
+
+SERVING_BLANKET_SERVER = """
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+class LogStreamHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            self._send(200, {})
+        else:
+            self._send(405, {})
+
+    def do_POST(self):
+        if self.path == "/ingest":
+            self._send(201, {})
+        else:
+            self._send(404, {})
+
+
+def make_server(store):
+    return ThreadingHTTPServer(("127.0.0.1", 0), LogStreamHandler)
+"""
+
+
+class TestBlanket405DispatchProbe(unittest.TestCase):
+    def test_run2_style_cross_gaps_flagged(self) -> None:
+        by_method = {m: miss for _, m, miss in cross_method_dispatch_gaps(RUN2_STYLE_SERVER)}
+        self.assertIn("/ingest", by_method["_handle_get"])
+        self.assertIn("/health", by_method["_handle_post"])
+
+    def test_run2_style_blanket_methods_flagged(self) -> None:
+        by_method = {m: known for _, m, known in blanket_405_dispatch_gaps(RUN2_STYLE_SERVER)}
+        self.assertEqual(set(by_method), {"do_PUT", "do_DELETE"})
+        self.assertIn("/health", by_method["do_PUT"])
+
+    def test_discriminating_responder_clean(self) -> None:
+        self.assertEqual(blanket_405_dispatch_gaps(DISCRIMINATING_SERVER), [])
+
+    def test_serving_blanket_flagged_by_cross_probe(self) -> None:
+        by_method = {m: miss for _, m, miss in cross_method_dispatch_gaps(SERVING_BLANKET_SERVER)}
+        self.assertIn("<unknown routes>", by_method["do_GET"])
+        self.assertIn("/ingest", by_method["do_GET"])
+
+    def test_unparseable_clean(self) -> None:
+        self.assertEqual(blanket_405_dispatch_gaps("def broken(:"), [])
+
+
+class TestDispatchProbeSeamWiring135(unittest.TestCase):
+    CLAUSES_405 = [{"id": "C08-http", "heading": "HTTP API",
+                    "method_surface": True}]
+
+    def _content_node(self, content):
+        return PlanNode(id="node-1", objective="write server",
+                        assigned_claw="bash",
+                        inputs={"file_path": "pkg/server.py", "content": content},
+                        criteria=[{"type": "exit_code", "equals": 0}])
+
+    def test_parse_seam_rejects_run2_style(self) -> None:
+        records = planner_module._method_surface_records(
+            [self._content_node(RUN2_STYLE_SERVER)], self.CLAUSES_405)
+        codes = [r.code for r in records]
+        self.assertIn("cross_method_dispatch", codes)
+        self.assertIn("blanket_405_dispatch", codes)
+
+    def test_parse_seam_clean_server_passes_dispatch_probes(self) -> None:
+        records = planner_module._method_surface_records(
+            [self._content_node(DISCRIMINATING_SERVER)], self.CLAUSES_405)
+        codes = [r.code for r in records]
+        self.assertNotIn("cross_method_dispatch", codes)
+        self.assertNotIn("blanket_405_dispatch", codes)
+
+    def test_fill_seam_rejects_run2_style(self) -> None:
+        errors = planner_module._fill_method_surface_errors(
+            RUN2_STYLE_SERVER, "pkg/server.py", [], None, self.CLAUSES_405)
+        self.assertTrue(any("cross-method dispatch gap" in e for e in errors), errors)
+        self.assertTrue(any("blanket-405 dispatch" in e for e in errors), errors)
+
+    def test_fill_seam_no_method_surface_clause_no_dispatch_errors(self) -> None:
+        errors = planner_module._fill_method_surface_errors(
+            RUN2_STYLE_SERVER, "pkg/server.py", [], None, [])
+        self.assertFalse(any("dispatch" in e for e in errors), errors)

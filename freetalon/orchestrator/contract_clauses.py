@@ -1553,6 +1553,16 @@ def cross_method_dispatch_gaps(
     the one passing run carried explicit 405 branches in both
     dispatches). A dispatch containing a 405 response answers
     for the wrong-method case and reports no gap.
+
+    BACKLOG #135 blanket extension: a dispatch that SERVES paths,
+    contains a 405, but contains no 404 at all cannot discriminate
+    — every unserved path, known or unknown, falls into its 405
+    branch, so unknown routes are answered 405 instead of 404.
+    Such a dispatch is reported with its missing known paths plus
+    the "<unknown routes>" marker. Extra-method responders that
+    serve no paths of their own (a lone do_DELETE answering 405)
+    are judged by blanket_405_dispatch_gaps, not here — #116's
+    fixtures pin that shape as this probe's clean case.
     """
     try:
         tree = ast.parse(content)
@@ -1584,6 +1594,13 @@ def cross_method_dispatch_gaps(
             )
             for method_name, method in dispatches.items()
         }
+        has_404 = {
+            method_name: any(
+                isinstance(sub, ast.Constant) and sub.value == 404
+                for sub in ast.walk(method)
+            )
+            for method_name, method in dispatches.items()
+        }
         # Delegation: do_GET commonly forwards to a _handle_get
         # helper — the delegating method serves (and 405s) what
         # its target serves. Resolve to a fixpoint.
@@ -1610,16 +1627,123 @@ def cross_method_dispatch_gaps(
                     if has_405[target] and not has_405[method_name]:
                         has_405[method_name] = True
                         changed = True
+                    if has_404[target] and not has_404[method_name]:
+                        has_404[method_name] = True
+                        changed = True
         known: set[str] = set()
         for paths in served.values():
             known |= paths
         for method_name, method in dispatches.items():
             missing = sorted(known - served[method_name])
+            if has_405[method_name]:
+                # BACKLOG #135: a serving dispatch whose 405 has
+                # no 404 fallthrough answers 405 on unknown routes
+                # too — a blanket gap, not coverage.
+                if served[method_name] and not has_404[method_name]:
+                    gaps.append(
+                        (name, method_name, sorted(missing + ["<unknown routes>"]))
+                    )
+                continue
             if not missing:
                 continue
-            if has_405[method_name]:
-                continue
             gaps.append((name, method_name, missing))
+    return gaps
+
+
+def _dispatch_path_literals(func: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    """Every path literal a dispatch discriminates on.
+
+    _dispatch_served_paths covers direct comparisons and
+    startswith prefixes; this wider net also sees literals inside
+    tuple/list/set membership checks (``path in ("/a", "/b")``),
+    which a discriminating wrong-method responder commonly uses.
+    """
+    literals: set[str] = set()
+    for sub in ast.walk(func):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str) and sub.value.startswith("/"):
+            literals.add(sub.value.rstrip("/") or "/")
+    return literals
+
+
+def blanket_405_dispatch_gaps(
+    content: str,
+) -> list[tuple[str, str, list[str]]]:
+    """Extra-method dispatches answering 405 for EVERY route (#135).
+
+    Returns (class name, method name, known paths) for every
+    dispatch that serves no path itself, contains a 405 response,
+    and discriminates on no path literal anywhere (directly or via
+    a delegated helper): it answers 405 on unknown routes, where
+    the contract owes 404 (Task C at 99411ee runs 2/4: do_PUT /
+    do_DELETE / do_PATCH as bare ``_send(405)`` bodies while the
+    GET/POST dispatches 404 unknown routes). The listed paths are
+    the handler's known routes — the only routes that may receive
+    its 405. A responder that checks the path (known -> 405,
+    unknown -> 404) reports no gap.
+    """
+    try:
+        tree = ast.parse(content)
+    except (SyntaxError, ValueError):
+        return []
+    classes = {
+        node.name: node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)
+    }
+    gaps: list[tuple[str, str, list[str]]] = []
+    for name, class_node in classes.items():
+        if not _is_handler_class(classes, class_node, frozenset({name})):
+            continue
+        methods = _effective_methods(classes, class_node, frozenset({name}))
+        dispatches = {
+            method_name: method
+            for method_name, method in methods.items()
+            if method_name.startswith("do_") or method_name.startswith("_handle_")
+        }
+        served = {
+            method_name: _dispatch_served_paths(method)
+            for method_name, method in dispatches.items()
+        }
+        delegates = {
+            method_name: {
+                sub.func.attr
+                for sub in ast.walk(method)
+                if isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "self"
+                and sub.func.attr in dispatches
+            }
+            for method_name, method in dispatches.items()
+        }
+        changed = True
+        while changed:
+            changed = False
+            for method_name, targets in delegates.items():
+                for target in targets:
+                    if not served[target] <= served[method_name]:
+                        served[method_name] |= served[target]
+                        changed = True
+        known: set[str] = set()
+        for paths in served.values():
+            known |= paths
+        if not known:
+            continue
+        for method_name, method in dispatches.items():
+            if served[method_name]:
+                continue
+            if not any(
+                isinstance(sub, ast.Constant) and sub.value == 405
+                for sub in ast.walk(method)
+            ):
+                continue
+            discriminates = bool(_dispatch_path_literals(method)) or any(
+                _dispatch_path_literals(dispatches[target])
+                for target in delegates[method_name]
+            )
+            if discriminates:
+                continue
+            gaps.append((name, method_name, sorted(known)))
     return gaps
 
 
@@ -3600,7 +3724,7 @@ def clause_states(
         reasons: list[str] = []
         waiver = waivers.get(clause_id)
         if isinstance(waiver, str) and waiver.strip():
-            states[clause_id] = {"state": "waived", "reasons": [f"waived: {waiver}"]}
+            states[clause_id] = {"state": "waived", "reasons": [f"waived: {waiver}"], "verify_nodes": []}
             continue
         entry = coverage.get(clause_id) or {"implement": [], "verify": []}
         if not entry["implement"]:
@@ -3645,7 +3769,15 @@ def clause_states(
             if verify_ids:
                 reasons.append("verification node has not passed")
             state = "unverified"
-        states[clause_id] = {"state": state, "reasons": reasons}
+        states[clause_id] = {
+            "state": state,
+            "reasons": reasons,
+            # BACKLOG #135: the in-scope verifiers behind this
+            # state, so the re-plan split can tell a clause failed
+            # by a SHARED verifier (collateral) from one failed by
+            # its own.
+            "verify_nodes": list(in_scope_verify_ids),
+        }
     return states
 
 
@@ -3660,7 +3792,13 @@ def uncovered_clauses(
     states = clause_states(clauses, nodes, probe_results, waivers)
     headings = {str(c["id"]): c.get("heading") for c in clauses}
     return [
-        {"id": clause_id, "heading": headings.get(clause_id), "reasons": info["reasons"]}
+        {
+            "id": clause_id,
+            "heading": headings.get(clause_id),
+            "reasons": info["reasons"],
+            "state": info["state"],
+            "verify_nodes": info.get("verify_nodes") or [],
+        }
         for clause_id, info in states.items()
         if info["state"] in ("unverified", "failed")
     ]

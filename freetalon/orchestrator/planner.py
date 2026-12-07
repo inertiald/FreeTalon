@@ -29,6 +29,8 @@ from .contract_clauses import (
     delta_clause_coverage,
     format_clauses_block,
     format_replan_clauses_block,
+    blanket_405_dispatch_gaps,
+    cross_method_dispatch_gaps,
     handler_construction_gaps,
     generated_test_safety_gaps,
     handler_surface_gaps,
@@ -1369,6 +1371,42 @@ def _method_surface_records(
         # pre-super() self.server read, an unbound _store) is
         # declined here instead of breaking every request at
         # execution (Task C at 57c7643, #115 diagnosis §1/§2).
+        # BACKLOG #135: the #116 cross-method dispatch probe,
+        # wired at last — it shipped with NO production caller, so
+        # the 405-vs-404 hole it detects was never enforced (Task C
+        # 0/4 at 99411ee). Same gate as handler construction.
+        for class_name, method_name, missing in cross_method_dispatch_gaps(content):
+            records.append(
+                PlanError(
+                    code="cross_method_dispatch",
+                    message=(
+                        f"Planner node '{node.id}': handler class "
+                        f"{class_name} dispatch {method_name} does "
+                        f"not answer 405 for known paths served by "
+                        f"other methods ({', '.join(missing)}) — a "
+                        "known path with the wrong method must be "
+                        "answered 405, not 404, and an unknown route "
+                        "must be answered 404, not 405. Add explicit "
+                        "path-discriminating 405 branches."
+                    ),
+                    node_id=node.id,
+                )
+            )
+        for class_name, method_name, known in blanket_405_dispatch_gaps(content):
+            records.append(
+                PlanError(
+                    code="blanket_405_dispatch",
+                    message=(
+                        f"Planner node '{node.id}': handler class "
+                        f"{class_name} dispatch {method_name} answers "
+                        "405 for every route, including unknown ones "
+                        f"— 405 belongs only to known paths "
+                        f"({', '.join(known)}); unknown routes must "
+                        "be answered 404. Discriminate on the path."
+                    ),
+                    node_id=node.id,
+                )
+            )
         for class_name, problems in handler_construction_gaps(content):
             records.append(
                 PlanError(
@@ -14250,7 +14288,12 @@ def _fill_method_surface_errors(
     if not _clauses_require_method_surface(clauses):
         return []
     gaps = handler_surface_gaps(content)
-    if not gaps:
+    if (
+        not gaps
+        and not cross_method_dispatch_gaps(content)
+        and not blanket_405_dispatch_gaps(content)
+        and not handler_construction_gaps(content)
+    ):
         return []
     prior_source: str | None = None
     for prior in prior_dicts:
@@ -14289,6 +14332,27 @@ def _fill_method_surface_errors(
             "library's default 501. Define the missing handlers "
             "or dispatch every method explicitly "
             "(handle_one_request / __getattr__)."
+        )
+    # BACKLOG #135: fill-level halves of the dispatch gates.
+    for class_name, method_name, missing in cross_method_dispatch_gaps(content):
+        errors.append(
+            "the filled content has a cross-method dispatch gap: "
+            f"handler class {class_name} in {target} dispatch "
+            f"{method_name} does not answer 405 for known paths "
+            f"served by other methods ({', '.join(missing)}) — a "
+            "known path with the wrong method must be answered "
+            "405, not 404, and an unknown route must be answered "
+            "404, not 405. Add explicit path-discriminating 405 "
+            "branches."
+        )
+    for class_name, method_name, known in blanket_405_dispatch_gaps(content):
+        errors.append(
+            "the filled content has a blanket-405 dispatch: "
+            f"handler class {class_name} in {target} dispatch "
+            f"{method_name} answers 405 for every route, including "
+            f"unknown ones — 405 belongs only to known paths "
+            f"({', '.join(known)}); unknown routes must be "
+            "answered 404. Discriminate on the path."
         )
     # BACKLOG #116: the fill-level half of the construction gate.
     for class_name, problems in handler_construction_gaps(content):
@@ -18301,6 +18365,18 @@ def _replan_required_clause_split(
     ``verify_only_clauses`` / entry ``state == "unverified"``).
     Probe-failed clauses are always must-implement. Without timeout
     evidence the historical rule stands: everything must-implement.
+
+    BACKLOG #135 collateral rule: a clause whose ONLY disqualifier
+    is "every verification node failed", which is named by no probe,
+    and which shares an in-scope verification node with another
+    required clause, is verify-only — the shared verifier's failure
+    is owned by the sibling that stays must-implement (the first
+    such clause in frozen order for each verifier group, or any
+    sibling must-implement for another reason), so the collateral
+    clause's obligation is re-verification, not re-implementation.
+    Task C at 99411ee runs 1/4 is why: one failing verifier stamped
+    C08+C09+C10 failed; the repair declared C08 and the delta rule
+    rejected the plan over collateral C09/C10.
     """
     required = _replan_required_clause_ids(brief, clauses)
     probe_ids = {
@@ -18340,6 +18416,52 @@ def _replan_required_clause_split(
             continue
         if entry.get("state") in (None, "unverified") or "has not passed" in reasons or "never ran" in reasons or "timed out" in reasons:
             verify_only.append(clause_id)
+    # BACKLOG #135 collateral pass (see docstring): sole-disqualifier
+    # clauses sharing a failed verifier with a must-implement sibling.
+    def _verify_nodes(cid: str) -> set[str]:
+        entry = entries.get(cid) or {}
+        nodes = (
+            entry.get("verify_nodes")
+            or entry.get("verification_nodes")
+            or entry.get("verifier_nodes")
+            or []
+        )
+        return {str(n) for n in nodes if isinstance(n, str) and n}
+
+    def _sole_verifier_failure(cid: str) -> bool:
+        entry = entries.get(cid) or {}
+        raw = [str(r) for r in entry.get("reasons") or []]
+        return bool(raw) and all(
+            r == "every verification node failed" for r in raw
+        )
+
+    candidates = [
+        cid
+        for cid in required
+        if cid not in verify_only
+        and cid not in probe_ids
+        and _sole_verifier_failure(cid)
+        and _verify_nodes(cid)
+    ]
+    if candidates:
+        candidate_set = set(candidates)
+        # Anchor: a candidate stays must-implement when no sibling
+        # outside the candidate set shares its verifier and it is
+        # the first candidate (frozen order) of its verifier group.
+        anchored: set[str] = set()
+        seen_verifiers: set[str] = set()
+        non_candidates = [c for c in required if c not in candidate_set]
+        for cid in candidates:
+            nodes = _verify_nodes(cid)
+            if any(nodes & _verify_nodes(other) for other in non_candidates):
+                continue  # a true must-implement sibling owns it
+            if nodes & seen_verifiers:
+                continue  # an earlier candidate anchors this group
+            anchored.add(cid)
+            seen_verifiers |= nodes
+        for cid in candidates:
+            if cid not in anchored:
+                verify_only.append(cid)
     must = [c for c in required if c not in verify_only]
     return must, verify_only
 
