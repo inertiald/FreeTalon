@@ -3754,6 +3754,39 @@ def _node_runs_full_suite(node: "PlanNode | None") -> bool:
     return isinstance(command, str) and _command_runs_full_suite(command)
 
 
+_UNITTEST_RAN_RE = re.compile(r"Ran (\d+) tests")
+_UNITTEST_FAILED_RE = re.compile(
+    r"FAILED \(failures=(\d+)(?:, errors=(\d+))?\)|FAILED \(errors=(\d+)\)"
+)
+
+
+def _unittest_counts(node: Any) -> tuple[int, int] | None:
+    """(ran, failed) parsed from a verify node's captured output.
+
+    None when the node captured no unittest summary. Used by
+    clause_states for per-clause granularity (#147): a monolithic
+    verify node's single exit code otherwise stamps every clause
+    it verifies failed, however many of its tests passed.
+    """
+    if node is None:
+        return None
+    inputs = getattr(node, "inputs", None) or {}
+    text = ""
+    for key in ("stderr", "stdout"):
+        value = inputs.get(key)
+        if isinstance(value, str) and value.strip():
+            text += value + "\n"
+    ran_match = _UNITTEST_RAN_RE.search(text)
+    if not ran_match:
+        return None
+    ran = int(ran_match.group(1))
+    failed_match = _UNITTEST_FAILED_RE.search(text)
+    if not failed_match:
+        return (ran, 0) if "OK" in text else None
+    failed = sum(int(g) for g in failed_match.groups() if g)
+    return ran, failed
+
+
 def clause_states(
     clauses: list[dict[str, Any]],
     nodes: list["PlanNode"],
@@ -3851,10 +3884,42 @@ def clause_states(
         all_verify_failed = bool(in_scope_verify_ids) and all(
             node_failed(nid) for nid in in_scope_verify_ids
         )
-        if failed_probes or all_verify_failed:
-            if all_verify_failed:
+        # BACKLOG #147 per-clause granularity: when every in-scope
+        # verifier failed but a FAILED verifier is SHARED by more
+        # than one clause and its own unittest output shows some
+        # tests passing, the single exit code cannot attribute the
+        # failure to THIS clause -- the clause is unverified (its
+        # own tests may be among the passing ones), not failed.
+        # Task C at e96a252: node-9 ran the whole server module for
+        # C08+C09+C10; one crashing route (/health) stamped all
+        # three failed at 27/35 and 23/25 passing. A verifier that
+        # serves one clause only, or whose tests all failed, still
+        # fails its clause exactly as before.
+        shared_partial = False
+        if all_verify_failed and not failed_probes:
+            verify_clause_count: dict[str, int] = {}
+            for _entry in coverage.values():
+                for _nid in _entry.get("verify") or []:
+                    verify_clause_count[_nid] = verify_clause_count.get(_nid, 0) + 1
+            for _nid in in_scope_verify_ids:
+                if verify_clause_count.get(_nid, 0) < 2:
+                    continue
+                counts = _unittest_counts(by_id.get(_nid))
+                if counts is not None and 0 < counts[1] < counts[0]:
+                    shared_partial = True
+                    reasons.append(
+                        f"shared verification node {_nid} failed "
+                        f"({counts[1]}/{counts[0]} tests failed); "
+                        "the failure is not attributable to this "
+                        "clause alone"
+                    )
+                    break
+        if failed_probes or (all_verify_failed and not shared_partial):
+            if all_verify_failed and not shared_partial:
                 reasons.append("every verification node failed")
             state = "failed"
+        elif shared_partial:
+            state = "unverified"
         elif probes and not failed_probes:
             if verify_ids and not any_verify_passed:
                 reasons.append("verification node has not passed")

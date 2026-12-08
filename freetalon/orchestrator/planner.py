@@ -3702,6 +3702,62 @@ def _bash_interpreter_errors(
     return errors
 
 
+def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
+    """Reject malformed verify commands in a re-plan delta (#147).
+
+    Task C runs 3+4 at e96a252: both third re-plans carried verify
+    commands that could not execute in the worktree -- ``pytest``
+    invoked through the MAIN repo's interpreter
+    (``/home/.../FreeTalon/.venv/bin/python -m pytest``) where the
+    worktree's established runner is ``./.venv/bin/python -m
+    unittest``. The commands failed in ~0.03s with ``No module
+    named pytest`` / ``No module named 'freetalon'`` and the budget
+    unit was spent measuring nothing. A delta verify command is
+    therefore rejected at validation when it (a) invokes pytest,
+    or (b) names an interpreter by an absolute path (a non-worktree
+    interpreter cannot see the worktree's tree). The established
+    relative form stays valid.
+    """
+    errors: list[str] = []
+    for node in nodes:
+        if (node.assigned_claw or "") not in ("bash", "shell_exec"):
+            continue
+        command = (node.inputs or {}).get("command") or (node.inputs or {}).get("cmd")
+        if not isinstance(command, str) or not command.strip():
+            continue
+        shell = _strip_heredoc_bodies(command)
+        try:
+            tokens = shlex.split(shell)
+        except ValueError:
+            continue
+        if not tokens:
+            continue
+        uses_pytest = any(
+            tok.rsplit("/", 1)[-1] == "pytest" for tok in tokens
+        ) or any(
+            tok == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "pytest"
+            for idx, tok in enumerate(tokens)
+        )
+        if uses_pytest:
+            errors.append(
+                f"node '{node.id}' verify command invokes pytest "
+                f"({command!r}) -- the worktree's established test "
+                "runner is ./.venv/bin/python -m unittest; a pytest "
+                "command cannot execute in the worktree and is "
+                "rejected instead of spending a re-plan on it"
+            )
+            continue
+        first = tokens[0]
+        if first.startswith("/") and (".venv" in first or first.endswith("python") or first.endswith("python3")):
+            errors.append(
+                f"node '{node.id}' verify command names the "
+                f"interpreter by absolute path ({first!r}) -- a "
+                "non-worktree interpreter cannot run the worktree's "
+                "tests; use the relative ./.venv/bin/python form"
+            )
+    return errors
+
+
 def _validate_bash_command(
     node: PlanNode, repo_root: str | Path | None = None
 ) -> list[str]:
@@ -8724,6 +8780,13 @@ def _collect_plan_error_records(
         # round can fix every defect at once. The modify/suite
         # pair keeps the gated rhythm between themselves,
         # unchanged.
+        if clause_mode == "delta":
+            records.extend(
+                _error_records(
+                    "verify_command",
+                    _delta_verify_command_errors(nodes),
+                )
+            )
         if clause_mode == "delta" and clauses:
             clause_errors = clause_delta_errors(
                 nodes,
@@ -18896,7 +18959,20 @@ def _replan_required_clause_split(
         entry = facts.get(cid)
         return entry if isinstance(entry, dict) else {}
 
+    facts_anchored: set[str] = set()
     if facts:
+        # BACKLOG #147 anchor guarantee: this pass must leave at
+        # least one clause per shared failed-verifier group in the
+        # must-implement set. Without an anchor, Task C run 4 at
+        # e96a252 classified C08+C09+C10 ALL verify-only (shared
+        # verifier node-9, implementations passed, no probe failure)
+        # and the delta validator then accepted a one-node
+        # verify-only plan with implements [] everywhere -- a
+        # degenerate re-plan that spent budget verifying nothing
+        # new. The first clause (frozen order) of each verifier
+        # group anchors it, exactly as the #135 pass below anchors
+        # its own groups.
+        anchored_verifiers: set[str] = set()
         for clause_id in required:
             if clause_id in verify_only or clause_id in probe_ids:
                 continue
@@ -18916,8 +18992,24 @@ def _replan_required_clause_split(
                 & {str(n) for n in _fact(other).get("verify_nodes") or []}
                 for other in required
             )
-            if shared:
+            if not shared:
+                continue
+            # The anchor binds only FAILED clauses -- clauses an
+            # IN-SCOPE verifier failed (run 4: node-9 module run,
+            # state "failed"). A clause merely UNVERIFIED because
+            # its only verifier was a full-suite node (out-of-scope
+            # evidence, #143 run-2 shape: state "unverified") keeps
+            # the #143 behaviour -- verify-only with no anchor --
+            # because nothing has faulted its implementation and
+            # the suite failure is not its failure at all.
+            entry_state = (entries.get(clause_id) or {}).get("state")
+            if entry_state != "failed":
                 verify_only.append(clause_id)
+            elif failed_verifiers & anchored_verifiers:
+                verify_only.append(clause_id)
+            else:
+                anchored_verifiers |= failed_verifiers
+                facts_anchored.add(clause_id)
     # BACKLOG #135 collateral pass (see docstring): sole-disqualifier
     # clauses sharing a failed verifier with a must-implement sibling.
     def _verify_nodes(cid: str) -> set[str]:
@@ -18941,6 +19033,7 @@ def _replan_required_clause_split(
         cid
         for cid in required
         if cid not in verify_only
+        and cid not in facts_anchored
         and cid not in probe_ids
         and _sole_verifier_failure(cid)
         and _verify_nodes(cid)
@@ -19564,6 +19657,27 @@ _EXECUTOR_RESIDUE_INPUT_KEYS = (
 )
 
 _TRACEBACK_FRAME_RE = re.compile(r'File "(?P<path>[^"]+\.py)", line (?P<line>\d+)')
+
+
+def _is_test_file_path(path: str) -> bool:
+    """True when a path names a test file (BACKLOG #147).
+
+    Test files are the generated ``test_*.py`` modules, ``*_test.py``
+    modules, and anything under a ``tests/`` or ``test/`` directory.
+    The local-repair seam guard keys on this: a generated test is
+    evidence about the implementation, not the repair target when
+    the implementation itself is implicated.
+    """
+    parts = [part for part in path.replace("\\", "/").split("/") if part]
+    if not parts:
+        return False
+    base = parts[-1]
+    return (
+        base.startswith("test_")
+        or base.endswith("_test.py")
+        or "tests" in parts[:-1]
+        or "test" in parts[:-1]
+    )
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\n(.*?)```", re.DOTALL)
 
 
@@ -19848,6 +19962,23 @@ def _local_repair_target_for_entry(
             resolved = str(module_file.resolve())
             if resolved in writers and resolved not in candidate_files:
                 candidate_files.append(resolved)
+    if len(candidate_files) > 1:
+        # BACKLOG #147: a mixed candidate set (a test file plus an
+        # implementation file named by a traceback frame) is the
+        # run 3/4 shape with the impl frame still in the excerpt --
+        # decline under the seam guard, not generic ambiguity, when
+        # a test file is among the candidates and an implementation
+        # frame is present.
+        test_cands = [c for c in candidate_files if _is_test_file_path(c)]
+        impl_cands = [c for c in candidate_files if not _is_test_file_path(c)]
+        if test_cands and impl_cands and any(c in frame_lines for c in impl_cands):
+            return None, (
+                "test_target_impl_traceback",
+                "the failure links to both a test file and an "
+                "implementation file named by a traceback frame -- "
+                "declining the test rewrite; the implementation "
+                "is the repair target",
+            ), 13
     if len(candidate_files) != 1:
         return None, (
             "suspect_not_unique",
@@ -19855,6 +19986,35 @@ def _local_repair_target_for_entry(
             f"{len(candidate_files)} produced files, not exactly one",
         ), 5
     resolved = candidate_files[0]
+    # BACKLOG #147 seam guard (Task C runs 3+4 at e96a252): the seam
+    # spent re-plans 1-2 of both runs rewriting exactly one generated
+    # test definition each while the implementation never changed.
+    # When the failed node's diagnostics carry a traceback frame in
+    # a non-test implementation file a write node produced, that
+    # file is the culprit -- a test-file target is declined. And a
+    # test file is never a local-repair target at all (the simpler,
+    # safer form the diagnosis prescribes): repairing a measured
+    # failure by editing the measurement is routed to the whole-task
+    # re-plan, whose brief now carries the implementation traceback.
+    if _is_test_file_path(resolved):
+        impl_frames = [
+            path for path in frame_lines if not _is_test_file_path(path)
+        ]
+        if impl_frames:
+            return None, (
+                "test_target_impl_traceback",
+                "the failure's traceback lands in implementation "
+                f"file {impl_frames[0]}, but the only repair "
+                "candidate is the test file "
+                f"{resolved} -- declining the test rewrite; the "
+                "implementation is the repair target",
+            ), 13
+        return None, (
+            "test_file_target",
+            f"the only repair candidate is the test file {resolved} "
+            "-- local repair does not rewrite generated tests; "
+            "the whole-task re-plan owns this failure",
+        ), 13
     culprits = writers[resolved]
     if len(culprits) != 1:
         if len(culprits) > 1:

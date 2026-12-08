@@ -209,6 +209,70 @@ _DIAGNOSTIC_LINE_CHARS = 300
 _DIAGNOSTIC_MAX_CHARS = 1500
 
 
+_TRACEBACK_FRAME_RE_J = re.compile(r'File "(?P<path>[^"]+\.py)", line (?P<line>\d+)')
+
+
+def _is_test_path_j(path: str) -> bool:
+    parts = [p for p in path.replace("\\", "/").split("/") if p]
+    if not parts:
+        return False
+    base = parts[-1]
+    return base.startswith("test_") or base.endswith("_test.py") or "tests" in parts[:-1]
+
+
+def implementation_traceback(node: PlanNode) -> str:
+    """The implementation traceback in a failed node's full output (#147).
+
+    Task C runs 3+4 at e96a252: the brief carried only the unittest
+    tail (12 lines), so the actionable frame -- ``AttributeError:
+    'LogStreamStore' object has no attribute 'records'`` at
+    ``server.py`` line 125, raised inside the handler while the test
+    client saw RemoteDisconnected -- lived only in node stderr and
+    neither the seam nor the re-planner ever reasoned from it. This
+    extracts, from the node's FULL captured output (not the tail):
+    every traceback frame in a non-test .py file, plus the first
+    exception line that follows such frames. Bounded; "" when the
+    output carries no implementation frame.
+    """
+    inputs = node.inputs or {}
+    text = ""
+    for key in ("stderr", "stdout"):
+        value = inputs.get(key)
+        if isinstance(value, str) and value.strip():
+            text += value + "\n"
+    if not text:
+        return ""
+    lines = text.splitlines()
+    picked: list[str] = []
+    exception = ""
+    for idx, line in enumerate(lines):
+        match = _TRACEBACK_FRAME_RE_J.search(line)
+        if match and not _is_test_path_j(match.group("path")):
+            frame = line.strip()
+            if frame not in picked:
+                picked.append(frame)
+            # the exception line is the first non-frame line after
+            # the frame block that names an error
+            for follow in lines[idx + 1: idx + 8]:
+                follow = follow.strip()
+                if _TRACEBACK_FRAME_RE_J.search(follow) or follow.startswith("File "):
+                    continue
+                if "Error" in follow or "RemoteDisconnected" in follow:
+                    exception = follow
+                    break
+                if follow:
+                    break
+            if exception:
+                break
+    if not picked:
+        return ""
+    out = picked[:4]
+    if exception and exception not in out:
+        out.append(exception)
+    joined = "\n".join(out)
+    return joined[:800]
+
+
 def _failure_diagnostics(node: PlanNode) -> str:
     """The bounded tail of a failed node's captured output.
 
@@ -259,7 +323,13 @@ def _failure_diagnostics(node: PlanNode) -> str:
     ]
     while len(excerpt) > 1 and len("\n".join(excerpt)) > _DIAGNOSTIC_MAX_CHARS:
         excerpt.pop(0)
-    return "\n".join(excerpt)
+    tail = "\n".join(excerpt)
+    # BACKLOG #147: the implementation traceback rides the excerpt
+    # even when the tail cut it away -- it is the actionable part.
+    impl = implementation_traceback(node)
+    if impl and impl not in tail:
+        return (impl + "\n" + tail)[: _DIAGNOSTIC_MAX_CHARS + 800]
+    return tail
 
 
 def _diagnostic_fingerprint(diagnostics: str) -> str | None:
@@ -801,6 +871,12 @@ class Judge:
                 # node failed, never WHAT failed. Empty when the
                 # node captured no output.
                 "diagnostics": diagnostics,
+                # BACKLOG #147: the implementation-file traceback
+                # frames + first exception line from the node's
+                # full captured output, so the re-plan brief names
+                # the implementation defect, not just the unittest
+                # tail. Empty when no impl frame exists.
+                "implementation_traceback": implementation_traceback(n),
             }
             fingerprint = _diagnostic_fingerprint(diagnostics)
             if fingerprint is not None:
