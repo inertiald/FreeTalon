@@ -135,6 +135,109 @@ class FleetStoreTests(unittest.TestCase):
         with self.assertRaises(InvalidBundle):
             self.store.record_report("nope", {"machine_id": "nope"})
 
+    def _timed_store(self, clock):
+        return FleetStore(self.root / "fleet", now_fn=lambda: clock[0])
+
+    def _report(self, store, machine, hostname):
+        return store.record_report(
+            machine,
+            {
+                "machine_id": machine,
+                "hostname": hostname,
+                "console_version": "3.3",
+                "bundle_version": "2026.12.07-1",
+                "last_result": "applied",
+                "at": "2026-12-07T00:00:00Z",
+            },
+        )
+
+    def test_identity_index_follows_first_report_order(self) -> None:
+        clock = [1000.0]
+        store = self._timed_store(clock)
+        first = self._report(store, OTHER_MACHINE, "freetalon-bbbb")
+        clock[0] = 2000.0
+        second = self._report(store, MACHINE, "freetalon-aaaa")
+        self.assertEqual(first["index"], 1)
+        self.assertEqual(first["first_seen_at"], 1000.0)
+        self.assertEqual(second["index"], 2)
+        self.assertEqual(second["first_seen_at"], 2000.0)
+        by_mid = {
+            n["machine_id"]: n for n in store.fleet_view()["nodes"]
+        }
+        self.assertEqual(by_mid[OTHER_MACHINE]["index"], 1)
+        self.assertEqual(by_mid[MACHINE]["index"], 2)
+
+    def test_identity_index_stable_across_restart_and_reports(self) -> None:
+        clock = [1000.0]
+        store = self._timed_store(clock)
+        self._report(store, OTHER_MACHINE, "freetalon-bbbb")
+        clock[0] = 2000.0
+        self._report(store, MACHINE, "freetalon-aaaa")
+        # Restart with a later clock; report in the opposite order.
+        clock[0] = 9000.0
+        again = self._timed_store(clock)
+        view = self._report(again, MACHINE, "freetalon-aaaa")
+        self.assertEqual(view["index"], 2)
+        self.assertEqual(view["first_seen_at"], 2000.0)
+        by_mid = {
+            n["machine_id"]: n for n in again.fleet_view()["nodes"]
+        }
+        self.assertEqual(by_mid[OTHER_MACHINE]["index"], 1)
+        self.assertEqual(by_mid[OTHER_MACHINE]["first_seen_at"], 1000.0)
+
+    def test_identity_index_tie_breaks_on_machine_id(self) -> None:
+        clock = [5000.0]
+        store = self._timed_store(clock)
+        self._report(store, OTHER_MACHINE, "freetalon-bbbb")
+        self._report(store, MACHINE, "freetalon-aaaa")
+        by_mid = {
+            n["machine_id"]: n for n in store.fleet_view()["nodes"]
+        }
+        # Same first_seen_at: the lower machine-id takes the lower index.
+        self.assertEqual(by_mid[MACHINE]["index"], 1)
+        self.assertEqual(by_mid[OTHER_MACHINE]["index"], 2)
+
+    def test_identity_index_backfilled_from_legacy_history(self) -> None:
+        fleet_dir = self.root / "fleet"
+        fleet_dir.mkdir(parents=True, exist_ok=True)
+        legacy = {
+            "nodes": {
+                MACHINE: {
+                    "machine_id": MACHINE,
+                    "hostname": "freetalon-aaaa",
+                    "received_at": 3000.0,
+                    "history": [
+                        {"machine_id": MACHINE, "received_at": 3000.0}
+                    ],
+                },
+                OTHER_MACHINE: {
+                    "machine_id": OTHER_MACHINE,
+                    "hostname": "freetalon-bbbb",
+                    "received_at": 1500.0,
+                    "history": [
+                        {"machine_id": OTHER_MACHINE, "received_at": 1500.0},
+                        {"machine_id": OTHER_MACHINE, "received_at": 2500.0},
+                    ],
+                },
+            }
+        }
+        (fleet_dir / "state.json").write_text(
+            json.dumps(legacy), encoding="utf-8"
+        )
+        store = FleetStore(fleet_dir)
+        by_mid = {
+            n["machine_id"]: n for n in store.fleet_view()["nodes"]
+        }
+        self.assertEqual(by_mid[OTHER_MACHINE]["index"], 1)
+        self.assertEqual(by_mid[OTHER_MACHINE]["first_seen_at"], 1500.0)
+        self.assertEqual(by_mid[MACHINE]["index"], 2)
+        self.assertEqual(by_mid[MACHINE]["first_seen_at"], 3000.0)
+        # The backfill persisted to the state file.
+        raw = json.loads((fleet_dir / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            raw["nodes"][OTHER_MACHINE]["first_seen_at"], 1500.0
+        )
+
     def _history(self, machine=MACHINE):
         raw = json.loads(
             (self.root / "fleet" / "state.json").read_text(encoding="utf-8")

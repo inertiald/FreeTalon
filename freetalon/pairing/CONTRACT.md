@@ -206,7 +206,15 @@ bundle files directly; there is no HTTP publish route.
 | `GET /fleet/help/<slug>`       | node     | `200` one off-node flow (`slug`, `title`, `start`, `steps`, `outcomes` with `code`/`text`) | `404` no such slug |
 
 A machine-id is 32 lowercase hex characters (the node's
-`/etc/machine-id`); anything else names no bundle. Reports are the
+`/etc/machine-id`); anything else names no bundle. Every fleet public
+view also carries the node's identity-beacon fields: `first_seen_at`
+(server time of the node's first recorded report — backfilled once,
+for state written before the field existed, from the earliest
+`received_at` in the node's history — and never rewritten afterwards)
+and `index`, the node's 1-based rank across the registry ordered by
+(`first_seen_at`, machine-id). The index is deterministic and stable
+across restarts and report cadence, so the fleet service, the nodes,
+and the dashboard share one identity table. Reports are the
 node's own account of its console/bundle versions and last apply
 outcome — informational, on a sealed segment, following the same
 unauthenticated node posture as `register`.
