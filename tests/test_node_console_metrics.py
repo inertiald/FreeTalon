@@ -57,7 +57,7 @@ class NodeConsoleMetricsTests(unittest.TestCase):
         self.console = _load_console(tmp)
 
     def test_console_version_is_3_4(self) -> None:
-        self.assertEqual(self.console.CONSOLE_VERSION, "3.10")
+        self.assertEqual(self.console.CONSOLE_VERSION, "3.11")
 
     def test_metrics_sample_shape(self) -> None:
         sample = self.console._metrics_sample()
@@ -109,7 +109,7 @@ class NodeConsoleMetricsTests(unittest.TestCase):
         self.assertTrue(captured["url"].endswith("/fleet/report"))
         payload = captured["payload"]
         self.assertEqual(payload["machine_id"], MACHINE)
-        self.assertEqual(payload["console_version"], "3.10")
+        self.assertEqual(payload["console_version"], "3.11")
         self.assertEqual(set(payload["metrics"]), METRIC_KEYS)
         # Every report also carries the hardware inventory (BACKLOG
         # #120); on any Linux host the shape holds even when the

@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.10"
+CONSOLE_VERSION = "3.11"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -1584,6 +1584,248 @@ def updater_thread():
         time.sleep(_update_interval_seconds())
 
 
+
+# --------------------------------------------------------------------------
+# Identity beacon (slice 2, Pat 2026-12-07): the node blinks its fleet
+# identity index on its management NIC LED via ethtool -p, so a person
+# at the rack can count which node is which. Pattern per cycle: each
+# node blinks its own index in its own slot (node 1 once, node 2
+# twice, ...), then every node blinks marker_blinks times together in
+# the marker slot as the loop marker; the rest of the cycle is dark.
+# Slots are aligned to the wall clock (cycle offset = epoch mod
+# cycle_s), so nodes sharing a clock run the sequence in step.
+#
+# The actuator lives here, inside the privileged console, because
+# ethtool -p needs root and the node user shell cannot do it. It is
+# configured ONLY through the signed-bundle channel: a bundle writes
+# /etc/freetalon/beacon.json carrying this node's index, fleet size
+# and enabled flag; the thread re-reads it every pass, so a later
+# config-only bundle disables (or re-enables) the beacon with no
+# console swap and no restart. No config file means no beacon.
+# --------------------------------------------------------------------------
+
+BEACON_FILE = os.path.join(ETC, "beacon.json")
+BEACON_LOG_FILE = os.path.join(VAR, "beacon.log")
+_BEACON_DEFAULTS = {
+    "enabled": False,
+    "index": 0,
+    "fleet_size": 0,
+    "interface": "",
+    "cycle_s": 120.0,
+    "slot_s": 12.0,
+    "on_s": 0.6,
+    "gap_s": 0.4,
+    "marker_blinks": 3,
+}
+
+
+def _beacon_log(message):
+    try:
+        os.makedirs(VAR, exist_ok=True)
+        with open(BEACON_LOG_FILE, "a") as fh:
+            fh.write("%s %s\n" % (
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), message))
+    except OSError:
+        pass
+
+
+def _load_beacon_config():
+    """Read /etc/freetalon/beacon.json over the defaults. Returns the
+    config dict, or None when the beacon must stay dark: no file, bad
+    JSON, disabled, or an index/fleet_size/timing set that cannot
+    describe a valid pattern. Never raises."""
+    try:
+        with open(BEACON_FILE) as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    cfg = dict(_BEACON_DEFAULTS)
+    for key in _BEACON_DEFAULTS:
+        if key in raw:
+            cfg[key] = raw[key]
+    if cfg["enabled"] is not True:
+        return None
+    try:
+        index = int(cfg["index"])
+        fleet = int(cfg["fleet_size"])
+        cycle = float(cfg["cycle_s"])
+        slot = float(cfg["slot_s"])
+        on = float(cfg["on_s"])
+        gap = float(cfg["gap_s"])
+        marker = int(cfg["marker_blinks"])
+    except (TypeError, ValueError):
+        return None
+    if not (1 <= index <= fleet) or marker < 1:
+        return None
+    if slot * (fleet + 1) > cycle or on <= 0 or gap < 0 or slot <= 0:
+        return None
+    if index * (on + gap) > slot or marker * (on + gap) > slot:
+        return None
+    cfg.update({"index": index, "fleet_size": fleet, "cycle_s": cycle,
+                "slot_s": slot, "on_s": on, "gap_s": gap,
+                "marker_blinks": marker})
+    return cfg
+
+
+def beacon_phase(cfg, now):
+    """Pure schedule math. For epoch time `now`, return a dict with
+    kind "own" (this node's slot; blinks = its index), kind "marker"
+    (the all-nodes slot; blinks = marker_blinks), or kind None when
+    the node is dark at `now`. cycle_id identifies the cycle so a
+    caller fires each slot at most once."""
+    cycle = cfg["cycle_s"]
+    slot = cfg["slot_s"]
+    cycle_id = int(now // cycle)
+    pos = now - cycle_id * cycle
+    slot_idx = int(pos // slot)
+    if slot_idx == cfg["index"] - 1:
+        return {"kind": "own", "blinks": cfg["index"],
+                "cycle_id": cycle_id, "slot": slot_idx}
+    if slot_idx == cfg["fleet_size"]:
+        return {"kind": "marker", "blinks": cfg["marker_blinks"],
+                "cycle_id": cycle_id, "slot": slot_idx}
+    return {"kind": None, "blinks": 0, "cycle_id": cycle_id,
+            "slot": slot_idx}
+
+
+def _iface_ipv4(name):
+    import fcntl
+    import struct
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = fcntl.ioctl(
+            sock.fileno(), 0x8915,
+            struct.pack("256s", name[:15].encode("utf-8")))
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _beacon_iface(cfg):
+    """Which NIC LED to blink: the config override when set, else the
+    physical interface carrying the fleet-segment (10.50.0.0/24)
+    address, else the first physical interface that is up. None when
+    no candidate exists."""
+    override = cfg.get("interface") or ""
+    if override:
+        return override
+    try:
+        names = sorted(os.listdir("/sys/class/net"))
+    except OSError:
+        return None
+    fallback = None
+    for name in names:
+        if name == "lo":
+            continue
+        base = os.path.join("/sys/class/net", name)
+        if not os.path.exists(os.path.join(base, "device")):
+            continue  # virtual (bridge/veth/tun): no LED to blink
+        try:
+            with open(os.path.join(base, "operstate")) as fh:
+                if fh.read().strip() not in ("up", "unknown"):
+                    continue
+        except OSError:
+            continue
+        if fallback is None:
+            fallback = name
+        addr = _iface_ipv4(name)
+        if addr and addr.startswith("10.50."):
+            return name
+    return fallback
+
+
+def _beacon_blink_once(iface, on_s):
+    """One LED-on pulse: ethtool -p for the requested seconds (the
+    tool takes whole seconds; the pattern's sub-second shape comes
+    from the gap sleeps between pulses). Logged with exit status --
+    this log line is the actuator's firing record. Returns the exit
+    code, or None when ethtool could not be run at all."""
+    import subprocess
+    tool = os.environ.get("FREETALON_ETHTOOL", "ethtool")
+    seconds = max(1, int(round(on_s)))
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [tool, "-p", iface, str(seconds)],
+            capture_output=True, text=True, timeout=20)
+        rc = proc.returncode
+        detail = (proc.stderr or "").strip()[:120]
+    except Exception as exc:
+        rc = None
+        detail = "error %r" % (exc,)
+    elapsed = time.monotonic() - started
+    _beacon_log("blink iface=%s seconds=%d exit=%s elapsed_ms=%d %s"
+                % (iface, seconds, rc, int(elapsed * 1000), detail))
+    return rc
+
+
+def _beacon_fire(cfg, phase, iface):
+    """Run one slot's blink pattern, honouring the on/gap shape."""
+    count = phase["blinks"]
+    _beacon_log("fire kind=%s blinks=%d iface=%s cycle=%d"
+                % (phase["kind"], count, iface, phase["cycle_id"]))
+    for k in range(count):
+        started = time.monotonic()
+        _beacon_blink_once(iface, cfg["on_s"])
+        if k < count - 1:
+            wait = cfg["on_s"] + cfg["gap_s"] - (time.monotonic() - started)
+            if wait > 0:
+                time.sleep(wait)
+
+
+def _beacon_tick(cfg, now, fired, iface):
+    """One scheduler step: fire the current slot's pattern if this
+    cycle has not fired it yet. `fired` is the caller's set of
+    (cycle_id, kind) keys. Returns the phase fired, or None."""
+    phase = beacon_phase(cfg, now)
+    if phase["kind"] is None:
+        return None
+    key = (phase["cycle_id"], phase["kind"])
+    if key in fired:
+        return None
+    fired.add(key)
+    for old in [k for k in fired if k[0] < phase["cycle_id"]]:
+        fired.discard(old)
+    _beacon_fire(cfg, phase, iface)
+    return phase
+
+
+def beacon_thread():
+    """The beacon scheduler. Re-reads the config every pass so a
+    bundle-delivered disable lands within a second, with no restart.
+    Never raises -- a beacon fault must not take the console down."""
+    fired = set()
+    armed = None
+    while True:
+        try:
+            cfg = _load_beacon_config()
+            if cfg is None:
+                if armed is not None:
+                    _beacon_log("beacon dark (disabled or unconfigured)")
+                    armed = None
+                fired.clear()
+                time.sleep(2)
+                continue
+            iface = _beacon_iface(cfg)
+            if iface is None:
+                time.sleep(5)
+                continue
+            signature = (cfg["index"], cfg["fleet_size"], iface)
+            if armed != signature:
+                _beacon_log("beacon armed index=%d fleet=%d iface=%s"
+                            % (cfg["index"], cfg["fleet_size"], iface))
+                armed = signature
+            _beacon_tick(cfg, time.time(), fired, iface)
+            time.sleep(0.25)
+        except Exception as exc:
+            _beacon_log("beacon tick errored: %r" % (exc,))
+            time.sleep(5)
+
+
 # --------------------------------------------------------------------------
 # Guided diagnostics. Plain language. Each flow is a small state machine:
 # a step says something, optionally asks a yes/no question, and branches.
@@ -2556,6 +2798,8 @@ def main():
     # the screen and never raises into it.
     if os.environ.get("FREETALON_UPDATER", "1") != "0":
         threading.Thread(target=updater_thread, daemon=True).start()
+    if os.environ.get("FREETALON_BEACON", "1") != "0":
+        threading.Thread(target=beacon_thread, daemon=True).start()
     # Kiosk rule (DESIGN.md §5): Ctrl+C on this screen is weather, not an
     # error. Ignore SIGINT outright, and belt-and-brace any stray
     # KeyboardInterrupt, so the console never prints a traceback.
