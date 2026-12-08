@@ -401,15 +401,31 @@ class TestDeltaTestWrite149(unittest.TestCase):
         # Campaign build 7's shape: the delta AUTHORS a test
         # fixture that does not stand in the tree yet, under a
         # verifies declaration -- authoring, not a rewrite of the
-        # measurement.
+        # measurement. #152 fixture adjustment (documented): as
+        # originally written this fixture was a SINGLE node with
+        # no implementing sibling -- that is itself the #152
+        # violation shape, not build 7's shape (build 7's delta
+        # pairs the fixture node with a sibling implementing the
+        # verified clause). The fixture now carries that sibling,
+        # minimally, matching the real campaign shape; the rule
+        # was not weakened to fit it.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             node = self._scaffold(
                 "tests/test_pairing_fixture.py",
                 {"implements": [], "verifies": ["C05"]},
             )
+            sibling = PlanNode(
+                id="node-0", objective="implement the pairing server",
+                assigned_claw="scaffold",
+                inputs={"file_path": "freetalon/pairing/server.py",
+                        "content": "x = 1\n",
+                        "clauses": {"implements": ["C05"], "verifies": []}},
+                criteria=[{"type": "file_exists"}],
+            )
             self.assertEqual(
-                planner_module._delta_test_write_errors([node], root), [])
+                planner_module._delta_test_write_errors(
+                    [sibling, node], root), [])
 
     def test_implementation_write_unaffected(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -3816,52 +3816,105 @@ def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
     return errors
 
 
+def _sibling_implemented_clauses(
+    nodes: list[PlanNode], node: PlanNode
+) -> set[str]:
+    """Clauses implemented by OTHER nodes in the same plan (#152).
+
+    The plan-level ownership fact the node-level #149 Fix B could
+    not see: which clauses a sibling node in the same accepted
+    plan declares under "implements". Malformed sibling
+    declarations contribute nothing (their own declaration error
+    rejects the plan separately).
+    """
+    implemented: set[str] = set()
+    for other in nodes:
+        if other is node:
+            continue
+        imp, _ver, err = node_clause_declaration(other)
+        if err is None:
+            implemented.update(imp)
+    return implemented
+
+
 def _delta_test_write_errors(
     nodes: list[PlanNode], repo_root: str | Path | None = None
 ) -> list[str]:
-    """Reject verify-labelled rewrites of existing test files (#149 Fix B).
+    """Reject verify-labelled test-file writes a delta does not own.
 
-    Task C at 470f8fa: every test-only diff arrived via a
-    verify-labelled scaffold node in an accepted whole-task re-plan
-    delta (implements [] / verifies [...] with file_exists
-    criteria) rewriting a GENERATED test file that already stood
-    in the tree -- a path the #147 seam guard, which adjudicates
-    local-repair candidates only, never sees. In delta mode a node
-    that rewrites an EXISTING test file must OWN the measurement
-    change: declare the repair under "implements", or carry a
-    system repair note (differs_by). A verify-labelled rewrite of
-    a standing test file is a plan error (code
-    test_write_in_delta). Two shapes stay legal: a test repair
-    declared under "implements" (run 2's LEVEL_WARN import fix was
-    substantively correct; the verify label was the defect), and
-    CREATING a test file that does not exist yet -- authoring a
-    new fixture is implementation work, as campaign build 7's
-    pairing-fixture delta does under a verifies declaration.
+    #149 Fix B (existing files): a verify-labelled node rewriting
+    an EXISTING test file in a delta is a plan error
+    (test_write_in_delta) -- the node must declare the repair
+    under "implements" or carry a system repair note (differs_by).
+
+    #152 (new files, plan-level ownership rule, keeper-adjudicated
+    form of diagnosis check 3): a verify-labelled
+    (implements=[]) node may write a NEW test file ONLY IF at
+    least one sibling node in the same plan implements at least
+    one of the clauses that test verifies -- the campaign
+    authoring shape (build 7/9/11: tests are authored alongside
+    the implementation they verify). A verify-labelled new-test
+    write with NO implementing sibling is a plan error under the
+    same code, regardless of the brief shape: at 34121c8 run 1 a
+    verify-labelled node authored tests/test_logstream_server_
+    fast.py, no sibling implemented the verified clauses, and the
+    run COMPLETED on that test-only diff. At node level the legal
+    and violation shapes are identical; the sibling fact is what
+    separates them, so the rule lives at plan level.
     """
     errors: list[str] = []
     for node in nodes:
-        targets = sorted(
+        all_targets = sorted(
             path
             for path in _node_written_paths(node)
-            if _is_test_file_path(path) and _path_exists_on_disk(path, repo_root)
+            if _is_test_file_path(path)
         )
-        if not targets:
+        if not all_targets:
             continue
-        implements, _verifies, declaration_error = node_clause_declaration(node)
+        implements, verifies, declaration_error = node_clause_declaration(node)
         if declaration_error is None and implements:
             continue
         if getattr(node, "differs_by", ""):
             continue
-        errors.append(
-            f"node '{node.id}' writes existing test file(s) "
-            f"{', '.join(targets)} in a re-plan delta while "
-            "declaring no \"implements\" clauses -- a "
-            "verify-labelled node may not rewrite an existing "
-            "test file in a delta (test_write_in_delta); declare "
-            "the test repair under \"implements\" (inputs.clauses) "
-            "so the plan owns the measurement change, or leave "
-            "standing test files to a system repair note"
-        )
+        existing = [
+            path for path in all_targets
+            if _path_exists_on_disk(path, repo_root)
+        ]
+        if existing:
+            errors.append(
+                f"node '{node.id}' writes existing test file(s) "
+                f"{', '.join(existing)} in a re-plan delta while "
+                "declaring no \"implements\" clauses -- a "
+                "verify-labelled node may not rewrite an existing "
+                "test file in a delta (test_write_in_delta); declare "
+                "the test repair under \"implements\" (inputs.clauses) "
+                "so the plan owns the measurement change, or leave "
+                "standing test files to a system repair note"
+            )
+        new_targets = [path for path in all_targets if path not in existing]
+        # Scope: the #152 limb adjudicates verify-LABELLED nodes --
+        # a node declaring a non-empty "verifies" list. An
+        # unlabelled node (no verifies declaration) is outside
+        # check 3's scope: in a clause-ful delta its missing
+        # declaration is rejected by the clause rules, and in a
+        # contract-less delta there is no clause universe for a
+        # sibling to implement against.
+        if new_targets and verifies:
+            sibling_implements = _sibling_implemented_clauses(nodes, node)
+            if not (set(verifies) & sibling_implements):
+                errors.append(
+                    f"node '{node.id}' writes new test file(s) "
+                    f"{', '.join(new_targets)} in a re-plan delta while "
+                    "declaring no \"implements\" clauses, and no "
+                    "sibling node in the same plan implements any of "
+                    f"the clause(s) it verifies {sorted(verifies)} -- a "
+                    "verify-labelled node may author a new test file "
+                    "only alongside a sibling implementing the "
+                    "verified clause(s) (test_write_in_delta, #152 "
+                    "plan-level ownership); add the implementing "
+                    "sibling to the plan or declare the test work "
+                    "under \"implements\" (inputs.clauses)"
+                )
     return errors
 
 

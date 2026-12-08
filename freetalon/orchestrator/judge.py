@@ -535,6 +535,69 @@ def _delta_test_write_error(
     return None
 
 
+def _delta_test_write_no_sibling_error(
+    new_nodes: list[PlanNode],
+) -> str | None:
+    """BACKLOG #152: plan-level ownership backstop at the delta gate.
+
+    Keeper-adjudicated form of diagnosis check 3: a verify-labelled
+    (implements=[]) node that writes a test file is legal only when
+    a sibling node in the same delta implements at least one of the
+    clauses that test verifies (the campaign authoring shape). With
+    NO implementing sibling the write is rejected here regardless
+    of new/existing and regardless of the brief's failing_tests --
+    the 34121c8 run-1 shape escaped the #149 judge limb precisely
+    because its brief carried failing_tests=[] (a timeout-shaped
+    failure): its verify-labelled node authored
+    tests/test_logstream_server_fast.py, no sibling implemented the
+    verified clauses, and the run COMPLETED on that test-only diff.
+    Existing-file rewrites under implements=[] stay banned outright
+    by the #149 limbs (planner + the failing-file backstop above);
+    this limb adds the sibling fact those limbs cannot see. A node
+    carrying a system repair note (differs_by) is the system's own
+    splice, not a model-authored plan, and stays exempt as in #149.
+    """
+    for node in new_nodes:
+        targets = [
+            target
+            for target in write_targets_for_node(node)
+            if _is_test_path_j(target)
+        ]
+        if not targets:
+            continue
+        implements, verifies, declaration_error = node_clause_declaration(node)
+        if declaration_error is None and implements:
+            continue
+        if getattr(node, "differs_by", ""):
+            continue
+        if not verifies:
+            # Unlabelled node: outside check 3's scope (see the
+            # planner-side #152 limb) -- no clause is claimed
+            # verified, so there is nothing for a sibling to own.
+            continue
+        sibling_implements: set[str] = set()
+        for other in new_nodes:
+            if other is node:
+                continue
+            imp, _ver, err = node_clause_declaration(other)
+            if err is None:
+                sibling_implements.update(imp)
+        if set(verifies) & sibling_implements:
+            continue
+        return (
+            f"re-plan delta node '{node.id}' writes test file "
+            f"'{targets[0]}' while declaring no \"implements\" "
+            "clauses, and no sibling node in the same plan "
+            "implements any of the clause(s) it verifies "
+            f"{sorted(verifies)} -- a verify-labelled node may "
+            "author a test file only alongside a sibling "
+            "implementing the verified clause(s) (#152 plan-level "
+            "ownership); add the implementing sibling to the plan "
+            "or declare the test work under \"implements\""
+        )
+    return None
+
+
 def _failure_diagnostics(node: PlanNode) -> str:
     """The bounded tail of a failed node's captured output.
 
@@ -1446,6 +1509,9 @@ class Judge:
         test_write_error = _delta_test_write_error(brief, new_nodes)
         if test_write_error is not None:
             return test_write_error
+        no_sibling_error = _delta_test_write_no_sibling_error(new_nodes)
+        if no_sibling_error is not None:
+            return no_sibling_error
         if not failed_signatures and not cross_run_records:
             return None
         for node in new_nodes:
