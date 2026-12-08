@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.11"
+CONSOLE_VERSION = "3.12"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -1705,19 +1705,47 @@ def _iface_ipv4(name):
         sock.close()
 
 
-def _beacon_iface(cfg):
-    """Which NIC LED to blink: the config override when set, else the
-    physical interface carrying the fleet-segment (10.50.0.0/24)
-    address, else the first physical interface that is up. None when
-    no candidate exists."""
+# Drivers whose ethtool -p (set_phys_id) is known to work. The fleet's
+# onboard igc NICs are the counterexample proven live on the canary
+# (2026-12-08): ethtool -p exits 255 "Cannot identify NIC: Operation
+# not supported", while the nodes' ice fabric NICs support it.
+_PHYS_ID_DRIVERS = {
+    "ice", "ixgbe", "i40e", "igb", "e1000e", "mlx5_core", "bnxt_en",
+    "tg3", "r8169",
+}
+
+
+def _iface_driver(name):
+    try:
+        return os.path.basename(
+            os.readlink(os.path.join("/sys/class/net", name, "driver")))
+    except OSError:
+        return ""
+
+
+def _beacon_score(driver, addr):
+    """Pure candidate scoring: a driver that can blink beats one that
+    cannot; carrying the fleet-segment address breaks ties."""
+    score = 0
+    if driver in _PHYS_ID_DRIVERS:
+        score += 2
+    if addr and addr.startswith("10.50."):
+        score += 1
+    return score
+
+
+def _beacon_candidates(cfg):
+    """Ordered blink candidates: the config override alone when set,
+    else physical up interfaces best-first by _beacon_score (name as
+    the deterministic tiebreak)."""
     override = cfg.get("interface") or ""
     if override:
-        return override
+        return [override]
     try:
         names = sorted(os.listdir("/sys/class/net"))
     except OSError:
-        return None
-    fallback = None
+        return []
+    scored = []
     for name in names:
         if name == "lo":
             continue
@@ -1726,16 +1754,25 @@ def _beacon_iface(cfg):
             continue  # virtual (bridge/veth/tun): no LED to blink
         try:
             with open(os.path.join(base, "operstate")) as fh:
-                if fh.read().strip() not in ("up", "unknown"):
-                    continue
+                state = fh.read().strip()
         except OSError:
             continue
-        if fallback is None:
-            fallback = name
+        if state not in ("up", "unknown", "down"):
+            continue
+        driver = _iface_driver(name)
         addr = _iface_ipv4(name)
-        if addr and addr.startswith("10.50."):
+        scored.append((-_beacon_score(driver, addr), name))
+    scored.sort()
+    return [name for _neg, name in scored]
+
+
+def _beacon_iface(cfg, exclude=frozenset()):
+    """First blink candidate not in `exclude` (interfaces already
+    proven unable to blink), or None."""
+    for name in _beacon_candidates(cfg):
+        if name not in exclude:
             return name
-    return fallback
+    return None
 
 
 def _beacon_blink_once(iface, on_s):
@@ -1768,19 +1805,24 @@ def _beacon_fire(cfg, phase, iface):
     count = phase["blinks"]
     _beacon_log("fire kind=%s blinks=%d iface=%s cycle=%d"
                 % (phase["kind"], count, iface, phase["cycle_id"]))
+    unsupported = count > 0
     for k in range(count):
         started = time.monotonic()
-        _beacon_blink_once(iface, cfg["on_s"])
+        if _beacon_blink_once(iface, cfg["on_s"]) != 255:
+            unsupported = False
         if k < count - 1:
             wait = cfg["on_s"] + cfg["gap_s"] - (time.monotonic() - started)
             if wait > 0:
                 time.sleep(wait)
+    return unsupported
 
 
 def _beacon_tick(cfg, now, fired, iface):
     """One scheduler step: fire the current slot's pattern if this
     cycle has not fired it yet. `fired` is the caller's set of
-    (cycle_id, kind) keys. Returns the phase fired, or None."""
+    (cycle_id, kind) keys. Returns (phase, unsupported) -- the
+    phase fired and whether every pulse on this interface came
+    back 255 (ethtool -p unsupported) -- or None."""
     phase = beacon_phase(cfg, now)
     if phase["kind"] is None:
         return None
@@ -1790,16 +1832,21 @@ def _beacon_tick(cfg, now, fired, iface):
     fired.add(key)
     for old in [k for k in fired if k[0] < phase["cycle_id"]]:
         fired.discard(old)
-    _beacon_fire(cfg, phase, iface)
-    return phase
+    unsupported = _beacon_fire(cfg, phase, iface)
+    return phase, unsupported
 
 
 def beacon_thread():
     """The beacon scheduler. Re-reads the config every pass so a
     bundle-delivered disable lands within a second, with no restart.
-    Never raises -- a beacon fault must not take the console down."""
+    Interfaces that prove unable to blink (every pulse 255) are
+    excluded and the next candidate takes over -- the fleet's igc
+    management NICs cannot blink, their ice fabric NICs can. Never
+    raises -- a beacon fault must not take the console down."""
     fired = set()
     armed = None
+    bad = set()
+    bad_signature = None
     while True:
         try:
             cfg = _load_beacon_config()
@@ -1808,18 +1855,34 @@ def beacon_thread():
                     _beacon_log("beacon dark (disabled or unconfigured)")
                     armed = None
                 fired.clear()
+                bad.clear()
                 time.sleep(2)
                 continue
-            iface = _beacon_iface(cfg)
+            signature = (cfg["index"], cfg["fleet_size"],
+                         cfg.get("interface") or "")
+            if bad_signature != signature:
+                bad = set()
+                bad_signature = signature
+            iface = _beacon_iface(cfg, frozenset(bad))
             if iface is None:
+                if armed is not None:
+                    _beacon_log("beacon dark (no blinkable interface)")
+                    armed = None
                 time.sleep(5)
                 continue
-            signature = (cfg["index"], cfg["fleet_size"], iface)
-            if armed != signature:
+            arm_key = signature + (iface,)
+            if armed != arm_key:
                 _beacon_log("beacon armed index=%d fleet=%d iface=%s"
                             % (cfg["index"], cfg["fleet_size"], iface))
-                armed = signature
-            _beacon_tick(cfg, time.time(), fired, iface)
+                armed = arm_key
+            outcome = _beacon_tick(cfg, time.time(), fired, iface)
+            if outcome is not None and outcome[1]:
+                _beacon_log(
+                    "iface %s cannot blink (ethtool -p unsupported); "
+                    "excluding it" % iface)
+                bad.add(iface)
+                fired.clear()
+                armed = None
             time.sleep(0.25)
         except Exception as exc:
             _beacon_log("beacon tick errored: %r" % (exc,))

@@ -1,4 +1,4 @@
-"""Node console identity-beacon tests (console 3.11, slice 2).
+"""Node console identity-beacon tests (console 3.12, slice 2).
 
 The console is loaded by path with its sandbox env pointed at a temp
 tree, like the other console test modules. Covered: the pure schedule
@@ -98,9 +98,9 @@ class PhaseMathTests(BeaconCase):
             nxt = self.mod._beacon_tick(cfg, 120 * 6 + 40.0, fired, "eth9")
         finally:
             self.mod._beacon_blink_once = orig
-        self.assertEqual(first["kind"], "own")
+        self.assertEqual(first[0]["kind"], "own")
         self.assertIsNone(again)
-        self.assertEqual(nxt["kind"], "own")
+        self.assertEqual(nxt[0]["kind"], "own")
         self.assertEqual(len(calls), 8)  # 4 blinks x 2 cycles
 
 
