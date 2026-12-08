@@ -19,6 +19,7 @@ Two seams are pinned here:
 """
 from __future__ import annotations
 
+import sysconfig
 import tempfile
 import unittest
 from pathlib import Path
@@ -26,6 +27,16 @@ from pathlib import Path
 from freetalon.orchestrator import planner as planner_module
 from freetalon.orchestrator.judge import implementation_traceback
 from freetalon.orchestrator.models import PlanNode
+
+# BACKLOG #150: judge.implementation_traceback classifies library
+# frames by the RUNNING interpreter's stdlib root (sysconfig), so
+# this fixture must spell its stdlib frame paths from that same
+# root. The original fixture hardcoded /usr/lib/python3.12, which
+# matched the fleet nodes but not the seeker88 hosted runner's
+# layout -- there the socketserver/http frames were not recognised
+# as library frames and crowded the module frame out of the
+# excerpt (hosted GPU tests 47996076054, 1 failure in 2,705).
+_STDLIB_ROOT = (sysconfig.get_path("stdlib") or "").rstrip("/")
 
 TEST_TEXT = '''import unittest
 
@@ -57,11 +68,11 @@ HANDLER_BLOCK = (
     "Exception occurred during processing of request from "
     "('127.0.0.1', 33370)\n"
     "Traceback (most recent call last):\n"
-    '  File "/usr/lib/python3.12/socketserver.py", line 692, '
+    f'  File "{_STDLIB_ROOT}/socketserver.py", line 692, '
     "in process_request_thread\n"
-    '  File "/usr/lib/python3.12/socketserver.py", line 362, '
+    f'  File "{_STDLIB_ROOT}/socketserver.py", line 362, '
     "in finish_request\n"
-    '  File "/usr/lib/python3.12/http/server.py", line 436, in handle\n'
+    f'  File "{_STDLIB_ROOT}/http/server.py", line 436, in handle\n'
     '  File "pkg/server.py", line 187, in do_GET\n'
     '  File "pkg/server.py", line 153, in _handle_request\n'
     "    start_val = float(windows_start_value)\n"
@@ -72,9 +83,9 @@ HANDLER_BLOCK_STDLIB_ONLY = (
     "Exception occurred during processing of request from "
     "('127.0.0.1', 33370)\n"
     "Traceback (most recent call last):\n"
-    '  File "/usr/lib/python3.12/socketserver.py", line 692, '
+    f'  File "{_STDLIB_ROOT}/socketserver.py", line 692, '
     "in process_request_thread\n"
-    '  File "/usr/lib/python3.12/http/server.py", line 436, in handle\n'
+    f'  File "{_STDLIB_ROOT}/http/server.py", line 436, in handle\n'
     "BrokenPipeError: [Errno 32] Broken pipe\n"
 )
 
@@ -155,7 +166,13 @@ class TestImplementationTracebackHandlerBlock(unittest.TestCase):
             inputs={"stderr": UNITTEST_TAIL + HANDLER_BLOCK},
         )
         text = implementation_traceback(node)
-        self.assertIn("pkg/server.py\", line 153", text)
+        # BACKLOG #150: assert the module frame's presence and
+        # identity (file + function), not its exact line number --
+        # the line is a fixture-layout detail, not the behaviour
+        # under test (the crowding-out seam above is).
+        self.assertRegex(
+            text, r'File "pkg/server\.py", line \d+, in _handle_request'
+        )
         self.assertIn("ValueError", text)
         self.assertNotIn("socketserver.py", text)
 
