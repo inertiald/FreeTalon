@@ -18,6 +18,8 @@ Changing the contract is a human act, done between runs, in the open.
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
 import re
 import shlex
@@ -353,6 +355,110 @@ def implementation_traceback(
         out.append(exception)
     joined = "\n".join(out)
     return joined[:800]
+
+
+def _test_id_class_and_method(test_id: str) -> tuple[str | None, str | None]:
+    """(class, method) a failing-test identifier names, in either
+    the dotted form the unittest output produces or the ``::``
+    form. (None, None) when the identifier names neither."""
+    if "::" in test_id:
+        parts = [part for part in test_id.split("::") if part]
+        if not parts:
+            return None, None
+        method = parts[-1]
+        klass = parts[-2] if len(parts) >= 3 else None
+        return klass, method
+    parts = str(test_id).split(".")
+    for idx, part in enumerate(parts[:-1]):
+        if part.startswith("test_") or part.endswith("_test"):
+            rest = parts[idx + 1:]
+            if len(rest) >= 2:
+                return rest[-2], rest[-1]
+            if len(rest) == 1:
+                return None, rest[-1]
+            return None, None
+    if len(parts) >= 2:
+        return parts[-2], parts[-1]
+    return None, parts[-1] if parts else None
+
+
+def _failing_test_definition_hashes(
+    plan: ExecutionPlan, failing_tests: list[str]
+) -> dict[str, str]:
+    """Per-failing-test DEFINITION hashes from the current tree
+    (BACKLOG #151, Fix C of the 470f8fa diagnosis).
+
+    The hash covers the test method's own source segment -- the
+    AST source segment of its FunctionDef inside its class (or
+    at module level) -- read from the plan's recorded repo root,
+    which is the tree the brief answers. Two versions of a run
+    brief the same failing test with different hashes exactly
+    when the last change edited the definition itself, however
+    the file around it moved. A test whose file or method cannot
+    be located is ABSENT from the mapping: absence is not
+    evidence of identity, and the stagnation gate treats a
+    missing pair as unknown, never as proven-identical.
+    """
+    root_value = (plan.metadata or {}).get("repo_root")
+    if not root_value:
+        return {}
+    root = Path(str(root_value))
+    hashes: dict[str, str] = {}
+    texts: dict[str, str | None] = {}
+    trees: dict[str, ast.Module | None] = {}
+    for test_id in failing_tests:
+        rel = _test_file_from_test_id_j(test_id)
+        if rel is None:
+            continue
+        if rel not in texts:
+            try:
+                texts[rel] = (root / rel).read_text(
+                    encoding="utf-8", errors="replace"
+                )
+            except OSError:
+                texts[rel] = None
+            if texts[rel] is not None:
+                try:
+                    trees[rel] = ast.parse(texts[rel])
+                except SyntaxError:
+                    trees[rel] = None
+            else:
+                trees[rel] = None
+        text, tree = texts[rel], trees[rel]
+        if text is None or tree is None:
+            continue
+        klass, method = _test_id_class_and_method(test_id)
+        if method is None:
+            continue
+        target: ast.FunctionDef | ast.AsyncFunctionDef | None = None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ClassDef) and (
+                klass is None or node.name == klass
+            ):
+                for sub in node.body:
+                    if (
+                        isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and sub.name == method
+                    ):
+                        target = sub
+                        break
+            if target is not None:
+                break
+        if target is None and klass is None:
+            for node in tree.body:
+                if (
+                    isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and node.name == method
+                ):
+                    target = node
+                    break
+        if target is None:
+            continue
+        segment = ast.get_source_segment(text, target)
+        if segment is None:
+            continue
+        hashes[test_id] = hashlib.sha256(segment.encode("utf-8")).hexdigest()
+    return hashes
 
 
 def _test_file_from_test_id_j(test_id: str) -> str | None:
@@ -828,6 +934,16 @@ class Judge:
         # brief's stagnation record and file lists are computed.
         self._previous_failing_tests: frozenset[str] | None = None
         self._failing_tests_since: int | None = None
+        # BACKLOG #151 Fix C: the previous brief's per-failing-test
+        # definition hashes (see _failing_test_definition_hashes),
+        # the comparison base for the stagnation record's
+        # definitions_identical verdict, and the stagnation
+        # episodes (failing set + unchanged-since version) that
+        # have already spent their one feedback retry.
+        self._previous_failing_definitions: dict[str, str] = {}
+        self._stagnation_feedback_episodes: set[
+            tuple[frozenset[str], Any]
+        ] = set()
         self._file_last_written: dict[str, int] = {}
         self._declared_targets: set[str] = set()
         # Historical warnings from the cross-run substance check in
@@ -1177,6 +1293,15 @@ class Judge:
         for node in failed:
             failing |= _failing_test_ids(node)
         failing_tests = sorted(failing)[:_FAILING_TESTS_CAP]
+        # BACKLOG #151 Fix C: this version's failing-test
+        # definition hashes, computed from the tree the brief
+        # answers -- the stagnation record below carries them
+        # next to the previous brief's, so the gate can tell a
+        # changed definition (a new approach) from a repeated one
+        # at definition granularity, not file granularity.
+        current_definitions = _failing_test_definition_hashes(
+            plan, failing_tests
+        )
         current_targets = write_targets_for_nodes(plan.nodes)
         for target in current_targets:
             self._file_last_written[target] = plan_version
@@ -1200,14 +1325,40 @@ class Judge:
         }
         current_set = frozenset(failing_tests)
         if current_set and current_set == self._previous_failing_tests:
+            previous_definitions = {
+                test_id: self._previous_failing_definitions[test_id]
+                for test_id in failing_tests
+                if test_id in self._previous_failing_definitions
+            }
+            pairs = [
+                (
+                    self._previous_failing_definitions.get(test_id),
+                    current_definitions.get(test_id),
+                )
+                for test_id in failing_tests
+            ]
+            definitions_identical: bool | None = None
+            if pairs and all(before and after for before, after in pairs):
+                definitions_identical = all(
+                    before == after for before, after in pairs
+                )
+            elif any(
+                before and after and before != after
+                for before, after in pairs
+            ):
+                definitions_identical = False
             fields["stagnation"] = {
                 "failing_tests": failing_tests,
                 "unchanged_since_version": self._failing_tests_since,
                 "last_change_files": current_targets,
+                "failing_test_definitions": current_definitions,
+                "previous_failing_test_definitions": previous_definitions,
+                "definitions_identical": definitions_identical,
             }
         elif current_set != self._previous_failing_tests:
             self._failing_tests_since = plan_version if current_set else None
         self._previous_failing_tests = current_set
+        self._previous_failing_definitions = current_definitions
         return fields
 
     def _missing_declared_targets(self, plan: ExecutionPlan) -> list[str]:
@@ -1355,6 +1506,46 @@ class Judge:
         for node in new_nodes:
             if write_targets_for_node(node) and node.differs_by:
                 return None
+        # BACKLOG #151 Fix C, limb 1 -- definition granularity.
+        # The file-set rule above cannot tell a repeated approach
+        # from a changed one when the last change rewrote the
+        # failing tests' FILE: verification run 3 at 34121c8
+        # terminated here although all three failing definitions
+        # had CHANGED across the last two versions (and the last
+        # version wrote no implementation file). When the
+        # brief's stagnation record carries definition hashes for
+        # both versions and any failing definition is proven
+        # changed, the gate stays silent -- a changed definition
+        # is a new approach. Hashes absent (a brief shape that
+        # predates the field, or a definition that could not be
+        # located) the verdict is unknown, not identical, and the
+        # file-set rule stands as before.
+        if stagnation.get("definitions_identical") is False:
+            return None
+        # BACKLOG #151 Fix C, limb 2 -- the last change already
+        # moved the implementation. When the brief's suspect map
+        # (stamped by the re-planner from the run's own
+        # measurements) names the modules the failing tests
+        # exercise and the last change wrote one of them, the
+        # persisting failure set is not a repeated approach
+        # either: the implementation moved under the same tests.
+        # No suspect map on the brief -- the limb is neutral.
+        exercised_modules: set[str] = set()
+        suspect_map_pre = brief.get("suspect_map")
+        if isinstance(suspect_map_pre, dict):
+            for entry in suspect_map_pre.values():
+                if isinstance(entry, dict):
+                    exercised_modules.update(
+                        str(m) for m in entry.get("modules") or []
+                    )
+        if exercised_modules and any(
+            target == module
+            or target.endswith("/" + module)
+            or module.endswith("/" + target)
+            for target in last_change
+            for module in exercised_modules
+        ):
+            return None
         message = (
             "re-plan repeats failed approach (stagnation: the failing "
             f"tests {', '.join(failing)} are unchanged since plan "
@@ -1389,3 +1580,37 @@ class Judge:
             "spec or goal, fix the test, not the code"
         )
         return message
+
+    def stagnation_feedback_for(
+        self, brief: dict[str, Any], rejection: str | None
+    ) -> str | None:
+        """The one cheap retry a first-hit stagnation rejection
+        earns (BACKLOG #151, Fix C's non-terminal first hit).
+
+        Returns the rejection text as feedback the FIRST time the
+        stagnation gate fires for a stagnation episode -- the
+        same failing-test set, unchanged since the same plan
+        version -- and None for every later hit on that episode
+        and for every non-stagnation rejection: a second hit is
+        terminal, exactly as every rejection was before. The
+        gate itself is unchanged and validate_delta_plan still
+        returns the error; the loop asks here whether this
+        rejection may come back as brief feedback for one retry
+        instead of ending the run, and a caller that never asks
+        keeps the terminal behaviour.
+        """
+        if not rejection or "(stagnation:" not in rejection:
+            return None
+        stagnation = brief.get("stagnation")
+        if not isinstance(stagnation, dict):
+            return None
+        failing = frozenset(
+            str(t) for t in stagnation.get("failing_tests") or []
+        )
+        if not failing:
+            return None
+        episode = (failing, stagnation.get("unchanged_since_version"))
+        if episode in self._stagnation_feedback_episodes:
+            return None
+        self._stagnation_feedback_episodes.add(episode)
+        return rejection

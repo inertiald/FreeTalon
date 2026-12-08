@@ -1132,6 +1132,57 @@ class LoopRunner:
                         )
                     ),
                 )
+                if rejection is not None and replan_source == "replan_from_brief":
+                    # BACKLOG #151 Fix C: a first-hit stagnation
+                    # rejection is feedback, not a verdict. The
+                    # judge's gate message rides back into the
+                    # brief and the whole-task re-planner gets one
+                    # retry inside the same re-plan budget unit
+                    # (the seams precedent: attempts within one
+                    # re-plan decision cost one unit, never two).
+                    # A second stagnation hit on the same episode,
+                    # or any other rejection, falls through to the
+                    # terminal block below unchanged. Seam-produced
+                    # and injected deltas keep the terminal
+                    # behaviour: the seams are already the focused
+                    # path, and an injected replan_fn is a caller
+                    # override whose contract is one call.
+                    feedback = judge.stagnation_feedback_for(
+                        brief, rejection
+                    )
+                    if feedback is not None:
+                        if lineage is not None:
+                            lineage.plan_rejected(
+                                version,
+                                source=replan_source,
+                                rejection=feedback,
+                                repair_declines=repair_declines,
+                            )
+                        self._log(
+                            "loop.replan.stagnation_feedback",
+                            run_id=run_id,
+                            plan_id=plan.plan_id,
+                            version=version,
+                        )
+                        brief["stagnation_feedback"] = feedback
+                        try:
+                            new_nodes = replan(brief)
+                        except Exception as exc:  # noqa: BLE001 - re-planner failure escalates
+                            try:
+                                _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal re-plan failure: {exc}"])
+                            except Exception:  # noqa: BLE001 -- observability never fails a run
+                                pass
+                            escalation = f"re-planner failed: {exc}"
+                            break
+                        rejection = judge.validate_delta_plan(
+                            brief,
+                            new_nodes,
+                            known_failure_records=(
+                                self._memory_store.executed_approach_records(
+                                    goal_key, domain
+                                )
+                            ),
+                        )
                 if rejection is not None:
                     if lineage is not None:
                         # Campaign build #29: a rejected delta is a

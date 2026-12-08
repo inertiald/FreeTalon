@@ -10053,6 +10053,21 @@ def _format_brief_for_prompt(brief: dict[str, Any]) -> str:
             "themselves, and the files listed below — instead of "
             "rewriting the same files again."
         )
+    # BACKLOG #151 Fix C: a first-hit stagnation rejection comes
+    # back as feedback on the retry brief (the loop stamps the
+    # judge's gate message here verbatim). Rendered only when
+    # stamped; a brief without it renders exactly as before.
+    stagnation_feedback = brief.get("stagnation_feedback")
+    if isinstance(stagnation_feedback, str) and stagnation_feedback:
+        lines.append(
+            "Stagnation feedback (system): your previous delta "
+            "plan for this brief was rejected by the stagnation "
+            f"gate: {stagnation_feedback} That rejection was "
+            "feedback, not a verdict -- this retry is the one "
+            "chance to answer it. Do not resubmit the same "
+            "approach: change the mechanism, or widen the write "
+            "set to the unexamined suspects the gate names."
+        )
     # Regression facts (campaign build #18): the judge's computed
     # record of checks that were green in an earlier plan version
     # and are red in the version this brief answers — ground the
@@ -19139,6 +19154,24 @@ def _replan_required_clause_split(
     verifiers cannot attribute, so the anchor guarantee never
     engaged. Failing tests are measurements, not state: a clause
     they exercise stays must-implement regardless of entry state.
+
+    BACKLOG #151: Fix A's anchor keys on failing tests, and a
+    version that fails by TIMEOUT attributes none — run 1 of
+    the #149 verification at 34121c8 timed out on its
+    server-test node, briefed failing_tests [], and the split
+    went all-verify-only behind a delta that implemented
+    nothing. When the brief names no failing tests but carries
+    the judge's non-attribution stamps (timeout diagnostics or
+    a converted escalation) and the failed version left failed
+    nodes, the clauses those nodes were verifying are exercised
+    by the failure in the same sense: the first such clause
+    (frozen order) of each failed node's verifies group anchors
+    in must-implement, mirroring the #147/#135 anchor pattern,
+    so the split cannot go all-verify-only after a non-clean
+    version while sibling clauses keep verify-only. Briefs with
+    neither stamp are untouched (the 470f8fa control shape: its
+    measurements WERE attributable, and its all-verify-only
+    split stands until failing tests anchor it).
     """
     required = _replan_required_clause_ids(brief, clauses)
     probe_ids = {
@@ -19302,6 +19335,32 @@ def _replan_required_clause_split(
     failing_exercised = _failing_test_exercised_clause_ids(brief)
     if failing_exercised:
         verify_only = [c for c in verify_only if c not in failing_exercised]
+    # BACKLOG #151: the timeout door (see docstring). Engages
+    # only when Fix A cannot: no failing tests to anchor on, but
+    # the brief stamps the version as a non-attributed failure
+    # (timeout diagnostics or a converted escalation) and failed
+    # nodes name the clauses their verification exercised.
+    if not brief.get("failing_tests") and (
+        brief.get("timeout_diagnostics") or brief.get("escalation_conversion")
+    ):
+        anchored_groups: set[frozenset[str]] = set()
+        for entry in brief.get("failed_nodes") or []:
+            if not isinstance(entry, dict):
+                continue
+            inputs = entry.get("inputs") or {}
+            declaration = inputs.get("clauses") or {}
+            if not isinstance(declaration, dict):
+                continue
+            group = frozenset(
+                str(v) for v in declaration.get("verifies") or []
+            )
+            if not group or group in anchored_groups:
+                continue
+            anchored_groups.add(group)
+            for clause_id in required:
+                if clause_id in group and clause_id in verify_only:
+                    verify_only.remove(clause_id)
+                    break
     must = [c for c in required if c not in verify_only]
     return must, verify_only
 
