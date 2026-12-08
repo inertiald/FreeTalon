@@ -18607,7 +18607,12 @@ def _test_suspect_evidence(
     blob_parts: list[str] = []
     for node in brief.get("failed_nodes") or []:
         if isinstance(node, dict):
-            for key in ("diagnostics", "repeated_diagnostic", "error"):
+            for key in (
+                "diagnostics",
+                "repeated_diagnostic",
+                "error",
+                "implementation_traceback",
+            ):
                 value = node.get(key)
                 if isinstance(value, str) and value:
                     blob_parts.append(value)
@@ -18629,6 +18634,27 @@ def _test_suspect_evidence(
         f for f in frames if any(_norm(f).endswith(m) for m in module_set)
     ]
     if module_frames:
+        return None
+    # BACKLOG #148: socketserver prints handler exceptions as a
+    # separate block ("Exception occurred during processing of
+    # request ...") in the same stderr; those frames never appear
+    # in the unittest traceback the tail excerpt carries, and at
+    # e447e71 they held the exercised server.py frames while this
+    # function asserted none existed. Scan those blocks
+    # explicitly: an exercised-module frame inside a
+    # handler-exception block vetoes the suspect verdict -- the
+    # "none of the modules it exercises" premise is false there.
+    handler_frames: list[str] = []
+    for chunk in blob.split(
+        "Exception occurred during processing of request"
+    )[1:]:
+        handler_frames.extend(
+            re.findall(r'File "([^"]+)", line \d+', chunk)
+        )
+    if any(
+        any(_norm(f).endswith(m) for m in module_set)
+        for f in handler_frames
+    ):
         return None
     return (
         "the failure traceback's frames live in the test file "
