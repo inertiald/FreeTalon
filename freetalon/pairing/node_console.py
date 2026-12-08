@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.12"
+CONSOLE_VERSION = "3.13"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -1611,10 +1611,10 @@ _BEACON_DEFAULTS = {
     "index": 0,
     "fleet_size": 0,
     "interface": "",
-    "cycle_s": 120.0,
-    "slot_s": 12.0,
-    "on_s": 0.6,
-    "gap_s": 0.4,
+    "cycle_s": 200.0,
+    "slot_s": 20.0,
+    "on_s": 1.0,
+    "gap_s": 1.0,
     "marker_blinks": 3,
 }
 
@@ -1807,13 +1807,13 @@ def _beacon_fire(cfg, phase, iface):
                 % (phase["kind"], count, iface, phase["cycle_id"]))
     unsupported = count > 0
     for k in range(count):
-        started = time.monotonic()
         if _beacon_blink_once(iface, cfg["on_s"]) != 255:
             unsupported = False
         if k < count - 1:
-            wait = cfg["on_s"] + cfg["gap_s"] - (time.monotonic() - started)
-            if wait > 0:
-                time.sleep(wait)
+            # ethtool -p blocks for the whole identify window, so
+            # the dark gap is slept after the call returns -- an
+            # on+gap budget would collapse to a solid light.
+            time.sleep(cfg["gap_s"])
     return unsupported
 
 

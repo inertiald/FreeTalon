@@ -1,4 +1,4 @@
-"""Node console identity-beacon tests (console 3.12, slice 2).
+"""Node console identity-beacon tests (console 3.13, slice 2).
 
 The console is loaded by path with its sandbox env pointed at a temp
 tree, like the other console test modules. Covered: the pure schedule
@@ -26,7 +26,7 @@ CONSOLE_PATH = (
 
 BASE_CFG = {
     "enabled": True, "index": 4, "fleet_size": 8, "interface": "eth9",
-    "cycle_s": 120.0, "slot_s": 12.0, "on_s": 0.6, "gap_s": 0.4,
+    "cycle_s": 200.0, "slot_s": 20.0, "on_s": 1.0, "gap_s": 1.0,
     "marker_blinks": 3,
 }
 
@@ -60,24 +60,24 @@ class BeaconCase(unittest.TestCase):
 
 class PhaseMathTests(BeaconCase):
     def test_own_slot_blinks_index(self):
-        # index 4 -> slot 3 -> [36, 48) of every 120 s cycle
-        phase = self.mod.beacon_phase(BASE_CFG, 120 * 10 + 40.0)
+        # index 4 -> slot 3 -> [60, 80) of every 200 s cycle
+        phase = self.mod.beacon_phase(BASE_CFG, 200 * 10 + 70.0)
         self.assertEqual(phase["kind"], "own")
         self.assertEqual(phase["blinks"], 4)
         self.assertEqual(phase["cycle_id"], 10)
 
     def test_marker_slot_common_to_all_nodes(self):
-        # marker slot = fleet_size (8) -> [96, 108)
+        # marker slot = fleet_size (8) -> [160, 180)
         for index in (1, 4, 8):
             cfg = dict(BASE_CFG, index=index)
-            phase = self.mod.beacon_phase(cfg, 120 * 3 + 100.0)
+            phase = self.mod.beacon_phase(cfg, 200 * 3 + 170.0)
             self.assertEqual(phase["kind"], "marker", index)
             self.assertEqual(phase["blinks"], 3, index)
 
     def test_other_slots_dark_and_sequence_order(self):
         # node 4 is dark in node 1's and node 8's slots
-        for t in (0.0, 5.0, 90.0, 119.0):
-            phase = self.mod.beacon_phase(BASE_CFG, 120 * 7 + t)
+        for t in (0.0, 5.0, 150.0, 199.0):
+            phase = self.mod.beacon_phase(BASE_CFG, 200 * 7 + t)
             self.assertIsNone(phase["kind"], t)
         # node 1 fires before node 4 fires before the marker
         n1 = dict(BASE_CFG, index=1)
@@ -93,9 +93,9 @@ class PhaseMathTests(BeaconCase):
         try:
             fired = set()
             cfg = dict(BASE_CFG, on_s=0.01, gap_s=0.01)
-            first = self.mod._beacon_tick(cfg, 120 * 5 + 40.0, fired, "eth9")
-            again = self.mod._beacon_tick(cfg, 120 * 5 + 41.0, fired, "eth9")
-            nxt = self.mod._beacon_tick(cfg, 120 * 6 + 40.0, fired, "eth9")
+            first = self.mod._beacon_tick(cfg, 200 * 5 + 70.0, fired, "eth9")
+            again = self.mod._beacon_tick(cfg, 200 * 5 + 71.0, fired, "eth9")
+            nxt = self.mod._beacon_tick(cfg, 200 * 6 + 70.0, fired, "eth9")
         finally:
             self.mod._beacon_blink_once = orig
         self.assertEqual(first[0]["kind"], "own")
@@ -123,7 +123,7 @@ class ConfigGateTests(BeaconCase):
                     dict(BASE_CFG, index=9),
                     dict(BASE_CFG, fleet_size=0),
                     dict(BASE_CFG, slot_s=30.0),   # slots overflow cycle
-                    dict(BASE_CFG, on_s=5.0)):     # blinks overflow slot
+                    dict(BASE_CFG, on_s=9.0)):     # blinks overflow slot
             self._write_cfg(bad)
             self.assertIsNone(self.mod._load_beacon_config(), bad)
 
@@ -144,7 +144,7 @@ class ActuatorTests(BeaconCase):
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
         os.environ["FREETALON_ETHTOOL"] = str(fake)
         try:
-            rc = self.mod._beacon_blink_once("eth9", 0.6)
+            rc = self.mod._beacon_blink_once("eth9", 1.0)
         finally:
             del os.environ["FREETALON_ETHTOOL"]
         self.assertEqual(rc, 0)
@@ -155,7 +155,7 @@ class ActuatorTests(BeaconCase):
     def test_blink_once_failure_is_reported_not_raised(self):
         os.environ["FREETALON_ETHTOOL"] = "/nonexistent/ethtool"
         try:
-            rc = self.mod._beacon_blink_once("eth9", 0.6)
+            rc = self.mod._beacon_blink_once("eth9", 1.0)
         finally:
             del os.environ["FREETALON_ETHTOOL"]
         self.assertIsNone(rc)
