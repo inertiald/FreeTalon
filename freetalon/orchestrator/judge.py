@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import sysconfig
 import time
 from dataclasses import dataclass, field
 from enum import Enum
@@ -244,29 +245,45 @@ def implementation_traceback(node: PlanNode) -> str:
         return ""
     lines = text.splitlines()
     picked: list[str] = []
+    library_picked: list[str] = []
     exception = ""
+    # BACKLOG #148: a socketserver handler-exception block leads
+    # with stdlib frames (socketserver.py, http/server.py) before
+    # the exercised module's frame; counting them against the cap
+    # crowded the module frame out at e447e71, so library frames
+    # are collected separately and used only when no non-library
+    # implementation frame exists.
+    stdlib_root = sysconfig.get_path("stdlib") or ""
     for idx, line in enumerate(lines):
         match = _TRACEBACK_FRAME_RE_J.search(line)
         if match and not _is_test_path_j(match.group("path")):
             frame = line.strip()
-            if frame not in picked:
-                picked.append(frame)
-            # the exception line is the first non-frame line after
-            # the frame block that names an error
-            for follow in lines[idx + 1: idx + 8]:
-                follow = follow.strip()
-                if _TRACEBACK_FRAME_RE_J.search(follow) or follow.startswith("File "):
-                    continue
-                if "Error" in follow or "RemoteDisconnected" in follow:
-                    exception = follow
-                    break
-                if follow:
-                    break
-            if exception:
-                break
-    if not picked:
+            frame_path = match.group("path").replace("\\", "/")
+            is_library = bool(stdlib_root) and frame_path.startswith(
+                stdlib_root.replace("\\", "/")
+            ) or "site-packages" in frame_path or "dist-packages" in frame_path
+            bucket = library_picked if is_library else picked
+            if frame not in bucket:
+                bucket.append(frame)
+            # The exception line is the first line after the
+            # frame block that names an error. BACKLOG #148: a
+            # frame's source line sits between the frame and its
+            # exception line in a handler block, so the scan does
+            # not stop at a source line, and finding an exception
+            # does not end frame collection -- in a handler block
+            # the exercised module's frames come after the stdlib
+            # frames whose lookahead first reaches the exception.
+            if not exception:
+                for follow in lines[idx + 1: idx + 8]:
+                    follow = follow.strip()
+                    if _TRACEBACK_FRAME_RE_J.search(follow) or follow.startswith("File "):
+                        continue
+                    if "Error" in follow or "RemoteDisconnected" in follow:
+                        exception = follow
+                        break
+    if not picked and not library_picked:
         return ""
-    out = picked[:4]
+    out = (picked or library_picked)[:4]
     if exception and exception not in out:
         out.append(exception)
     joined = "\n".join(out)
