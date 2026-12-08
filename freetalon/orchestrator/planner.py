@@ -3702,6 +3702,48 @@ def _bash_interpreter_errors(
     return errors
 
 
+_INTERPRETER_TOKEN_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?")
+
+_WORKTREE_INTERPRETER_WORDS = (
+    "./.venv/bin/python",
+    "./.venv/bin/python3",
+    ".venv/bin/python",
+    ".venv/bin/python3",
+)
+
+
+def _non_worktree_interpreter_word(shell: str) -> str | None:
+    """The first command word naming a non-worktree Python interpreter.
+
+    Splits the command into shell segments (``&&`` / ``||`` / ``;``
+    / ``|``) and inspects each segment's command word, skipping
+    leading ``VAR=value`` assignments and ``env``. Returns the
+    offending word, or None when every interpreter named is the
+    worktree-relative .venv form (or no interpreter is named).
+    """
+    for segment in re.split(r"&&|\|\||;|\|", shell):
+        try:
+            words = shlex.split(segment)
+        except ValueError:
+            continue
+        idx = 0
+        while idx < len(words) and (
+            re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[idx])
+            or words[idx] == "env"
+        ):
+            idx += 1
+        if idx >= len(words):
+            continue
+        word = words[idx]
+        base = word.rsplit("/", 1)[-1]
+        if not _INTERPRETER_TOKEN_RE.fullmatch(base):
+            continue
+        if word.replace("\\", "/") in _WORKTREE_INTERPRETER_WORDS:
+            continue
+        return word
+    return None
+
+
 def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
     """Reject malformed verify commands in a re-plan delta (#147).
 
@@ -3717,6 +3759,18 @@ def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
     or (b) names an interpreter by an absolute path (a non-worktree
     interpreter cannot see the worktree's tree). The established
     relative form stays valid.
+
+    BACKLOG #149 Fix D (Task C run 1 at 470f8fa): the validator's
+    shape missed the bare interpreter -- v003 verify nodes ran
+    bare ``python`` commands and ``python -c`` import probes that
+    died with ``/bin/sh: 1: python: not found`` /
+    ``ModuleNotFoundError: No module named 'freetalon'``, again
+    spending re-plan budget measuring nothing. The interpreter
+    check is now segment-wise: EVERY command word in the command
+    that names a Python interpreter must be exactly the
+    worktree-relative ``./.venv/bin/python`` form; a bare
+    ``python`` / ``python3`` token, an absolute path, or any other
+    interpreter location is rejected.
     """
     errors: list[str] = []
     for node in nodes:
@@ -3747,14 +3801,67 @@ def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
                 "rejected instead of spending a re-plan on it"
             )
             continue
-        first = tokens[0]
-        if first.startswith("/") and (".venv" in first or first.endswith("python") or first.endswith("python3")):
+        bad_interpreter = _non_worktree_interpreter_word(shell)
+        if bad_interpreter is not None:
             errors.append(
                 f"node '{node.id}' verify command names the "
-                f"interpreter by absolute path ({first!r}) -- a "
-                "non-worktree interpreter cannot run the worktree's "
-                "tests; use the relative ./.venv/bin/python form"
+                f"interpreter as {bad_interpreter!r} ({command!r}) "
+                "-- only the worktree-relative ./.venv/bin/python "
+                "form can run the worktree's tests; a bare 'python' "
+                "/ 'python3' token, an absolute path, or any other "
+                "interpreter location cannot execute in the "
+                "worktree and is rejected instead of spending a "
+                "re-plan on it"
             )
+    return errors
+
+
+def _delta_test_write_errors(
+    nodes: list[PlanNode], repo_root: str | Path | None = None
+) -> list[str]:
+    """Reject verify-labelled rewrites of existing test files (#149 Fix B).
+
+    Task C at 470f8fa: every test-only diff arrived via a
+    verify-labelled scaffold node in an accepted whole-task re-plan
+    delta (implements [] / verifies [...] with file_exists
+    criteria) rewriting a GENERATED test file that already stood
+    in the tree -- a path the #147 seam guard, which adjudicates
+    local-repair candidates only, never sees. In delta mode a node
+    that rewrites an EXISTING test file must OWN the measurement
+    change: declare the repair under "implements", or carry a
+    system repair note (differs_by). A verify-labelled rewrite of
+    a standing test file is a plan error (code
+    test_write_in_delta). Two shapes stay legal: a test repair
+    declared under "implements" (run 2's LEVEL_WARN import fix was
+    substantively correct; the verify label was the defect), and
+    CREATING a test file that does not exist yet -- authoring a
+    new fixture is implementation work, as campaign build 7's
+    pairing-fixture delta does under a verifies declaration.
+    """
+    errors: list[str] = []
+    for node in nodes:
+        targets = sorted(
+            path
+            for path in _node_written_paths(node)
+            if _is_test_file_path(path) and _path_exists_on_disk(path, repo_root)
+        )
+        if not targets:
+            continue
+        implements, _verifies, declaration_error = node_clause_declaration(node)
+        if declaration_error is None and implements:
+            continue
+        if getattr(node, "differs_by", ""):
+            continue
+        errors.append(
+            f"node '{node.id}' writes existing test file(s) "
+            f"{', '.join(targets)} in a re-plan delta while "
+            "declaring no \"implements\" clauses -- a "
+            "verify-labelled node may not rewrite an existing "
+            "test file in a delta (test_write_in_delta); declare "
+            "the test repair under \"implements\" (inputs.clauses) "
+            "so the plan owns the measurement change, or leave "
+            "standing test files to a system repair note"
+        )
     return errors
 
 
@@ -8785,6 +8892,12 @@ def _collect_plan_error_records(
                 _error_records(
                     "verify_command",
                     _delta_verify_command_errors(nodes),
+                )
+            )
+            records.extend(
+                _error_records(
+                    "test_write_in_delta",
+                    _delta_test_write_errors(nodes, repo_root),
                 )
             )
         if clause_mode == "delta" and clauses:
@@ -18895,6 +19008,88 @@ def _probe_repair_diagnostics(
     return "\n".join(lines), suspect_map, failing
 
 
+def _test_file_from_test_id(test_id: str) -> str | None:
+    """The test file a failing-test identifier names, when it names one.
+
+    Pytest form (``tests/test_x.py::Cls::test_y``) carries the path
+    verbatim. The unittest dotted form
+    (``tests.test_x.Cls.test_y``) names the module first: the file
+    is the dotted prefix ending at the component that looks like a
+    test module (``test_*`` / ``*_test``). A bare method name names
+    no file.
+    """
+    if "::" in test_id:
+        head = test_id.split("::", 1)[0]
+        return head if head.endswith(".py") else None
+    parts = test_id.split(".")
+    for idx, part in enumerate(parts[:-1]):
+        if part.startswith("test_") or part.endswith("_test"):
+            return "/".join(parts[: idx + 1]) + ".py"
+    return None
+
+
+def _failing_test_exercised_clause_ids(brief: dict[str, Any]) -> set[str]:
+    """Clauses the brief's failing tests exercise (BACKLOG #149 Fix A).
+
+    Maps each failing test to its test file, then to the clauses
+    that file's verification declares -- read off the brief's
+    failed nodes: the node whose command runs that test file
+    (tier 1), else a failed node whose captured output names the
+    file or the test (tier 2), else -- the diagnosis's fallback --
+    every failed node's verifies list. Empty when the brief names
+    no failing tests.
+    """
+    failing = [str(t) for t in brief.get("failing_tests") or []]
+    if not failing:
+        return set()
+    failed_nodes = [
+        entry for entry in brief.get("failed_nodes") or []
+        if isinstance(entry, dict)
+    ]
+
+    def _verifies(entry: dict[str, Any]) -> set[str]:
+        inputs = entry.get("inputs") or {}
+        clauses = inputs.get("clauses") or {}
+        if not isinstance(clauses, dict):
+            return set()
+        return {str(v) for v in clauses.get("verifies") or []}
+
+    def _text(entry: dict[str, Any], *, command_only: bool) -> str:
+        inputs = entry.get("inputs") or {}
+        parts = [str(inputs.get("command") or inputs.get("cmd") or "")]
+        if not command_only:
+            parts.append(str(entry.get("diagnostics") or ""))
+            for key in ("stderr", "stdout"):
+                value = inputs.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+        return "\n".join(parts)
+
+    exercised: set[str] = set()
+    for test_id in failing:
+        test_file = _test_file_from_test_id(test_id)
+        dotted = (
+            test_file[: -len(".py")].replace("/", ".") if test_file else None
+        )
+        matched: set[str] = set()
+        for command_only in (True, False):
+            for entry in failed_nodes:
+                text = _text(entry, command_only=command_only)
+                if test_file and (
+                    test_file in text or (dotted is not None and dotted in text)
+                ):
+                    matched |= _verifies(entry)
+                elif not command_only and test_id in text:
+                    matched |= _verifies(entry)
+            if matched:
+                break
+        exercised |= matched
+    if not exercised:
+        for entry in failed_nodes:
+            exercised |= _verifies(entry)
+    return exercised
+
+
 def _replan_required_clause_split(
     brief: dict[str, Any], clauses: list[dict[str, Any]]
 ) -> tuple[list[str], list[str]]:
@@ -18935,6 +19130,15 @@ def _replan_required_clause_split(
     which no probe failed, and whose failed verifier is shared with
     another required clause is verify-only — regardless of the
     reasons-string spelling or the entry's verify-node fields.
+
+    BACKLOG #149 Fix A: after every pass above, a clause the
+    brief's failing tests exercise is pulled back out of
+    verify-only (see _failing_test_exercised_clause_ids). The
+    passes above key on clause STATE, and at 470f8fa the live
+    briefs carried no "failed" state at all — monolithic
+    verifiers cannot attribute, so the anchor guarantee never
+    engaged. Failing tests are measurements, not state: a clause
+    they exercise stays must-implement regardless of entry state.
     """
     required = _replan_required_clause_ids(brief, clauses)
     probe_ids = {
@@ -19083,6 +19287,21 @@ def _replan_required_clause_split(
         for cid in candidates:
             if cid not in anchored:
                 verify_only.append(cid)
+    # BACKLOG #149 Fix A: anchor on failing tests, not clause
+    # state. Task C at 470f8fa: in all 4 runs every re-plan brief
+    # clause was state "unverified" (monolithic verifiers cannot
+    # attribute clause state, and #147's shared_partial converted
+    # failed -> unverified for the whole shared group), so every
+    # pass above classified the entire required set verify-only
+    # and the delta validator accepted 0-implements plans in every
+    # run. When the brief names failing tests, verify-only
+    # classification is unavailable for the clauses those tests
+    # exercise (see _failing_test_exercised_clause_ids): a clause
+    # with a measured failing test against it is an implementation
+    # obligation, whatever its entry state says.
+    failing_exercised = _failing_test_exercised_clause_ids(brief)
+    if failing_exercised:
+        verify_only = [c for c in verify_only if c not in failing_exercised]
     must = [c for c in required if c not in verify_only]
     return must, verify_only
 

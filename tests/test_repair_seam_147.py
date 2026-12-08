@@ -240,5 +240,315 @@ class TestClauseGranularity(unittest.TestCase):
         self.assertEqual(states["C08"]["state"], "failed")
 
 
+LIVE_CLAUSES = [{"id": f"C{i:02d}", "heading": f"clause {i}"} for i in range(1, 11)]
+STORE_IDS = [f"C{i:02d}" for i in range(1, 8)]
+SERVER_IDS = [f"C{i:02d}" for i in range(8, 11)]
+
+
+def _live_brief(failing_tests=None):
+    """The 470f8fa live brief shape: every clause "unverified",
+    shared monolithic verifiers in the system facts, one failed
+    module-run node for the store tests."""
+    facts = {}
+    for cid in STORE_IDS:
+        facts[cid] = {
+            "implement_passed": True, "probe_failed": False,
+            "failed_verify_nodes": ["node-8"],
+            "verify_nodes": ["node-8", "node-10"],
+        }
+    for cid in SERVER_IDS:
+        facts[cid] = {
+            "implement_passed": True, "probe_failed": False,
+            "failed_verify_nodes": ["node-9"],
+            "verify_nodes": ["node-9", "node-10"],
+        }
+    brief = {
+        "uncovered_clauses": [
+            {"id": c["id"], "reasons": ["verification node has not passed"],
+             "state": "unverified"}
+            for c in LIVE_CLAUSES
+        ],
+        "clause_system_facts": facts,
+        "failed_nodes": [{
+            "id": "node-8",
+            "objective": "run store tests",
+            "assigned_claw": "bash",
+            "inputs": {
+                "command": (
+                    "cd /wt && ./.venv/bin/python -m unittest "
+                    "tests.test_logstream_store"
+                ),
+                "clauses": {"implements": [], "verifies": list(STORE_IDS)},
+                "stderr": (
+                    "FAIL: test_windows_as_floats "
+                    "(tests.test_logstream_store.TestLogStreamStore."
+                    "test_windows_as_floats)"
+                ),
+            },
+            "diagnostics": (
+                "AssertionError: 0 is not an instance of <class 'float'>"
+            ),
+        }],
+    }
+    if failing_tests is not None:
+        brief["failing_tests"] = failing_tests
+    return brief
+
+
+class TestAnchorOnFailingTests149(unittest.TestCase):
+    FAILING = [
+        "tests.test_logstream_store.TestLogStreamStore.test_windows_as_floats"
+    ]
+
+    def test_live_shape_without_failing_tests_is_all_verify_only(self):
+        # Control: the pre-#149 behaviour on this brief shape --
+        # the facts pass classifies the whole required set
+        # verify-only because no entry state is "failed".
+        must, verify_only = planner_module._replan_required_clause_split(
+            _live_brief(), LIVE_CLAUSES)
+        self.assertEqual(must, [])
+        self.assertEqual(sorted(verify_only), STORE_IDS + SERVER_IDS)
+
+    def test_failing_tests_anchor_the_exercised_clauses(self):
+        must, verify_only = planner_module._replan_required_clause_split(
+            _live_brief(self.FAILING), LIVE_CLAUSES)
+        self.assertEqual(sorted(must), STORE_IDS)
+        self.assertEqual(sorted(verify_only), SERVER_IDS)
+
+    def test_end_to_end_split_into_validator_rejects_degenerate(self):
+        # The seam the #147 tests missed: the LIVE split output fed
+        # into clause_delta_errors. The run-2/3/4 v002 shape (one
+        # verify-only node, implements [] everywhere) must be
+        # rejected for the anchored clauses.
+        _must, verify_only = planner_module._replan_required_clause_split(
+            _live_brief(self.FAILING), LIVE_CLAUSES)
+        node = PlanNode(
+            id="node-1", objective="verify only", assigned_claw="bash",
+            inputs={
+                "command": "./.venv/bin/python -m unittest discover",
+                "clauses": {
+                    "implements": [],
+                    "verifies": [c["id"] for c in LIVE_CLAUSES],
+                },
+            },
+            criteria=[{"type": "exit_code", "equals": 0}],
+        )
+        errors = clause_delta_errors(
+            [node], LIVE_CLAUSES, [c["id"] for c in LIVE_CLAUSES],
+            verify_only_ids=verify_only,
+        )
+        self.assertTrue(any("not implemented" in e for e in errors), errors)
+
+    def test_end_to_end_control_without_failing_tests_accepts(self):
+        _must, verify_only = planner_module._replan_required_clause_split(
+            _live_brief(), LIVE_CLAUSES)
+        node = PlanNode(
+            id="node-1", objective="verify only", assigned_claw="bash",
+            inputs={
+                "command": "./.venv/bin/python -m unittest discover",
+                "clauses": {
+                    "implements": [],
+                    "verifies": [c["id"] for c in LIVE_CLAUSES],
+                },
+            },
+            criteria=[{"type": "exit_code", "equals": 0}],
+        )
+        errors = clause_delta_errors(
+            [node], LIVE_CLAUSES, [c["id"] for c in LIVE_CLAUSES],
+            verify_only_ids=verify_only,
+        )
+        self.assertEqual(errors, [])
+
+
+class TestDeltaTestWrite149(unittest.TestCase):
+    def _scaffold(self, target, clauses):
+        return PlanNode(
+            id="node-1", objective=f"write {target}",
+            assigned_claw="scaffold",
+            inputs={"file_path": target, "content": "x = 1\n",
+                    "clauses": clauses},
+            criteria=[{"type": "file_exists"}],
+        )
+
+    def test_verify_labelled_test_write_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_logstream_store.py").write_text(
+                "x = 1\n")
+            node = self._scaffold(
+                "tests/test_logstream_store.py",
+                {"implements": [], "verifies": ["C05"]},
+            )
+            errors = planner_module._delta_test_write_errors([node], root)
+            self.assertEqual(len(errors), 1)
+            self.assertIn("test_write_in_delta", errors[0])
+
+    def test_owned_test_write_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "test_logstream_store.py").write_text(
+                "x = 1\n")
+            node = self._scaffold(
+                "tests/test_logstream_store.py",
+                {"implements": ["C05"], "verifies": []},
+            )
+            self.assertEqual(
+                planner_module._delta_test_write_errors([node], root), [])
+
+    def test_new_test_file_creation_passes(self):
+        # Campaign build 7's shape: the delta AUTHORS a test
+        # fixture that does not stand in the tree yet, under a
+        # verifies declaration -- authoring, not a rewrite of the
+        # measurement.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            node = self._scaffold(
+                "tests/test_pairing_fixture.py",
+                {"implements": [], "verifies": ["C05"]},
+            )
+            self.assertEqual(
+                planner_module._delta_test_write_errors([node], root), [])
+
+    def test_implementation_write_unaffected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "freetalon" / "logstream").mkdir(parents=True)
+            (root / "freetalon" / "logstream" / "store.py").write_text(
+                "x = 1\n")
+            node = self._scaffold(
+                "freetalon/logstream/store.py",
+                {"implements": [], "verifies": ["C05"]},
+            )
+            self.assertEqual(
+                planner_module._delta_test_write_errors([node], root), [])
+
+    def test_judge_delta_gate_rejects_test_write(self):
+        judge = Judge(RunBudget())
+        brief = {
+            "failed_nodes": [],
+            "failing_tests": [
+                "tests.test_logstream_store.TestLogStreamStore."
+                "test_windows_as_floats"
+            ],
+        }
+        node = self._scaffold(
+            "tests/test_logstream_store.py",
+            {"implements": [], "verifies": ["C05"]},
+        )
+        error = judge.validate_delta_plan(brief, [node])
+        self.assertIsNotNone(error)
+        self.assertIn("test_logstream_store.py", error)
+
+    def test_judge_delta_gate_allows_owned_test_write(self):
+        judge = Judge(RunBudget())
+        brief = {
+            "failed_nodes": [],
+            "failing_tests": [
+                "tests.test_logstream_store.TestLogStreamStore."
+                "test_windows_as_floats"
+            ],
+        }
+        node = self._scaffold(
+            "tests/test_logstream_store.py",
+            {"implements": ["C05"], "verifies": []},
+        )
+        self.assertIsNone(judge.validate_delta_plan(brief, [node]))
+
+
+class TestDeltaVerifyCommand149(unittest.TestCase):
+    def _errors(self, command):
+        node = PlanNode(
+            id="n1", objective="v", assigned_claw="bash",
+            inputs={"command": command},
+            criteria=[{"type": "exit_code", "equals": 0}],
+        )
+        return planner_module._delta_verify_command_errors([node])
+
+    def test_bare_python_rejected(self):
+        self.assertTrue(self._errors(
+            "python -m unittest tests.test_logstream_store"))
+
+    def test_bare_python_after_cd_rejected(self):
+        self.assertTrue(self._errors(
+            "cd /home/x/wt && python -m unittest tests.test_logstream_store"))
+
+    def test_bare_python3_probe_rejected(self):
+        self.assertTrue(self._errors("python3 -c \"import freetalon\""))
+
+    def test_absolute_interpreter_in_later_segment_rejected(self):
+        self.assertTrue(self._errors(
+            "./.venv/bin/python -m unittest tests.x && "
+            "/usr/bin/python3 -m unittest tests.y"))
+
+    def test_worktree_form_with_env_prefix_ok(self):
+        self.assertEqual(self._errors(
+            "PYTHONPATH=. ./.venv/bin/python -m unittest "
+            "tests.test_logstream_store"), [])
+
+
+RUN1_STDERR = (
+    "Traceback (most recent call last):\n"
+    '  File "/usr/lib/python3.12/socketserver.py", line 691, '
+    "in process_request_thread\n"
+    '  File "/usr/lib/python3.12/http/server.py", line 123, '
+    "in handle_one_request\n"
+    '  File "/home/seeker/freetalon-workspace/tools/heldout/worktrees/'
+    'c-run1/freetalon/logstream/server.py", line 191, in do_GET\n'
+    '  File "/home/seeker/freetalon-workspace/tools/heldout/worktrees/'
+    'c-run1/freetalon/logstream/server.py", line 88, in _handle_request\n'
+    "UnboundLocalError: cannot access local variable 'logical_path'\n"
+    "Traceback (most recent call last):\n"
+    '  File "/usr/lib/python3.12/socketserver.py", line 316, '
+    "in finish_request\n"
+    "http.client.RemoteDisconnected: Remote end closed connection "
+    "without response\n"
+)
+
+
+class TestImplementationTraceback149(unittest.TestCase):
+    def _node(self):
+        return PlanNode(
+            id="node-9", objective="run server tests",
+            assigned_claw="bash",
+            inputs={
+                "command": (
+                    "./.venv/bin/python -m unittest "
+                    "tests.test_logstream_server"
+                ),
+                "stderr": RUN1_STDERR,
+            },
+            status=PlanStatus.FAILED,
+            criteria=[{"type": "exit_code", "equals": 0}],
+        )
+
+    def _assert_run1_shape(self, text):
+        self.assertIn('server.py", line 88', text)
+        self.assertIn("UnboundLocalError", text)
+        self.assertNotIn("socketserver", text)
+        self.assertNotIn("RemoteDisconnected", text)
+
+    def test_worktree_frames_only_with_root(self):
+        text = implementation_traceback(
+            self._node(),
+            worktree_root=(
+                "/home/seeker/freetalon-workspace/tools/heldout/"
+                "worktrees/c-run1"
+            ),
+        )
+        self._assert_run1_shape(text)
+
+    def test_stdlib_frames_excluded_without_context(self):
+        self._assert_run1_shape(implementation_traceback(self._node()))
+
+    def test_produced_files_restriction(self):
+        text = implementation_traceback(
+            self._node(),
+            produced_files=["freetalon/logstream/server.py"],
+        )
+        self._assert_run1_shape(text)
+
+
 if __name__ == "__main__":
     unittest.main()

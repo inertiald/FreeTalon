@@ -33,6 +33,7 @@ from .contract_clauses import (
     WAIVERS_METADATA_KEY,
     clause_system_facts,
     clauses_from_metadata,
+    node_clause_declaration,
     uncovered_clauses,
 )
 from .critic import deterministic_hollow_evidence
@@ -221,7 +222,61 @@ def _is_test_path_j(path: str) -> bool:
     return base.startswith("test_") or base.endswith("_test.py") or "tests" in parts[:-1]
 
 
-def implementation_traceback(node: PlanNode) -> str:
+_STDLIB_FRAME_MARKERS = (
+    "/lib/python3",
+    "/lib64/python3",
+    "/site-packages/",
+    "/dist-packages/",
+)
+
+
+def _is_implementation_frame(
+    path: str,
+    worktree_root: Any = None,
+    produced_files: Any = None,
+) -> bool:
+    """True when a traceback frame path names run implementation code.
+
+    BACKLOG #149 Fix E: #147's extractor accepted any non-test .py
+    frame, including stdlib frames -- Task C run 1 at 470f8fa was
+    handed socketserver / http.server frames and the client's
+    RemoteDisconnected line instead of server.py:88's
+    UnboundLocalError. Only worktree frames count: with a worktree
+    root, an absolute frame must live under it (a relative frame
+    is worktree-relative by construction); with produced files,
+    the frame must name one; with neither, frames under a Python
+    library tree (stdlib / site-packages) are excluded.
+    """
+    if _is_test_path_j(path):
+        return False
+    normalized = str(path).replace("\\", "/")
+    if worktree_root:
+        root = str(worktree_root).replace("\\", "/").rstrip("/")
+        if normalized.startswith("/"):
+            return normalized == root or normalized.startswith(root + "/")
+        return True
+    if produced_files:
+        for produced in produced_files:
+            candidate = str(produced).replace("\\", "/")
+            if normalized == candidate or normalized.endswith("/" + candidate):
+                return True
+        return False
+    # BACKLOG #148/#150: also exclude frames under the RUNNING
+    # interpreter's stdlib root (sysconfig), whose layout varies
+    # by host and need not match the marker spellings above.
+    stdlib_root = (sysconfig.get_path("stdlib") or "").replace("\\", "/").rstrip("/")
+    if stdlib_root and (
+        normalized == stdlib_root or normalized.startswith(stdlib_root + "/")
+    ):
+        return False
+    return not any(marker in normalized for marker in _STDLIB_FRAME_MARKERS)
+
+
+def implementation_traceback(
+    node: PlanNode,
+    worktree_root: Any = None,
+    produced_files: Any = None,
+) -> str:
     """The implementation traceback in a failed node's full output (#147).
 
     Task C runs 3+4 at e96a252: the brief carried only the unittest
@@ -234,6 +289,15 @@ def implementation_traceback(node: PlanNode) -> str:
     every traceback frame in a non-test .py file, plus the first
     exception line that follows such frames. Bounded; "" when the
     output carries no implementation frame.
+
+    BACKLOG #149 Fix E: frames are restricted to the run's own
+    code (see _is_implementation_frame) and the exception line is
+    the one that follows the DEEPEST worktree frame -- the frame
+    that actually raised. At 470f8fa run 1 the old extractor
+    returned only stdlib frames (socketserver, http/server) and
+    the client's RemoteDisconnected symptom, because the server
+    frames were never distinguished from library frames and the
+    exception was read off the first frame's neighbourhood.
     """
     inputs = node.inputs or {}
     text = ""
@@ -245,49 +309,124 @@ def implementation_traceback(node: PlanNode) -> str:
         return ""
     lines = text.splitlines()
     picked: list[str] = []
-    library_picked: list[str] = []
-    exception = ""
-    # BACKLOG #148: a socketserver handler-exception block leads
-    # with stdlib frames (socketserver.py, http/server.py) before
-    # the exercised module's frame; counting them against the cap
-    # crowded the module frame out at e447e71, so library frames
-    # are collected separately and used only when no non-library
-    # implementation frame exists.
-    stdlib_root = sysconfig.get_path("stdlib") or ""
+    frame_lines: list[int] = []
+    # Merge of #148/#150 and #149 Fix E: frames are classified by
+    # _is_implementation_frame, which excludes library frames
+    # (stdlib by marker and by the running interpreter's sysconfig
+    # root, plus site/dist-packages), so a handler block's leading
+    # stdlib frames can neither crowd the exercised module's frame
+    # out of the bounded excerpt (#148) nor be returned as
+    # implementation frames themselves (#149). The exception line
+    # is read off the deepest implementation frame (#149), and the
+    # scan does not stop at a frame's source line, which sits
+    # between the frame and its exception line in a handler block
+    # (#148); it does stop at a new traceback block header, so a
+    # later block's exception is never attributed to this frame.
     for idx, line in enumerate(lines):
         match = _TRACEBACK_FRAME_RE_J.search(line)
-        if match and not _is_test_path_j(match.group("path")):
+        if match and _is_implementation_frame(
+            match.group("path"), worktree_root, produced_files
+        ):
             frame = line.strip()
-            frame_path = match.group("path").replace("\\", "/")
-            is_library = bool(stdlib_root) and frame_path.startswith(
-                stdlib_root.replace("\\", "/")
-            ) or "site-packages" in frame_path or "dist-packages" in frame_path
-            bucket = library_picked if is_library else picked
-            if frame not in bucket:
-                bucket.append(frame)
-            # The exception line is the first line after the
-            # frame block that names an error. BACKLOG #148: a
-            # frame's source line sits between the frame and its
-            # exception line in a handler block, so the scan does
-            # not stop at a source line, and finding an exception
-            # does not end frame collection -- in a handler block
-            # the exercised module's frames come after the stdlib
-            # frames whose lookahead first reaches the exception.
-            if not exception:
-                for follow in lines[idx + 1: idx + 8]:
-                    follow = follow.strip()
-                    if _TRACEBACK_FRAME_RE_J.search(follow) or follow.startswith("File "):
-                        continue
-                    if "Error" in follow or "RemoteDisconnected" in follow:
-                        exception = follow
-                        break
-    if not picked and not library_picked:
+            if frame not in picked:
+                picked.append(frame)
+                frame_lines.append(idx)
+    if not picked:
         return ""
-    out = (picked or library_picked)[:4]
+    exception = ""
+    for start in reversed(frame_lines):
+        for follow in lines[start + 1: start + 8]:
+            follow = follow.strip()
+            if _TRACEBACK_FRAME_RE_J.search(follow) or follow.startswith("File "):
+                continue
+            if follow.startswith("Traceback") or follow.startswith(
+                "Exception occurred"
+            ):
+                break
+            if "Error" in follow or "RemoteDisconnected" in follow:
+                exception = follow
+                break
+        if exception:
+            break
+    out = picked[-4:]
     if exception and exception not in out:
         out.append(exception)
     joined = "\n".join(out)
     return joined[:800]
+
+
+def _test_file_from_test_id_j(test_id: str) -> str | None:
+    """The test file a failing-test identifier names (judge-side twin
+    of the planner's deriver; kept local so the judge does not
+    import the planner)."""
+    if "::" in test_id:
+        head = test_id.split("::", 1)[0]
+        return head if head.endswith(".py") else None
+    parts = str(test_id).split(".")
+    for idx, part in enumerate(parts[:-1]):
+        if part.startswith("test_") or part.endswith("_test"):
+            return "/".join(parts[: idx + 1]) + ".py"
+    return None
+
+
+def _delta_test_write_error(
+    brief: dict[str, Any], new_nodes: list[PlanNode]
+) -> str | None:
+    """BACKLOG #149 Fix B, defence in depth at the judge's delta gate.
+
+    The planner-side delta validator (test_write_in_delta) judges
+    the parse; this is the failing-file backstop on the acceptance
+    path the loop actually takes -- validate_delta_plan -- read
+    off write_targets_for_nodes: a delta node that writes the very
+    test file a brief failing test lives in must declare the
+    repair under "implements" or carry a system repair note
+    (differs_by). That is the 470f8fa shape exactly (runs 3+4
+    rewrote tests/test_logstream_store.py, home of the failing
+    tests, under verify labels). Test repairs stay legal when the
+    plan owns them (an "implements" declaration); the verify
+    label on a rewrite of the failing measurement is what is
+    forbidden.
+    """
+    failing_files = {
+        derived
+        for derived in (
+            _test_file_from_test_id_j(str(t))
+            for t in brief.get("failing_tests") or []
+        )
+        if derived
+    }
+    if not failing_files:
+        return None
+    for node in new_nodes:
+        targets = [
+            target
+            for target in write_targets_for_node(node)
+            if _is_test_path_j(target)
+            and any(
+                target == derived
+                or target.endswith("/" + derived)
+                or derived.endswith("/" + target)
+                for derived in failing_files
+            )
+        ]
+        if not targets:
+            continue
+        implements, _verifies, declaration_error = node_clause_declaration(node)
+        if declaration_error is None and implements:
+            continue
+        if getattr(node, "differs_by", ""):
+            continue
+        return (
+            f"re-plan delta node '{node.id}' writes test file "
+            f"'{targets[0]}' -- the file named by the brief's "
+            "failing tests -- while declaring no \"implements\" "
+            "clauses and carrying no system repair note -- a "
+            "verify-labelled node may not rewrite the failing "
+            "tests in a delta (#149 Fix B); declare the test "
+            "repair under \"implements\" or carry a system "
+            "repair note"
+        )
+    return None
 
 
 def _failure_diagnostics(node: PlanNode) -> str:
@@ -893,7 +1032,11 @@ class Judge:
                 # full captured output, so the re-plan brief names
                 # the implementation defect, not just the unittest
                 # tail. Empty when no impl frame exists.
-                "implementation_traceback": implementation_traceback(n),
+                "implementation_traceback": implementation_traceback(
+                    n,
+                    worktree_root=(plan.metadata or {}).get("repo_root"),
+                    produced_files=write_targets_for_nodes(plan.nodes),
+                ),
             }
             fingerprint = _diagnostic_fingerprint(diagnostics)
             if fingerprint is not None:
@@ -1149,6 +1292,9 @@ class Judge:
         stagnation_error = self._stagnation_gate_error(brief, new_nodes)
         if stagnation_error is not None:
             return stagnation_error
+        test_write_error = _delta_test_write_error(brief, new_nodes)
+        if test_write_error is not None:
+            return test_write_error
         if not failed_signatures and not cross_run_records:
             return None
         for node in new_nodes:
