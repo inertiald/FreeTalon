@@ -24,6 +24,14 @@ that gap without weakening the posture:
   * Publishing is a CLI on the control side (this module's ``main``),
     writing bundle files into the fleet directory directly — there is
     no HTTP publish route, so the node's segment can only ever read.
+  * Every node carries a stable identity index (the identity beacon):
+    ``first_seen_at`` is recorded once — the server time of the node's
+    first report, backfilled for pre-index state from the earliest
+    history entry — and never rewritten, so a node's ``index`` (its
+    1-based rank by (first_seen_at, machine-id) across the registry)
+    is deterministic and survives restarts, report cadence, and
+    history trimming. The index rides the public node view, so the
+    fleet service, the nodes, and the dashboard all read one table.
 
 The fleet directory layout (FREETALON_FLEET_DIR):
 
@@ -275,6 +283,51 @@ class FleetStore:
         self._now_fn = now_fn
         self._lock = threading.RLock()
         self._state: dict[str, Any] = self._load_state()
+        if self._backfill_first_seen():
+            self._save_state()
+
+    # -- identity index --------------------------------------------------
+
+    @staticmethod
+    def _derive_first_seen(node: dict[str, Any]) -> float | None:
+        """The earliest server-receipt time recorded for a node: the
+        minimum ``received_at`` across its history entries and its
+        current entry, or None when nothing is recorded."""
+        stamps = [
+            entry.get("received_at")
+            for entry in node.get("history", [])
+        ]
+        stamps.append(node.get("received_at"))
+        known = [s for s in stamps if isinstance(s, (int, float))]
+        return min(known) if known else None
+
+    def _backfill_first_seen(self) -> bool:
+        """Give every stored node a ``first_seen_at`` (identity-beacon
+        migration for state written before the index existed): derived
+        from the node's recorded history, never from report order of
+        the moment. Returns True when any node changed. A node whose
+        records carry no timestamp at all gets none here — its first
+        report under the new code stamps it."""
+        changed = False
+        for node in self._state["nodes"].values():
+            if node.get("first_seen_at") is None:
+                derived = self._derive_first_seen(node)
+                if derived is not None:
+                    node["first_seen_at"] = derived
+                    changed = True
+        return changed
+
+    def _index_map(self) -> dict[str, int]:
+        """machine-id -> identity index: the 1-based rank by
+        (first_seen_at, machine-id). The machine-id tie-break keeps
+        the table deterministic even for same-instant first reports.
+        Callers hold the lock."""
+        def sort_key(mid: str) -> tuple[bool, float, str]:
+            first = self._state["nodes"][mid].get("first_seen_at")
+            return (first is None, float(first or 0.0), mid)
+
+        ordered = sorted(self._state["nodes"], key=sort_key)
+        return {mid: rank + 1 for rank, mid in enumerate(ordered)}
 
     # -- persistence ---------------------------------------------------
 
@@ -402,6 +455,15 @@ class FleetStore:
                 # inventory.
                 hardware = node.get("hardware")
             entry["hardware"] = hardware
+            # The identity index anchor: stamped on the node's first
+            # report (or derived once from its recorded history) and
+            # never rewritten by later reports.
+            first_seen = node.get("first_seen_at")
+            if first_seen is None:
+                first_seen = self._derive_first_seen(node)
+            entry["first_seen_at"] = (
+                first_seen if first_seen is not None else entry["received_at"]
+            )
             outcome_changed = not node or any(
                 entry[key] != node.get(key)
                 for key in ("bundle_version", "last_result", "last_detail")
@@ -413,23 +475,29 @@ class FleetStore:
             node["history"] = history[-_MAX_REPORT_HISTORY:]
             self._state["nodes"][machine_id] = node
             self._save_state()
-            return self._public_node(node)
+            return self._public_node(node, self._index_map()[machine_id])
 
     @staticmethod
-    def _public_node(node: dict[str, Any]) -> dict[str, Any]:
-        return {
+    def _public_node(
+        node: dict[str, Any], index: int | None = None
+    ) -> dict[str, Any]:
+        view = {
             key: node.get(key)
             for key in (
                 "machine_id", "hostname", "mac", "console_version",
                 "bundle_version", "last_result", "last_detail",
                 "reported_at", "received_at", "metrics", "hardware",
+                "first_seen_at",
             )
         }
+        view["index"] = index
+        return view
 
     def fleet_view(self) -> dict[str, Any]:
         with self._lock:
+            indexes = self._index_map()
             nodes = [
-                self._public_node(self._state["nodes"][mid])
+                self._public_node(self._state["nodes"][mid], indexes[mid])
                 for mid in sorted(self._state["nodes"])
             ]
         return {"nodes": nodes, "published": self.published_versions()}
