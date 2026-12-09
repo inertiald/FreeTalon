@@ -1110,18 +1110,13 @@ class LoopRunner:
                         if replan_fn is not None
                         else "replan_from_brief"
                     )
-                    try:
-                        new_nodes = replan(brief)
-                    except Exception as exc:  # noqa: BLE001 - re-planner failure escalates
-                        # BACKLOG #124C: a terminal re-plan rejection
-                        # must land in planner_attempts.jsonl -- it
-                        # previously survived only as the lineage
-                        # escalation string, invisible to the trail.
-                        try:
-                            _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal re-plan failure: {exc}"])
-                        except Exception:  # noqa: BLE001 -- observability never fails a run
-                            pass
-                        escalation = f"re-planner failed: {exc}"
+                    new_nodes, _replan_escalation = self._replan_with_rebrief(
+                        replan, brief, judge,
+                        run_id=run_id, plan_id=plan.plan_id,
+                        version=version, progressed=progressed,
+                    )
+                    if _replan_escalation is not None:
+                        escalation = _replan_escalation
                         break
                 rejection = judge.validate_delta_plan(
                     brief,
@@ -1165,14 +1160,13 @@ class LoopRunner:
                             version=version,
                         )
                         brief["stagnation_feedback"] = feedback
-                        try:
-                            new_nodes = replan(brief)
-                        except Exception as exc:  # noqa: BLE001 - re-planner failure escalates
-                            try:
-                                _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal re-plan failure: {exc}"])
-                            except Exception:  # noqa: BLE001 -- observability never fails a run
-                                pass
-                            escalation = f"re-planner failed: {exc}"
+                        new_nodes, _replan_escalation = self._replan_with_rebrief(
+                            replan, brief, judge,
+                            run_id=run_id, plan_id=plan.plan_id,
+                            version=version, progressed=progressed,
+                        )
+                        if _replan_escalation is not None:
+                            escalation = _replan_escalation
                             break
                         rejection = judge.validate_delta_plan(
                             brief,
@@ -2775,6 +2769,61 @@ class LoopRunner:
             )
         lines.append("")
         return self._run_store.write_summary(run_id, "\n".join(lines))
+
+    def _replan_with_rebrief(
+        self,
+        replan: Any,
+        brief: dict[str, Any],
+        judge: Any,
+        *,
+        run_id: str,
+        plan_id: str,
+        version: int,
+        progressed: bool,
+    ) -> tuple[list[Any] | None, str | None]:
+        """Call the whole-task re-planner, re-briefing on failure.
+
+        BACKLOG #154 (thread 2 of the #153 diagnosis): at f4b8b61 a
+        re-planner failure escalated once and broke the loop while
+        the judge's re-plan budget still held unspent units -- run
+        2's 22/22 re-plan died judge-inconclusive with
+        replans_used=1 of max_replans=3. While budget remains, a
+        failed call now spends one further judge re-plan unit, the
+        failure rides back into the brief as
+        ``replan_failure_feedback`` (the re-brief), and the call is
+        retried. When the budget is genuinely exhausted the
+        terminal semantics are exactly the pre-#154 ones: the
+        caller escalates with "re-planner failed: {exc}" and
+        breaks. Returns (new_nodes, None) on success or
+        (None, escalation) on terminal failure.
+        """
+        while True:
+            try:
+                return replan(brief), None
+            except Exception as exc:  # noqa: BLE001 - re-planner failure escalates
+                # BACKLOG #124C: a terminal re-plan rejection must
+                # land in planner_attempts.jsonl.
+                try:
+                    _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal re-plan failure: {exc}"])
+                except Exception:  # noqa: BLE001 -- observability never fails a run
+                    pass
+                if judge.replans_used >= judge.budget.max_replans:
+                    return None, f"re-planner failed: {exc}"
+                judge.replans_used += 1
+                judge.progress.note_replan(progressed)
+                brief["replan_failure_feedback"] = (
+                    f"the previous re-plan attempt in this run failed: {exc}; "
+                    "answer the brief again, taking that failure as feedback"
+                )
+                self._log(
+                    "loop.replan.rebrief",
+                    run_id=run_id,
+                    plan_id=plan_id,
+                    version=version,
+                    replans_used=judge.replans_used,
+                    max_replans=judge.budget.max_replans,
+                    failure=str(exc),
+                )
 
     def _log(self, event: str, **fields: Any) -> None:
         if self._audit_logger is not None:

@@ -8232,9 +8232,9 @@ def _derived_impact_command(
         if (root / test_rel).is_file() or str(
             (root / test_rel).resolve()
         ) in plan_written:
-            return f"python3 {test_rel}"
+            return f"./.venv/bin/python {test_rel}"
     if module:
-        return f'python3 -c "import {module}"'
+        return f'./.venv/bin/python -c "import {module}"'
     return None
 
 
@@ -8346,11 +8346,12 @@ def _synthesize_impact_checks(
             suffix += 1
         existing_ids.add(companion_id)
         depends_on = [node.id]
-        if command.startswith("python3 tests/"):
+        _cmd_parts = command.split(" ")
+        if len(_cmd_parts) >= 2 and _cmd_parts[1].startswith("tests/"):
             # The build #9 model-authored shape: when the derived
             # command runs a test module another node of this plan
             # writes, the companion depends on that node too.
-            test_target = command.split(" ", 1)[1]
+            test_target = _cmd_parts[1]
             test_resolved = str((root / test_target).resolve())
             for other in nodes:
                 if other is node:
@@ -8727,7 +8728,9 @@ def _collect_plan_error_records(
     Returns (records, cheap): ``cheap`` is True when every error is a
     stand-in / code-overwrite fake (retry #12) or a placeholder scaffold
     (retry #17), or placeholder values (cycle 6), or a suite run attached
-    to a criterion command (cycle 12), or a stub-only module (2026-11-23)
+    to a criterion command (cycle 12), or a stub-only module (2026-11-23),
+    or one of the mechanical guard classes (verify_command,
+    test_write_in_delta, clause_coverage -- BACKLOG #154)
     — a rejection the repair
     loop may re-prompt for free, without spending the repair budget.
     """
@@ -8989,6 +8992,9 @@ def _collect_plan_error_records(
                 _suite_placement_errors(nodes, repo_root, index),
             )
             records.extend(suite_records)
+    verify_records: list[PlanError] = []
+    test_write_records: list[PlanError] = []
+    clause_records: list[PlanError] = []
     if plan_context == "authored" and clauses is not _CLAUSES_UNSUPPLIED:
         # Campaign build #3: the clause-coverage rule — every
         # frozen contract clause must be implemented by at least
@@ -9033,18 +9039,16 @@ def _collect_plan_error_records(
         # pair keeps the gated rhythm between themselves,
         # unchanged.
         if clause_mode == "delta":
-            records.extend(
-                _error_records(
-                    "verify_command",
-                    _delta_verify_command_errors(nodes),
-                )
+            verify_records = _error_records(
+                "verify_command",
+                _delta_verify_command_errors(nodes),
             )
-            records.extend(
-                _error_records(
-                    "test_write_in_delta",
-                    _delta_test_write_errors(nodes, repo_root),
-                )
+            records.extend(verify_records)
+            test_write_records = _error_records(
+                "test_write_in_delta",
+                _delta_test_write_errors(nodes, repo_root),
             )
+            records.extend(test_write_records)
         if clause_mode == "delta" and clauses:
             clause_errors = clause_delta_errors(
                 nodes,
@@ -9055,12 +9059,11 @@ def _collect_plan_error_records(
             )
         else:
             clause_errors = clause_coverage_errors(nodes, clauses)
-        records.extend(
-            _error_records(
-                "clause_coverage",
-                clause_errors,
-            )
+        clause_records = _error_records(
+            "clause_coverage",
+            clause_errors,
         )
+        records.extend(clause_records)
     # Cheap rejection (retry #12): the only errors are stand-in /
     # code-overwrite fakes, so re-prompting costs the model nothing to
     # fix and must not spend the repair budget. A rejection whose only
@@ -9081,6 +9084,18 @@ def _collect_plan_error_records(
     # placeholder rationale too: the module's shape is complete
     # except that every definition defers to a step that does not
     # exist — real code is one re-prompt away.
+    # BACKLOG #154 (thread 2 of the #153 diagnosis): the mechanical
+    # guard classes are cheap too. verify_command,
+    # test_write_in_delta and clause_coverage rejections name a
+    # mechanical defect the model can repair in one re-prompt (a
+    # command form, a declaration, a coverage map) -- at f4b8b61
+    # they spent a repair each, so a guard-rejected re-plan got
+    # exactly 3 attempts per call and run 2's 22/22 re-plan died
+    # judge-inconclusive. Cheap-classing them raises guard-only
+    # rejections to 1 + max_free_reprompts + max_repairs = 5
+    # attempts per call; the free cap still ends the loop, so the
+    # risk is bounded. Mixed rejections (any non-cheap record
+    # alongside) stay repair-spending, as before.
     cheap = (
         bool(records)
         and len(standin_records)
@@ -9088,6 +9103,9 @@ def _collect_plan_error_records(
         + len(placeholder_value_records)
         + len(stub_only_records)
         + len(suite_criterion_records)
+        + len(verify_records)
+        + len(test_write_records)
+        + len(clause_records)
         == len(records)
     )
     return records, cheap
@@ -12605,9 +12623,24 @@ def _rejection_signature(
             ).hexdigest()
         return None
 
+    # BACKLOG #154: a record against a system-synthesized node
+    # (an impact-check companion, id '<node>__impact_check') that
+    # is absent from the raw response has no model payload to key
+    # on: its signature component would be a deterministic
+    # function of the rewrite nodes the model legitimately keeps,
+    # so the stuck detector convicted the model of repeating a
+    # node it cannot author, edit, or remove (run 3 at f4b8b61).
+    # Such records contribute nothing to the signature; a
+    # rejection consisting only of them yields the empty signature
+    # and the caller skips stuck detection for that attempt.
     return frozenset(
         (record.code, record.node_id, _payload_component(record))
         for record in records
+        if not (
+            record.node_id
+            and "__impact_check" in record.node_id
+            and record.node_id not in payloads
+        )
     )
 
 
@@ -13932,9 +13965,10 @@ def _call_llm_with_repair(
     threaded to parse (the delta clause rule for re-plan calls)
     and to the attempt facts, so a re-plan's anchoring measures
     the delta properties — open-clause coverage and declared-node
-    counts — alongside the full-list counts. The repair budget
-    semantics are unchanged: clause rejections are not cheap and
-    spend repairs like any other real rejection.
+    counts — alongside the full-list counts. (BACKLOG #154:
+    clause_coverage rejections are cheap-class now — see
+    _collect_plan_error_records — so a clause-only rejection
+    re-prompts for free before spending repairs.)
 
     Campaign build #9: every attempt in this cycle is persisted
     via _record_planner_attempt under ``attempt_phase`` (the
@@ -14314,19 +14348,32 @@ def _call_llm_with_repair(
             # is iteration, and the repair budget — not the stuck
             # detector — is what ends it.
             if not isinstance(exc, EmptyPlanError):
-                signature = _rejection_signature(
+                _plan_errors = getattr(exc, "plan_errors", None) or []
+                _raw_signature = _rejection_signature(
                     response_text,
-                    getattr(exc, "plan_errors", None) or [],
-                ) or frozenset({(type(exc).__name__, None, None)})
-                if signature == last_signature:
-                    signature_streak += 1
+                    _plan_errors,
+                )
+                if _plan_errors and not _raw_signature:
+                    # BACKLOG #154: every record named a
+                    # system-synthesized node absent from the raw
+                    # response -- nothing the model authored is
+                    # repeated, so the stuck detector does not
+                    # count this attempt; the budget ends the call.
+                    signature = None
                 else:
-                    last_signature = signature
-                    signature_streak = 1
-                if signature_streak >= _STUCK_REPEAT_LIMIT:
-                    raise _stuck_repair_error(
-                        exc, signature, signature_streak
-                    ) from exc
+                    signature = _raw_signature or frozenset(
+                        {(type(exc).__name__, None, None)}
+                    )
+                if signature is not None:
+                    if signature == last_signature:
+                        signature_streak += 1
+                    else:
+                        last_signature = signature
+                        signature_streak = 1
+                    if signature_streak >= _STUCK_REPEAT_LIMIT:
+                        raise _stuck_repair_error(
+                            exc, signature, signature_streak
+                        ) from exc
             if isinstance(exc, EmptyPlanError):
                 empty_streak += 1
                 empty_count += 1

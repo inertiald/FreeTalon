@@ -174,7 +174,7 @@ class TestImpactCheckSynthesis(_TreeCase):
         # No tests/test_pkg.py exists in the fixture tree, so the
         # derived check imports the rewritten package.
         self.assertEqual(
-            companion.inputs.get("command"), 'python3 -c "import pkg"'
+            companion.inputs.get("command"), './.venv/bin/python -c "import pkg"'
         )
         self.assertEqual(
             companion.criteria, [{"type": "exit_code", "equals": 0}]
@@ -203,7 +203,7 @@ class TestImpactCheckSynthesis(_TreeCase):
         )
         companion = nodes[-1]
         self.assertEqual(
-            companion.inputs.get("command"), "python3 tests/test_server.py"
+            companion.inputs.get("command"), "./.venv/bin/python tests/test_server.py"
         )
 
     def test_companion_command_uses_flattened_test_name(self) -> None:
@@ -225,7 +225,7 @@ class TestImpactCheckSynthesis(_TreeCase):
         companion = nodes[-1]
         self.assertEqual(
             companion.inputs.get("command"),
-            "python3 tests/test_pkg_server.py",
+            "./.venv/bin/python tests/test_pkg_server.py",
         )
 
     def test_no_justification_no_synthesis(self) -> None:
