@@ -371,6 +371,24 @@ def _attach_clause_id_normalizations(
     return exc
 
 
+def _attach_test_suspect_repair_notes(
+    exc: LLMResponseError, records: Collection[dict[str, Any]]
+) -> LLMResponseError:
+    """Attach this attempt's test-suspect repair notes to a rejection.
+
+    BACKLOG #156: parse stamps a system repair note (differs_by)
+    onto a re-plan delta node whose writes are confined to a test
+    file the system's own test-suspect determination judged
+    defective (see _stamp_test_suspect_repair_notes); when the
+    attempt is still rejected for other defects, the notes ride
+    the exception on the _attach_intent_corrections channel, so
+    the repair round's record shows the waiver was already
+    supplied and the model is not asked to re-derive it.
+    """
+    exc.test_suspect_repair_notes = list(records)  # type: ignore[attr-defined]
+    return exc
+
+
 def _single_error_rejection(code: str, message: str, stage: str) -> LLMResponseError:
     """An LLMResponseError carrying exactly one structured record."""
     return _attach_plan_errors(
@@ -1445,6 +1463,7 @@ def parse_planner_response(
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
     clause_verify_only: Collection[str] | None = None,
     replan_skeleton: bool = False,
+    test_suspect_files: dict[str, str] | None = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Validate raw planner output into normalized PlanNodes plus metadata.
 
@@ -1793,6 +1812,23 @@ def parse_planner_response(
         clause_id_normalizations = normalize_clause_id_declarations(
             nodes, clauses
         )
+    # BACKLOG #156: deterministic test-suspect repair-note stamp --
+    # when the caller supplies the system's recorded test-suspect
+    # determinations for this brief (re-plan deltas only), a delta
+    # node whose writes are confined to a judged-defective test
+    # file gains the system repair note (differs_by) HERE, before
+    # the delta validators judge the attempt, so the #155 waiver
+    # can bind to it. The determinations are system-computed (the
+    # suspect map), never model text: any differs_by the model
+    # emitted was stripped from the raw nodes above. Recorded,
+    # never silent: the stamps ride the returned metadata on
+    # acceptance and the rejection itself otherwise. A parse the
+    # caller did not supply determinations to is byte-unchanged.
+    test_suspect_repair_notes: list[dict[str, Any]] = []
+    if clause_mode == "delta" and test_suspect_files:
+        test_suspect_repair_notes = _stamp_test_suspect_repair_notes(
+            nodes, test_suspect_files
+        )
     relabeled_nodes = _relabel_nodes_for_errors(nodes, id_labels)
     records, cheap = _collect_plan_error_records(
         relabeled_nodes,
@@ -1826,6 +1862,10 @@ def parse_planner_response(
         if clause_id_normalizations:
             _attach_clause_id_normalizations(
                 rejection, clause_id_normalizations
+            )
+        if test_suspect_repair_notes:
+            _attach_test_suspect_repair_notes(
+                rejection, test_suspect_repair_notes
             )
         raise rejection
 
@@ -1871,6 +1911,15 @@ def parse_planner_response(
     if identity_edit_declarations:
         metadata[IDENTITY_EDIT_DECLARATIONS_METADATA_KEY] = (
             identity_edit_declarations
+        )
+    # The test-suspect repair-notes key is system-owned the same
+    # way (BACKLOG #156): stamped from this parse's own stamps --
+    # a model-supplied value under it never survives, and a parse
+    # that stamped nothing carries none.
+    metadata.pop(TEST_SUSPECT_REPAIR_NOTES_METADATA_KEY, None)
+    if test_suspect_repair_notes:
+        metadata[TEST_SUSPECT_REPAIR_NOTES_METADATA_KEY] = (
+            test_suspect_repair_notes
         )
 
     return nodes, metadata
@@ -3927,6 +3976,95 @@ def _sibling_implemented_clauses(
         if err is None:
             implemented.update(imp)
     return implemented
+
+
+def _stamp_test_suspect_repair_notes(
+    nodes: list[PlanNode],
+    test_suspect_files: dict[str, str],
+) -> list[dict[str, Any]]:
+    """Stamp the system's repair note on test-suspect-confined nodes.
+
+    BACKLOG #156 (verification 3 at 65e6feb, run 1): the #155
+    waiver binds to a system repair note (differs_by) "which the
+    planner cannot mint" -- and at 65e6feb no system path minted
+    one either. The test-suspect machinery (#146/#148,
+    _test_suspect_evidence) judged the run's one failing generated
+    test defective and told the planner to fix the test; every
+    re-plan the planner proposed was a test-only delta confined to
+    that file, and the #155 validator correctly rejected each one
+    for want of the note. The run died 22/22 judge-inconclusive.
+
+    This is the missing system side of the seam. The caller
+    (replan_from_brief) derives ``test_suspect_files`` from the
+    suspect map _replan_diagnostics computed for THIS brief --
+    {repo-relative test path: the determination's recorded
+    reason} for entries carrying test_suspect -- so the
+    determination is the system's own, computed from the run's
+    measurements and the files on disk, never from model text
+    (parse has already stripped any model-emitted differs_by by
+    the time this runs). A node is stamped only when its written
+    paths are non-empty, ALL of them are test files, and EVERY
+    one is a recorded test-suspect file: the note authorizes
+    exactly the repair the determination named, nothing wider.
+    The stamped note carries the determination's evidence (the
+    reason string), and the stamp is recorded for the parse
+    metadata under TEST_SUSPECT_REPAIR_NOTES_METADATA_KEY. With
+    the note present, the standing #149/#152/#155 waiver limbs
+    exempt the node at planner and judge exactly as they exempt
+    the local-repair splice's notes.
+    """
+    suspects: dict[str, str] = {}
+    for path, reason in test_suspect_files.items():
+        key = str(path).replace("\\", "/").lstrip("./")
+        if key:
+            suspects[key] = str(reason)
+
+    def _match(path: str) -> str | None:
+        normalized = path.replace("\\", "/").lstrip("./")
+        if normalized in suspects:
+            return normalized
+        for key in suspects:
+            if normalized.endswith("/" + key) or key.endswith(
+                "/" + normalized
+            ):
+                return key
+        return None
+
+    stamped: list[dict[str, Any]] = []
+    for node in nodes:
+        written = _node_written_paths(node)
+        if not written:
+            continue
+        if any(not _is_test_file_path(path) for path in written):
+            continue
+        matched: dict[str, str] = {}
+        for path in sorted(written):
+            key = _match(path)
+            if key is None:
+                matched = {}
+                break
+            matched[key] = suspects[key]
+        if not matched:
+            continue
+        reasons = sorted(set(matched.values()))
+        note = (
+            "system repair note (BACKLOG #156): test-only repair "
+            f"of {', '.join(sorted(matched))} authorized by the "
+            "system's test-suspect determination -- the generated "
+            "test was judged defective by the system's own "
+            "test-suspect machinery: " + "; ".join(reasons)
+        )
+        node.differs_by = (
+            f"{node.differs_by}; {note}" if node.differs_by else note
+        )
+        stamped.append(
+            {
+                "node": node.id,
+                "paths": sorted(matched),
+                "test_suspect_reasons": reasons,
+            }
+        )
+    return stamped
 
 
 def _delta_test_write_errors(
@@ -7963,6 +8101,14 @@ IMPACT_CHECK_SYNTHESIS_METADATA_KEY = "impact_check_synthesis"
 #: keys above: parse stamps it from its own repairs and clears
 #: any value a model payload carried under it.
 CLAUSE_ID_NORMALIZATIONS_METADATA_KEY = "clause_id_normalizations"
+
+#: Plan metadata key for the system repair notes parse stamps
+#: from a recorded test-suspect determination (BACKLOG #156):
+#: one entry per delta node the stamp waived -- {node, paths,
+#: test_suspect_reasons}. System-owned like the keys above:
+#: parse stamps it from its own determinations and clears any
+#: value a model payload carried under it.
+TEST_SUSPECT_REPAIR_NOTES_METADATA_KEY = "test_suspect_repair_notes"
 
 #: Validator codes that judge a write node's payload. At the
 #: skeleton phase their records against a content-less write node
@@ -13887,6 +14033,7 @@ def _call_llm_with_repair(
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
     clause_verify_only: Collection[str] | None = None,
     attempt_phase: str = "plan",
+    test_suspect_files: dict[str, str] | None = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Call the LLM and parse the plan, repairing rejected output.
 
@@ -14202,6 +14349,7 @@ def _call_llm_with_repair(
                 clause_probe_failures=clause_probe_failures,
                 clause_verify_only=clause_verify_only,
                 replan_skeleton=(attempt_phase == "replan_skeleton"),
+                test_suspect_files=test_suspect_files,
             )
             if attempt_phase == "replan_skeleton":
                 payload_error = _replan_skeleton_payload_error(response_text)
@@ -19895,6 +20043,19 @@ def _replan_from_brief(
     )
     if suspect_map:
         brief["suspect_map"] = suspect_map
+    # BACKLOG #156: the test-suspect determinations in this map
+    # are the system's own judgment that a generated test is
+    # defective; derive the repair-note authorization set from
+    # them ({test file: recorded reason}) so parse can stamp the
+    # system's repair note onto a delta confined to a judged
+    # file -- the legal path run 1 at 65e6feb did not have.
+    test_suspect_files = {
+        str(entry["file"]): str(entry["test_suspect_reason"])
+        for entry in suspect_map.values()
+        if entry.get("test_suspect")
+        and entry.get("file")
+        and entry.get("test_suspect_reason")
+    }
     diagnostics_block = f"\n\n{diagnostics_text}" if diagnostics_text else ""
     # BACKLOG #124B: anchored signature excerpts for the delta's
     # edit targets, so scoped-edit search text copies real anchors.
@@ -20071,6 +20232,7 @@ def _replan_from_brief(
         clause_probe_failures=brief.get("contract_probe_failures"),
         clause_verify_only=verify_only_clause_ids if clauses else None,
         attempt_phase="replan_skeleton",
+        test_suspect_files=test_suspect_files or None,
     )
     # Campaign build #9, phase 2 + assembly: fill each content-less
     # write node of the accepted delta skeleton with its own call
@@ -20118,6 +20280,7 @@ def _replan_from_brief(
             clause_required=required_clause_ids if clauses else None,
             clause_probe_failures=brief.get("contract_probe_failures"),
             clause_verify_only=verify_only_clause_ids if clauses else None,
+            test_suspect_files=test_suspect_files or None,
         )
         _restamp_no_change_nodes(assembled_nodes, filled_dicts)
         nodes = assembled_nodes
