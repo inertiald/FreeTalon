@@ -3536,7 +3536,20 @@ def _materialize_plan_edits(
         suffix_parts.append(_SCOPED_EDIT_SHAPE_EXAMPLE)
     raise _numbered_rejection(
         records,
-        cheap=all(code == "placeholder_delta" for _error, code in errors),
+        # BACKLOG #159 (F2): a scoped_edit rejection is cheap too --
+        # an applicability fact about the search text (absent /
+        # ambiguous / overlapping), repairable in one re-prompt by
+        # widening it, exactly the #154(b) mechanical class. At
+        # 5d2ec08 this stage's cheap flag covered only
+        # placeholder_delta, so verification run 4's ambiguous-
+        # search-text attempts spent both repairs per re-plan call
+        # while their clause_coverage partners were free. Mixed
+        # rejections (any other code alongside) stay
+        # repair-spending, as before.
+        cheap=all(
+            code in ("placeholder_delta", "scoped_edit")
+            for _error, code in errors
+        ),
         suffix="\n" + "\n".join(suffix_parts),
     )
 
@@ -8935,7 +8948,9 @@ def _collect_plan_error_records(
     (retry #17), or placeholder values (cycle 6), or a suite run attached
     to a criterion command (cycle 12), or a stub-only module (2026-11-23),
     or one of the mechanical guard classes (verify_command,
-    test_write_in_delta, clause_coverage -- BACKLOG #154)
+    test_write_in_delta, clause_coverage -- BACKLOG #154;
+    scoped_edit, declared_implements_no_impl_write -- BACKLOG
+    #159)
     — a rejection the repair
     loop may re-prompt for free, without spending the repair budget.
     """
@@ -9307,6 +9322,26 @@ def _collect_plan_error_records(
     # attempts per call; the free cap still ends the loop, so the
     # risk is bounded. Mixed rejections (any non-cheap record
     # alongside) stay repair-spending, as before.
+    # BACKLOG #159 (F2+F6, from the #158 diagnosis): two more
+    # mechanical guard classes join the cheap set on the same
+    # principle. scoped_edit (F2): an applicability fact about a
+    # scoped edit's search text (absent / ambiguous / overlapping),
+    # repairable in one re-prompt by widening the search text --
+    # at 5d2ec08 verification run 4's A/B oscillation spent both
+    # repairs on it while its clause_coverage partner was free.
+    # (Scoped-edit records normally raise earlier, at the
+    # materialize stage -- see _materialize_plan_edits, cheap-
+    # classed there too; counting the code here keeps any record
+    # that reaches this aggregator under the same class.)
+    # declared_implements_no_impl_write (F6, #155's code): a
+    # declaration-shape defect -- the delta claimed implementation
+    # but wrote no implementation file -- likewise one re-prompt
+    # to repair; at 5d2ec08 verification run 1's attempts 2/4
+    # spent both repairs on it. The free cap still bounds the
+    # loop, and mixed rejections stay repair-spending, as before.
+    scoped_records = [
+        record for record in records if record.code == "scoped_edit"
+    ]
     cheap = (
         bool(records)
         and len(standin_records)
@@ -9316,6 +9351,8 @@ def _collect_plan_error_records(
         + len(suite_criterion_records)
         + len(verify_records)
         + len(test_write_records)
+        + len(declared_records)
+        + len(scoped_records)
         + len(clause_records)
         == len(records)
     )
@@ -10441,6 +10478,22 @@ def _format_brief_for_prompt(brief: dict[str, Any]) -> str:
             "chance to answer it. Do not resubmit the same "
             "approach: change the mechanism, or widen the write "
             "set to the unexamined suspects the gate names."
+        )
+    # BACKLOG #159 (F1, from the #158 diagnosis): the loop's
+    # re-brief feedback -- #154(c) stamps this key when a whole-task
+    # re-plan call fails and judge re-plan budget remains, but until
+    # #159 nothing rendered it into any prompt, so the re-briefed
+    # rounds re-ran byte-identical prompts and deterministically
+    # replayed the first round's failure. Rendered only when
+    # stamped; a brief without it renders byte-identically to
+    # before. This is the sole brief-rendering site, so both
+    # _replan_with_rebrief call sites in the loop (the ordinary
+    # re-plan and the #151 stagnation-feedback retry, both of which
+    # call replan_from_brief) receive it through here.
+    replan_feedback = brief.get("replan_failure_feedback")
+    if isinstance(replan_feedback, str) and replan_feedback:
+        lines.append(
+            f"Re-plan failure feedback (system): {replan_feedback}"
         )
     # Regression facts (campaign build #18): the judge's computed
     # record of checks that were green in an earlier plan version
