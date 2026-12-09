@@ -68,6 +68,12 @@ class JudgeDecision:
     decision: Decision
     reason: str
     retry_node_ids: list[str] = field(default_factory=list)
+    # BACKLOG #160 (F5): per-node varied commands for a RETRY —
+    # a timed-out verify node is never re-executed byte-identically
+    # (see _varied_timeout_retry_command). The loop applies an
+    # override when it resets the node; nodes absent from the map
+    # retry exactly as before.
+    retry_command_overrides: dict[str, str] = field(default_factory=dict)
     replan_brief: dict[str, Any] | None = None
     # Campaign build #6: the named failure class of an ESCALATE —
     # the cause the loop's escalation-to-re-plan conversion keys
@@ -115,6 +121,138 @@ def _is_timeout(node: PlanNode) -> bool:
     if measurement.get("envelope_status") == "timeout":
         return True
     return "timed out" in (node.error or "")
+
+
+# ── BACKLOG #160 (F5): timeout diagnostics + non-verbatim retry ─────
+#
+# Verification run 1 at 5d2ec08 spent 900.1s of a 1,494.1s run
+# re-executing ONE byte-identical unittest command three times
+# against a deterministic hang, and the captured output was a
+# dots-only progress string, so the re-plan brief carried
+# failing_tests=[] and named no test at all. Two repairs: the
+# retry VARIES the invocation (per-test verbosity + faulthandler
+# first, then isolation of the named hang suspect / a reduced
+# module scope), and the timeout diagnostics parse the varied
+# output so the brief names the tests it saw — the last one
+# started is the hang suspect. Timeout VALUES never change.
+
+_VERBOSE_TEST_LINE_RE = re.compile(
+    r"^(test\w+)\s+\(([\w.]+)\)", re.MULTILINE
+)
+
+_SHELL_OPERATOR_TOKENS = frozenset({";", "&&", "||", "|", ">", ">>", "<"})
+
+
+def _node_output_text(node: PlanNode) -> str:
+    """The node's captured output (stderr preferred, then stdout)."""
+    inputs = node.inputs or {}
+    for key in ("stderr", "stdout"):
+        value = inputs.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return _failure_diagnostics(node)
+
+
+def _named_tests_in_output(text: str) -> list[str]:
+    """Test ids a verbose unittest run named, in start order.
+
+    Verbose lines read ``test_x (module.Class) ...``; the id is
+    the class path plus the method name. Non-verbose (dots) output
+    names nothing and yields [].
+    """
+    if not text:
+        return []
+    return [
+        f"{match.group(2)}.{match.group(1)}"
+        for match in _VERBOSE_TEST_LINE_RE.finditer(text)
+    ]
+
+
+def _hanging_test(node: PlanNode) -> str | None:
+    """The last test a timed-out node started — its hang suspect.
+
+    In verbose output every started test prints its line before
+    it runs; the test that never finished is the last one named.
+    None when the output names no test (the pre-#160 dots shape).
+    """
+    named = _named_tests_in_output(_node_output_text(node))
+    return named[-1] if named else None
+
+
+def _unittest_invocation(command: str) -> tuple[list[str], list[str]] | None:
+    """Split a plain ``python -m unittest`` command, or None.
+
+    Returns (head, targets): the tokens through ``unittest`` and
+    the positional targets that followed (flags dropped — the
+    varied forms supply their own). Anything with shell operators,
+    env prefixes, or a non-unittest shape returns None: such a
+    command is not this function's to rewrite.
+    """
+    if not command or any(op in command for op in (";", "|", ">", "<", "`")):
+        return None
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        return None
+    if any(token in _SHELL_OPERATOR_TOKENS for token in tokens):
+        return None
+    for index in range(len(tokens) - 2):
+        if tokens[index] in ("-m",) and tokens[index + 1] == "unittest":
+            head = tokens[: index + 2]
+            targets = [
+                token
+                for token in tokens[index + 2 :]
+                if not token.startswith("-")
+            ]
+            return head, targets
+    return None
+
+
+def _varied_timeout_retry_command(
+    node: PlanNode, retry_number: int
+) -> str | None:
+    """The varied command for a timed-out node's retry, or None.
+
+    Retry 1 varies the DIAGNOSTICS: per-test verbosity (-v) plus
+    PYTHONFAULTHANDLER=1, same targets — a second timeout then
+    names the hanging test instead of dots. Retry 2+ varies the
+    SCOPE: when the previous (verbose) output names a hang
+    suspect, that single test runs isolated; otherwise, with two
+    or more module targets, only the first module runs. A command
+    that is not a plain unittest invocation, or one already in
+    the varied form the stage would produce, yields None (the
+    node retries unchanged — the judge never invents a command
+    it cannot derive from the node's own).
+    """
+    inputs = node.inputs or {}
+    command = inputs.get("command") or inputs.get("cmd")
+    if not isinstance(command, str) or not command:
+        return None
+    parsed = _unittest_invocation(command)
+    if parsed is None:
+        return None
+    head, targets = parsed
+    if retry_number <= 1:
+        if "-v" in command or "--verbose" in command:
+            # Already verbose: vary scope instead (fall through).
+            pass
+        else:
+            varied = " ".join(head + ["-v"] + targets)
+            if "PYTHONFAULTHANDLER" not in command:
+                varied = f"PYTHONFAULTHANDLER=1 {varied}"
+            return varied if varied != command else None
+    suspect = _hanging_test(node)
+    if suspect and suspect not in targets:
+        varied = " ".join(head + ["-v", suspect])
+        if "PYTHONFAULTHANDLER" not in command:
+            varied = f"PYTHONFAULTHANDLER=1 {varied}"
+        return varied if varied != command else None
+    if len(targets) >= 2:
+        varied = " ".join(head + ["-v", targets[0]])
+        if "PYTHONFAULTHANDLER" not in command:
+            varied = f"PYTHONFAULTHANDLER=1 {varied}"
+        return varied if varied != command else None
+    return None
 
 
 def _is_environment_failure(node: PlanNode) -> bool:
@@ -200,6 +338,15 @@ def timeout_diagnostics(
                 # nothing a re-plan could act on.
                 "diagnostics": _failure_diagnostics(node),
                 "error": node.error,
+                # BACKLOG #160 (F5): the tests the node's output
+                # names (verbose runs only) and the hang suspect —
+                # the last test started. Both empty/None for the
+                # dots-only shape, so a brief built from pre-#160
+                # output is exactly the brief of before.
+                "named_tests": _named_tests_in_output(
+                    _node_output_text(node)
+                ),
+                "hanging_test": _hanging_test(node),
             }
         )
     return records
@@ -1180,14 +1327,30 @@ class Judge:
                 < self.budget.max_attempts_per_hypothesis
             ]
             if retryable:
+                # BACKLOG #160 (F5): a retry never replays a
+                # timed-out verify command byte-identically —
+                # against a deterministic hang that spends the
+                # whole retry budget on one outcome (run 1 at
+                # 5d2ec08: 3 x 300.0s). Each retryable node gets
+                # the varied invocation for its retry number when
+                # one can be derived (see
+                # _varied_timeout_retry_command); the loop applies
+                # the overrides as it resets the nodes.
+                overrides: dict[str, str] = {}
                 for node in retryable:
                     self.retries_by_node[node.id] = (
                         self.retries_by_node.get(node.id, 0) + 1
                     )
+                    varied = _varied_timeout_retry_command(
+                        node, self.retries_by_node[node.id]
+                    )
+                    if varied:
+                        overrides[node.id] = varied
                 return JudgeDecision(
                     Decision.RETRY,
                     "transient timeout; retries remain",
                     retry_node_ids=[n.id for n in retryable],
+                    retry_command_overrides=overrides,
                 )
             return JudgeDecision(
                 Decision.ESCALATE,
@@ -1290,6 +1453,7 @@ class Judge:
         }
         brief.update(self._anchoring_fields(plan, plan_version, failed))
         brief.update(self._clause_fields(plan))
+        brief.update(self._timeout_repair_target_fields(plan, brief))
         self._record_check_states(plan, plan_version, measurements)
         brief.update(self._regression_fields(plan_version))
         return brief
@@ -1339,6 +1503,49 @@ class Judge:
             plan_version,
         )
         return {"regression_facts": facts} if facts else {}
+
+    def _timeout_repair_target_fields(
+        self, plan: ExecutionPlan, brief: dict[str, Any]
+    ) -> dict[str, Any]:
+        """The brief's F7 repair targets (BACKLOG #160).
+
+        Stamped only for the timeout shape: the brief names no
+        failing tests (nothing attributes the failure to any test)
+        and at least one failed node timed out. The targets are
+        the non-test files written by the nodes that implement
+        the brief's uncovered clauses — the implementation files
+        the re-plan should repair, named by the system so the
+        planner's prompt can steer at them (see the target-
+        steering block in planner._format_brief_for_prompt).
+        A test-suspect determination cannot arise in this shape:
+        the suspect evidence is traceback frames in test files,
+        and a timeout's captured output carries none — the run-1
+        dots shape is exactly why the brief is blind. Any other
+        brief shape returns {} and the brief is unchanged.
+        """
+        if brief.get("failing_tests"):
+            return {}
+        failed = [n for n in plan.nodes if n.status == PlanStatus.FAILED]
+        if not any(_is_timeout(n) for n in failed):
+            return {}
+        uncovered_ids = {
+            str(entry.get("id"))
+            for entry in brief.get("uncovered_clauses") or []
+            if isinstance(entry, dict) and entry.get("id")
+        }
+        if not uncovered_ids:
+            return {}
+        targets: set[str] = set()
+        for node in plan.nodes:
+            implements, _verifies, error = node_clause_declaration(node)
+            if error is not None or not (set(implements) & uncovered_ids):
+                continue
+            for target in write_targets_for_node(node):
+                if not _is_test_path_j(target):
+                    targets.add(target)
+        if not targets:
+            return {}
+        return {"implementation_repair_targets": sorted(targets)}
 
     def _clause_fields(self, plan: ExecutionPlan) -> dict[str, Any]:
         """The brief's contract-clause record (campaign build #3).

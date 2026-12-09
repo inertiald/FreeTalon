@@ -654,12 +654,149 @@ def _probe_gate_verifies_suffix(records: list[dict[str, Any]]) -> str:
     )
 
 
+def _is_test_path_cc(path: str) -> bool:
+    """True when a written path names a test file (judge's rule)."""
+    parts = [p for p in str(path).replace("\\", "/").split("/") if p]
+    if not parts:
+        return False
+    base = parts[-1]
+    return (
+        base.startswith("test_")
+        or base.endswith("_test.py")
+        or "tests" in parts[:-1]
+    )
+
+
+def _node_impl_write_paths(node: "PlanNode") -> list[str]:
+    """The non-test paths a delta node writes (F3 repair evidence).
+
+    The memory layer's write targets (write-claw targets and shell
+    writes it can prove), plus an edit-form node's declared target:
+    a node carrying "edits" or "content" against a file_path/path
+    writes that file by construction (the scoped-edit form the
+    run-4 delta used). Test paths never count — a test-file edit is
+    not an implementation repair (the #155 principle).
+    """
+    from .memory import write_targets_for_node
+
+    paths = set(write_targets_for_node(node))
+    inputs = node.inputs or {}
+    target = inputs.get("file_path") or inputs.get("path")
+    if (
+        isinstance(target, str)
+        and target
+        and ("content" in inputs or "edits" in inputs)
+    ):
+        paths.add(target)
+    return sorted(p for p in paths if not _is_test_path_cc(p))
+
+
+def co_attributed_clause_groups(
+    clause_facts: Any,
+    clause_ids: Any = None,
+) -> list[frozenset]:
+    """BACKLOG #160 (F3): co-attribution groups among clauses.
+
+    Two clauses are co-attributed when the system facts recorded
+    for the failed plan version (the brief's clause_system_facts)
+    give them the IDENTICAL verify-node set and implementer-node
+    sets sharing at least one node: one implementation surface,
+    judged by one verifier set, opened by the same verification
+    failure. Verification run 4 at 5d2ec08 is the shape: C08/C09/C10
+    carried verify {node-7, node-9} and implementers {node-3} /
+    {node-3, node-5} / {node-3} — three headings over one file —
+    and the delta rule rejected a one-clause repair for not
+    declaring all three. The grouping keys ONLY on the recorded
+    node sets, never on clause numbers or file names. A clause
+    joins a group only when its own implementation passed and no
+    probe failed it: a clause whose implementation is itself at
+    fault is never waived into a sibling's repair. Groups are the
+    connected components of the relation, of size >= 2, optionally
+    restricted to ``clause_ids``.
+    """
+    if not isinstance(clause_facts, dict):
+        return []
+    wanted = (
+        {str(c) for c in clause_ids} if clause_ids is not None else None
+    )
+    eligible: dict[str, tuple[frozenset, frozenset]] = {}
+    for clause_id, fact in clause_facts.items():
+        if not isinstance(fact, dict):
+            continue
+        cid = str(clause_id)
+        if wanted is not None and cid not in wanted:
+            continue
+        if not fact.get("implement_passed") or fact.get("probe_failed"):
+            continue
+        implement = frozenset(
+            str(n) for n in fact.get("implement_nodes") or []
+        )
+        verify = frozenset(str(n) for n in fact.get("verify_nodes") or [])
+        if not implement or not verify:
+            continue
+        eligible[cid] = (implement, verify)
+    parent: dict[str, str] = {cid: cid for cid in eligible}
+
+    def _find(cid: str) -> str:
+        while parent[cid] != cid:
+            parent[cid] = parent[parent[cid]]
+            cid = parent[cid]
+        return cid
+
+    ids = sorted(eligible)
+    for i, left in enumerate(ids):
+        for right in ids[i + 1 :]:
+            left_impl, left_verify = eligible[left]
+            right_impl, right_verify = eligible[right]
+            if left_verify == right_verify and left_impl & right_impl:
+                parent[_find(left)] = _find(right)
+    groups: dict[str, set[str]] = {}
+    for cid in ids:
+        groups.setdefault(_find(cid), set()).add(cid)
+    return [
+        frozenset(members)
+        for members in groups.values()
+        if len(members) >= 2
+    ]
+
+
+def _group_covered_clause_ids(
+    nodes: list["PlanNode"],
+    clause_facts: Any,
+    clause_ids: Any,
+) -> set[str]:
+    """Clauses covered-by-group under the F3 rule.
+
+    A group is covered when some delta node declares "implements"
+    for at least one member clause AND that node writes a non-test
+    (implementation) file — the delta's edit touches the shared
+    implementation surface, so every member is repaired-and-
+    reverified through the group's shared verify nodes. Returns
+    the covered member ids (empty without facts or a qualifying
+    implementing node).
+    """
+    groups = co_attributed_clause_groups(clause_facts, clause_ids)
+    if not groups:
+        return set()
+    covered: set[str] = set()
+    for group in groups:
+        for node in nodes:
+            implements, _verifies, error = node_clause_declaration(node)
+            if error is not None or not (set(implements) & group):
+                continue
+            if _node_impl_write_paths(node):
+                covered |= group
+                break
+    return covered
+
+
 def clause_delta_errors(
     nodes: list["PlanNode"],
     clauses: list[dict[str, Any]],
     required_ids: Any,
     probe_failures: Any = None,
     verify_only_ids: Any = None,
+    clause_facts: Any = None,
 ) -> list[str]:
     """Plan errors for the re-plan delta coverage rule (build #7).
 
@@ -677,6 +814,11 @@ def clause_delta_errors(
     rule itself is unchanged — the records only make the error
     answerable. Without them the errors are byte-identical to
     before.
+
+    ``clause_facts`` (BACKLOG #160, F3) is the brief's
+    clause_system_facts: when supplied, co-attributed required
+    clauses are covered as a group (see the group_covered block
+    below). Without it the group rule is inert.
     """
     errors: list[str] = []
     known = {str(clause["id"]) for clause in clauses}
@@ -710,6 +852,16 @@ def clause_delta_errors(
     clauses_by_id = {str(c["id"]): c for c in clauses}
     probe_by_clause = _failed_probes_by_clause(probe_failures)
     verify_only = set(verify_only_ids or ())
+    # BACKLOG #160 (F3): co-attributed clauses (identical recorded
+    # verify-node set, sharing an implementer — see
+    # co_attributed_clause_groups) are covered as a group: when a
+    # delta node implements one member with an implementation-file
+    # write, the members it does not name are covered-by-repair and
+    # owe no separate "implements" declaration. Their "verifies"
+    # obligation is unchanged — the group still has to be
+    # re-verified. Without clause_facts (every caller before #160)
+    # the set is empty and the errors are byte-identical to before.
+    group_covered = _group_covered_clause_ids(nodes, clause_facts, required)
     for clause_id in required:
         entry = coverage.get(clause_id) or {"implement": [], "verify": []}
         records = probe_by_clause.get(clause_id) or []
@@ -730,7 +882,7 @@ def clause_delta_errors(
                     "is required for it"
                 )
             continue
-        if not entry["implement"]:
+        if not entry["implement"] and clause_id not in group_covered:
             message = (
                 f"open contract clause {clause_id} "
                 f"({headings.get(clause_id)}) is not implemented by "
@@ -779,7 +931,9 @@ def clause_delta_errors(
 
 
 def delta_clause_coverage(
-    nodes: list["PlanNode"], clauses: list[dict[str, Any]]
+    nodes: list["PlanNode"],
+    clauses: list[dict[str, Any]],
+    clause_facts: Any = None,
 ) -> dict[str, list[str]]:
     """The clauses a re-plan delta declares it addresses.
 
@@ -789,18 +943,28 @@ def delta_clause_coverage(
     the new plan version's metadata (build #7), so the delta's
     coverage claim is part of the run record the verdict gate's
     per-version accounting is checked against.
+
+    BACKLOG #160 (F3): when the brief's clause_system_facts are
+    supplied, co-attributed group members covered by the group
+    rule (see _group_covered_clause_ids) count as implemented —
+    the stamped coverage must agree with what clause_delta_errors
+    accepted, or the run record would claim less than the delta
+    was judged to cover.
     """
     coverage = coverage_map(nodes)
+    group_covered = _group_covered_clause_ids(
+        nodes, clause_facts, [str(c["id"]) for c in clauses]
+    )
     implements: list[str] = []
     verifies: list[str] = []
     for clause in clauses:
         clause_id = str(clause["id"])
         entry = coverage.get(clause_id)
-        if not entry:
-            continue
-        if entry["implement"]:
+        if entry and entry["implement"]:
             implements.append(clause_id)
-        if entry["verify"]:
+        elif clause_id in group_covered:
+            implements.append(clause_id)
+        if entry and entry["verify"]:
             verifies.append(clause_id)
     return {
         "implements": implements,

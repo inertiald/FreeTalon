@@ -914,7 +914,11 @@ class LoopRunner:
             )
 
             if decision.decision == Decision.RETRY:
-                self._reset_nodes(plan, decision.retry_node_ids)
+                self._reset_nodes(
+                    plan,
+                    decision.retry_node_ids,
+                    decision.retry_command_overrides,
+                )
                 continue
 
             if decision.decision == Decision.REPLAN:
@@ -1939,13 +1943,48 @@ class LoopRunner:
             )
             self._run_store.append_memory(run_id, record)
 
-    def _reset_nodes(self, plan: ExecutionPlan, node_ids: list[str]) -> None:
-        """Return nodes to READY for a retry, unchanged (M1)."""
+    def _reset_nodes(
+        self,
+        plan: ExecutionPlan,
+        node_ids: list[str],
+        command_overrides: dict[str, str] | None = None,
+    ) -> None:
+        """Return nodes to READY for a retry (M1).
+
+        BACKLOG #160 (F5): a node the judge stamped a varied
+        command for (a timed-out verify node) is reset WITH the
+        override — re-executing the byte-identical command against
+        a deterministic hang is what the variation exists to stop.
+        The original command is preserved on the node under
+        "timeout_retry_original_command" the first time an
+        override lands, so the run record keeps what the plan
+        authored. Nodes without an override reset unchanged,
+        exactly as before.
+        """
+        overrides = command_overrides or {}
         for node in plan.nodes:
             if node.id in node_ids:
                 node.status = PlanStatus.READY
                 node.error = None
                 node.measurement = {}
+                override = overrides.get(node.id)
+                if override:
+                    inputs = dict(node.inputs or {})
+                    key = (
+                        "command"
+                        if isinstance(inputs.get("command"), str)
+                        else "cmd"
+                    )
+                    original = inputs.get(key)
+                    if (
+                        isinstance(original, str)
+                        and original != override
+                    ):
+                        inputs.setdefault(
+                            "timeout_retry_original_command", original
+                        )
+                        inputs[key] = override
+                        node.inputs = inputs
         plan.touch()
         self._store.save(plan)
 

@@ -1464,6 +1464,7 @@ def parse_planner_response(
     clause_verify_only: Collection[str] | None = None,
     replan_skeleton: bool = False,
     test_suspect_files: dict[str, str] | None = None,
+    clause_facts: Any = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Validate raw planner output into normalized PlanNodes plus metadata.
 
@@ -1844,6 +1845,7 @@ def parse_planner_response(
         clause_required=clause_required,
         clause_probe_failures=clause_probe_failures,
         clause_verify_only=clause_verify_only,
+        clause_facts=clause_facts,
     )
     records = contract_records + records
     if skeleton:
@@ -8892,6 +8894,7 @@ def _collect_plan_error_records(
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
     clause_verify_only: Collection[str] | None = None,
     extra_written: Collection[str] | None = None,
+    clause_facts: Any = None,
 ) -> tuple[list[PlanError], bool]:
     """Collect EVERY plan validation error as structured records.
 
@@ -9282,6 +9285,7 @@ def _collect_plan_error_records(
                 clause_required or (),
                 probe_failures=clause_probe_failures,
                 verify_only_ids=clause_verify_only,
+                clause_facts=clause_facts,
             )
         else:
             clause_errors = clause_coverage_errors(nodes, clauses)
@@ -10599,6 +10603,52 @@ def _format_brief_for_prompt(brief: dict[str, Any]) -> str:
                 f"{entry.get('timeout_s', '')}s "
                 f"(attempts: {entry.get('attempts', '')})"
             )
+            # BACKLOG #160 (F5): the varied retry's per-test output
+            # names where the run stopped — the last test started
+            # is the hang suspect, and the brief says so instead of
+            # carrying dots only. Rendered only when the judge's
+            # diagnostics record carries the field.
+            hanging = entry.get("hanging_test")
+            if isinstance(hanging, str) and hanging:
+                lines.append(
+                    f"  Last test started before the timeout "
+                    f"(hang suspect): {hanging}"
+                )
+    # BACKLOG #160 (F7): brief-side target steering for the
+    # timeout shape. When the brief names NO failing tests and no
+    # test-suspect determination was made, nothing has been shown
+    # defective in the tests — yet at 5d2ec08 verification run 1
+    # the planner spent all 15 re-plan attempts writing only a
+    # test file, cycling through the three guards that bind that
+    # shape, while a legal implementation-write shape existed.
+    # The steering states the bind and names the repair targets:
+    # the implementation files of the unverified clauses, stamped
+    # by the judge (implementation_repair_targets). Rendered only
+    # when the judge stamped targets and the brief is in this
+    # shape; any other brief renders byte-identically to before.
+    repair_targets = brief.get("implementation_repair_targets") or []
+    if (
+        not failing_tests
+        and (timeout_records or conversion)
+        and repair_targets
+    ):
+        lines.append(
+            "Target steering (system): this brief names no "
+            "failing tests — the failure is a timeout, so no test "
+            "has been shown defective and no test file is a "
+            "suspect. A delta that writes only test files is NOT "
+            "a legal repair shape for this brief: it cannot "
+            "satisfy the open clauses' coverage, and an "
+            "\"implements\" declaration on a test-only node is "
+            "rejected. Repair the implementation instead — the "
+            "implementation files of the unverified clauses are "
+            "this delta's targets: "
+            + ", ".join(str(target) for target in repair_targets)
+            + ". Declare those clauses in the \"implements\" "
+            "list of the node that writes the implementation "
+            "file, and re-run the verification on a node that "
+            "declares them under \"verifies\"."
+        )
     probe_failure_records = brief.get("contract_probe_failures") or []
     if probe_failure_records:
         lines.append(
@@ -12960,6 +13010,64 @@ def _stuck_repair_error(
     )
 
 
+def _signature_oscillation(
+    history: list[frozenset],
+) -> tuple[frozenset, frozenset] | None:
+    """The period-2 cycle at the tail of a signature history.
+
+    BACKLOG #160 (F4): returns (A, B) when the last four signatures
+    are A, B, A, B with A != B, else None. The streak detector
+    above cannot see this shape — every alternation resets its
+    streak — yet it is the same stuckness one period wider:
+    verification run 4 at 5d2ec08 alternated a coverage-complete
+    but inapplicable-edit skeleton with an applicable-edit but
+    coverage-partial one (scoped_edit / clause_coverage, A/B/A/B/A)
+    and burned the whole per-call budget without ever merging the
+    two halves.
+    """
+    if len(history) < 4:
+        return None
+    first, second, third, fourth = history[-4:]
+    if first == third and second == fourth and first != second:
+        return first, second
+    return None
+
+
+def _oscillation_repair_error(
+    exc: LLMResponseError,
+    first: frozenset,
+    second: frozenset,
+) -> StuckRepairError:
+    """The escalation raised when a repair loop oscillates (F4).
+
+    The same escalation class the stuck path raises, with the
+    merge instruction the diagnosis named: each half of the cycle
+    held a property the other lacked, so the escaping plan is the
+    conjunction, stated at the point of escalation where the
+    re-plan brief's feedback channels carry it.
+    """
+    def _codes(signature: frozenset) -> str:
+        return ", ".join(
+            sorted({code for code, _node_id, _payload in signature})
+        )
+
+    stuck = StuckRepairError(
+        "Repair loop oscillating: this planning call is cycling "
+        f"between two rejections — ({_codes(first)}) and "
+        f"({_codes(second)}) have now alternated twice "
+        "(A/B/A/B) — each attempt fixes the named rejection and "
+        "regresses the property the other attempt held, so the "
+        "cycle breaks here and the failure escalates to "
+        "re-planning. The escaping plan holds BOTH properties at "
+        "once: emit the shape that satisfied the first rejection "
+        "AND the shape that satisfied the second, merged in a "
+        f"single plan. Last rejection: {exc}"
+    )
+    return _attach_plan_errors(
+        stuck, getattr(exc, "plan_errors", None) or []
+    )
+
+
 def _rejection_error_dicts(exc: BaseException) -> list[dict[str, Any]]:
     """A rejection exception as plain record dicts for the trail.
 
@@ -14087,6 +14195,7 @@ def _call_llm_with_repair(
     clause_verify_only: Collection[str] | None = None,
     attempt_phase: str = "plan",
     test_suspect_files: dict[str, str] | None = None,
+    clause_facts: Any = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Call the LLM and parse the plan, repairing rejected output.
 
@@ -14338,6 +14447,11 @@ def _call_llm_with_repair(
     endorsed_paths: set[str] = set()
     last_signature: frozenset | None = None
     signature_streak = 0
+    # BACKLOG #160 (F4): every counted signature this call, in
+    # order — the period-2 oscillation detector's input (the
+    # streak above resets on each alternation and cannot see a
+    # cycle; see _signature_oscillation).
+    signature_history: list[frozenset] = []
     # Repair stagnation (2026-11-29): behind
     # FREETALON_REPAIR_STAGNATION_ENABLED (default off), a
     # tracker fingerprints each failed attempt in this call
@@ -14403,6 +14517,7 @@ def _call_llm_with_repair(
                 clause_verify_only=clause_verify_only,
                 replan_skeleton=(attempt_phase == "replan_skeleton"),
                 test_suspect_files=test_suspect_files,
+                clause_facts=clause_facts,
             )
             if attempt_phase == "replan_skeleton":
                 payload_error = _replan_skeleton_payload_error(response_text)
@@ -14639,6 +14754,21 @@ def _call_llm_with_repair(
                     if signature_streak >= _STUCK_REPEAT_LIMIT:
                         raise _stuck_repair_error(
                             exc, signature, signature_streak
+                        ) from exc
+                    # BACKLOG #160 (F4): period-2 oscillation —
+                    # A/B/A/B across the call's counted signatures
+                    # is the streak detector's blind spot (each
+                    # alternation resets the streak), so the cycle
+                    # is checked on the full history and broken
+                    # with the same StuckRepairError escalation,
+                    # carrying the merge instruction.
+                    signature_history.append(signature)
+                    oscillation = _signature_oscillation(
+                        signature_history
+                    )
+                    if oscillation is not None:
+                        raise _oscillation_repair_error(
+                            exc, oscillation[0], oscillation[1]
                         ) from exc
             if isinstance(exc, EmptyPlanError):
                 empty_streak += 1
@@ -20359,6 +20489,7 @@ def _replan_from_brief(
         clause_verify_only=verify_only_clause_ids if clauses else None,
         attempt_phase="replan_skeleton",
         test_suspect_files=test_suspect_files or None,
+        clause_facts=brief.get("clause_system_facts"),
     )
     # Campaign build #9, phase 2 + assembly: fill each content-less
     # write node of the accepted delta skeleton with its own call
@@ -20407,6 +20538,7 @@ def _replan_from_brief(
             clause_probe_failures=brief.get("contract_probe_failures"),
             clause_verify_only=verify_only_clause_ids if clauses else None,
             test_suspect_files=test_suspect_files or None,
+            clause_facts=brief.get("clause_system_facts"),
         )
         _restamp_no_change_nodes(assembled_nodes, filled_dicts)
         nodes = assembled_nodes
@@ -20440,7 +20572,9 @@ def _replan_from_brief(
         # to address is part of the run record.
         brief["replan_clause_coverage"] = {
             "required": required_clause_ids,
-            **delta_clause_coverage(nodes, clauses),
+            **delta_clause_coverage(
+                nodes, clauses, clause_facts=brief.get("clause_system_facts")
+            ),
         }
     if metadata.get(CONTRACT_REASK_METADATA_KEY) is not None:
         brief[CONTRACT_REASK_METADATA_KEY] = metadata[
