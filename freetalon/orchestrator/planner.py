@@ -2265,6 +2265,98 @@ _SHELL_SKIP_TOKENS = frozenset({
 _INTERPRETER_SEGMENT_RE = re.compile(r"(?:\n|&&|\|\||;|\|)")
 
 
+def _split_shell_segments(command: str, *, keep_separators: bool = False) -> list[str]:
+    """Split a shell command into segments on UNQUOTED separators.
+
+    BACKLOG #153 (Task C run 3 at f4b8b61): the pre-#153 splitters
+    (``_INTERPRETER_SEGMENT_RE`` and the inline ``re.split`` in
+    ``_non_worktree_interpreter_word``) split on every ``;`` /
+    ``|`` / ``&&`` / ``||`` / newline, including separators inside
+    quoted arguments. A ``python3 -c "import x; assert ..."`` probe
+    therefore shattered into fragments whose unbalanced quotes made
+    ``shlex.split`` fail, and both the interpreter normalizer and
+    the delta verify-command validator silently skipped the one
+    fragment carrying the interpreter token -- the accepted plan
+    kept the bare ``python3`` command and it executed under the
+    system interpreter (ModuleNotFoundError: pydantic), spending a
+    version's budget on an environment-malformed verify node. This
+    splitter tracks single/double quotes and backslash escapes and
+    splits only on separators outside quotes. One exception,
+    pinned by the retry-#15/#26 fixtures: a newline is a segment
+    boundary unless it falls inside DOUBLE quotes -- an
+    unterminated heredoc's payload lines are judged as shell
+    lines (the mangled Flask heredoc's ``@app.route('/health')``
+    line must still surface its path error), while the run-3
+    probe form (a double-quoted ``-c`` argument) keeps its
+    newlines and semicolons inside the quote. With
+    ``keep_separators`` the separators ride as the odd-indexed
+    parts, mirroring ``_INTERPRETER_SEGMENT_SPLIT_RE.split`` so a
+    command reassembles byte-identically apart from rewritten
+    tokens.
+    """
+    parts: list[str] = []
+    buf: list[str] = []
+    i = 0
+    in_single = False
+    in_double = False
+    while i < len(command):
+        ch = command[i]
+        if ch == "\n" and not in_double:
+            parts.append("".join(buf))
+            buf = []
+            if keep_separators:
+                parts.append(ch)
+            i += 1
+            continue
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < len(command):
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(command):
+            buf.append(ch)
+            buf.append(command[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        sep = None
+        if command.startswith("&&", i) or command.startswith("||", i):
+            sep = command[i : i + 2]
+        elif ch in ";|":
+            sep = ch
+        if sep is not None:
+            parts.append("".join(buf))
+            buf = []
+            if keep_separators:
+                parts.append(sep)
+            i += len(sep)
+            continue
+        buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
 # --- Deterministic interpreter normalization (retry #27) ---
 #
 # Measured across retries #25-#27: the model will not copy
@@ -2417,7 +2509,7 @@ def _normalize_bash_interpreters(command: str) -> str:
     if not command:
         return command
     protected = _heredoc_body_spans(command)
-    parts = _INTERPRETER_SEGMENT_SPLIT_RE.split(command)
+    parts = _split_shell_segments(command, keep_separators=True)
     out: list[str] = []
     offset = 0
     for position, part in enumerate(parts):
@@ -3642,7 +3734,7 @@ def _bash_interpreter_errors(
     """
     errors: list[str] = []
     root = resolve_repo_root(repo_root)
-    for segment in _INTERPRETER_SEGMENT_RE.split(command):
+    for segment in _split_shell_segments(command):
         tokens: list[str] = []
         try:
             tokens = shlex.split(segment)
@@ -3721,7 +3813,7 @@ def _non_worktree_interpreter_word(shell: str) -> str | None:
     offending word, or None when every interpreter named is the
     worktree-relative .venv form (or no interpreter is named).
     """
-    for segment in re.split(r"&&|\|\||;|\|", shell):
+    for segment in _split_shell_segments(shell):
         try:
             words = shlex.split(segment)
         except ValueError:
