@@ -257,6 +257,39 @@ def _repeat_writer(node_id, target):
     )
 
 
+def _repeat_sibling(node_id="n2"):
+    """An implements-declaring sibling writing the implementation
+    file (freetalon/logstream/server.py).
+
+    #155 fixture re-pin (documented; the rule was NOT weakened to
+    fit this fixture): the stagnation tests use _repeat_writer as
+    a vehicle so the stagnation gate is the only judge in play,
+    but a LONE implements-declaring test-only writer is itself
+    the #155 v004 violation shape (declared_implements_no_impl_
+    write). With the sibling alongside, the delta's declaring
+    union writes an implementation file, the #155 limb stays
+    silent, and the stagnation gate (which runs first in
+    validate_delta_plan) remains the only judge, exactly as these
+    tests intend. The identical-definitions control does NOT get
+    the sibling: its stagnation verdict depends on the delta's
+    targets staying a subset of the last change's files, and its
+    error returns from the stagnation gate before the #155 limb
+    is reached either way.
+    """
+    return PlanNode(
+        id=node_id,
+        objective="rewrite freetalon/logstream/server.py",
+        assigned_claw="file_writer",
+        inputs={
+            "file_path": "freetalon/logstream/server.py",
+            "content": "x = 1\n",
+            "clauses": {"implements": ["C08"], "verifies": []},
+        },
+        status=PlanStatus.DRAFT,
+        criteria=[{"type": "file_exists"}],
+    )
+
+
 def _writer(node_id, target, content="x = 1\n", status=PlanStatus.COMPLETED):
     return PlanNode(
         id=node_id,
@@ -366,7 +399,9 @@ class TestStagnationDefinitionGate151(unittest.TestCase):
                     stagnation["previous_failing_test_definitions"][test_id],
                 )
             repeat = _repeat_writer("n1", "tests/test_logstream_server.py")
-            self.assertIsNone(judge.validate_delta_plan(brief2, [repeat]))
+            self.assertIsNone(
+                judge.validate_delta_plan(brief2, [repeat, _repeat_sibling()])
+            )
             self.assertIsNone(
                 judge.stagnation_feedback_for(brief2, "anything")
             )
@@ -432,7 +467,9 @@ class TestStagnationDefinitionGate151(unittest.TestCase):
                 for test_id in FAILING_IDS
             }
             repeat = _repeat_writer("n1", "tests/test_logstream_server.py")
-            self.assertIsNone(judge.validate_delta_plan(brief2, [repeat]))
+            self.assertIsNone(
+                judge.validate_delta_plan(brief2, [repeat, _repeat_sibling()])
+            )
 
     def test_stagnation_feedback_renders_in_replan_prompt(self):
         text = planner_module._format_brief_for_prompt(

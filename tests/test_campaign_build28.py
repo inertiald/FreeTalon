@@ -118,13 +118,30 @@ STORE_PROBE_FAILURES = [
 ]
 
 
-def _raw_node(node_id, clauses, depends_on=None):
+def _raw_node(node_id, clauses, depends_on=None, write_target=None):
+    # #155 fixture re-pin (documented; the rule was NOT weakened to
+    # fit this fixture): these fixtures originally abstracted every
+    # step's work away as the command "true", so an
+    # implements-declaring node's written-path union was empty and
+    # the declared-vs-actual limb (declared_implements_no_impl_
+    # write) rejected parses this file requires accepted. The real
+    # arm #36 steps were repair steps that WROTE the files their
+    # clauses name (step_4 the store clauses -> freetalon/pairing/
+    # store.py, named verbatim in STORE_PROBE_FAILURES; step_5 the
+    # server clauses -> freetalon/pairing/server.py). Callers that
+    # model an implementing step now pass write_target and the node
+    # writes that file with a plain redirect -- the minimal real
+    # write form _node_written_paths credits. The clause
+    # declarations under test are byte-identical to before.
+    command = "true"
+    if write_target is not None:
+        command = f"printf 'pass\n' > {write_target}"
     return {
         "id": node_id,
         "objective": f"Step {node_id}",
         "depends_on": depends_on or [],
         "assigned_claw": "bash",
-        "inputs": {"command": "true", "clauses": clauses},
+        "inputs": {"command": command, "clauses": clauses},
         "outputs": [],
         "acceptance": ["The step's effect holds."],
         "criteria": [{"type": "exit_code", "equals": 0}],
@@ -156,11 +173,13 @@ def _attempt2_nodes(step5_implements):
                 "verifies": [],
             },
             ["step_2"],
+            write_target="freetalon/pairing/store.py",
         ),
         _raw_node(
             "step_5",
             {"implements": step5_implements, "verifies": []},
             ["step_3"],
+            write_target="freetalon/pairing/server.py",
         ),
         _raw_node(
             "step_6",
@@ -300,6 +319,7 @@ class TestTruncationNormalization(unittest.TestCase):
                                        "C09-http-api-server-py"],
                         "verifies": [],
                     },
+                    write_target="freetalon/pairing/store.py",
                 ),
                 _raw_node(
                     "step_2",
@@ -495,6 +515,7 @@ class TestReaskRestatesClausesBlock(unittest.TestCase):
                                    "C09-http-api-server-py"],
                     "verifies": [],
                 },
+                write_target="freetalon/pairing/store.py",
             ),
             _raw_node(
                 "step_2",

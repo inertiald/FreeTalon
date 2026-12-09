@@ -4010,6 +4010,65 @@ def _delta_test_write_errors(
     return errors
 
 
+def _delta_declared_implements_errors(
+    nodes: list[PlanNode],
+) -> list[str]:
+    """Reject a delta whose implements declarations write no implementation.
+
+    BACKLOG #155 (keeper adjudication of #154 piece (d), ex-#153
+    diagnosis thread 3): declarations were never checked against
+    written paths -- a node declaring "implements" was exempt from
+    the #149/#152 test-write rules by declaration alone, so the
+    run-1 v004 shape (one implements-declaring node writing ONLY
+    tests/test_logstream_server.py, no implementation file
+    anywhere in the plan) was legal at every gate and the run
+    COMPLETED on a test-only diff. The rule is plan-level (the
+    diagnosis's recommended form): when at least one node declares
+    implements, the union of written paths over the declaring
+    nodes must contain a non-test file.
+
+    Waiver (the adjudication's seam): a declaring node carrying a
+    system repair note (differs_by) is the system's own splice,
+    not a planner declaration -- parse strips any model-emitted
+    differs_by (see parse_planner_response), and the field is
+    written only by the repair path when it splices a measured
+    fix into a copied node, so a note present here is
+    system-stamped by construction and can never be
+    planner-minted. Such nodes are excluded from the declaring
+    set (the standing exemption in the #149/#152 limbs): a
+    test-only delta whose declaring nodes all carry the note --
+    the #149 owned test repair arriving through the system's
+    repair channel -- stays legal. A test-only delta with NO
+    note (run-1 v004) is rejected.
+    """
+    declaring: list[PlanNode] = []
+    for node in nodes:
+        implements, _verifies, declaration_error = node_clause_declaration(node)
+        if declaration_error is None and implements:
+            if getattr(node, "differs_by", ""):
+                continue
+            declaring.append(node)
+    if not declaring:
+        return []
+    written: set[str] = set()
+    for node in declaring:
+        written.update(_node_written_paths(node))
+    if any(not _is_test_file_path(path) for path in written):
+        return []
+    ids = ", ".join(sorted(node.id for node in declaring))
+    paths = ", ".join(sorted(written)) or "no written paths"
+    return [
+        "re-plan delta declares \"implements\" clauses on node(s) "
+        f"{ids} but the written paths of every "
+        f"implements-declaring node are test-only or empty "
+        f"({paths}) -- a delta that claims implementation must "
+        "write at least one non-test (implementation) file "
+        "(declared_implements_no_impl_write, #155); a genuine "
+        "test-only repair is legal only through the system's own "
+        "repair note (differs_by), which the planner cannot mint"
+    ]
+
+
 def _validate_bash_command(
     node: PlanNode, repo_root: str | Path | None = None
 ) -> list[str]:
@@ -8994,6 +9053,7 @@ def _collect_plan_error_records(
             records.extend(suite_records)
     verify_records: list[PlanError] = []
     test_write_records: list[PlanError] = []
+    declared_records: list[PlanError] = []
     clause_records: list[PlanError] = []
     if plan_context == "authored" and clauses is not _CLAUSES_UNSUPPLIED:
         # Campaign build #3: the clause-coverage rule — every
@@ -9049,6 +9109,11 @@ def _collect_plan_error_records(
                 _delta_test_write_errors(nodes, repo_root),
             )
             records.extend(test_write_records)
+            declared_records = _error_records(
+                "declared_implements_no_impl_write",
+                _delta_declared_implements_errors(nodes),
+            )
+            records.extend(declared_records)
         if clause_mode == "delta" and clauses:
             clause_errors = clause_delta_errors(
                 nodes,

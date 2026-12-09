@@ -470,6 +470,24 @@ class TestDeltaTestWrite149(unittest.TestCase):
             "tests/test_logstream_store.py",
             {"implements": ["C05"], "verifies": []},
         )
+        # #155 fixture re-pin (documented; the rule was NOT weakened
+        # to fit this fixture): under the declared-vs-actual limb a
+        # declaration alone no longer owns a test-only delta -- the
+        # owned test repair stays legal only carrying the system's
+        # repair note. The note below is stamped in the repair
+        # path's own form ("node-local repair: ... rewritten in
+        # response to the measured failure at ..."); parse strips
+        # any planner-emitted differs_by, so a note present at this
+        # gate is system-stamped by construction. The shape under
+        # test (a single implements-declaring node writing only the
+        # owned test file) is unchanged. The same shape WITHOUT the
+        # note is pinned rejected in tests/test_backlog_155.py.
+        node.differs_by = (
+            "node-local repair: TestLogStreamStore rewritten in "
+            "response to the measured failure at node-1 "
+            "(tests.test_logstream_store.TestLogStreamStore."
+            "test_windows_as_floats)"
+        )
         self.assertIsNone(judge.validate_delta_plan(brief, [node]))
 
 

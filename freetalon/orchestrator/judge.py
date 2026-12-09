@@ -598,6 +598,52 @@ def _delta_test_write_no_sibling_error(
     return None
 
 
+def _delta_declared_implements_error(
+    new_nodes: list[PlanNode],
+) -> str | None:
+    """BACKLOG #155: declared-vs-actual backstop at the delta gate.
+
+    Mirror of the planner-side declared_implements_no_impl_write
+    limb, read off write_targets_for_node: a delta in which the
+    implements-declaring nodes' written-path union contains no
+    non-test file is rejected -- declarations alone never owned a
+    test-only diff (the f4b8b61 run-1 v004 shape COMPLETED on
+    exactly that). A declaring node carrying a system repair note
+    (differs_by) is excluded from the declaring set: the note is
+    written only by the repair path and parse strips any
+    model-emitted value, so the waiver is bound to the system's
+    own stamped channel and cannot be planner-minted. The #149
+    owned test repair stays legal when it arrives carrying that
+    note; the same shape without one is rejected here.
+    """
+    declaring: list[PlanNode] = []
+    for node in new_nodes:
+        implements, _verifies, declaration_error = node_clause_declaration(node)
+        if declaration_error is None and implements:
+            if getattr(node, "differs_by", ""):
+                continue
+            declaring.append(node)
+    if not declaring:
+        return None
+    written: set[str] = set()
+    for node in declaring:
+        written.update(write_targets_for_node(node))
+    if any(not _is_test_path_j(path) for path in written):
+        return None
+    ids = ", ".join(sorted(node.id for node in declaring))
+    paths = ", ".join(sorted(written)) or "no written paths"
+    return (
+        "re-plan delta declares \"implements\" clauses on node(s) "
+        f"{ids} but the written paths of every "
+        f"implements-declaring node are test-only or empty "
+        f"({paths}) -- a delta that claims implementation must "
+        "write at least one non-test (implementation) file "
+        "(declared_implements_no_impl_write, #155); a genuine "
+        "test-only repair is legal only through the system's own "
+        "repair note (differs_by), which the planner cannot mint"
+    )
+
+
 def _failure_diagnostics(node: PlanNode) -> str:
     """The bounded tail of a failed node's captured output.
 
@@ -1512,6 +1558,9 @@ class Judge:
         no_sibling_error = _delta_test_write_no_sibling_error(new_nodes)
         if no_sibling_error is not None:
             return no_sibling_error
+        declared_error = _delta_declared_implements_error(new_nodes)
+        if declared_error is not None:
+            return declared_error
         if not failed_signatures and not cross_run_records:
             return None
         for node in new_nodes:
