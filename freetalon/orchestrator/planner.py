@@ -16774,6 +16774,38 @@ def _fill_prose_node_payload_chunked(
     return candidate, total_attempts
 
 
+def _fill_test_safety_block(target: str) -> str:
+    """The generated-test safety probe's pass patterns (#157).
+
+    BACKLOG #157 (diagnosis taskc-65e6feb thread 2): a test
+    file's fill faces generated_test_safety_gaps at this fill's
+    gate, but the standing prompt never named its patterns, so
+    first attempts tripped them blind (run 3 at 65e6feb:
+    urlopen without timeout=, then an unconditional HEAD-body
+    json parse). State the probe's three known pass patterns up
+    front, on every attempt of a test-file fill; empty for every
+    other fill, so non-test prompts stay byte-identical.
+    """
+    if not _is_test_file_target(target):
+        return ""
+    return (
+        "GENERATED-TEST SAFETY \u2014 this file is judged by a "
+        "mechanical generated-test safety probe at this fill's "
+        "gate. Write it in the probe's pass patterns from this "
+        "attempt:\n"
+        "  - every urlopen(...) call passes an explicit timeout= "
+        "(for example timeout=5) \u2014 a call without one is "
+        "rejected;\n"
+        "  - a helper that can issue HEAD requests never parses "
+        "a response body as JSON without first checking it is "
+        "non-empty: a HEAD response has no body, so guard the "
+        "parse on the body;\n"
+        "  - shutdown() is called only on a server whose "
+        "serve_forever loop runs in a thread; for a server that "
+        "was never served, call server_close() alone.\n"
+    )
+
+
 def _fill_node_payload(
     node: PlanNode,
     intent: str,
@@ -16842,6 +16874,17 @@ def _fill_node_payload(
     the evidence: whole-file repair fills returned the standing
     files unchanged while the same model, handed the defects
     directly, patched all five.
+
+    BACKLOG #157: the retry prompt carries the CUMULATIVE,
+    deduplicated defect memory of this fill (see seen_errors
+    below) \u2014 every defect from every earlier attempt, not
+    only the last attempt's \u2014 and a test file's prompt
+    states the generated-test safety probe's pass patterns up
+    front (see _fill_test_safety_block). Run 3 at 65e6feb
+    oscillated between two probe gaps for three attempts
+    because attempt N's prompt named only attempt N-1's defect,
+    undeduplicated, so whole-file regeneration traded gaps and
+    never held both fixes at once.
 
     Anchor retry (2026-11-29): the held-out screening's 16
     runs at b99696e measured 3 planner-emission failures, 2 of
@@ -16970,6 +17013,9 @@ def _fill_node_payload(
         if target.endswith(".py")
         else ""
     )
+    # BACKLOG #157: the safety probe's pass patterns ride every
+    # attempt of a test file's fill (see _fill_test_safety_block).
+    test_safety_block = _fill_test_safety_block(target)
     code_under_test_block = ""
     if _is_test_file_target(target):
         code_under_test_block = _code_under_test_block(
@@ -16977,6 +17023,10 @@ def _fill_node_payload(
         )
     errors_block = ""
     last_errors: list[str] = []
+    # BACKLOG #157: every defect this fill has produced so far,
+    # deduplicated, in first-seen order -- the retry prompt's
+    # cumulative memory (see the errors_block build below).
+    seen_errors: list[str] = []
     last_defects: list[str] = []
     # BACKLOG #94: how many attempts of this fill have truncated
     # so far, and whether the CURRENT attempt truncated — the
@@ -17012,6 +17062,7 @@ def _fill_node_payload(
             + f"{existing_block}"
             + f"{code_under_test_block}"
             + (f"{dispatch_block}" if dispatch_block else "")
+            + (f"{test_safety_block}" if test_safety_block else "")
             + f"{errors_block}\n\n"
             f"{form}\n"
             "JSON Output:"
@@ -17242,6 +17293,17 @@ def _fill_node_payload(
                 existing_source=existing_source,
                 errors=last_errors,
             )
+        # BACKLOG #157: cumulative defect memory -- this
+        # attempt's defects join every earlier attempt's,
+        # deduplicated, and the retry prompt carries the whole
+        # set: a defect fixed in an earlier attempt must stay
+        # fixed. Run 3 at 65e6feb traded the urlopen gap for the
+        # HEAD gap and back because attempt N's prompt named
+        # only attempt N-1's defects (listed twice, even --
+        # the probe reports a gap per call site).
+        for error in last_errors:
+            if error not in seen_errors:
+                seen_errors.append(error)
         if last_defects:
             errors_block = "\n\n" + (
                 _repair_patch_shape_repair_block(last_defects)
@@ -17254,10 +17316,21 @@ def _fill_node_payload(
                     ),
                 )
             )
+            errors_block += (
+                "\n\nALL defects seen so far in this fill, "
+                "deduplicated \u2014 fix every one, and do not "
+                "reintroduce a defect an earlier attempt already "
+                "fixed:\n"
+                + "\n".join(f"  - {error}" for error in seen_errors)
+            )
         else:
             errors_block = (
                 "\n\nYour previous payload for this node was REJECTED:\n"
-                + "\n".join(f"  - {error}" for error in last_errors)
+                + "\n".join(f"  - {error}" for error in seen_errors)
+                + "\nThe defects above are ALL defects seen so far "
+                "in this fill, deduplicated \u2014 fix every one, "
+                "and do not reintroduce a defect an earlier "
+                "attempt already fixed."
                 + "\nReturn a corrected payload only."
             )
         if (
