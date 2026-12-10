@@ -19534,6 +19534,65 @@ def _test_suspect_evidence(
     )
 
 
+def _test_not_suspect_evidence(
+    brief: dict[str, Any],
+    test_rel: str,
+    modules: Collection[str],
+) -> str | None:
+    """Why the failing TEST is affirmatively NOT suspect, or None.
+
+    BACKLOG #162 (B3, negative-determination steering;
+    verification #6 diagnosis B): _test_suspect_evidence returning
+    None covers two very different situations -- no evidence at
+    all, and affirmative implementation-side evidence: traceback
+    frames in a module the test exercises, the same evidence that
+    vetoes suspect shape (2) (and rides the #148 handler-exception
+    blocks, which are part of the same diagnostics blob). Only
+    the second is a determination. Run 30's briefs were silent on
+    the point -- the briefs' tracebacks carried frames in
+    freetalon/logstream/server.py (do_GET) all along -- and the
+    planner filled the silence with edits to the (correct) tests
+    in three consecutive versions. This helper names the second
+    situation so _replan_diagnostics can state it in the brief:
+    steering, not a gate.
+    """
+    blob_parts: list[str] = []
+    for node in brief.get("failed_nodes") or []:
+        if isinstance(node, dict):
+            for key in (
+                "diagnostics",
+                "repeated_diagnostic",
+                "error",
+                "implementation_traceback",
+            ):
+                value = node.get(key)
+                if isinstance(value, str) and value:
+                    blob_parts.append(value)
+    blob = "\n".join(blob_parts)
+    if not blob:
+        return None
+    frames = re.findall(r'File "([^"]+)", line \d+', blob)
+    if not frames:
+        return None
+    module_set = {str(module) for module in modules}
+    if not module_set:
+        return None
+
+    def _norm(path_text: str) -> str:
+        return path_text.replace("\\", "/").lstrip("./")
+
+    module_frames = [
+        f for f in frames if any(_norm(f).endswith(m) for m in module_set)
+    ]
+    if not module_frames:
+        return None
+    return (
+        "the failure traceback's frames live in the module(s) the "
+        f"test exercises ({', '.join(sorted(module_set))}) -- the "
+        "implementation raised the failure the test reported"
+    )
+
+
 #: BACKLOG #146 (Bundle 3): the re-plan skeleton prompt budget.
 #: _PLANNER_NUM_CTX (12,288) minus a 2,048-token generation reserve
 #: — a skeleton prompt estimated above this is compacted BEFORE it
@@ -19640,6 +19699,29 @@ def _replan_diagnostics(
             suspect_reason = _test_suspect_evidence(
                 brief, path, entry["file"], modules
             )
+            if suspect_reason is None:
+                # BACKLOG #162 (B3): when the evidence
+                # affirmatively clears the test, say so in the
+                # brief -- silence read as permission in run 30,
+                # whose planner edited correct tests in three
+                # consecutive versions while the implementation's
+                # frames sat in the diagnostics.
+                negative_reason = _test_not_suspect_evidence(
+                    brief, entry["file"], modules
+                )
+                if negative_reason is not None:
+                    # The "test_suspect" KEY stays absent -- its
+                    # presence is the suspect signal consumers
+                    # read (#146/#148 pin exactly that).
+                    entry["not_test_suspect_reason"] = negative_reason
+                    lines.append(
+                        f"  NOT TEST-SUSPECT (system): {entry['file']} "
+                        "was evaluated by the system's test-suspect "
+                        "machinery and was NOT judged defective -- "
+                        f"{negative_reason}. The test is correct; "
+                        "repair the implementation, not the tests. "
+                        f"Do not edit {entry['file']}."
+                    )
             if suspect_reason is not None:
                 entry["test_suspect"] = True
                 entry["test_suspect_reason"] = suspect_reason

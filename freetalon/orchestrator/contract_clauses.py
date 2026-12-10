@@ -3951,6 +3951,25 @@ def _unittest_counts(node: Any) -> tuple[int, int] | None:
     return ran, failed
 
 
+def _node_executes_verification(node: "PlanNode | None") -> bool:
+    """True when the node is a command-executing node (BACKLOG #162, A1).
+
+    The codebase's claw taxonomy: bash / shell_exec nodes run a
+    command (their measurement reflects the run); scaffold /
+    file_writer nodes write content -- their pass measures the
+    write itself, not a behaviour. The claw gate is the same one
+    _node_runs_full_suite and the executor's suite-timeout floor
+    apply; a command-less bash node is rejected at plan
+    validation (_validate_bash_command) and cannot reach a
+    COMPLETED status with a passing measurement, so the claw is
+    the whole test at this layer.
+    """
+    return node is not None and (node.assigned_claw or "") in (
+        "bash",
+        "shell_exec",
+    )
+
+
 def clause_states(
     clauses: list[dict[str, Any]],
     nodes: list["PlanNode"],
@@ -3964,7 +3983,12 @@ def clause_states(
       a non-FAIL measurement. A clause WITH probes is verified by
       its probes plus, when it also has verification nodes, at
       least one of them passing — a probe pass does not excuse a
-      failed verification node.
+      failed verification node, and (BACKLOG #162) neither does a
+      passing sibling: a failed EXECUTING verifier fails the
+      clause when it is the clause's own, and caps it at
+      unverified when it is shared (#147 attribution); and only
+      an executing node can pass as a verifier at all — a write
+      node's pass measures the write, not the behaviour.
     failed — a probe failed, or in-scope verification nodes exist
       and every one of them failed. A full-suite node's failure is
       out-of-scope evidence for any single clause (build #27): it
@@ -4007,11 +4031,33 @@ def clause_states(
             if isinstance(c, dict)
         ) and all(isinstance(c, dict) for c in criteria):
             return False
+        # BACKLOG #162 (A1, executing-verifier requirement): the
+        # #96 exclusion above catches presence-only criteria, but a
+        # scaffold test-authoring / test-editing node in a delta
+        # carries an exit_code criterion -- its "pass" means the
+        # file was written, and it executes no test at all
+        # (verification #6 diagnosis A, property 2: run 31's
+        # test-EDIT node "passed" beside the server runner that
+        # failed in all four versions, and C08-C10 landed verified
+        # on the edit's pass). A node confers verification credit
+        # only when it EXECUTED its verification; write nodes keep
+        # their implement-side role but cannot verify a clause.
+        if not _node_executes_verification(node):
+            return False
         return True
 
     def node_failed(node_id: str) -> bool:
         node = by_id.get(node_id)
         return node is not None and node.status == PlanStatus.FAILED
+
+    # BACKLOG #162: how many clauses each verify node serves --
+    # the attribution fact #147's shared-partial rule and A2's
+    # veto both read. Computed once (coverage is fixed for the
+    # call); #147 computed it per clause inside its own block.
+    verify_clause_count: dict[str, int] = {}
+    for _entry in coverage.values():
+        for _nid in _entry.get("verify") or []:
+            verify_clause_count[_nid] = verify_clause_count.get(_nid, 0) + 1
 
     states: dict[str, dict[str, Any]] = {}
     for clause in clauses:
@@ -4061,10 +4107,6 @@ def clause_states(
         # fails its clause exactly as before.
         shared_partial = False
         if all_verify_failed and not failed_probes:
-            verify_clause_count: dict[str, int] = {}
-            for _entry in coverage.values():
-                for _nid in _entry.get("verify") or []:
-                    verify_clause_count[_nid] = verify_clause_count.get(_nid, 0) + 1
             for _nid in in_scope_verify_ids:
                 if verify_clause_count.get(_nid, 0) < 2:
                     continue
@@ -4078,11 +4120,67 @@ def clause_states(
                         "clause alone"
                     )
                     break
-        if failed_probes or (all_verify_failed and not shared_partial):
+        # BACKLOG #162 (A2, failed-executing-verifier veto): a
+        # clause whose in-scope EXECUTING verifier ran and failed
+        # cannot be verified by a sibling's pass. The docstring
+        # rule -- "a probe pass does not excuse a failed
+        # verification node" -- was defeated through the sibling,
+        # not the probe (diagnosis A, property 3): "failed"
+        # required EVERY in-scope verifier to fail, so one passing
+        # sibling (in run 31, the test-edit node; after A1, any
+        # executing passer) excused the executing runner that
+        # failed in every version. A clause-EXCLUSIVE failed
+        # executing verifier fails the clause -- its failure is
+        # attributable to this clause alone. A SHARED one caps the
+        # clause at unverified under #147's attribution rule (its
+        # single exit code cannot be laid on this clause alone),
+        # regardless of sibling passes. #161's F-B applied this
+        # principle at the promotion step, but the six
+        # verification-#6 mislabels were natively "verified" in
+        # their final versions, one layer below promotion; the
+        # veto lives here, where the credit is first granted.
+        # The veto engages only where a sibling pass exists to
+        # defeat: when EVERY in-scope verifier failed, the
+        # unanimity rule (and #147's softening of it) already
+        # determines the state and its reasons, unchanged.
+        veto_failed_ids = [
+            nid
+            for nid in in_scope_verify_ids
+            if not all_verify_failed
+            and node_failed(nid)
+            and _node_executes_verification(by_id.get(nid))
+            and verify_clause_count.get(nid, 0) < 2
+        ]
+        veto_shared_ids = [
+            nid
+            for nid in in_scope_verify_ids
+            if not all_verify_failed
+            and node_failed(nid)
+            and _node_executes_verification(by_id.get(nid))
+            and verify_clause_count.get(nid, 0) >= 2
+        ]
+        if veto_failed_ids:
+            reasons.append(
+                "executing verification node(s) "
+                + ", ".join(veto_failed_ids)
+                + " ran and failed -- a failed executing verifier "
+                "is not excused by a passing sibling (BACKLOG #162)"
+            )
+        elif veto_shared_ids:
+            reasons.append(
+                "shared executing verification node(s) "
+                + ", ".join(veto_shared_ids)
+                + " ran and failed; the failure is not attributable "
+                "to this clause alone, but a passing sibling does "
+                "not excuse it (BACKLOG #162)"
+            )
+        if failed_probes or veto_failed_ids or (
+            all_verify_failed and not shared_partial
+        ):
             if all_verify_failed and not shared_partial:
                 reasons.append("every verification node failed")
             state = "failed"
-        elif shared_partial:
+        elif shared_partial or veto_shared_ids:
             state = "unverified"
         elif probes and not failed_probes:
             if verify_ids and not any_verify_passed:
