@@ -1,6 +1,7 @@
 """LLM-backed intake pipeline for structured TaskIntent generation."""
 
 from __future__ import annotations
+import hashlib
 import re
 import json
 import os
@@ -11,6 +12,7 @@ from typing import Any, Literal
 
 from pydantic import ValidationError
 
+from ..model_fit import model_fit_report
 from .models import TaskIntent
 from .prompts import INTAKE_SYSTEM_PROMPT
 
@@ -18,11 +20,27 @@ _OLLAMA_BASE_URL = "http://localhost:11434"
 _OLLAMA_MODEL = "gemma-3-abliterated:latest"
 _OPENAI_BASE_URL = "http://localhost:8000/v1"
 _OPENAI_MODEL = "gpt-4o-mini"
-_DEFAULT_TIMEOUT_SECONDS = 60.0
+# INTAKE #32: the default used to be 60.0s. The default model
+# (gemma-3-abliterated) only partially offloads on a 24GB card, so
+# plan-class calls straddled ~60s and each timeout was re-issued
+# 5-7 times by callers -- 359 timed-out calls / ~6 GPU-hours wasted
+# 2026-12-02 -> 2026-12-10 (gpu-blip diagnosis). 900.0 aligns the
+# factory default with what the screening drivers already export
+# (FREETALON_LLM_TIMEOUT_SECONDS=900); the env var still overrides.
+_DEFAULT_TIMEOUT_SECONDS = 900.0
 
 
 class LLMBackendError(RuntimeError):
     """Raised when the configured LLM backend cannot be reached or decoded."""
+
+
+class LLMTimeoutError(LLMBackendError):
+    """Raised when an LLM call exceeds its configured timeout.
+
+    A distinct type so the timeout pattern is named in run output
+    instead of surfacing as a bare socket error or an undifferentiated
+    backend failure (INTAKE #32).
+    """
 
 
 class LLMResponseError(ValueError):
@@ -215,7 +233,18 @@ def _post_json(
     except urllib.error.HTTPError as exc:
         body_text = _decode_response_text(exc.read())
         raise LLMBackendError(f"LLM request failed with HTTP {exc.code}: {body_text}") from exc
+    except TimeoutError as exc:
+        # A slow generation surfaces here as a bare socket timeout
+        # (urllib does not wrap the response-wait timeout); name it
+        # as what it is so the timeout pattern is visible (INTAKE #32).
+        raise LLMTimeoutError(
+            f"LLM request timed out after {timeout_seconds:g}s: {url}"
+        ) from exc
     except urllib.error.URLError as exc:
+        if isinstance(exc.reason, TimeoutError) or "timed out" in str(exc.reason).lower():
+            raise LLMTimeoutError(
+                f"LLM request timed out after {timeout_seconds:g}s: {url}"
+            ) from exc
         raise LLMBackendError(f"LLM request failed: {exc.reason}") from exc
 
     try:
@@ -232,6 +261,66 @@ def _decode_response_text(payload: bytes) -> str:
         return payload.decode("utf-8")
     except UnicodeDecodeError:
         return payload.decode("utf-8", errors="replace")
+
+
+# INTAKE #32: identical re-issue cap for timed-out chat calls. The
+# gpu-blip diagnosis measured callers re-issuing a timed-out plan
+# call 5-7 times, each retry burning a full timeout at partial GPU
+# utilization, until one attempt happened to land under the wire
+# (359 timed-out calls in 63 bursts). The chat transport therefore
+# counts CONSECUTIVE timeouts of the identical call (same URL +
+# payload): once the re-issue cap is spent the call fails loudly
+# with the pattern named, and any further identical call fails
+# immediately without touching the network. A success clears the
+# count; a different payload is a different call. The content
+# pipeline's direct _post_json calls are NOT capped -- this wraps
+# only the orchestrator chat paths (_call_ollama /
+# _call_openai_compatible).
+_MAX_IDENTICAL_TIMEOUT_REISSUES = 2
+_TIMEOUT_REISSUE_COUNTS: dict[str, int] = {}
+
+
+def _timeout_reissue_key(url: str, payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, default=str)
+    return hashlib.sha256(f"{url}\n{canonical}".encode("utf-8")).hexdigest()
+
+
+def _post_chat_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    timeout_seconds: float,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """_post_json for chat calls, with the INTAKE #32 re-issue cap."""
+    key = _timeout_reissue_key(url, payload)
+    spent = _TIMEOUT_REISSUE_COUNTS.get(key, 0)
+    if spent > _MAX_IDENTICAL_TIMEOUT_REISSUES:
+        raise LLMTimeoutError(
+            "LLM chat call aborted before sending: this identical call "
+            f"has already timed out {spent} times in a row at "
+            f"{timeout_seconds:g}s each -- the repeated-timeout re-issue "
+            "pattern (INTAKE #32). The run fails here instead of burning "
+            "another timeout on the same call."
+        )
+    try:
+        response = _post_json(
+            url, payload, timeout_seconds=timeout_seconds, headers=headers
+        )
+    except LLMTimeoutError as exc:
+        count = spent + 1
+        _TIMEOUT_REISSUE_COUNTS[key] = count
+        if count > _MAX_IDENTICAL_TIMEOUT_REISSUES:
+            raise LLMTimeoutError(
+                f"LLM chat call timed out {count} times in a row at "
+                f"{timeout_seconds:g}s each on the identical call -- the "
+                "repeated-timeout re-issue pattern (INTAKE #32). No "
+                "further identical re-issue is allowed; the run fails "
+                "here instead of burning another timeout."
+            ) from exc
+        raise
+    _TIMEOUT_REISSUE_COUNTS.pop(key, None)
+    return response
 
 
 def _extract_json_candidate(raw_text: str) -> str:
@@ -441,7 +530,7 @@ def _call_ollama(settings: LLMSettings, system_prompt: str, user_prompt: str) ->
         # to the pre-redesign one. A generation cut by the ceiling
         # fails parse cheaply instead of filling the context window.
         payload["options"]["num_predict"] = settings.num_predict
-    response = _post_json(
+    response = _post_chat_json(
         f"{_normalize_base_url(settings.base_url)}/api/chat",
         payload,
         timeout_seconds=settings.timeout_seconds,
@@ -469,7 +558,7 @@ def _call_openai_compatible(
             {"role": "user", "content": user_prompt},
         ],
     }
-    response = _post_json(
+    response = _post_chat_json(
         f"{_normalize_base_url(settings.base_url)}/chat/completions",
         payload,
         timeout_seconds=settings.timeout_seconds,
@@ -497,6 +586,128 @@ def call_llm(system_prompt: str, user_prompt: str, settings: LLMSettings | None 
     raise ValueError(f"Unsupported LLM backend: {llm_settings.backend}")
 
 
+# INTAKE #32: run-start model-fit preflight. model_fit.py has long
+# reported partial_offload for /health, but nothing gated a run on
+# it: a default-configured run loaded a model that spills to CPU
+# and discovered the fact as a string of client timeouts. The two
+# LLM run entries (intake_request here, planner.plan_task_intent)
+# consult this first. A model that only partially offloads stops
+# the run immediately with the reason named; every probe failure
+# degrades to "proceed" -- the probe must never be the thing that
+# breaks a run (model_fit's own design rule).
+_PREFLIGHT_PASSED: set[tuple[str, str, str, "int | None"]] = set()
+
+
+def _warm_up_model(settings: LLMSettings, num_ctx: int) -> bool:
+    """Load the configured model at ``num_ctx`` so /api/ps tells the truth.
+
+    A minimal generate with an empty prompt: Ollama loads the runner
+    (weights + KV cache at this context) and generates nothing.
+    Best-effort -- False on any failure, and the caller degrades to
+    proceeding.
+    """
+    payload = {
+        "model": settings.model,
+        "prompt": "",
+        "stream": False,
+        "keep_alive": "5m",
+        "options": {"num_ctx": num_ctx},
+    }
+    body = json.dumps(payload).encode("utf-8")
+    request = urllib.request.Request(
+        f"{_normalize_base_url(settings.base_url)}/api/generate",
+        data=body,
+        method="POST",
+    )
+    request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(
+            request, timeout=min(settings.timeout_seconds, 300.0)
+        ) as response:
+            response.read()
+    except Exception:
+        return False
+    return True
+
+
+def _fit_block_reason(settings: LLMSettings, report: dict[str, Any]) -> str:
+    if report.get("status") == "exceeds_vram":
+        size = report.get("model_bytes")
+        vram = report.get("vram_bytes")
+        sizes = ""
+        if isinstance(size, int) and isinstance(vram, int):
+            sizes = (
+                f" ({size / 2**30:.1f} GiB model vs {vram / 2**30:.1f} GiB "
+                "of VRAM)"
+            )
+        lead = (
+            f"LLM preflight: model {settings.model} exceeds this GPU's "
+            f"VRAM{sizes}, so it would run partially on CPU"
+        )
+    else:
+        resident = report.get("resident_bytes")
+        total = report.get("model_bytes")
+        sizes = ""
+        if isinstance(resident, int) and isinstance(total, int):
+            sizes = (
+                f" ({resident / 2**30:.1f} GiB of {total / 2**30:.1f} GiB "
+                "resident in VRAM, the rest on CPU)"
+            )
+        lead = (
+            f"LLM preflight: model {settings.model} only partially "
+            f"offloads on this GPU{sizes}"
+        )
+    return (
+        f"{lead} -- {report.get('detail', '')}. Plan-class calls on a "
+        "partially-offloaded model straddle the client timeout and "
+        "re-issue in bursts (INTAKE #32), so the run stops before it "
+        "starts. Configure a model that fits fully in VRAM, or a "
+        "smaller num_ctx, and re-run."
+    )
+
+
+def preflight_model_fit(settings: LLMSettings) -> dict[str, Any] | None:
+    """Gate a live run on the configured model actually fitting.
+
+    Returns the fit report when the run may proceed; None when the
+    check does not apply (non-Ollama backend) or cannot decide
+    (probe failure, model absent -- the run's first real call
+    surfaces those honestly). Raises LLMBackendError naming the
+    partial offload when the model only partially offloads or
+    exceeds VRAM. Memoized per (backend, base_url, model, num_ctx)
+    per process: a run pays the probe -- and at most one warm-up
+    load -- once per configuration.
+    """
+    if settings.backend != "ollama":
+        return None
+    key = (settings.backend, settings.base_url, settings.model, settings.num_ctx)
+    if key in _PREFLIGHT_PASSED:
+        return None
+    try:
+        report = model_fit_report(base_url=settings.base_url, model=settings.model)
+    except Exception:
+        return None
+    if report.get("status") in ("partial_offload", "exceeds_vram"):
+        raise LLMBackendError(_fit_block_reason(settings, report))
+    if report.get("status") == "fits" and report.get("resident_bytes") is None:
+        # "fits" from the on-disk size alone (model not loaded): the
+        # loaded footprint -- weights + KV cache at the run's context
+        # + the vision projector -- is what actually spills, so load
+        # the model at the run's context and ask again.
+        num_ctx = settings.num_ctx if settings.num_ctx else 4096
+        if _warm_up_model(settings, num_ctx):
+            try:
+                report = model_fit_report(
+                    base_url=settings.base_url, model=settings.model
+                )
+            except Exception:
+                return None
+            if report.get("status") in ("partial_offload", "exceeds_vram"):
+                raise LLMBackendError(_fit_block_reason(settings, report))
+    _PREFLIGHT_PASSED.add(key)
+    return report
+
+
 def intake_request(raw_request: str, settings: LLMSettings | None = None) -> TaskIntent:
     """Convert a raw user request into a validated TaskIntent."""
     request_text = raw_request.strip()
@@ -504,7 +715,11 @@ def intake_request(raw_request: str, settings: LLMSettings | None = None) -> Tas
         raise ValueError("Raw user request must not be empty.")
 
     llm_settings = settings or LLMSettings.from_env()
-    
+
+    # INTAKE #32: refuse up front if the configured model only
+    # partially offloads on this GPU (see preflight_model_fit).
+    preflight_model_fit(llm_settings)
+
     # Inject Pydantic schema for Ollama JSON schema enforcement
     strict_settings = llm_settings.__class__(
         **{

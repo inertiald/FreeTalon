@@ -62,6 +62,7 @@ from .intake import (
     json_truncation_diagnosis,
     last_transport_metadata,
     parse_json_object,
+    preflight_model_fit,
 )
 from .repo_index import (
     build_repo_index,
@@ -14504,6 +14505,17 @@ def _call_llm_with_repair(
             format_mode="schema",
         )
         planner_schema_owned = True
+    # INTAKE #32: run-start model-fit preflight -- a configured
+    # model that only partially offloads on this GPU stops the
+    # planning call here, before the timeout/re-issue pattern can
+    # form. Converted to LLMResponseError so build #26's invariant
+    # holds: the stop is recorded as this run's planning_failure
+    # (a FAILED plan with the reason named), never an uncaught
+    # exception that kills a driver.
+    try:
+        preflight_model_fit(effective_settings)
+    except LLMBackendError as exc:
+        raise LLMResponseError(str(exc)) from exc
     # Campaign build #11: the skeleton-phase flag, captured before
     # the loop — the empty-plan branch inside it rebinds the local
     # name ``skeleton`` to the grounded-skeleton TEXT (the
