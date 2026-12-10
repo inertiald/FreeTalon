@@ -1203,6 +1203,10 @@ class LoopRunner:
                             goal_key, domain
                         )
                     ),
+                    # BACKLOG #163: the materialized-diff limb
+                    # judges the delta against the tree it would
+                    # land on -- this plan's recorded repo root.
+                    repo_root=(plan.metadata or {}).get("repo_root"),
                 )
                 if rejection is not None and replan_source == "replan_from_brief":
                     # BACKLOG #151 Fix C: a first-hit stagnation
@@ -1252,6 +1256,9 @@ class LoopRunner:
                                 self._memory_store.executed_approach_records(
                                     goal_key, domain
                                 )
+                            ),
+                            repo_root=(plan.metadata or {}).get(
+                                "repo_root"
                             ),
                         )
                 if rejection is not None:

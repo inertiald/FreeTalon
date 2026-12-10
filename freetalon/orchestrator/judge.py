@@ -791,6 +791,170 @@ def _delta_declared_implements_error(
     )
 
 
+# ── BACKLOG #163: the materialized-diff backstop ─────────────────────
+#
+# The three limbs above judge a delta by its DECLARED written paths.
+# Verification #6 run 30 (diagnosis B) showed the seam between the
+# declaration and the fact: its v003/v004 deltas declared a mixed
+# diff (a sibling scaffold node "wrote" freetalon/logstream/
+# server.py), but that node's fill reproduced the standing file
+# byte-for-byte (content_equals_existing), so the transitions were
+# test-only in materialized fact while every declared-form gate
+# passed. The keeper's adjudication (TRACKER #162/#163): #155's
+# accepted split shape differs from run 30's exactly here — a
+# genuine note AND a REAL sibling change — so the acceptance gate
+# must judge the materialized diff, not only the declaration.
+#
+# The materialized diff is computable at this gate: the planner's
+# fills complete before a delta reaches validate_delta_plan (parse
+# materializes edit-form nodes to full content against the standing
+# tree, and the fill loop finishes every prose node), so each
+# scaffold node's final content is on the node, and the tree the
+# delta would land on is the tree on disk. A scaffold target whose
+# composed final content differs from the standing bytes — or that
+# does not exist yet — materializes; one whose composed content is
+# byte-identical does not. Writes whose content this layer cannot
+# prove statically (bash heredocs / redirects / copies, scoped-edit
+# payloads the executor applies) count as materialized: the gate
+# fires only on a fully provable no-op, never on a guess.
+
+_UNKNOWN_CONTENT = object()
+
+
+def _tree_bytes(root: Path, target: str) -> bytes | None:
+    """The standing bytes of one declared target (None = absent).
+
+    Resolved against the repo root exactly as the loop's version
+    snapshots resolve them; an unreadable or non-file path reads
+    as absent, the same stance _snapshot_version_tree takes.
+    """
+    try:
+        resolved = root / target
+        if resolved.is_file():
+            return resolved.read_bytes()
+    except OSError:
+        pass
+    return None
+
+
+def _node_final_content(node: PlanNode) -> Any:
+    """A write node's final content bytes, or _UNKNOWN_CONTENT.
+
+    Only scaffold / file_writer nodes carry their materialized
+    content on the node (parse + the fill loop see to that); every
+    other form's bytes are the executor's to apply, so this layer
+    cannot prove them and must not pretend to.
+    """
+    if (node.assigned_claw or "") not in ("scaffold", "file_writer"):
+        return _UNKNOWN_CONTENT
+    content = (node.inputs or {}).get("content")
+    if isinstance(content, str):
+        return content.encode("utf-8")
+    if isinstance(content, bytes):
+        return content
+    return _UNKNOWN_CONTENT
+
+
+def _materialized_delta_paths(
+    new_nodes: list[PlanNode], repo_root: str | Path
+) -> tuple[set[str], set[str]]:
+    """(declared targets, materialized targets) for one delta.
+
+    Declared targets are the same write_targets_for_node set the
+    declared-form limbs judge. Materialization composes the delta
+    in node order over the standing tree — an earlier node's write
+    is the next node's baseline, mirroring _materialize_plan_edits'
+    sources — and a target materializes when its composed final
+    state differs from the standing bytes (or cannot be proven
+    byte-identical). The net is what the version's tree diff will
+    show; intermediate writes that a later node in the same delta
+    undoes do not count.
+    """
+    root = Path(str(repo_root))
+    declared: set[str] = set()
+    standing: dict[str, bytes | None] = {}
+    composed: dict[str, Any] = {}
+    for node in new_nodes:
+        for target in write_targets_for_node(node):
+            key = target.replace("\\", "/")
+            if key.startswith("./"):
+                key = key[2:]
+            declared.add(key)
+            if key not in standing:
+                standing[key] = _tree_bytes(root, key)
+                composed[key] = standing[key]
+            content = _node_final_content(node)
+            composed[key] = content
+    materialized = {
+        key
+        for key in declared
+        if composed[key] is _UNKNOWN_CONTENT or composed[key] != standing[key]
+    }
+    return declared, materialized
+
+
+def _delta_materialized_implements_error(
+    new_nodes: list[PlanNode], repo_root: str | Path | None
+) -> str | None:
+    """BACKLOG #163 (B1): a delta whose MATERIALIZED diff is
+    test-only must meet the declared test-only bar.
+
+    Runs after the declared-form limbs in validate_delta_plan and
+    fires only on the shape they cannot see: the delta's declared
+    written paths include a non-test (implementation) file — the
+    claim that carried it past #155 — but that write materializes
+    as a byte-identical no-op (content_equals_existing), so the
+    only changes the version would actually make are test files.
+    Such a delta is legal only on the same terms as a declared
+    test-only delta: every node materially writing a test file
+    carries the system's repair note (differs_by — the #156 /
+    repair-splice channel, which the planner cannot mint). A delta
+    that declares no non-test write at all is the declared limbs'
+    case, not this one's, and a delta whose materialized diff is
+    empty changes nothing and is not a test-only diff.
+    """
+    if not repo_root:
+        return None
+    declared, materialized = _materialized_delta_paths(new_nodes, repo_root)
+    if not materialized:
+        return None
+    if any(not _is_test_path_j(path) for path in materialized):
+        return None
+    noop_impl = sorted(
+        path
+        for path in declared
+        if not _is_test_path_j(path) and path not in materialized
+    )
+    if not noop_impl:
+        return None
+    unnoted_writers = [
+        node
+        for node in new_nodes
+        if not getattr(node, "differs_by", "")
+        and any(
+            target.replace("\\", "/").removeprefix("./") in materialized
+            for target in write_targets_for_node(node)
+        )
+    ]
+    if not unnoted_writers:
+        return None
+    ids = ", ".join(sorted(node.id for node in unnoted_writers))
+    tests = ", ".join(sorted(materialized))
+    return (
+        "re-plan delta's declared implementation write(s) "
+        f"{', '.join(noop_impl)} are byte-identical to the standing "
+        "tree (content_equals_existing), so the delta's materialized "
+        f"diff is test-only ({tests}) while node(s) {ids} materially "
+        "write test files carrying no system repair note -- a delta "
+        "whose materialized diff is test-only must meet the same "
+        "bar as a declared test-only delta: a system repair note "
+        "(differs_by) on the test-writing node(s), or an "
+        "implementation write that actually changes the file "
+        "(materialized_test_only_delta, #163)"
+    )
+
+
+
 def _failure_diagnostics(node: PlanNode) -> str:
     """The bounded tail of a failed node's captured output.
 
@@ -1705,6 +1869,7 @@ class Judge:
         new_nodes: list[PlanNode],
         known_failures: set[tuple[Any, ...]] | None = None,
         known_failure_records: list[dict[str, Any]] | None = None,
+        repo_root: str | Path | None = None,
     ) -> str | None:
         """Reject a re-plan that repeats a failed approach without a reason.
 
@@ -1737,6 +1902,12 @@ class Judge:
         ``self.repeat_warnings`` for the loop to record in the new
         plan's metadata. With only the signature set supplied, the
         cross-run check stays signature-strict, as before.
+
+        ``repo_root`` (BACKLOG #163) enables the materialized-diff
+        limb (_delta_materialized_implements_error): the tree the
+        delta would land on, against which each declared write's
+        final content is compared. Callers that do not supply it
+        (direct unit callers) get exactly the declared-form gate.
         """
         failed_signatures: set[tuple[Any, ...]] = set()
         for f in brief.get("failed_nodes", []):
@@ -1768,6 +1939,11 @@ class Judge:
         declared_error = _delta_declared_implements_error(new_nodes)
         if declared_error is not None:
             return declared_error
+        materialized_error = _delta_materialized_implements_error(
+            new_nodes, repo_root
+        )
+        if materialized_error is not None:
+            return materialized_error
         if not failed_signatures and not cross_run_records:
             return None
         for node in new_nodes:
