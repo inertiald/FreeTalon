@@ -3868,26 +3868,107 @@ _WORKTREE_INTERPRETER_WORDS = (
 )
 
 
+# BACKLOG #161 (F-A): trivial prefix wrappers that can stand
+# between a segment's head and its real command word. Verification
+# #5 run 19 at 47d447c: the accepted plan-v003 verify nodes ran
+# ``timeout 60 python3 -m unittest ...`` -- the segment-head check
+# below saw ``timeout``, not an interpreter token, and the bare
+# system python3 EXECUTED (ImportError under /usr/lib/python3.12,
+# ~0.08s per node), spending the version on environment-malformed
+# verify nodes. The wrapper's own arguments are consumed from the
+# table: options with separate values are named per wrapper (short
+# and long forms); an option token carrying ``=`` or an attached
+# value (``-k5``, ``-oL``) is consumed as one token; ``--`` ends the
+# options. ``timeout`` additionally owes one positional -- its
+# DURATION -- before the command word.
+_WRAPPER_VALUE_OPTIONS: dict[str, tuple[frozenset, frozenset]] = {
+    "timeout": (
+        frozenset({"-k", "-s"}),
+        frozenset({"--kill-after", "--signal"}),
+    ),
+    "nice": (frozenset({"-n"}), frozenset({"--adjustment"})),
+    "stdbuf": (
+        frozenset({"-i", "-o", "-e"}),
+        frozenset({"--input", "--output", "--error"}),
+    ),
+    "env": (
+        frozenset({"-u", "-C", "-S"}),
+        frozenset({"--unset", "--chdir", "--split-string"}),
+    ),
+    "xargs": (
+        frozenset({"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"}),
+        frozenset({
+            "--arg-file", "--delimiter", "--eof", "--replace",
+            "--max-lines", "--max-args", "--max-procs", "--max-chars",
+        }),
+    ),
+}
+
+# Wrappers whose first positional is an argument of the wrapper
+# itself, not the command: timeout's DURATION.
+_WRAPPER_POSITIONAL_SKIPS: dict[str, int] = {"timeout": 1}
+
+
+def _skip_wrapper_options(wrapper: str, words: list[str], idx: int) -> int:
+    """Index of the first token after a wrapper's options."""
+    short_opts, long_opts = _WRAPPER_VALUE_OPTIONS[wrapper]
+    while idx < len(words):
+        token = words[idx]
+        if token == "--":
+            return idx + 1
+        if len(token) < 2 or not token.startswith("-"):
+            return idx
+        idx += 1
+        if "=" in token:
+            continue
+        if token in short_opts or token in long_opts:
+            idx += 1  # the option's separate value token
+    return idx
+
+
+def _segment_command_index(words: list[str]) -> int:
+    """Index of a shell segment's effective command word.
+
+    Skips leading ``VAR=value`` assignments, ``env``, and the
+    prefix wrappers in ``_WRAPPER_VALUE_OPTIONS`` (their options,
+    and timeout's DURATION positional). Loops, so wrappers compose
+    (``FOO=1 timeout 60 python3``, ``timeout 60 env FOO=1
+    python3``). Returns ``len(words)`` when the segment names no
+    command.
+    """
+    idx = 0
+    while idx < len(words):
+        token = words[idx]
+        if re.match(r"[A-Za-z_][A-Za-z0-9_]*=", token):
+            idx += 1
+            continue
+        if token not in _WRAPPER_VALUE_OPTIONS:
+            break
+        idx += 1
+        idx = _skip_wrapper_options(token, words, idx)
+        for _ in range(_WRAPPER_POSITIONAL_SKIPS.get(token, 0)):
+            if idx < len(words):
+                idx += 1
+    return idx
+
+
 def _non_worktree_interpreter_word(shell: str) -> str | None:
     """The first command word naming a non-worktree Python interpreter.
 
     Splits the command into shell segments (``&&`` / ``||`` / ``;``
-    / ``|``) and inspects each segment's command word, skipping
-    leading ``VAR=value`` assignments and ``env``. Returns the
-    offending word, or None when every interpreter named is the
-    worktree-relative .venv form (or no interpreter is named).
+    / ``|``) and inspects each segment's effective command word
+    (``_segment_command_index``: leading ``VAR=value`` assignments,
+    ``env``, and trivial prefix wrappers are looked through).
+    Returns the offending word, or None when every interpreter
+    named is the worktree-relative .venv form (or no interpreter
+    is named).
     """
     for segment in _split_shell_segments(shell):
         try:
             words = shlex.split(segment)
         except ValueError:
             continue
-        idx = 0
-        while idx < len(words) and (
-            re.match(r"[A-Za-z_][A-Za-z0-9_]*=", words[idx])
-            or words[idx] == "env"
-        ):
-            idx += 1
+        idx = _segment_command_index(words)
         if idx >= len(words):
             continue
         word = words[idx]

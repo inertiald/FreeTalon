@@ -189,6 +189,69 @@ def _best_version_outcome(
     return min(outcomes, key=_version_rank_key)
 
 
+def _clause_state_records(
+    states: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """A storable copy of one version's clause accounting (#161).
+
+    The run records each executed version's clause states (that
+    version's nodes/probes only) so the verdict can judge the
+    SHIPPED version's own evidence at run end (F-C below) instead
+    of only the final version's.
+    """
+    return {
+        cid: {
+            "state": info["state"],
+            "reasons": list(info.get("reasons") or []),
+            "verify_nodes": list(info.get("verify_nodes") or []),
+        }
+        for cid, info in states.items()
+    }
+
+
+def _shipped_override_gap(
+    final_states: dict[str, dict[str, Any]],
+    shipped_states: dict[str, dict[str, Any]] | None,
+    shipped_version: int | None,
+) -> str | None:
+    """Why the #90 override must not fire for a restored tree (#161).
+
+    None when no earlier version's tree was restored
+    (``shipped_version`` is None -- the ordinary case, premise
+    unchanged) or when the shipped version's own clause accounting
+    shows every clause verified or waived. A clause counts toward
+    the premise when the final accounting waives it (a waiver is a
+    version-independent operator/system record) or the shipped
+    version's own accounting verifies/waives it. Otherwise a
+    human-readable gap suffix for the verdict detail.
+    """
+    if shipped_version is None:
+        return None
+    if shipped_states is None:
+        return (
+            f" -- shipped version {shipped_version} was restored, "
+            "but no clause accounting was recorded for it; the "
+            "terminal escalation does not override the completed "
+            "verification"
+        )
+    offenders = sorted(
+        cid
+        for cid, info in final_states.items()
+        if info["state"] != "waived"
+        and (shipped_states.get(cid) or {}).get("state")
+        not in ("verified", "waived")
+    )
+    if not offenders:
+        return None
+    return (
+        f" -- shipped version {shipped_version} was restored, and "
+        "its own clause accounting does not support the completed "
+        "verification (not verified in the shipped version: "
+        f"{', '.join(offenders)}); the terminal escalation does "
+        "not override"
+    )
+
+
 @dataclass
 class RunResult:
     """Outcome of one loop run."""
@@ -444,6 +507,12 @@ class LoopRunner:
         # version (retry) overwrites its own entry with the newest
         # records, exactly as its measurements accumulate.
         version_outcomes: dict[int, dict[str, Any]] = {}
+        # BACKLOG #161 (F-C): each executed version's clause
+        # accounting (its own nodes/probes only), recorded beside
+        # its outcome facts -- the shipped version's own evidence,
+        # which _finish_run checks before the #90 override may
+        # label a restored tree's run COMPLETED.
+        version_clause_states: dict[int, dict[str, dict[str, Any]]] = {}
         # BACKLOG #90: clause ids verified or waived by ANY version
         # of this run. A re-plan's delta plan replaces the node list,
         # so judging clauses against the final version's nodes alone
@@ -682,6 +751,9 @@ class LoopRunner:
                     for cid, info in _states_now.items()
                     if info["state"] in ("verified", "waived")
                 )
+                version_clause_states[version] = _clause_state_records(
+                    _states_now
+                )
             version_outcomes[version] = {
                 "version": version,
                 "probe_green": sum(
@@ -736,6 +808,7 @@ class LoopRunner:
                 version_measurements_map=version_measurements_map,
                 version_probe_results=version_probe_results,
                 version_snapshots=version_snapshots,
+                version_clause_states=version_clause_states,
                 repair_candidate_versions=repair_candidate_versions,
                 lineage_recorder=lineage,
             )
@@ -1352,6 +1425,7 @@ class LoopRunner:
             shipping=shipping,
             lineage_recorder=lineage_recorder,
             prior_verified_clause_ids=verified_clause_ids,
+            version_clause_states=version_clause_states,
             unresolved_behavioural_timeouts=sorted(
                 {
                     _nid
@@ -1493,6 +1567,8 @@ class LoopRunner:
         lineage_recorder: LineageRecorder | None = None,
         prior_verified_clause_ids: set[str] | None = None,
         unresolved_behavioural_timeouts: list[str] | None = None,
+        version_clause_states: dict[int, dict[str, dict[str, Any]]]
+        | None = None,
     ) -> RunResult:
         """Evaluate the goal, write the summary, and build the result."""
         measurements = self._run_store.read_measurements(run_id)
@@ -1500,6 +1576,21 @@ class LoopRunner:
             measurements = [n.measurement for n in plan.nodes if n.measurement]
 
         elapsed_s = time.monotonic() - started
+        # BACKLOG #161 (F-C): when shipping restored an earlier
+        # version's tree, the shipped tree is that version's, not
+        # the final plan's -- resolve its recorded clause
+        # accounting so the verdict's override premise is checked
+        # against the tree that actually ships. No restore (or a
+        # finish path that never settled shipping) leaves both
+        # None and the premise exactly as before.
+        _shipped_clause_states: dict[str, dict[str, Any]] | None = None
+        _shipped_version: int | None = None
+        if shipping is not None and shipping.get("restored"):
+            _sv = shipping.get("shipped_version")
+            if isinstance(_sv, int) and _sv != version:
+                _shipped_version = _sv
+                if version_clause_states is not None:
+                    _shipped_clause_states = version_clause_states.get(_sv)
         goal_verdict, goal_detail = self._evaluate_goal(
             contract,
             plan,
@@ -1508,6 +1599,8 @@ class LoopRunner:
             escalation,
             prior_verified_clause_ids=prior_verified_clause_ids,
             unresolved_behavioural_timeouts=unresolved_behavioural_timeouts,
+            shipped_clause_states=_shipped_clause_states,
+            shipped_version=_shipped_version,
         )
         # BACKLOG #141 (from the #140 diagnosis): a gate pause
         # that reaches _finish_run is finishing in this call --
@@ -2120,6 +2213,8 @@ class LoopRunner:
         version_measurements_map: dict[int, list[dict[str, Any]]],
         version_probe_results: dict[int, list[dict[str, Any]]],
         version_snapshots: dict[int, dict[str, bytes | None]],
+        version_clause_states: dict[int, dict[str, dict[str, Any]]]
+        | None = None,
         repair_candidate_versions: set[int],
         lineage_recorder: LineageRecorder | None = None,
     ) -> dict[str, Any] | None:
@@ -2356,6 +2451,20 @@ class LoopRunner:
         version_probe_results[candidate_version] = [
             dict(record) for record in probe_results_list
         ]
+        # BACKLOG #161 (F-C): the candidate's own clause accounting
+        # -- the parent plan's nodes (the repair executed no plan
+        # nodes) judged by the candidate's fresh probe run -- so a
+        # shipped repair candidate faces the same shipped-tree
+        # premise as any restored version.
+        _candidate_clauses = clauses_from_metadata(plan.metadata)
+        if _candidate_clauses and version_clause_states is not None:
+            version_clause_states[candidate_version] = (
+                _clause_state_records(
+                    clause_states(
+                        _candidate_clauses, plan.nodes, probe_results_list
+                    )
+                )
+            )
         version_measurements_map[candidate_version] = []
         version_outcomes[candidate_version] = outcome
         snapshot = self._snapshot_version_tree(plan, declared_targets_all)
@@ -2529,6 +2638,8 @@ class LoopRunner:
         *,
         prior_verified_clause_ids: set[str] | None = None,
         unresolved_behavioural_timeouts: list[str] | None = None,
+        shipped_clause_states: dict[str, dict[str, Any]] | None = None,
+        shipped_version: int | None = None,
     ) -> tuple[str, str]:
         """Evaluate the goal: base measures, then the clause gate.
 
@@ -2588,9 +2699,38 @@ class LoopRunner:
         # the run already checked. Promotion is from "unverified"
         # only: a clause the final probes or final verification
         # nodes fail stays failed.
+        #
+        # BACKLOG #161 (F-B): promotion restores a clause only when
+        # the final version's evidence about it is silence. When
+        # the final version DID run one of the clause's in-scope
+        # verification nodes and it failed, the final evidence is a
+        # failure the #147 shared-node granularity softened to
+        # "unverified" (a shared verifier's single exit code cannot
+        # be attributed to one clause) -- restoring the clause from
+        # an earlier version labelled 9 of verification #5's runs
+        # COMPLETED over a final verifier that was still failing,
+        # the sample's strict-mislabel mechanism. Such a clause
+        # stays unverified. A clause whose verifier the final
+        # version dropped, or whose only failed verifier is an
+        # out-of-scope full-suite node (never listed in
+        # verify_nodes), still promotes exactly as before.
+        _final_node_status = {node.id: node.status for node in plan.nodes}
         for _cid in _prior_verified:
             _info = states.get(_cid)
             if _info is not None and _info["state"] == "unverified":
+                _ran_failed = [
+                    _nid
+                    for _nid in (_info.get("verify_nodes") or [])
+                    if _final_node_status.get(_nid) == PlanStatus.FAILED
+                ]
+                if _ran_failed:
+                    _info["reasons"] = list(_info.get("reasons") or []) + [
+                        "not restored from an earlier version: "
+                        "final-version verification node(s) "
+                        + ", ".join(_ran_failed)
+                        + " ran and failed"
+                    ]
+                    continue
                 _info["state"] = "verified"
                 _info["reasons"] = list(_info.get("reasons") or []) + [
                     "verified by an earlier plan version of this run"
@@ -2624,6 +2764,25 @@ class LoopRunner:
             return VERDICT_PARTIAL, detail
         if verdict == VERDICT_FAIL and kind in ("escalation", "plan_failed"):
             if not failed and not unverified:
+                # BACKLOG #161 (F-C): the conversion's premise --
+                # "every contract clause verified or waived" -- is
+                # judged on the final plan plus cross-version
+                # promotion. When the run shipped an earlier
+                # version's restored tree, the premise must ALSO
+                # hold for the shipped version's own accounting:
+                # verification #5 run 19 shipped v1 restored (its
+                # server verifier had timed out and never passed)
+                # on clause evidence earned by later versions, and
+                # was labelled COMPLETED at 6/22. A restored tree
+                # whose own accounting does not support the premise
+                # ends the run inconclusive/partial, not PASS.
+                _ship_gap = _shipped_override_gap(
+                    states, shipped_clause_states, shipped_version
+                )
+                if _ship_gap is not None:
+                    if kind == "escalation":
+                        return VERDICT_INCONCLUSIVE, detail + _ship_gap
+                    return VERDICT_PARTIAL, detail + _ship_gap
                 # BACKLOG #90: every clause stands verified or
                 # waived and the final probes do not fail any of
                 # them -- the run's checks are green, so a terminal
