@@ -390,6 +390,23 @@ def _attach_test_suspect_repair_notes(
     return exc
 
 
+def _attach_declaration_self_repairs(
+    exc: LLMResponseError, records: Collection[dict[str, Any]]
+) -> LLMResponseError:
+    """Attach this attempt's declaration self-repairs to a rejection.
+
+    BACKLOG #164 (A-4): parse annotates a mechanically derivable
+    missing "implements" declaration and re-validates (see
+    _derivable_implements_annotations); when the re-validation
+    still rejects, the annotations ride the exception on the
+    _attach_intent_corrections channel, so the repair round's
+    record shows the declarations were already derived and the
+    model is not asked to re-derive them.
+    """
+    exc.declaration_self_repairs = list(records)  # type: ignore[attr-defined]
+    return exc
+
+
 def _single_error_rejection(code: str, message: str, stage: str) -> LLMResponseError:
     """An LLMResponseError carrying exactly one structured record."""
     return _attach_plan_errors(
@@ -1831,6 +1848,11 @@ def parse_planner_response(
         test_suspect_repair_notes = _stamp_test_suspect_repair_notes(
             nodes, test_suspect_files
         )
+    # BACKLOG #164 (A-4): this parse's declaration self-repairs,
+    # stamped into the metadata on acceptance and attached to
+    # the rejection otherwise (the system-correction channel the
+    # stamps above established).
+    declaration_self_repairs: list[dict[str, Any]] = []
     relabeled_nodes = _relabel_nodes_for_errors(nodes, id_labels)
     records, cheap = _collect_plan_error_records(
         relabeled_nodes,
@@ -1847,6 +1869,7 @@ def parse_planner_response(
         clause_probe_failures=clause_probe_failures,
         clause_verify_only=clause_verify_only,
         clause_facts=clause_facts,
+        test_suspect_files=test_suspect_files,
     )
     records = contract_records + records
     if skeleton:
@@ -1856,6 +1879,58 @@ def parse_planner_response(
         # edit form is pre-filled and needs no intent.
         records = records + _skeleton_intent_basic_records(relabeled_nodes)
     records = records + _method_surface_records(relabeled_nodes, clauses)
+    if records and all(
+        record.code == "test_write_in_delta" for record in records
+    ):
+        # BACKLOG #164 (A-4): the rejection is SOLELY a missing
+        # "implements" declaration (the test_write_in_delta
+        # class) -- verification #7 run 23 died terminally on ONE
+        # such omission. When every offending node's declaration
+        # is mechanically derivable from its own writes (its
+        # "verifies" declaration), the system annotates it and
+        # re-validates ONCE, here, before the rejection counts:
+        # a clean re-validation accepts, with the annotations
+        # recorded in the plan metadata below; anything else
+        # raises the ORIGINAL rejection with the attempt
+        # attached. A non-derivable omission never reaches the
+        # annotation -- the rejection stands exactly as today.
+        annotations = _derivable_implements_annotations(
+            relabeled_nodes, repo_root, clauses, clause_required
+        )
+        if annotations is not None:
+            declaration_self_repairs = _apply_implements_annotations(
+                nodes, id_labels, annotations
+            )
+            retry_nodes = _relabel_nodes_for_errors(nodes, id_labels)
+            retry_records, retry_cheap = _collect_plan_error_records(
+                retry_nodes,
+                repo_root,
+                goal_text,
+                workspace,
+                index=index,
+                modules=module_cache,
+                contract=effective_contract,
+                clauses=(
+                    clauses if clauses is not None else _CLAUSES_UNSUPPLIED
+                ),
+                skeleton=skeleton,
+                clause_mode=clause_mode,
+                clause_required=clause_required,
+                clause_probe_failures=clause_probe_failures,
+                clause_verify_only=clause_verify_only,
+                clause_facts=clause_facts,
+                test_suspect_files=test_suspect_files,
+            )
+            retry_records = contract_records + retry_records
+            if skeleton:
+                retry_records = retry_records + _skeleton_intent_basic_records(
+                    retry_nodes
+                )
+            retry_records = retry_records + _method_surface_records(
+                retry_nodes, clauses
+            )
+            if not retry_records:
+                records, cheap = retry_records, retry_cheap
     if records:
         rejection = _numbered_rejection(records, cheap=cheap)
         if intent_corrections:
@@ -1869,6 +1944,10 @@ def parse_planner_response(
         if test_suspect_repair_notes:
             _attach_test_suspect_repair_notes(
                 rejection, test_suspect_repair_notes
+            )
+        if declaration_self_repairs:
+            _attach_declaration_self_repairs(
+                rejection, declaration_self_repairs
             )
         raise rejection
 
@@ -1923,6 +2002,15 @@ def parse_planner_response(
     if test_suspect_repair_notes:
         metadata[TEST_SUSPECT_REPAIR_NOTES_METADATA_KEY] = (
             test_suspect_repair_notes
+        )
+    # The declaration self-repairs key is system-owned the
+    # same way (BACKLOG #164, A-4): stamped from this parse's
+    # own annotations -- a model-supplied value under it never
+    # survives, and a parse that repaired nothing carries none.
+    metadata.pop(DECLARATION_SELF_REPAIRS_METADATA_KEY, None)
+    if declaration_self_repairs:
+        metadata[DECLARATION_SELF_REPAIRS_METADATA_KEY] = (
+            declaration_self_repairs
         )
 
     return nodes, metadata
@@ -4164,6 +4252,85 @@ def _stamp_test_suspect_repair_notes(
     return stamped
 
 
+def _delta_suspect_binding_errors(
+    nodes: list[PlanNode],
+    test_suspect_files: dict[str, str] | None,
+) -> list[str]:
+    """BACKLOG #164 (A-3): a standing test-suspect determination
+    binds the repair aim to the test (planner-side limb; the
+    judge's acceptance gate carries the backstop of the same
+    name).
+
+    The determinations are the system's own, computed by
+    _replan_diagnostics from this run's measurements and handed
+    to the parse by replan_from_brief: a file judged test-suspect
+    is a generated test the system believes is itself defective,
+    and the #156 note channel exists to authorize its repair.
+    Verification #7 run 17 spent ~15 attempts editing the
+    exercised implementation against the same defect shape
+    another run's determination had judged test-suspect -- the
+    determination, when made, was advisory text the planner
+    could walk past. This limb binds it at the parse: a delta
+    that writes implementation files but does NOT write any
+    recorded suspect test file is rejected. A delta including a
+    suspect file (with or without implementation writes) is the
+    determined repair and passes; a delta writing no
+    implementation file is the other limbs' case.
+
+    Expiry / overturn, stated plainly: the determination is
+    recomputed fresh for every brief from the run's newest
+    measurements -- evidence that clears the test (its suspect
+    entry disappears) ends the binding at the next brief. Within
+    a brief there is no override; that is what binding means.
+    This is a binding of EXISTING determinations only -- no new
+    classifier is introduced here.
+    """
+    if not test_suspect_files:
+        return []
+    targets: set[str] = set()
+    for node in nodes:
+        targets.update(_node_written_paths(node))
+
+    def _matches(target: str, suspect: str) -> bool:
+        normalized = target.replace("\\", "/").removeprefix("./")
+        key = suspect.replace("\\", "/").removeprefix("./")
+        return (
+            normalized == key
+            or normalized.endswith("/" + key)
+            or key.endswith("/" + normalized)
+        )
+
+    if any(
+        _matches(target, suspect)
+        for target in targets
+        for suspect in test_suspect_files
+    ):
+        return []
+    impl_targets = sorted(
+        target for target in targets if not _is_test_file_path(target)
+    )
+    if not impl_targets:
+        return []
+    files = ", ".join(sorted(test_suspect_files))
+    reasons = "; ".join(
+        sorted({reason for reason in test_suspect_files.values() if reason})
+    )
+    return [
+        "re-plan delta writes implementation file(s) "
+        + ", ".join(impl_targets)
+        + f" but does not write {files}, which the standing "
+        "test-suspect determination names as the repair target"
+        + (f" ({reasons})" if reasons else "")
+        + " -- the determination binds the repair aim to the "
+        "test: include the suspect test file's repair in the "
+        "delta, or leave the implementation alone "
+        "(suspect_determination_binding, #164); the determination "
+        "is recomputed from the run's newest measurements on the "
+        "next brief, and evidence that clears the test ends the "
+        "binding there"
+    ]
+
+
 def _delta_test_write_errors(
     nodes: list[PlanNode], repo_root: str | Path | None = None
 ) -> list[str]:
@@ -4243,6 +4410,142 @@ def _delta_test_write_errors(
                     "under \"implements\" (inputs.clauses)"
                 )
     return errors
+
+
+def _derivable_implements_annotations(
+    nodes: list[PlanNode],
+    repo_root: str | Path | None,
+    clauses: Any,
+    clause_required: Any = None,
+) -> list[tuple[PlanNode, list[str]]] | None:
+    """BACKLOG #164 (A-4): the mechanically derivable missing
+    "implements" declarations in a delta, or None.
+
+    Mirrors _delta_test_write_errors' offender predicate exactly:
+    a node that limb would flag -- a verify-labelled test write
+    (an EXISTING test target, or a NEW one whose verified clauses
+    no sibling implements) with no "implements" declaration and
+    no system repair note. The missing declaration is derivable
+    when the plan itself owns the fact the label would state:
+    the node's own "verifies" names clauses that are at once
+    frozen contract clauses, members of the brief's uncovered
+    (open) set, and already implemented by a sibling node in
+    the same delta (run 23's shape exactly: the test node
+    verified C05-windows, an open clause its store.py sibling
+    implemented) -- implements := those clauses. Any leg
+    missing -- no contract, no open set, a clause nobody
+    implements -- and nothing is derivable: the lone
+    verify-labelled rewrite (the #149 shape) and the bare
+    contract-less parse (the #156 fixture) keep today's
+    rejection.
+
+    Returns the (node, derived ids) pairs when at least one
+    offender exists and EVERY offender is derivable; None when
+    there is nothing to repair or any offender is underivable --
+    the rejection then stands exactly as today.
+    """
+    if not clauses:
+        # No contract was supplied to this parse: there is no
+        # clause universe to derive against, so no omission in
+        # it is mechanically derivable.
+        return None
+    frozen_ids = {
+        str(clause.get("id"))
+        for clause in clauses
+        if isinstance(clause, dict) and clause.get("id")
+    }
+    # The brief's uncovered clauses (clause_required, the open
+    # set this delta must address): the diagnosis names them as
+    # the annotation's source. No open set -- a bare parse, an
+    # authored plan -- derives nothing (the #156 fixture's
+    # clause_required=[] parse keeps today's rejection).
+    required_ids = {str(clause_id) for clause_id in clause_required or ()}
+    if not required_ids:
+        return None
+    annotations: list[tuple[PlanNode, list[str]]] = []
+    for node in nodes:
+        all_targets = sorted(
+            path
+            for path in _node_written_paths(node)
+            if _is_test_file_path(path)
+        )
+        if not all_targets:
+            continue
+        implements, verifies, declaration_error = node_clause_declaration(node)
+        if declaration_error is None and implements:
+            continue
+        if getattr(node, "differs_by", ""):
+            continue
+        existing = [
+            path for path in all_targets if _path_exists_on_disk(path, repo_root)
+        ]
+        new_targets = [path for path in all_targets if path not in existing]
+        offender = bool(existing)
+        if new_targets and verifies:
+            sibling_implements = _sibling_implemented_clauses(nodes, node)
+            if not (set(verifies) & sibling_implements):
+                offender = True
+        if not offender:
+            continue
+        # The derivation: implements := the node's verified
+        # clauses that a SIBLING node in this same delta already
+        # implements -- the plan owns the implementation work
+        # for those clauses, so the test node's missing label
+        # is paperwork (run 23: the store.py sibling implemented
+        # C05-windows, the clause the test node verified). A
+        # verified clause nobody implements derives nothing --
+        # the lone verify-labelled rewrite (the #149 shape)
+        # stays rejected.
+        sibling_implements = _sibling_implemented_clauses(nodes, node)
+        derived = [
+            clause_id
+            for clause_id in verifies
+            if clause_id in frozen_ids
+            and clause_id in required_ids
+            and clause_id in sibling_implements
+        ]
+        if not derived:
+            return None
+        annotations.append((node, derived))
+    return annotations or None
+
+
+def _apply_implements_annotations(
+    nodes: list[PlanNode],
+    id_labels: dict[str, str],
+    annotations: list[tuple[PlanNode, list[str]]],
+) -> list[dict[str, Any]]:
+    """Annotate derived "implements" declarations onto the REAL
+    nodes (BACKLOG #164, A-4).
+
+    The derivation judged the relabeled copies parse validates
+    (original model ids); the annotations belong on the returned
+    nodes (normalized ids), mapped back through id_labels. The
+    records name the ORIGINAL ids, like every other parse record.
+    """
+    inverse = {original: normalized for normalized, original in id_labels.items()}
+    by_id = {node.id: node for node in nodes}
+    records: list[dict[str, Any]] = []
+    for relabeled_node, derived in annotations:
+        real = by_id.get(inverse.get(relabeled_node.id, relabeled_node.id))
+        if real is None:
+            continue
+        inputs = dict(real.inputs or {})
+        declaration = dict(inputs.get("clauses") or {})
+        declaration["implements"] = sorted(
+            {str(item) for item in declaration.get("implements") or []}
+            | set(derived)
+        )
+        inputs["clauses"] = declaration
+        real.inputs = inputs
+        records.append(
+            {
+                "node": relabeled_node.id,
+                "implements_added": list(derived),
+                "derived_from": "verifies",
+            }
+        )
+    return records
 
 
 def _delta_declared_implements_errors(
@@ -8207,6 +8510,15 @@ CLAUSE_ID_NORMALIZATIONS_METADATA_KEY = "clause_id_normalizations"
 #: value a model payload carried under it.
 TEST_SUSPECT_REPAIR_NOTES_METADATA_KEY = "test_suspect_repair_notes"
 
+#: Plan metadata key for the declaration self-repairs (BACKLOG
+#: #164, A-4): one entry per delta node whose missing
+#: "implements" declaration parse derived from the node's own
+#: "verifies" declaration and annotated before re-validating --
+#: {node, implements_added, derived_from}. System-owned like
+#: the keys above: parse stamps it from its own repairs and
+#: clears any value a model payload carried under it.
+DECLARATION_SELF_REPAIRS_METADATA_KEY = "declaration_self_repairs"
+
 #: Validator codes that judge a write node's payload. At the
 #: skeleton phase their records against a content-less write node
 #: are dropped (see _collect_plan_error_records); at the fill
@@ -8977,6 +9289,7 @@ def _collect_plan_error_records(
     clause_verify_only: Collection[str] | None = None,
     extra_written: Collection[str] | None = None,
     clause_facts: Any = None,
+    test_suspect_files: dict[str, str] | None = None,
 ) -> tuple[list[PlanError], bool]:
     """Collect EVERY plan validation error as structured records.
 
@@ -9360,6 +9673,11 @@ def _collect_plan_error_records(
                 _delta_declared_implements_errors(nodes),
             )
             records.extend(declared_records)
+            suspect_binding_records = _error_records(
+                "suspect_determination_binding",
+                _delta_suspect_binding_errors(nodes, test_suspect_files),
+            )
+            records.extend(suspect_binding_records)
         if clause_mode == "delta" and clauses:
             clause_errors = clause_delta_errors(
                 nodes,
@@ -9428,6 +9746,11 @@ def _collect_plan_error_records(
     scoped_records = [
         record for record in records if record.code == "scoped_edit"
     ]
+    suspect_binding_records = [
+        record
+        for record in records
+        if record.code == "suspect_determination_binding"
+    ]
     cheap = (
         bool(records)
         and len(standin_records)
@@ -9439,6 +9762,7 @@ def _collect_plan_error_records(
         + len(test_write_records)
         + len(declared_records)
         + len(scoped_records)
+        + len(suspect_binding_records)
         + len(clause_records)
         == len(records)
     )
@@ -10581,6 +10905,15 @@ def _format_brief_for_prompt(brief: dict[str, Any]) -> str:
         lines.append(
             f"Re-plan failure feedback (system): {replan_feedback}"
         )
+    # BACKLOG #164 (A-1): the judge's repair-noop feedback --
+    # a previous re-plan version declared repair targets and
+    # materialized no change on them, and the judge counted it
+    # a failed attempt (see note_repair_noop). Rendered only
+    # when stamped; a brief without it renders byte-identically
+    # to before.
+    repair_noop_feedback = brief.get("repair_noop_feedback")
+    if isinstance(repair_noop_feedback, str) and repair_noop_feedback:
+        lines.append(repair_noop_feedback)
     # Regression facts (campaign build #18): the judge's computed
     # record of checks that were green in an earlier plan version
     # and are red in the version this brief answers — ground the
@@ -17215,65 +17548,90 @@ def _fill_node_payload(
     repair_patch = _is_repair_patch_fill(
         node, intent, existing_source, attempt_phase
     )
-    if repair_patch:
-        form = (
-            "REPAIR FILL — this node repairs a diagnosed defect "
-            "in the file as it stands (its current content is "
-            "given above). Although the skeleton declared "
-            'content_intent "whole_file", repair fills are '
-            "executed in patch form (campaign build #30): return "
-            '{"edits": [{"search": "<text copied exactly from '
-            'the current file>", "replace": "<the new text>"}]} '
-            "— targeted scoped edits that fix the defect named "
-            "in this node's objective and overwrite "
-            "justification. Every search text must be copied "
-            "character-for-character from the current file and "
-            "occur exactly once in it; widen a search text with "
-            "more surrounding lines until it is unique. Do NOT "
-            "return the whole file. An edit whose \"replace\" "
-            'is identical to its "search" declares that text '
-            "needs no change; on a repair node such a "
-            "declaration is NOT accepted — the file as it "
-            "stands is the file that fails, and a payload that "
-            "changes nothing FAILS this node."
+    # The three fill forms (payload-envelope instructions),
+    # one per fill STRATEGY, built unconditionally so a stalled
+    # fill can be re-aimed at a different representation
+    # mid-fill (BACKLOG #164, A-2; see the stall handling in
+    # the attempt loop below). "whole_file": the complete-
+    # content envelope. "edits": the patch envelope -- the
+    # repair form for a repair fill, the edits/anchor form
+    # otherwise.
+    _repair_form = (
+        "REPAIR FILL \u2014 this node repairs a diagnosed defect "
+        "in the file as it stands (its current content is "
+        "given above). Although the skeleton declared "
+        'content_intent "whole_file", repair fills are '
+        "executed in patch form (campaign build #30): return "
+        '{"edits": [{"search": "<text copied exactly from '
+        'the current file>", "replace": "<the new text>"}]} '
+        "\u2014 targeted scoped edits that fix the defect named "
+        "in this node's objective and overwrite "
+        "justification. Every search text must be copied "
+        "character-for-character from the current file and "
+        "occur exactly once in it; widen a search text with "
+        "more surrounding lines until it is unique. Do NOT "
+        "return the whole file. An edit whose \"replace\" "
+        'is identical to its "search" declares that text '
+        "needs no change; on a repair node such a "
+        "declaration is NOT accepted \u2014 the file as it "
+        "stands is the file that fails, and a payload that "
+        "changes nothing FAILS this node."
+    )
+    _content_form = (
+        'Return {"content": "<the complete file content>"} \u2014 '
+        "the whole file, every definition, no elisions, no "
+        "placeholders."
+    )
+    if target.lower().endswith(".md"):
+        # BACKLOG #94: a prose file's content is bounded only
+        # by what the model decides to enumerate, and the
+        # waitlist CONTRACT's open-ended "record each choice"
+        # instruction made DECISIONS.md fills enumerate
+        # hypothetical silences until the generation limit
+        # truncated them mid-JSON (55-66K chars, every
+        # r2-02 run). Code fills are bounded by the API they
+        # implement; prose fills get an explicit conciseness
+        # bound in the first-attempt form instead.
+        _content_form += (
+            " This target is a prose document: keep it "
+            "concise \u2014 one short entry per point the spec "
+            "actually raises, a few lines each, and do not "
+            "enumerate hypothetical questions the spec does "
+            "not raise. Target a complete file well under "
+            "12,000 characters."
         )
-    elif intent in ("create", "whole_file"):
-        form = (
-            'Return {"content": "<the complete file content>"} — '
-            "the whole file, every definition, no elisions, no "
-            "placeholders."
-        )
-        if target.lower().endswith(".md"):
-            # BACKLOG #94: a prose file's content is bounded only
-            # by what the model decides to enumerate, and the
-            # waitlist CONTRACT's open-ended "record each choice"
-            # instruction made DECISIONS.md fills enumerate
-            # hypothetical silences until the generation limit
-            # truncated them mid-JSON (55-66K chars, every
-            # r2-02 run). Code fills are bounded by the API they
-            # implement; prose fills get an explicit conciseness
-            # bound in the first-attempt form instead.
-            form += (
-                " This target is a prose document: keep it "
-                "concise — one short entry per point the spec "
-                "actually raises, a few lines each, and do not "
-                "enumerate hypothetical questions the spec does "
-                "not raise. Target a complete file well under "
-                "12,000 characters."
-            )
-    else:
-        form = (
-            'Return EITHER {"edits": [{"search": "<text copied '
-            'exactly from the current file>", "replace": "<the new '
-            'text>"}]} (scoped edits) OR {"anchor": "<a line copied '
-            'exactly from the current file>", "position": "after" '
-            'or "before", "content": "<the new code>"} (an anchored '
-            "edit). An edit whose \"replace\" is identical to its "
-            '"search" declares that text needs no change; if every '
-            "edit is such a declaration, the node completes as "
-            "no-change with the file as it stands. Do NOT return "
-            "the whole file."
-        )
+    _edit_form = (
+        'Return EITHER {"edits": [{"search": "<text copied '
+        'exactly from the current file>", "replace": "<the new '
+        'text>"}]} (scoped edits) OR {"anchor": "<a line copied '
+        'exactly from the current file>", "position": "after" '
+        'or "before", "content": "<the new code>"} (an anchored '
+        "edit). An edit whose \"replace\" is identical to its "
+        '\"search\" declares that text needs no change; if every '
+        "edit is such a declaration, the node completes as "
+        "no-change with the file as it stands. Do NOT return "
+        "the whole file."
+    )
+    # BACKLOG #164 (A-2): the fill's strategy state -- the
+    # representation the model is currently asked for, the
+    # shape mode payloads are judged under, and the strategies
+    # that have already stalled on this node. The initial values
+    # reproduce the pre-#164 behavior exactly.
+    strategy = (
+        "whole_file"
+        if not repair_patch and intent in ("create", "whole_file")
+        else "edits"
+    )
+    shape_mode = "scoped_edits" if repair_patch else intent
+    stalled_strategies: list[str] = []
+    strategy_note = ""
+
+    def _form_for_strategy(strategy_name: str) -> str:
+        if strategy_name == "whole_file":
+            return _content_form
+        return _repair_form if repair_patch else _edit_form
+
+    form = _form_for_strategy(strategy)
     existing_block = ""
     if existing_source is not None:
         existing_block = (
@@ -17401,7 +17759,7 @@ def _fill_node_payload(
         if payload is not None:
             attempt_truncated = False
             fields, last_defects = _fill_payload_shape(
-                payload, "scoped_edits" if repair_patch else intent
+                payload, shape_mode
             )
         if (
             not repair_patch
@@ -17514,6 +17872,10 @@ def _fill_node_payload(
         fill_fp = None
         fill_count = 0
         fill_stalled = False
+        # BACKLOG #164 (A-2): set when this stalled attempt is
+        # the FIRST stall under the current strategy -- the fill
+        # then changes strategy instead of aborting (below).
+        strategy_switch: tuple[str, str] | None = None
         if fill_stagnation_tracker is not None:
             fill_fp = repair_fingerprint(
                 response_text, (), last_errors
@@ -17528,6 +17890,21 @@ def _fill_node_payload(
                     f"same failure signature (fingerprint "
                     f"{fill_fp.fingerprint[:16]})",
                 ]
+            if (
+                fill_stalled
+                and fill_fp is not None
+                and not stalled_strategies
+            ):
+                _new_strategy = (
+                    "whole_file" if strategy == "edits" else "edits"
+                )
+                strategy_switch = (strategy, _new_strategy)
+                fill_notes = [
+                    *fill_notes,
+                    f"fill_strategy_change: {strategy} -> "
+                    f"{_new_strategy} after stall "
+                    "(BACKLOG #164 A-2)",
+                ]
         _record_planner_attempt(
             phase=attempt_phase,
             attempt=attempt,
@@ -17539,7 +17916,7 @@ def _fill_node_payload(
             intent=intent,
             fill_notes=fill_notes,
         )
-        if fill_stalled and fill_fp is not None:
+        if fill_stalled and fill_fp is not None and strategy_switch is None:
             raise StalledFillError(
                 "Content fill stalled: the same failure "
                 "signature repeated with a materially "
@@ -17553,6 +17930,45 @@ def _fill_node_payload(
                 fingerprint=fill_fp.fingerprint,
                 failure_signature=fill_fp.failure_signature,
                 stagnation_count=fill_count,
+            )
+        if strategy_switch is not None:
+            # BACKLOG #164 (A-2): the stall response escalates
+            # per node first. The detector was right -- the
+            # deltas were genuinely identical no-ops -- but at
+            # base its blast radius was the whole plan
+            # (verification #7 run 18: one node's repeated
+            # no_op_edit fill aborted everything). The fill now
+            # changes strategy for THIS node -- a different
+            # representation of the same work -- under a fresh
+            # stagnation tracker with its own attempt budget;
+            # StalledFillError (and the plan abort it becomes)
+            # fires only when a SECOND distinct strategy stalls
+            # on the same node. The stalled attempt above is
+            # recorded as stalled either way: the accounting
+            # keeps the fact, only the consequence changes.
+            stalled_strategies.append(strategy)
+            strategy = strategy_switch[1]
+            form = _form_for_strategy(strategy)
+            shape_mode = (
+                "whole_file"
+                if strategy == "whole_file"
+                else ("scoped_edits" if repair_patch else "edit")
+            )
+            fill_stagnation_tracker = FillStagnationTracker(
+                limit=fill_stagnation_limit()
+            )
+            attempt_cap = max(
+                attempt_cap, attempt + _CONTENT_FILL_MAX_ATTEMPTS
+            )
+            strategy_note = (
+                "Fill strategy change (system, BACKLOG #164): "
+                f"this fill stalled under the {strategy_switch[0]} "
+                "strategy -- the same failing payload repeated "
+                "with no material change. The fill now proceeds "
+                f"under the {strategy} strategy: answer in the "
+                "form below, a DIFFERENT representation of the "
+                "same work, not another copy of the stalled "
+                "payload."
             )
         if repair_patch:
             # Campaign build #30: a rejected repair attempt is a
@@ -17586,9 +18002,9 @@ def _fill_node_payload(
         if last_defects:
             errors_block = "\n\n" + (
                 _repair_patch_shape_repair_block(last_defects)
-                if repair_patch
+                if repair_patch and strategy == "edits"
                 else _fill_shape_repair_block(
-                    intent,
+                    shape_mode,
                     last_defects,
                     truncation_level=(
                         truncation_count if attempt_truncated else 0
@@ -17641,6 +18057,12 @@ def _fill_node_payload(
                 errors_block = (
                     "\n\n" + _anchor_retry_note(target) + errors_block
                 )
+        if strategy_note:
+            # BACKLOG #164 (A-2): the strategy-change directive
+            # rides every later attempt of this fill (the errors
+            # block is rebuilt per attempt above, so the note is
+            # re-appended here at the loop's foot).
+            errors_block += "\n\n" + strategy_note
     # Campaign build #29: the fill's terminal failure is a lineage
     # fact too — the node was planned and scheduled, and its fill
     # produced nothing acceptable in the attempts it was given.

@@ -172,20 +172,39 @@ class FillLoopIntegrationTests(unittest.TestCase):
     def test_c_cap_reached_is_stalled_distinct_from_failure(self) -> None:
         with _flag("1"):
             prompts, records, exc = self._run_fill([DELTA_A, DELTA_A_VARIANT])
-        # Cap 2: second identical attempt stops the fill -- no
-        # third call despite the ordinary fill cap of 3.
-        self.assertEqual(len(prompts), 2)
+        # BACKLOG #164 (A-2) supersedes this test's original
+        # expectation: at the #157 base the second identical
+        # attempt stopped the fill outright (2 prompts). The
+        # stall response now escalates per node first -- the
+        # first stall (attempt 2, whole_file strategy) forces a
+        # strategy change to the edits representation, and the
+        # StalledFillError fires only when the SECOND distinct
+        # strategy stalls too (attempt 4). The detector's
+        # accounting is unchanged: the error is still the
+        # distinct "stalled" outcome with stagnation_count 2.
+        self.assertEqual(len(prompts), 4)
         self.assertIsInstance(exc, StalledFillError)
         self.assertEqual(exc.outcome, "stalled")
         self.assertEqual(exc.stagnation_count, 2)
         self.assertTrue(exc.fingerprint)
         self.assertEqual(
-            [r["outcome"] for r in records], ["rejected", "stalled"]
+            [r["outcome"] for r in records],
+            ["rejected", "stalled", "rejected", "stalled"],
         )
-        stalled_notes = records[-1].get("fill_notes") or ()
+        stalled_notes = records[1].get("fill_notes") or ()
         self.assertTrue(
             any(n.startswith("fill_stagnation:") for n in stalled_notes)
         )
+        self.assertTrue(
+            any(
+                n.startswith("fill_strategy_change: whole_file -> edits")
+                for n in stalled_notes
+            )
+        )
+        # The third prompt carries the strategy-change directive
+        # and the edits form, not the whole-file form.
+        self.assertIn("Fill strategy change (system, BACKLOG #164)", prompts[2])
+        self.assertIn("Return EITHER", prompts[2])
 
     def test_b_differing_deltas_burn_ordinary_budget(self) -> None:
         with _flag("1"):

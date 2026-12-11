@@ -252,6 +252,55 @@ def _shipped_override_gap(
     )
 
 
+def _repair_noop_record(
+    version: int,
+    targets: list[str],
+    previous: dict[str, bytes | None],
+    current: dict[str, bytes | None],
+) -> dict[str, Any] | None:
+    """BACKLOG #164 (A-1): the no-op record for one accepted delta
+    version, or None when the version's materialized diff is not
+    provably empty on the delta's declared targets.
+
+    The comparison is the #163 materialized-diff machinery's tree
+    view: the loop's per-version snapshots of the produced files.
+    A version is a no-op repair only when EVERY target the delta
+    declared is present in both snapshots with identical bytes
+    (a target missing from either snapshot, or changed in either
+    direction -- created, deleted, edited -- defeats the proof,
+    and a version whose targets never materialized at all proves
+    nothing either). The record carries the materialized-diff
+    hash: a digest over the (unchanged) target bytes, so the
+    accounting names WHICH standing content was resubmitted.
+    """
+    import hashlib
+
+    if not targets:
+        return None
+    for target in targets:
+        if target not in previous or target not in current:
+            return None
+        if previous[target] != current[target]:
+            return None
+    if not any(current[target] is not None for target in targets):
+        return None
+    digest = hashlib.sha256()
+    for target in sorted(targets):
+        data = current[target]
+        digest.update(target.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(
+            hashlib.sha256(data).digest()
+            if data is not None
+            else b"<absent>"
+        )
+    return {
+        "version": version,
+        "targets": sorted(targets),
+        "materialized_diff_hash": digest.hexdigest(),
+    }
+
+
 @dataclass
 class RunResult:
     """Outcome of one loop run."""
@@ -536,6 +585,10 @@ class LoopRunner:
         version_probe_results: dict[int, list[dict[str, Any]]] = {}
         version_snapshots: dict[int, dict[str, bytes | None]] = {}
         declared_targets_all: set[str] = set()
+        # BACKLOG #164 (A-1): each accepted delta version's
+        # declared write targets, recorded at acceptance; the
+        # post-execution snapshot comparison keys on them.
+        delta_targets_by_version: dict[int, list[str]] = {}
         paused_at_gate = False
         # Campaign build #32: version numbers a direct-repair
         # pass has registered as candidates. The re-plan path
@@ -775,6 +828,44 @@ class LoopRunner:
             snapshot = self._snapshot_version_tree(plan, declared_targets_all)
             if snapshot is not None:
                 version_snapshots[version] = snapshot
+            _noop_targets = delta_targets_by_version.get(version)
+            if _noop_targets and snapshot is not None:
+                # BACKLOG #164 (A-1): a repair/re-plan version whose
+                # materialized diff is empty on every target it
+                # declared counts as a failed attempt -- noted on
+                # the judge (which carries it into the next brief
+                # and the stagnation accounting), audit-logged, and
+                # marked on this version's attempt record.
+                _previous_keys = [
+                    key for key in version_snapshots if key < version
+                ]
+                if _previous_keys:
+                    _noop_record = _repair_noop_record(
+                        version,
+                        _noop_targets,
+                        version_snapshots[max(_previous_keys)],
+                        snapshot,
+                    )
+                    if _noop_record is not None:
+                        judge.note_repair_noop(
+                            version=_noop_record["version"],
+                            targets=_noop_record["targets"],
+                            materialized_diff_hash=_noop_record[
+                                "materialized_diff_hash"
+                            ],
+                        )
+                        self._log(
+                            "loop.replan.repair_noop",
+                            run_id=run_id,
+                            plan_id=plan.plan_id,
+                            version=version,
+                            targets=_noop_record["targets"],
+                            materialized_diff_hash=_noop_record[
+                                "materialized_diff_hash"
+                            ],
+                        )
+                        if attempts and attempts[-1].get("version") == version:
+                            attempts[-1]["repair_noop"] = _noop_record
             if lineage is not None:
                 # Campaign build #29: the version as a candidate —
                 # its outcome facts (the rank inputs), its tree, and
@@ -1097,6 +1188,10 @@ class LoopRunner:
                 # version's metadata. An injected replan_fn skips
                 # the seams entirely, so the list stays empty then.
                 repair_declines: list[dict[str, Any]] = []
+                # BACKLOG #164 (A-4): the declaration self-repair
+                # annotations applied to this delta, if any;
+                # stamped into the new version's metadata below.
+                declaration_self_repairs: list[dict[str, Any]] | None = None
                 declines_logged = 0
                 # Campaign build #3: the bypass itself is now a
                 # recorded fact, not an empty list's silence. Every
@@ -1208,6 +1303,50 @@ class LoopRunner:
                     # land on -- this plan's recorded repo root.
                     repo_root=(plan.metadata or {}).get("repo_root"),
                 )
+                if (
+                    rejection is not None
+                    and 'declaring no "implements" clauses' in rejection
+                ):
+                    # BACKLOG #164 (A-4): before the rejection
+                    # counts, ONE system annotation attempt -- when
+                    # every offending node's missing declaration is
+                    # mechanically derivable (its own verifies),
+                    # the judge annotates it and the delta is
+                    # re-validated once. A clean re-validation
+                    # accepts (the annotations ride the new
+                    # version's metadata); anything else keeps the
+                    # original rejection untouched.
+                    _annotations = judge.declaration_self_repair(
+                        brief,
+                        new_nodes,
+                        clauses_from_metadata(plan.metadata),
+                    )
+                    if _annotations is not None:
+                        _retry_rejection = judge.validate_delta_plan(
+                            brief,
+                            new_nodes,
+                            known_failure_records=(
+                                self._memory_store.executed_approach_records(
+                                    goal_key, domain
+                                )
+                            ),
+                            repo_root=(plan.metadata or {}).get(
+                                "repo_root"
+                            ),
+                        )
+                        if _retry_rejection is None:
+                            rejection = None
+                            declaration_self_repairs = _annotations
+                            self._log(
+                                "loop.replan.declaration_self_repair",
+                                run_id=run_id,
+                                plan_id=plan.plan_id,
+                                version=version,
+                                nodes=[
+                                    record["node"]
+                                    for record in _annotations
+                                ],
+                            )
                 if rejection is not None and replan_source == "replan_from_brief":
                     # BACKLOG #151 Fix C: a first-hit stagnation
                     # rejection is feedback, not a verdict. The
@@ -1283,6 +1422,13 @@ class LoopRunner:
                 # a number a direct-repair candidate registered.
                 while version in repair_candidate_versions:
                     version += 1
+                # BACKLOG #164 (A-1): the accepted delta's declared
+                # write targets, recorded at acceptance (a RETRY
+                # decision re-executes this same version without
+                # passing here, and is never re-judged).
+                delta_targets_by_version[version] = sorted(
+                    write_targets_for_nodes(new_nodes)
+                )
                 metadata = dict(plan.metadata or {})
                 if repair_declines:
                     # Campaign build #2: why each repair seam
@@ -1293,6 +1439,15 @@ class LoopRunner:
                     # audit events above still carry the records.)
                     metadata["repair_declines"] = [
                         dict(record) for record in repair_declines
+                    ]
+                if declaration_self_repairs:
+                    # BACKLOG #164 (A-4): the system's declaration
+                    # annotations ride the new version's metadata,
+                    # next to the seam accounting -- recorded,
+                    # never silent.
+                    metadata["declaration_self_repairs"] = [
+                        dict(record)
+                        for record in declaration_self_repairs
                     ]
                 if conversion is not None:
                     # Campaign build #6: the conversion record rides

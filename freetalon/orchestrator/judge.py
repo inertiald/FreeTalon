@@ -954,6 +954,101 @@ def _delta_materialized_implements_error(
     )
 
 
+def _suspect_path_match(target: str, suspect: str) -> bool:
+    """Path equality in the #156 stamp's terms: exact, or one a
+    "/"-suffixed tail of the other (repo-relative vs absolute
+    spellings of the same file)."""
+    normalized = target.replace("\\", "/").removeprefix("./")
+    key = suspect.replace("\\", "/").removeprefix("./")
+    return (
+        normalized == key
+        or normalized.endswith("/" + key)
+        or key.endswith("/" + normalized)
+    )
+
+
+def _delta_suspect_binding_error(
+    brief: dict[str, Any], new_nodes: list[PlanNode]
+) -> str | None:
+    """BACKLOG #164 (A-3): a standing test-suspect determination
+    binds the repair aim to the test.
+
+    The brief's suspect map is the system's own determination,
+    computed by the re-planner from this run's measurements
+    (_replan_diagnostics): an entry carrying test_suspect judges
+    the named generated test defective and names it the repair
+    target (the #156 note channel exists to authorize exactly
+    that repair). Verification #7 run 17 spent ~15 planner
+    attempts editing the exercised IMPLEMENTATION against the
+    same defect shape another run's determination had judged
+    test-suspect -- the determination, when made, was advisory
+    text the planner could walk past. This limb makes it bind at
+    the acceptance gate, in the same shape as the planner-side
+    limb of the same name: a delta that writes implementation
+    files but does NOT write any recorded suspect test file is
+    rejected. A delta that includes a suspect file (with or
+    without implementation writes) is the determined repair and
+    passes this limb; a delta writing no implementation file is
+    the other limbs' case.
+
+    Scope, stated plainly: the map rides the brief only when
+    replan_from_brief stamped it (its diagnostics computed it for
+    this brief), so seam-produced deltas -- validated against a
+    judge-built brief carrying no map -- are untouched. The
+    determination's expiry is the next brief: every brief
+    recomputes it from the run's newest measurements, and
+    evidence that clears the test (no test_suspect entry) ends
+    the binding there. There is no in-brief override -- that is
+    what binding means.
+    """
+    suspect_map = brief.get("suspect_map")
+    if not isinstance(suspect_map, dict):
+        return None
+    suspects: dict[str, str] = {}
+    for entry in suspect_map.values():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("test_suspect") and entry.get("file"):
+            suspects[str(entry["file"])] = str(
+                entry.get("test_suspect_reason") or ""
+            )
+    if not suspects:
+        return None
+    targets = {
+        target.replace("\\", "/").removeprefix("./")
+        for target in write_targets_for_nodes(new_nodes)
+    }
+    if any(
+        _suspect_path_match(target, suspect)
+        for target in targets
+        for suspect in suspects
+    ):
+        return None
+    impl_targets = sorted(
+        target for target in targets if not _is_test_path_j(target)
+    )
+    if not impl_targets:
+        return None
+    files = ", ".join(sorted(suspects))
+    reasons = "; ".join(
+        sorted({reason for reason in suspects.values() if reason})
+    )
+    return (
+        "re-plan delta writes implementation file(s) "
+        f"{', '.join(impl_targets)} but does not write {files}, "
+        "which this brief's standing test-suspect determination "
+        "names as the repair target"
+        + (f" ({reasons})" if reasons else "")
+        + " -- the determination binds the repair aim to the "
+        "test: include the suspect test file's repair in the "
+        "delta, or leave the implementation alone "
+        "(suspect_determination_binding, #164); the determination "
+        "is recomputed from the run's newest measurements on the "
+        "next brief, and evidence that clears the test ends the "
+        "binding there"
+    )
+
+
 
 def _failure_diagnostics(node: PlanNode) -> str:
     """The bounded tail of a failed node's captured output.
@@ -1366,6 +1461,9 @@ class Judge:
         ] = set()
         self._file_last_written: dict[str, int] = {}
         self._declared_targets: set[str] = set()
+        # BACKLOG #164 (A-1): repair no-op records, in the order
+        # the loop noted them (one per no-op candidate version).
+        self._repair_noops: list[dict[str, Any]] = []
         # Historical warnings from the cross-run substance check in
         # validate_delta_plan: signature matches the check cleared
         # to proceed. The loop drains this list into the accepted
@@ -1835,11 +1933,209 @@ class Judge:
                 "previous_failing_test_definitions": previous_definitions,
                 "definitions_identical": definitions_identical,
             }
+            if self._repair_noops:
+                fields["stagnation"]["repair_noop_versions"] = [
+                    record["version"] for record in self._repair_noops
+                ]
+                fields["stagnation"]["materialized_diff_hash"] = (
+                    self._repair_noops[-1]["materialized_diff_hash"]
+                )
         elif current_set != self._previous_failing_tests:
             self._failing_tests_since = plan_version if current_set else None
+        if self._repair_noops:
+            # BACKLOG #164 (A-1): a repair that materialized no
+            # change on its declared targets counts as a failed
+            # attempt, with feedback the planner's brief renders
+            # verbatim -- the fill was a no-op; produce different
+            # content.
+            latest_noop = self._repair_noops[-1]
+            fields["repair_noop"] = {
+                "version": latest_noop["version"],
+                "targets": list(latest_noop["targets"]),
+                "materialized_diff_hash": latest_noop[
+                    "materialized_diff_hash"
+                ],
+                "count": len(self._repair_noops),
+                "versions": [
+                    record["version"] for record in self._repair_noops
+                ],
+            }
+            fields["repair_noop_feedback"] = (
+                "Repair no-op (system, BACKLOG #164): the re-plan "
+                f"that produced plan version {latest_noop['version']} "
+                "declared write target(s) "
+                f"{', '.join(latest_noop['targets'])} but "
+                "materialized NO change -- every target is "
+                "byte-identical to the previous version "
+                "(materialized diff hash "
+                f"{latest_noop['materialized_diff_hash']}). That "
+                f"version counts as a FAILED repair attempt "
+                f"({len(self._repair_noops)} in this run). Do not "
+                "resubmit the standing content: the next delta "
+                "must produce different bytes for the repair "
+                "target(s)."
+            )
         self._previous_failing_tests = current_set
         self._previous_failing_definitions = current_definitions
         return fields
+
+    def note_repair_noop(
+        self,
+        *,
+        version: int,
+        targets: list[str],
+        materialized_diff_hash: str,
+    ) -> None:
+        """BACKLOG #164 (A-1): record a repair candidate whose
+        materialized diff was empty on every declared target.
+
+        The loop detects the no-op (its version snapshots are the
+        #163 materialized-diff machinery's tree view) and notes it
+        here; the judge carries the accounting into every later
+        brief of the run -- as structured facts (repair_noop) and
+        as rendered feedback (repair_noop_feedback) -- and into
+        the stagnation record, so the failed attempt is counted
+        where the planner can see it instead of sitting inert in
+        run facts: verification #7 run 21's #156-noted test repair
+        re-filled byte-identical content in three consecutive
+        re-plans (tree shas constant v1-v4) and no gate counted
+        any of them.
+        """
+        self._repair_noops.append(
+            {
+                "version": int(version),
+                "targets": sorted(str(target) for target in targets),
+                "materialized_diff_hash": str(materialized_diff_hash),
+            }
+        )
+
+    def declaration_self_repair(
+        self,
+        brief: dict[str, Any],
+        new_nodes: list[PlanNode],
+        clauses: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]] | None:
+        """BACKLOG #164 (A-4): one system annotation attempt for a
+        delta rejected over a missing "implements" declaration.
+
+        Verification #7 run 23 died terminally on ONE missing
+        declaration on a test-writing node -- the missing fact
+        was mechanically derivable from facts the plan itself
+        owned and the run still burned its whole budget
+        oscillating around it. The derivation (the planner-side
+        helper's twin): implements := the node's verified
+        clauses that are at once frozen contract clauses,
+        members of the brief's uncovered (open) set, and
+        already implemented by a sibling node in the same delta
+        -- run 23's shape exactly (the test node verified
+        C05-windows, an open clause its store.py sibling
+        implemented). When every node the #149/#152 limbs would
+        flag has such a derivable declaration, the system
+        annotates it onto the node and returns the annotation
+        records; the caller re-validates and only a clean
+        re-validation accepts. Returns None when no node is
+        flagged or any flagged node's declaration is NOT
+        derivable (any leg of the intersection missing -- the
+        lone verify-labelled rewrite, the #149 shape, among
+        them): the rejection then stands exactly as today. The
+        annotation is the system's, recorded by the caller in
+        the accepted version's metadata -- never a silent
+        rewrite of the model's plan.
+        """
+        failing_files = {
+            derived
+            for derived in (
+                _test_file_from_test_id_j(str(t))
+                for t in brief.get("failing_tests") or []
+            )
+            if derived
+        }
+        if not clauses:
+            # No frozen clause list rides this plan: there is no
+            # clause universe to derive against.
+            return None
+        frozen_ids = {str(clause["id"]) for clause in clauses}
+        # The brief's uncovered clauses -- the diagnosis names
+        # them as the annotation's source; no open set derives
+        # nothing.
+        uncovered_ids = {
+            str(entry.get("id"))
+            for entry in brief.get("uncovered_clauses") or []
+            if isinstance(entry, dict) and entry.get("id")
+        }
+        if not uncovered_ids:
+            return None
+        sibling_implements: set[str] = set()
+        for other in new_nodes:
+            imp, _ver, err = node_clause_declaration(other)
+            if err is None:
+                sibling_implements.update(imp)
+        offenders: list[tuple[PlanNode, list[str]]] = []
+        for node in new_nodes:
+            targets = [
+                target
+                for target in write_targets_for_node(node)
+                if _is_test_path_j(target)
+            ]
+            if not targets:
+                continue
+            implements, verifies, declaration_error = (
+                node_clause_declaration(node)
+            )
+            if declaration_error is not None or implements:
+                continue
+            if getattr(node, "differs_by", ""):
+                continue
+            flagged = any(
+                target == derived
+                or target.endswith("/" + derived)
+                or derived.endswith("/" + target)
+                for target in targets
+                for derived in failing_files
+            )
+            if not flagged and verifies:
+                flagged = not (set(verifies) & sibling_implements)
+            if not flagged:
+                continue
+            # The derivation (the planner-side helper's twin):
+            # implements := the node's verified clauses that a
+            # sibling in this same delta already implements --
+            # the plan owns the implementation work, so the
+            # missing label is paperwork. A verified clause
+            # nobody implements derives nothing.
+            derived_ids = [
+                clause_id
+                for clause_id in verifies
+                if clause_id in frozen_ids
+                and clause_id in uncovered_ids
+                and clause_id in sibling_implements
+            ]
+            if not derived_ids:
+                return None
+            offenders.append((node, derived_ids))
+        if not offenders:
+            return None
+        records: list[dict[str, Any]] = []
+        for node, derived_ids in offenders:
+            inputs = dict(node.inputs or {})
+            declaration = dict(inputs.get("clauses") or {})
+            declaration["implements"] = sorted(
+                {
+                    str(item)
+                    for item in declaration.get("implements") or []
+                }
+                | set(derived_ids)
+            )
+            inputs["clauses"] = declaration
+            node.inputs = inputs
+            records.append(
+                {
+                    "node": node.id,
+                    "implements_added": list(derived_ids),
+                    "derived_from": "verifies",
+                }
+            )
+        return records
 
     def _missing_declared_targets(self, plan: ExecutionPlan) -> list[str]:
         """Declared write targets that do not exist on disk.
@@ -1944,6 +2240,11 @@ class Judge:
         )
         if materialized_error is not None:
             return materialized_error
+        suspect_binding_error = _delta_suspect_binding_error(
+            brief, new_nodes
+        )
+        if suspect_binding_error is not None:
+            return suspect_binding_error
         if not failed_signatures and not cross_run_records:
             return None
         for node in new_nodes:
