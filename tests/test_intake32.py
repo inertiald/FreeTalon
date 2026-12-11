@@ -11,6 +11,7 @@ chat transport, and the run-start model-fit preflight.
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 import urllib.error
@@ -19,10 +20,12 @@ from unittest.mock import patch
 from freetalon.orchestrator import intake
 from freetalon.orchestrator.intake import (
     LLMBackendError,
+    LLMPreflightError,
     LLMSettings,
     LLMTimeoutError,
     _call_ollama,
     _post_json,
+    call_llm,
     intake_request,
     preflight_model_fit,
 )
@@ -274,6 +277,10 @@ class RunEntryPreflightTests(unittest.TestCase):
         # Build #26 invariant: a planning failure is a recorded
         # outcome (FAILED plan, planning_failure stamp), never an
         # uncaught exception -- the preflight stop must land there.
+        # INTAKE #32 follow-up: the stop now comes through the REAL
+        # transport path -- the probe is mocked at model_fit_report,
+        # the planner's transport is NOT faked, and no chat bytes
+        # may be sent before the stop.
         from freetalon.orchestrator.models import TaskIntent
         from freetalon.orchestrator.planner import plan_task_intent
 
@@ -281,16 +288,91 @@ class RunEntryPreflightTests(unittest.TestCase):
         settings = LLMSettings(
             backend="ollama", base_url="http://localhost:11434", model="test"
         )
+        report = _report("partial_offload", model_bytes=100, resident_bytes=40)
         with patch(
-            "freetalon.orchestrator.planner.preflight_model_fit",
-            side_effect=LLMBackendError(
-                "LLM preflight: model m only partially offloads on this GPU"
-            ),
-        ):
+            "freetalon.orchestrator.intake.model_fit_report",
+            return_value=report,
+        ), patch(
+            "freetalon.orchestrator.intake._post_json"
+        ) as post_mock:
             plan = plan_task_intent(intent, settings=settings)
         self.assertEqual(plan.nodes, [])
         failure = plan.metadata["planning_failure"]
         self.assertIn("partially offloads", failure["error"])
+        post_mock.assert_not_called()
+
+
+class PreflightPlacementTests(unittest.TestCase):
+    """INTAKE #32 follow-up: the preflight is consulted at the
+    intake transport boundary, never at the planner layer -- a call
+    served by a substituted transport must not probe live Ollama
+    state, and a real call must still stop before any chat bytes."""
+
+    def setUp(self) -> None:
+        intake._PREFLIGHT_PASSED.clear()
+
+    def tearDown(self) -> None:
+        intake._PREFLIGHT_PASSED.clear()
+
+    def test_substituted_planner_transport_never_probes(self) -> None:
+        # The planner's transport is faked (the shape of the whole
+        # planner test suite): even with a live report that would
+        # block, planning proceeds and the probe is never consulted.
+        from freetalon.orchestrator.models import TaskIntent
+        from freetalon.orchestrator.planner import plan_task_intent
+
+        intent = TaskIntent(goal="Write a script", project_type="script")
+        settings = LLMSettings(
+            backend="ollama", base_url="http://localhost:11434", model="test"
+        )
+        skeleton = json.dumps(
+            {
+                "nodes": [
+                    {
+                        "id": "step-1",
+                        "objective": "Step step-1",
+                        "depends_on": [],
+                        "assigned_claw": "bash",
+                        "inputs": {"command": "true"},
+                        "outputs": [],
+                        "acceptance": ["The step's effect holds."],
+                        "criteria": [{"type": "exit_code", "equals": 0}],
+                        "error": None,
+                    }
+                ],
+                "metadata": {},
+            }
+        )
+        report = _report("partial_offload", model_bytes=100, resident_bytes=40)
+        with patch(
+            "freetalon.orchestrator.intake.model_fit_report",
+            return_value=report,
+        ) as fit_mock, patch(
+            "freetalon.orchestrator.planner.call_llm",
+            return_value=skeleton,
+        ):
+            plan = plan_task_intent(intent, settings=settings)
+        self.assertTrue(plan.nodes)
+        self.assertNotIn("planning_failure", plan.metadata)
+        fit_mock.assert_not_called()
+
+    def test_real_transport_blocks_before_any_chat_call(self) -> None:
+        # The real dispatch path: a mocked partial_offload report
+        # stops call_llm with the reason named, and the chat
+        # transport is never reached.
+        settings = LLMSettings(
+            backend="ollama", base_url="http://localhost:11434", model="m"
+        )
+        report = _report("partial_offload", model_bytes=100, resident_bytes=40)
+        with patch(
+            "freetalon.orchestrator.intake.model_fit_report",
+            return_value=report,
+        ), patch("freetalon.orchestrator.intake._post_json") as post_mock:
+            with self.assertRaises(LLMPreflightError) as ctx:
+                call_llm("sys", "user", settings=settings)
+        self.assertIn("partially offloads", str(ctx.exception))
+        self.assertIsInstance(ctx.exception, LLMBackendError)
+        post_mock.assert_not_called()
 
 
 if __name__ == "__main__":
