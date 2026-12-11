@@ -534,6 +534,8 @@ def format_clauses_block(clauses: list[dict[str, Any]]) -> str:
     lines.extend(_method_surface_guidance_lines(clauses))
     lines.extend(_duplicate_error_guidance_lines(clauses))
     lines.extend(_optional_field_guidance_lines(clauses))
+    lines.extend(_query_routing_guidance_lines(clauses))
+    lines.extend(_health_count_guidance_lines(clauses))
     return "\n".join(lines)
 
 
@@ -1121,6 +1123,8 @@ def format_replan_clauses_block(
     lines.extend(_method_surface_guidance_lines(clauses))
     lines.extend(_duplicate_error_guidance_lines(clauses))
     lines.extend(_optional_field_guidance_lines(clauses))
+    lines.extend(_query_routing_guidance_lines(clauses))
+    lines.extend(_health_count_guidance_lines(clauses))
     return "\n".join(lines)
 
 
@@ -2215,6 +2219,129 @@ def _optional_field_guidance_lines(
         "field.",
     ]
 
+
+_QUERY_PARAM_RE = re.compile(
+    r"`(?:GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+(/[^`\s]+)`"
+    r"\s+accepts\s+one\s+query\s+parameter,\s*`(\w+)`"
+)
+
+
+def _declared_query_routes(
+    clauses: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], str, str]]:
+    """(clause, route, param) for routes given a query parameter.
+
+    The logstream CONTRACT.md shape: a prose sentence after the
+    route table -- "`GET /stats` accepts one query parameter,
+    `source`" / "`GET /records/recent` accepts one query
+    parameter, `limit`". Only that explicit declaration counts:
+    a route with no named query parameter declares nothing here.
+    """
+    found: list[tuple[dict[str, Any], str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for clause in clauses:
+        for match in _QUERY_PARAM_RE.finditer(str(clause.get("text") or "")):
+            route, param = match.group(1), match.group(2)
+            key = (str(clause["id"]), route)
+            if key not in seen:
+                seen.add(key)
+                found.append((clause, route, param))
+    return found
+
+
+def _query_routing_guidance_lines(
+    clauses: list[dict[str, Any]],
+) -> list[str]:
+    """Generation steering for contracts with query-bearing routes.
+
+    Mirrors the optional-field steering: state the requirement up
+    front so conformant handlers are born, not repaired.
+    Verification #8's residual diagnostic (2026-12-11) proved the
+    failure this prevents: in 19 of 36 runs the generated handler
+    routed on the raw request path (``path = self.path``, query
+    string included) instead of ``urlparse(self.path).path``, so
+    every query-carrying request missed the route table and
+    returned 404 -- /records/recent and /stats failed as a pair
+    (44 lost checks) while query-less /health passed. The runs'
+    own generated tests never exercised a query-string request,
+    so the defect was invisible inside the run.
+    """
+    declared = _declared_query_routes(clauses)
+    if not declared:
+        return []
+    routes = ", ".join(
+        sorted({f"{route}?{param}=" for _, route, param in declared})
+    )
+    return [
+        "",
+        "QUERY-STRING ROUTING (the contract gives query parameters "
+        f"to: {routes}): route dispatch MUST match on the parsed "
+        "path -- urlparse(self.path).path -- never on the raw "
+        "request path. The raw self.path includes the query "
+        "string, so a handler that routes on it (path = self.path, "
+        "or equality/membership tests against the raw path) "
+        "returns 404 for every query-carrying request even though "
+        "the route exists. Parse the query string separately "
+        "(urlparse(self.path).query / parse_qs) and read the "
+        "contract's query parameters from it. The generated tests "
+        "must include at least one query-carrying request for "
+        "EACH query-bearing route (a request whose URL carries "
+        "its query parameter, e.g. ?limit= / ?source= in the "
+        "style of the contract's routes), so a raw-path routing "
+        "defect fails the run's own tests instead of passing "
+        "them silently.",
+    ]
+
+
+def _declares_health_count(clauses: list[dict[str, Any]]) -> bool:
+    """True when the contract pins a /health route returning a count.
+
+    The logstream shape: an HTTP clause whose route table carries
+    `GET /health` answering {"status": "ok", "count": <total
+    records>}, while the store clause pins the public aggregate
+    stats() whose shape carries "count". Both halves must be
+    present -- a /health route with no count, or a count with no
+    /health route, declares nothing here.
+    """
+    texts = [str(clause.get("text") or "") for clause in clauses]
+    has_health = any("/health" in text and "count" in text for text in texts)
+    has_stats = any("stats(" in text and '"count"' in text for text in texts)
+    return has_health and has_stats
+
+
+def _health_count_guidance_lines(
+    clauses: list[dict[str, Any]],
+) -> list[str]:
+    """Generation steering for a /health route that reports a count.
+
+    Verification #8's residual diagnostic (2026-12-11), family C:
+    in 2 runs (plus the health errors inside runs 19 and 29) the
+    generated /health handler read the count as
+    ``len(store.records)`` -- but the generated store exposes its
+    records privately as ``_records``, so the handler raised
+    AttributeError and /health errored while every other route
+    worked. The store's public aggregate is the contract-pinned
+    way to count: handlers must go through it, never reach into
+    the store's record storage under either spelling.
+    """
+    if not _declares_health_count(clauses):
+        return []
+    return [
+        "",
+        "HEALTH COUNT (the contract's /health route returns the "
+        "total record count): the /health handler must obtain "
+        "the count through the store's PUBLIC API only -- "
+        "store.stats()['count'] -- never by accessing the "
+        "store's record storage directly from server.py: no "
+        "store.records and no store._records (the store keeps "
+        "its records in a private attribute; reaching for either "
+        "spelling from the HTTP layer raises AttributeError or "
+        "couples the handler to a storage detail the contract "
+        "does not pin). Every value a handler needs from the "
+        "store comes from a public store method the contract "
+        "declares (stats(), recent(), windows(), ...), under "
+        "exactly the name the contract gives it.",
+    ]
 
 def _handler_references(node: ast.AST, name: str) -> bool:
     """True when an except-handler type expression names ``name``."""
