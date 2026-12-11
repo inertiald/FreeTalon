@@ -19,6 +19,15 @@ Failure discipline matches the rest of the pipeline: render_video
 raises on any failure (bad still, ffmpeg error, probe mismatch),
 and the generator treats the whole video step as advisory - a
 missing video never fails an entry (see generator._submit_video).
+
+Plate blur (freetalon.content.plate_blur) runs on every still
+BEFORE the encode, mirroring the site image rules (30% box
+expansion, 10x mosaic, no plate = byte-identical passthrough).
+It is FAIL-CLOSED, unlike the advisory render around it: if
+detection or blur cannot run, render_video raises PlateBlurError
+and no video is produced at all - an unblurred video never ships.
+The generator advisory handling then ships the entry without a
+video, exactly as for any other render failure.
 """
 
 from __future__ import annotations
@@ -31,6 +40,8 @@ import tempfile
 from dataclasses import dataclass
 
 from PIL import Image, ImageDraw, ImageFont
+
+from .plate_blur import PlateDetector, blur_stills, make_onnx_detector
 
 # Output geometry and timing. Each still's segment runs
 # STILL_SEGMENT_SECONDS of Ken Burns; a 1 s crossfade into the
@@ -295,12 +306,22 @@ def probe_video(path: str) -> dict:
     }
 
 
-def render_video(stills: list[bytes], title: str) -> RenderedVideo:
+def render_video(
+    stills: list[bytes], title: str, plate_detector: PlateDetector | None = None
+) -> RenderedVideo:
     """Render one entry video from its PLATE-treated stills (JPEG
     bytes, in media order) and its YouTube title. Raises on any
-    failure; the generator isolates that to 'no video this pass'."""
+    failure; the generator isolates that to 'no video this pass'.
+
+    Every still passes the engine-side plate-blur step first
+    (freetalon.content.plate_blur). plate_detector is injectable
+    for tests; None builds the production ONNX detector, which
+    raises PlateBlurError if the model or runtime is unavailable
+    - fail-closed: no detector, no video."""
     if not stills:
         raise ValueError("a video needs at least one still")
+    detector = plate_detector if plate_detector is not None else make_onnx_detector()
+    stills = blur_stills(stills, detector)
     title_card = render_title_card(title)
     with tempfile.TemporaryDirectory(prefix="freetalon-video-") as tmp:
         card_path = os.path.join(tmp, "title.png")

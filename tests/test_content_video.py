@@ -297,7 +297,7 @@ class RealRenderTests(unittest.TestCase):
             _jpeg_bytes(_solid((1600, 1200), (120, 60, 30))),
             _jpeg_bytes(_solid((1200, 1600), (30, 60, 120))),
         ]
-        result = video.render_video(stills, "Shakedown Run")
+        result = video.render_video(stills, "Shakedown Run", plate_detector=lambda image: [])
         self.assertEqual(result.filename, "inertiald-video.mp4")
         self.assertEqual((result.width, result.height), (1920, 1080))
         self.assertAlmostEqual(
