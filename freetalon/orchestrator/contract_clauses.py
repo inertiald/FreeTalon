@@ -533,6 +533,7 @@ def format_clauses_block(clauses: list[dict[str, Any]]) -> str:
         lines.append(f"- {clause['id']}: {clause.get('heading')}")
     lines.extend(_method_surface_guidance_lines(clauses))
     lines.extend(_duplicate_error_guidance_lines(clauses))
+    lines.extend(_optional_field_guidance_lines(clauses))
     return "\n".join(lines)
 
 
@@ -1119,6 +1120,7 @@ def format_replan_clauses_block(
     )
     lines.extend(_method_surface_guidance_lines(clauses))
     lines.extend(_duplicate_error_guidance_lines(clauses))
+    lines.extend(_optional_field_guidance_lines(clauses))
     return "\n".join(lines)
 
 
@@ -2127,6 +2129,90 @@ def _duplicate_error_guidance_lines(
         "duplicate error in the package; a definition with no raise "
         "site fails the clause's probe. Record the choice in the "
         "decisions file the contract names.",
+    ]
+
+
+def _declared_optional_fields(
+    clauses: list[dict[str, Any]],
+) -> list[tuple[dict[str, Any], str]]:
+    """(clause, field) pairs for contract fields marked NOT required.
+
+    A field table is a markdown table whose header carries a
+    "required" column (the logstream CONTRACT.md shape: field /
+    required / rule). A data row whose required cell reads "no"
+    declares an optional field: the contract admits records that
+    omit it. Tables without a required column (public views, type
+    tables) declare nothing here.
+    """
+    found: list[tuple[dict[str, Any], str]] = []
+    seen: set[tuple[str, str]] = set()
+    for clause in clauses:
+        required_col: int | None = None
+        for line in str(clause.get("text") or "").splitlines():
+            stripped = line.strip()
+            if not stripped.startswith("|"):
+                required_col = None
+                continue
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            lowered = [cell.lower() for cell in cells]
+            if "required" in lowered:
+                required_col = lowered.index("required")
+                continue
+            if required_col is None or required_col >= len(cells):
+                continue
+            if all(set(cell) <= set("-: ") for cell in cells):
+                continue  # the header separator row
+            if cells[required_col].lower() != "no":
+                continue
+            name = cells[0].strip("`").strip()
+            if not name:
+                continue
+            key = (str(clause["id"]), name)
+            if key not in seen:
+                seen.add(key)
+                found.append((clause, name))
+    return found
+
+
+def _optional_field_guidance_lines(
+    clauses: list[dict[str, Any]],
+) -> list[str]:
+    """Generation steering for contracts with optional record fields.
+
+    Mirrors the method-surface steering (build #25) and the
+    duplicate-error steering: state the requirement up front so
+    conformant validators are born, not repaired. Verification
+    #8's collapse diagnostic (2026-12-11) proved the failure this
+    prevents: in 3 of 18 runs the generated store validator
+    required the record's key set to EQUAL the full allowed set
+    (``set(record.keys()) != allowed_keys`` -> raise), although
+    the contract pins the extra key as NOT required and the
+    contract's own tests ingest records that omit it -- every such
+    run collapsed to 6/22, the whole ingest-downstream test family
+    failing together. The subset rule (required subset-of keys
+    subset-of allowed) is the contract's actual rule: "exactly
+    these keys" bounds the allowed set; it does not make every
+    allowed key mandatory.
+    """
+    declared = _declared_optional_fields(clauses)
+    if not declared:
+        return []
+    names = ", ".join(sorted({name for _, name in declared}))
+    return [
+        "",
+        "OPTIONAL RECORD FIELDS (the contract's field table marks "
+        f"{names} NOT required): a record validator must check "
+        "required \u2286 keys \u2286 allowed -- reject a record "
+        "only when a REQUIRED key is missing or a key outside the "
+        "allowed set is present. NEVER require the record's key "
+        "set to equal the full allowed set: no equality check of "
+        "the record's keys against a set that includes optional "
+        "fields (no set(record) == allowed_keys, and no rejection "
+        "on set(record) != allowed_keys). An absent optional field "
+        "is valid and takes the contract's stated default (absent "
+        "or null -> stored null). The generated tests must include "
+        "at least one ingest of a record that OMITS each optional "
+        "field.",
     ]
 
 
