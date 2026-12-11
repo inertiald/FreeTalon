@@ -56,13 +56,13 @@ from .scoped_edits import (
 )
 from .intake import (
     LLMBackendError,
+    LLMPreflightError,
     LLMResponseError,
     LLMSettings,
     call_llm,
     json_truncation_diagnosis,
     last_transport_metadata,
     parse_json_object,
-    preflight_model_fit,
 )
 from .repo_index import (
     build_repo_index,
@@ -14505,17 +14505,11 @@ def _call_llm_with_repair(
             format_mode="schema",
         )
         planner_schema_owned = True
-    # INTAKE #32: run-start model-fit preflight -- a configured
-    # model that only partially offloads on this GPU stops the
-    # planning call here, before the timeout/re-issue pattern can
-    # form. Converted to LLMResponseError so build #26's invariant
-    # holds: the stop is recorded as this run's planning_failure
-    # (a FAILED plan with the reason named), never an uncaught
-    # exception that kills a driver.
-    try:
-        preflight_model_fit(effective_settings)
-    except LLMBackendError as exc:
-        raise LLMResponseError(str(exc)) from exc
+    # INTAKE #32 follow-up: no model-fit preflight at this layer.
+    # The consultation lives at the intake transport boundary (in
+    # call_llm), so a substituted transport never triggers a live
+    # fit probe; a real transport stop surfaces at the call site
+    # below as LLMPreflightError and is converted there.
     # Campaign build #11: the skeleton-phase flag, captured before
     # the loop — the empty-plan branch inside it rebinds the local
     # name ``skeleton`` to the grounded-skeleton TEXT (the
@@ -14578,9 +14572,18 @@ def _call_llm_with_repair(
     attempt_no = 0
     while True:
         endorsed_paths |= _prompt_named_paths(prompt)
-        response_text = call_llm(
-            system_prompt, prompt, settings=effective_settings
-        )
+        try:
+            response_text = call_llm(
+                system_prompt, prompt, settings=effective_settings
+            )
+        except LLMPreflightError as exc:
+            # A real run whose model only partially offloads stops
+            # here, before the timeout/re-issue pattern can form.
+            # Converted to LLMResponseError so build #26's invariant
+            # holds: the stop is recorded as this run's
+            # planning_failure (a FAILED plan with the reason named),
+            # never an uncaught exception that kills a driver.
+            raise LLMResponseError(str(exc)) from exc
         # BACKLOG #146: capture transport metadata NOW — a later
         # formatter/parse call would overwrite the intake record.
         attempt_transport = last_transport_metadata()

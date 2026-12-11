@@ -43,6 +43,17 @@ class LLMTimeoutError(LLMBackendError):
     """
 
 
+class LLMPreflightError(LLMBackendError):
+    """Raised when the INTAKE #32 model-fit preflight stops a call.
+
+    A subclass of LLMBackendError so existing backend-error handling
+    applies unchanged, and a distinct type so the planner can tell a
+    preflight stop (a run-start refusal, recorded as the run's
+    planning_failure under build #26's invariant) from an ordinary
+    transport failure mid-run.
+    """
+
+
 class LLMResponseError(ValueError):
     """Raised when an LLM response does not match the expected JSON contract."""
 
@@ -580,6 +591,14 @@ def call_llm(system_prompt: str, user_prompt: str, settings: LLMSettings | None 
     """Dispatch a chat-style request to the configured LLM backend."""
     llm_settings = settings or LLMSettings.from_env()
     if llm_settings.backend == "ollama":
+        # INTAKE #32 follow-up: the fit preflight is consulted HERE,
+        # at the real Ollama transport boundary -- the last point a
+        # call passes through before it can reach the live backend.
+        # A call served by any substituted transport (a patched
+        # call_llm, a scripted fake) never arrives here and never
+        # probes; every real call still gates before any chat bytes
+        # are sent.
+        preflight_model_fit(llm_settings)
         return _call_ollama(llm_settings, system_prompt, user_prompt)
     if llm_settings.backend == "openai_compatible":
         return _call_openai_compatible(llm_settings, system_prompt, user_prompt)
@@ -590,8 +609,15 @@ def call_llm(system_prompt: str, user_prompt: str, settings: LLMSettings | None 
 # reported partial_offload for /health, but nothing gated a run on
 # it: a default-configured run loaded a model that spills to CPU
 # and discovered the fact as a string of client timeouts. The two
-# LLM run entries (intake_request here, planner.plan_task_intent)
-# consult this first. A model that only partially offloads stops
+# entries consult this: intake_request at its entry, and call_llm
+# at the Ollama transport boundary (see below). The planner layer
+# deliberately does NOT consult it (INTAKE #32 follow-up): the
+# original planner-side consultation probed LIVE Ollama state from
+# above the patchable transport layer, so transport-faked tests --
+# and a loop replan whose transport was scripted -- were gated on
+# the box's live GPU state (hosted GPU run 48720500050: 38 tests
+# blocked; the build9/build10 'continue' pair blocked the same way).
+# A model that only partially offloads stops
 # the run immediately with the reason named; every probe failure
 # degrades to "proceed" -- the probe must never be the thing that
 # breaks a run (model_fit's own design rule).
@@ -672,7 +698,7 @@ def preflight_model_fit(settings: LLMSettings) -> dict[str, Any] | None:
     Returns the fit report when the run may proceed; None when the
     check does not apply (non-Ollama backend) or cannot decide
     (probe failure, model absent -- the run's first real call
-    surfaces those honestly). Raises LLMBackendError naming the
+    surfaces those honestly). Raises LLMPreflightError naming the
     partial offload when the model only partially offloads or
     exceeds VRAM. Memoized per (backend, base_url, model, num_ctx)
     per process: a run pays the probe -- and at most one warm-up
@@ -688,7 +714,7 @@ def preflight_model_fit(settings: LLMSettings) -> dict[str, Any] | None:
     except Exception:
         return None
     if report.get("status") in ("partial_offload", "exceeds_vram"):
-        raise LLMBackendError(_fit_block_reason(settings, report))
+        raise LLMPreflightError(_fit_block_reason(settings, report))
     if report.get("status") == "fits" and report.get("resident_bytes") is None:
         # "fits" from the on-disk size alone (model not loaded): the
         # loaded footprint -- weights + KV cache at the run's context
@@ -703,7 +729,7 @@ def preflight_model_fit(settings: LLMSettings) -> dict[str, Any] | None:
             except Exception:
                 return None
             if report.get("status") in ("partial_offload", "exceeds_vram"):
-                raise LLMBackendError(_fit_block_reason(settings, report))
+                raise LLMPreflightError(_fit_block_reason(settings, report))
     _PREFLIGHT_PASSED.add(key)
     return report
 
