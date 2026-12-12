@@ -1564,6 +1564,22 @@ def parse_planner_response(
         # Any other parse failure keeps the bare error exactly as
         # before (its consumers, the contract re-ask among them,
         # record it as parse's own behavior).
+        # Skeleton budget fix (2026-12-12): a reply that LOOPED
+        # into the limit is diagnosed first — repetition is the
+        # cause, truncation only its symptom — and named
+        # response_repetitive so the loop steers on the cause.
+        repetition = _response_repetition_detail(raw_text)
+        if repetition is not None:
+            raise _single_error_rejection(
+                "response_repetitive",
+                "Planner response was not valid JSON — the output "
+                f"degenerated into repetition: {repetition}, at "
+                f"{len(raw_text)} characters. The generation looped "
+                "instead of stating the plan (and the loop ran the "
+                "reply into the output/context limit), so this is "
+                "a degeneration failure, not a shape failure.",
+                STAGE_SCHEMA,
+            )
         truncation = json_truncation_diagnosis(raw_text)
         if truncation is None:
             raise
@@ -7620,6 +7636,100 @@ def _prose_length_errors(nodes: list[PlanNode]) -> list[str]:
     return errors
 
 
+#: Error codes for a planner reply that never became a plan
+#: because the generation itself degenerated — cut off at the
+#: window (response_truncated) or looped (response_repetitive).
+#: The repair loop treats them as one family: the compact retry
+#: is the only repair that fits the cause, and a repeat of either
+#: in one call escalates (skeleton budget fix, 2026-12-12).
+_DEGENERATE_RESPONSE_CODES = frozenset(
+    {"response_truncated", "response_repetitive"}
+)
+
+#: Whole-response repetition detector bounds (skeleton budget
+#: fix, 2026-12-12). The per-field detector below judges parsed
+#: prose; a response that loops BEFORE it can parse was invisible
+#: to it — r2-02's attempt 6 at e231ec8 looped two paragraphs to
+#: 49,037 chars and surfaced only as a truncation. The bounds are
+#: the measured scan's (every planner_attempts.jsonl on seeker7,
+#: 14 days, 41,083 responses): responses of at least 3,000 chars
+#: whose 240-char shingles repeat at least 3 times across more
+#: than a quarter of the text are degenerate. That rule flagged
+#: 11 of 41,083 historical responses; no healthy plan shape comes
+#: near it (a plan's nodes differ in ids, paths, and commands, so
+#: exact 240-char repeats covering a quarter of the text do not
+#: occur in legitimate output).
+_REPETITION_SHINGLE_CHARS = 240
+_REPETITION_MIN_RESPONSE_CHARS = 3_000
+_REPETITION_MIN_SHINGLE_REPEATS = 3
+_REPETITION_MAX_REPEATED_FRACTION = 0.25
+
+
+def _response_repetition_detail(text: str) -> str | None:
+    """Describe whole-response degenerate repetition, or None.
+
+    Character-shingle census over the raw reply: the fraction of
+    shingle positions whose 240-char shingle occurs at least
+    _REPETITION_MIN_SHINGLE_REPEATS times. Runs only on replies
+    that already failed to parse — never on the happy path.
+    """
+    if len(text) < _REPETITION_MIN_RESPONSE_CHARS:
+        return None
+    width = _REPETITION_SHINGLE_CHARS
+    counts = Counter(
+        text[start : start + width]
+        for start in range(len(text) - width + 1)
+    )
+    total = sum(counts.values())
+    if not total:
+        return None
+    repeated = sum(
+        count
+        for count in counts.values()
+        if count >= _REPETITION_MIN_SHINGLE_REPEATS
+    )
+    fraction = repeated / total
+    if fraction <= _REPETITION_MAX_REPEATED_FRACTION:
+        return None
+    _worst, worst_count = counts.most_common(1)[0]
+    return (
+        f"{fraction:.0%} of the response's {width}-char shingles "
+        f"repeat at least {_REPETITION_MIN_SHINGLE_REPEATS} times "
+        f"(the worst shingle repeats {worst_count} times)"
+    )
+
+
+def _repetition_steering_block(response_text: str) -> str:
+    """The repair block after a response_repetitive rejection.
+
+    The compact-retry prescription is build #31's (the caller
+    empties the growth blocks, exactly as for a truncation); what
+    differs is the named cause — the reply was not merely cut off
+    for length, it looped — and the standing instruction not to
+    restate or pad.
+    """
+    return (
+        "REPETITION — READ THIS FIRST: your previous reply was not "
+        "rejected for its content. It degenerated into repetition "
+        "— the same text stated over and over — until it was cut "
+        "off. Do not restate, re-explain, or pad: state each thing "
+        "ONCE.\n"
+        "Emit the SAME plan in a much more compact form:\n"
+        "- Merge read/inspect steps into the node that uses them, "
+        "or into a single inspection node — do not give every file "
+        "its own node.\n"
+        "- One short sentence per objective; the shortest command "
+        "that does the job; no repeated explanation anywhere.\n"
+        "- Keep EVERY required node field and every clause "
+        "declaration (inputs.clauses) — compactness must come from "
+        "prose and node count, never from dropping declarations.\n"
+        "- The skeleton rules are unchanged: no file contents in "
+        "the skeleton; payloads are filled separately, one node at "
+        "a time.\n"
+        "Keep the WHOLE reply under 4,000 characters.\n"
+    )
+
+
 def _repetition_loop_errors(nodes: list[PlanNode]) -> list[str]:
     """Prose fields degenerated into repetition loops, per node."""
     errors: list[str] = []
@@ -13384,7 +13494,7 @@ def _rejection_signature(
                 return defect
         if record.node_id:
             return payloads.get(record.node_id)
-        if record.code == "response_truncated":
+        if record.code in _DEGENERATE_RESPONSE_CODES:
             # Campaign build #31: a truncated output never parses,
             # so no node payload can be read from it; key the record
             # on the text itself. Two DIFFERENT truncated replies
@@ -13394,6 +13504,9 @@ def _rejection_signature(
             # budget, not the detector, ends such a call, and the
             # truncation error itself escalates. The identical
             # reply twice still keys identically, as it should.
+            # (Skeleton budget fix: a repetitive output never
+            # parses either, for the same reason, and keys the
+            # same way.)
             return hashlib.sha256(
                 response_text.encode("utf-8")
             ).hexdigest()
@@ -14116,6 +14229,69 @@ def _attempt_anchoring_block(attempts: list[dict[str, Any]]) -> str:
     return "\n" + "\n".join(lines) + "\n"
 
 
+#: Char budget for the EXISTING FILES section of a skeleton
+#: prompt (skeleton budget fix, 2026-12-12). Measured on r2-02
+#: run 1: the section ran ~8,680 chars of the 22,028-char prompt
+#: (39%) — the tests/ tree alone contributes a line per file for
+#: a hundred-plus files a one-package task will never touch.
+#: Over budget, the section compacts (see
+#: _compact_existing_files_block): existence — the fact arm #13
+#: priced — is preserved for every file; what drops is the
+#: per-file definition count outside the task's own scopes.
+_EXISTING_FILES_SECTION_CHAR_BUDGET = 6_000
+
+
+def _compact_existing_files_block(
+    entries: list[tuple[str, int]], focus_dirs: list[str]
+) -> str:
+    """The EXISTING FILES block with non-focus scopes name-grouped.
+
+    Focus directories (the goal-named specs' packages) and the
+    package root's own modules keep the full per-file lines with
+    definition counts — those are the scopes a plan plausibly
+    writes into. Every other scope (in practice the tests/ tree)
+    renders one line per directory naming every file it holds:
+    the file's existence — the fact the scaffold-preservation
+    rule needs stated in the prompt — survives; only the counts
+    drop.
+    """
+
+    def _full_line(entry: tuple[str, int]) -> bool:
+        rel = entry[0]
+        if any(rel.startswith(f"{focus}/") for focus in focus_dirs):
+            return True
+        parts = rel.split("/")
+        return len(parts) == 2 and parts[0] == "freetalon"
+
+    full = [entry for entry in entries if _full_line(entry)]
+    rest = [entry for entry in entries if not _full_line(entry)]
+    lines = [
+        "EXISTING FILES — the files below already exist in the tree. "
+        "NEVER scaffold an existing file: a scaffold replaces the "
+        "whole file, so every definition the new content does not "
+        "repeat is deleted. Modify an existing file with an anchored "
+        "or scoped edit, or leave it untouched; brand-new files are "
+        "fine. (Files in the task's own scopes carry their definition "
+        "counts; other scopes are named by directory to keep this "
+        "section inside its budget.)"
+    ]
+    lines.extend(f"- {rel} ({count} definitions)" for rel, count in full)
+    if rest:
+        by_dir: dict[str, list[str]] = {}
+        for rel, _count in rest:
+            directory, _, name = rel.rpartition("/")
+            by_dir.setdefault(directory, []).append(name)
+        for directory in sorted(by_dir):
+            names = ", ".join(sorted(by_dir[directory]))
+            lines.append(
+                f"- {directory}/ (existing files, named without "
+                f"definition counts to keep this section inside its "
+                f"budget — every one exists and is never a scaffold "
+                f"target): {names}"
+            )
+    return "\n".join(lines)
+
+
 def _existing_files_section(
     specs: list[Any], repo_root: str | Path | None
 ) -> str:
@@ -14139,9 +14315,10 @@ def _existing_files_section(
             and Path(spec.path).parent.as_posix() not in ("", ".")
         }
     )
-    block = format_existing_file_inventory(
-        existing_file_inventory(root, focus_dirs)
-    )
+    entries = existing_file_inventory(root, focus_dirs)
+    block = format_existing_file_inventory(entries)
+    if len(block) > _EXISTING_FILES_SECTION_CHAR_BUDGET:
+        block = _compact_existing_files_block(entries, focus_dirs)
     return f"\n\n{block}" if block else ""
 
 
@@ -14868,7 +15045,14 @@ def _call_llm_with_repair(
     escalates immediately instead of building build #31's
     tightened retry (the compact retry keeps its one chance); and
     the anchoring block compacts attempts older than the newest
-    two, so the repair apparatus stops growing linearly.
+    two, so the repair apparatus stops growing linearly. The
+    addendum (same day): a whole-response repetition guard
+    (response_repetitive — r2-02's attempt 6 was a two-paragraph
+    loop wearing a truncation's clothes), the NODE SHAPE block
+    after the initial prompt's "JSON Output:" heading (every
+    sibling prompt carried the shape; the first-attempt skeleton
+    prompt never did), and a char budget on the EXISTING FILES
+    section.
     """
     # Retry #22: derive the effective settings once, before the loop,
     # so every call in this planning call (initial + repairs) gets
@@ -14969,6 +15153,10 @@ def _call_llm_with_repair(
     # second (see _truncation_steering_block).
     truncation_count = 0
     truncation_free_used = 0  # BACKLOG #124D: one free truncation retry
+    # Skeleton budget fix (2026-12-12): degenerate replies
+    # (response_truncated / response_repetitive) counted at
+    # rejection time; the second in one call escalates.
+    degenerate_responses = 0
     # Campaign build #4: per-attempt plan-shape facts for the
     # anchoring block (see the section above this function). One
     # entry per rejected attempt, in order; the block is rebuilt
@@ -15277,20 +15465,19 @@ def _call_llm_with_repair(
                 empty_count += 1
             else:
                 empty_streak = 0
-            if "response_truncated" in error_codes and truncation_count >= 1:
-                # Skeleton budget fix (2026-12-12): the truncation
-                # has repeated in this call — build #31's compact
-                # retry had its chance and the reply still filled
-                # the window (r2-02 at e231ec8 truncated at
-                # attempts 3 and 6; the second cut-off reply wasted
-                # 49,037 chars). Stop burning attempts: escalate
-                # with the truncation error instead of building
-                # another repair prompt. truncation_count counts
-                # the truncation repair prompts already built in
-                # this call — one per earlier truncated reply that
-                # earned a retry — so >= 1 here means this
-                # truncated reply is a repeat.
-                break
+            if error_codes & _DEGENERATE_RESPONSE_CODES:
+                degenerate_responses += 1
+                if degenerate_responses >= 2:
+                    # Skeleton budget fix (2026-12-12): a degenerate
+                    # reply (cut off at the window, or looped) has
+                    # repeated in this call — the compact retry had
+                    # its chance and the generation still burned the
+                    # window (r2-02 at e231ec8 truncated at attempts
+                    # 3 and 6, the second cut-off reply wasting
+                    # 49,037 chars on a two-paragraph loop). Stop
+                    # burning attempts: escalate with this rejection
+                    # instead of building another repair prompt.
+                    break
             if isinstance(exc, CheapRejectionError) and free_used < max_free_reprompts:
                 free_used += 1
                 spent_repair = False
@@ -15440,11 +15627,20 @@ def _call_llm_with_repair(
             # reply instead of describing it as invalid JSON or as
             # dropped fields. Any other rejection leaves every
             # block exactly as computed above.
-            if "response_truncated" in error_codes:
+            if error_codes & _DEGENERATE_RESPONSE_CODES:
+                # (Skeleton budget fix: the same compact rebuild
+                # serves a REPETITIVE rejection — the other
+                # degenerate family — with its own steering block
+                # naming the loop.)
                 truncation_count += 1
-                truncation_block = _truncation_steering_block(
-                    response_text, truncation_count
-                )
+                if "response_repetitive" in error_codes:
+                    truncation_block = _repetition_steering_block(
+                        response_text
+                    )
+                else:
+                    truncation_block = _truncation_steering_block(
+                        response_text, truncation_count
+                    )
                 forbidden_block = ""
                 steering_block = ""
                 length_block = ""
@@ -15456,10 +15652,17 @@ def _call_llm_with_repair(
                 skeleton_block = ""
                 contract_block = ""
                 clauses_block = ""
-                previous_output_line = (
-                    "Previous output: a JSON document cut off "
-                    "before completion — see the rejection above.\n"
-                )
+                if "response_repetitive" in error_codes:
+                    previous_output_line = (
+                        "Previous output: a response that "
+                        "degenerated into repetition — see the "
+                        "rejection above.\n"
+                    )
+                else:
+                    previous_output_line = (
+                        "Previous output: a JSON document cut off "
+                        "before completion — see the rejection above.\n"
+                    )
                 dropped_fields_line = ""
             else:
                 truncation_block = ""
@@ -19679,7 +19882,17 @@ def _plan_task_intent(
         "phases, requested separately after the skeleton is "
         "accepted.\n"
         f"{shape_block}\n\n"
-        "JSON Output:"
+        "JSON Output:\n"
+        # Addendum fix (2026-12-12): the NODE SHAPE block rides
+        # AFTER the heading. Every sibling prompt carries the
+        # shape — the formatter prompt, the repair prompt, the
+        # replan skeleton prompt (its node_shape_block) — and
+        # _NODE_SHAPE_EXAMPLE's own header says it rides in the
+        # planner prompt's schema rules; the first-attempt
+        # skeleton prompt never included it, so the model met the
+        # shape only inside its first rejection (r2-02 attempt 1:
+        # the prompt ended at the heading, empty after it).
+        f"NODE SHAPE — {_NODE_SHAPE_EXAMPLE}\n"
     )
     nodes, metadata = _call_llm_with_repair(
         planner_system_prompt(),

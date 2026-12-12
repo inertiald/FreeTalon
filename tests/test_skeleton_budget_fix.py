@@ -287,5 +287,177 @@ class AnchoringCompactionTests(unittest.TestCase):
         self.assertLess(len(eight) - len(five), 300)
 
 
+
+# --- Addendum (2026-12-12): repetition guard, prompt shape, prompt diet ---
+
+from types import SimpleNamespace
+
+from freetalon.orchestrator.planner import (
+    _existing_files_section,
+    _response_repetition_detail,
+    parse_planner_response,
+)
+from freetalon.orchestrator.repo_index import (
+    existing_file_inventory,
+    format_existing_file_inventory,
+)
+
+LOOPY = (
+    '{"nodes": [{"id": "step_1", "objective": "Write the store", '
+    '"depends_on": [], "assigned_claw": "scaffold", "inputs": '
+    '{"file_path": "pkg/store.py", "content_intent": "create"}, '
+    + (
+        "The store module provides the persistence layer for the "
+        "waitlist and guarantees that records are written durably "
+        "and read back exactly as they were stored. "
+        * 60
+    )
+)
+
+
+class RepetitionDetectorTests(unittest.TestCase):
+    def test_loopy_response_is_flagged(self) -> None:
+        detail = _response_repetition_detail(LOOPY)
+        self.assertIsNotNone(detail)
+        self.assertIn("shingles repeat", detail)
+
+    def test_healthy_long_plan_is_not_flagged(self) -> None:
+        nodes = []
+        for i in range(30):
+            nodes.append(
+                {
+                    "id": f"step_{i}",
+                    "objective": (
+                        f"Do distinct work item number {i} on "
+                        f"module pkg/mod_{i}.py"
+                    ),
+                    "depends_on": [f"step_{i - 1}"] if i else [],
+                    "assigned_claw": "bash",
+                    "inputs": {
+                        "command": f"run check {i} --target pkg/mod_{i}.py"
+                    },
+                    "outputs": [],
+                    "acceptance": [f"Check {i} passes cleanly."],
+                    "criteria": [{"type": "exit_code", "equals": 0}],
+                    "error": None,
+                }
+            )
+        text = json.dumps({"nodes": nodes, "metadata": {}})
+        self.assertGreater(len(text), 3000)
+        self.assertIsNone(_response_repetition_detail(text))
+
+    def test_short_loopy_response_is_below_the_floor(self) -> None:
+        self.assertIsNone(_response_repetition_detail("abc " * 100))
+
+
+class ParseRepetitiveTests(unittest.TestCase):
+    def test_loopy_response_raises_response_repetitive(self) -> None:
+        with self.assertRaises(LLMResponseError) as caught:
+            parse_planner_response(LOOPY)
+        records = getattr(caught.exception, "plan_errors", None) or []
+        self.assertEqual([r.code for r in records], ["response_repetitive"])
+
+
+class RepetitiveRepairLoopTests(_RepairLoopCase):
+    def test_loopy_retry_is_compact_and_recovers(self) -> None:
+        calls, (nodes, _metadata), records = self._run(
+            [LOOPY, VALID], max_repairs=4
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(nodes), 1)
+        self.assertIn("REPETITION — READ THIS FIRST", calls[1][1])
+        rejected = [r for r in records if r["outcome"] == "rejected"]
+        self.assertEqual(rejected[0]["error_codes"], ["response_repetitive"])
+
+    def test_mixed_degenerate_replies_escalate_on_the_repeat(self) -> None:
+        calls: list[tuple[str, str]] = []
+        responses = [LOOPY, _truncated(VALID, 0.5), VALID]
+
+        def fake_call_llm(system_prompt, user_prompt, settings=None):
+            calls.append((system_prompt, user_prompt))
+            index = min(len(calls) - 1, len(responses) - 1)
+            return responses[index]
+
+        with mock.patch.object(planner_module, "call_llm", fake_call_llm):
+            with planner_module.planner_attempt_sink(lambda record: None):
+                with self.assertRaises(LLMResponseError):
+                    planner_module._call_llm_with_repair(
+                        "system",
+                        "user",
+                        SETTINGS,
+                        skeleton=True,
+                        attempt_phase="plan_skeleton",
+                        max_repairs=5,
+                    )
+        self.assertEqual(len(calls), 2)
+
+
+class SkeletonPromptShapeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_node_shape_block_follows_the_json_output_heading(self) -> None:
+        intent = TaskIntent(
+            goal="Write and verify a script", project_type="script"
+        )
+        with patch(
+            "freetalon.orchestrator.planner.call_llm",
+            side_effect=[GOOD],
+        ) as call_mock:
+            plan_task_intent(intent, settings=SETTINGS, repo_root=self.root)
+        prompt = call_mock.call_args_list[0].args[1]
+        tail = prompt.split("JSON Output:", 1)[1]
+        self.assertIn("NODE SHAPE", tail)
+        self.assertIn("PlanNode", tail)
+
+
+class ExistingFilesDietTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        (self.root / "freetalon" / "waitlist").mkdir(parents=True)
+        (self.root / "freetalon" / "api.py").write_text(
+            "def health():\n    pass\n"
+        )
+        (self.root / "freetalon" / "waitlist" / "CONTRACT.md").write_text(
+            "# contract\n"
+        )
+        (self.root / "freetalon" / "waitlist" / "store.py").write_text(
+            "def load():\n    pass\n"
+        )
+        tests = self.root / "tests"
+        tests.mkdir()
+        for i in range(160):
+            (tests / f"test_module_{i:03d}.py").write_text(
+                f"def test_{i}():\n    pass\n"
+            )
+
+    def test_over_budget_section_compacts_but_keeps_existence(self) -> None:
+        spec = SimpleNamespace(path="freetalon/waitlist/CONTRACT.md")
+        entries = existing_file_inventory(self.root, ["freetalon/waitlist"])
+        full = format_existing_file_inventory(entries)
+        self.assertGreater(len(full), 6000)
+        section = _existing_files_section([spec], self.root)
+        self.assertLess(len(section), len(full))
+        self.assertIn("NEVER scaffold", section)
+        # Existence survives for the grouped scopes...
+        self.assertIn("test_module_159.py", section)
+        # ...and the focus scope keeps its full line with counts.
+        self.assertIn("freetalon/waitlist/store.py (1 definitions)", section)
+
+    def test_small_tree_section_matches_the_standard_block(self) -> None:
+        small = Path(self._tmp.name) / "small"
+        (small / "freetalon").mkdir(parents=True)
+        (small / "freetalon" / "api.py").write_text(
+            "def health():\n    pass\n"
+        )
+        entries = existing_file_inventory(small, [])
+        expected = "\n\n" + format_existing_file_inventory(entries)
+        self.assertEqual(_existing_files_section([], small), expected)
 if __name__ == "__main__":
+    unittest.main()
+
     unittest.main()
