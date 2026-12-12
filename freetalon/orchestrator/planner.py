@@ -19881,18 +19881,22 @@ def _plan_task_intent(
         "in skeleton fields; detail belongs to the payload fill "
         "phases, requested separately after the skeleton is "
         "accepted.\n"
+        # The NODE SHAPE block rides in the prompt tail, just
+        # before the route-goal shape segment: the bare-heading
+        # tail is deliberate and test-pinned (the Retry #22
+        # arrangement — test_orchestrator_llm asserts the prompt
+        # ends with the literal "JSON Output:" and that a route
+        # goal's shape is the last content before it). Every
+        # sibling prompt carried the node shape — formatter,
+        # repair, replan — but the first-attempt skeleton prompt
+        # never did, so the model met the shape only inside its
+        # first rejection. The envelope schema travels out-of-band
+        # (format_schema on the Ollama request) and carries no
+        # field caps, so the shape and the caps both have to be
+        # in this text.
+        f"NODE SHAPE — {_NODE_SHAPE_EXAMPLE}\n\n"
         f"{shape_block}\n\n"
-        "JSON Output:\n"
-        # Addendum fix (2026-12-12): the NODE SHAPE block rides
-        # AFTER the heading. Every sibling prompt carries the
-        # shape — the formatter prompt, the repair prompt, the
-        # replan skeleton prompt (its node_shape_block) — and
-        # _NODE_SHAPE_EXAMPLE's own header says it rides in the
-        # planner prompt's schema rules; the first-attempt
-        # skeleton prompt never included it, so the model met the
-        # shape only inside its first rejection (r2-02 attempt 1:
-        # the prompt ended at the heading, empty after it).
-        f"NODE SHAPE — {_NODE_SHAPE_EXAMPLE}\n"
+        "JSON Output:"
     )
     nodes, metadata = _call_llm_with_repair(
         planner_system_prompt(),

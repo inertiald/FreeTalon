@@ -411,7 +411,9 @@ class SkeletonPromptShapeTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
 
-    def test_node_shape_block_follows_the_json_output_heading(self) -> None:
+    def test_node_shape_block_rides_last_before_the_heading(
+        self,
+    ) -> None:
         intent = TaskIntent(
             goal="Write and verify a script", project_type="script"
         )
@@ -421,9 +423,18 @@ class SkeletonPromptShapeTests(unittest.TestCase):
         ) as call_mock:
             plan_task_intent(intent, settings=SETTINGS, repo_root=self.root)
         prompt = call_mock.call_args_list[0].args[1]
-        tail = prompt.split("JSON Output:", 1)[1]
+        # The heading stays the prompt's final literal (the
+        # test-pinned Retry #22 arrangement)...
+        self.assertTrue(prompt.endswith("JSON Output:"))
+        # ...and the shape block is the last substantive text
+        # before it — present in-band on the first attempt, not
+        # only inside a rejection.
+        tail = prompt.rsplit("SPLIT EMISSION", 1)[1]
         self.assertIn("NODE SHAPE", tail)
         self.assertIn("PlanNode", tail)
+        self.assertLess(
+            tail.index("NODE SHAPE"), tail.index("JSON Output:")
+        )
 
 
 class ExistingFilesDietTests(unittest.TestCase):
