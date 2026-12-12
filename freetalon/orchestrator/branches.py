@@ -1,0 +1,244 @@
+"""Branch registry: the plan as a tree, the loop as a walk over it.
+
+BACKLOG #167 step 1 (2026-12-11). The executor already runs every
+reachable branch of a plan in a pass; what killed runs was the
+judge/loop layer judging the plan as one unit — one whole-plan
+verdict, one run-global re-plan budget. This module is the explicit
+data structure that layer was missing:
+
+THE TREE (the registry). A plan is a forest. Each root (a node with
+no dependencies) heads one branch; a node belongs to the branch of
+its root ancestor(s). The registry precomputes, for every node: its
+parent edges, its children, its transitive descendants, and its root
+ancestors — so "the branch rooted at R" is a lookup, not a search.
+
+    plan forest                branch key of each node
+    ───────────                ───────────────────────
+    A ── A1 ── A2              A, A1, A2        -> "A"
+    B ── B1                    B, B1            -> "B"
+    C (merges A2 + B1)         C                -> "A+B"
+
+THE WALK (the loop). Execution and judgment walk this tree:
+
+  * the executor's wave scheduler visits every node whose
+    dependencies are COMPLETED — independent branches are visited
+    regardless of what happened in a sibling branch;
+  * a node that must wait on external input (an OTP, an approval —
+    anything the system cannot supply itself) is PARKED, not
+    FAILED: parking is a state of that one node, it spends no
+    re-plan budget, and it is not evidence about the work;
+  * every not-yet-run transitive dependent of a parked node is
+    WAITING — it waits on the parked node, it does not fail;
+  * the judge renders one verdict PER BRANCH (``branch_verdicts``)
+    and charges re-plans PER BRANCH (``Judge.replans_by_branch``):
+    a parked branch's verdict is "parked" and its budget charge is
+    always zero.
+
+No new gates: parking is a state, not a check. Nothing in this
+module approves, denies, or blocks; it records where the walk
+stopped and why, so the rest of the tree can finish.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+from freetalon.orchestrator.models import ExecutionPlan, PlanNode, PlanStatus
+
+# Ancestor states that park a dependent: the node itself is waiting on
+# external input, so everything downstream of it waits too.
+PARKING_ANCESTOR_STATES = frozenset(
+    {PlanStatus.PARKED, PlanStatus.AWAITING_APPROVAL}
+)
+
+# Node states in which a node will not run again in this plan version
+# without outside action; a pass can settle with these present.
+SETTLED_STATES = frozenset(
+    {
+        PlanStatus.COMPLETED,
+        PlanStatus.FAILED,
+        PlanStatus.CANCELLED,
+        PlanStatus.NEEDS_TOOL,
+        PlanStatus.PARKED,
+    }
+)
+
+
+@dataclass
+class BranchRegistry:
+    """The plan forest, precomputed: parents, children, descendants,
+    and the root ancestor(s) that name each node's branch."""
+
+    roots: list[str]
+    children: dict[str, list[str]] = field(default_factory=dict)
+    parents: dict[str, list[str]] = field(default_factory=dict)
+    descendants: dict[str, list[str]] = field(default_factory=dict)
+    root_ancestors: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def branch_key(self, node_id: str) -> str:
+        """The branch a node belongs to: its root ancestor id, or the
+        '+'-joined root ids for a merge node fed by several roots."""
+        roots = self.root_ancestors.get(node_id, ())
+        return "+".join(roots) if roots else node_id
+
+    def branch_members(self, plan: ExecutionPlan, branch_key: str) -> list[PlanNode]:
+        return [n for n in plan.nodes if self.branch_key(n.id) == branch_key]
+
+    def branch_keys(self, plan: ExecutionPlan) -> list[str]:
+        seen: list[str] = []
+        for node in plan.nodes:
+            key = self.branch_key(node.id)
+            if key not in seen:
+                seen.append(key)
+        return seen
+
+
+def build_registry(plan: ExecutionPlan) -> BranchRegistry:
+    """Draw the tree: index a plan's DAG as a forest of branches."""
+    node_ids = [n.id for n in plan.nodes]
+    id_set = set(node_ids)
+    parents: dict[str, list[str]] = {}
+    children: dict[str, list[str]] = {nid: [] for nid in node_ids}
+    for node in plan.nodes:
+        deps = [d for d in node.depends_on if d in id_set]
+        parents[node.id] = deps
+        for dep in deps:
+            children[dep].append(node.id)
+    roots = [nid for nid in node_ids if not parents[nid]]
+
+    descendants: dict[str, list[str]] = {}
+    for nid in node_ids:
+        ordered: list[str] = []
+        stack = list(children[nid])
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            ordered.append(cur)
+            stack.extend(children[cur])
+        descendants[nid] = ordered
+
+    root_ancestors: dict[str, tuple[str, ...]] = {}
+    for nid in node_ids:
+        found: list[str] = []
+        stack = [nid]
+        seen = set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            if not parents[cur]:
+                if cur not in found:
+                    found.append(cur)
+            else:
+                stack.extend(parents[cur])
+        root_ancestors[nid] = tuple(sorted(found))
+
+    return BranchRegistry(
+        roots=roots,
+        children=children,
+        parents=parents,
+        descendants=descendants,
+        root_ancestors=root_ancestors,
+    )
+
+
+def park_node(plan: ExecutionPlan, node_id: str, reason: str) -> list[str]:
+    """Park one node on external input and set its dependents WAITING.
+
+    Returns the ids whose state changed (the parked node first).
+    The parked node spends no budget and carries no failure: its
+    ``error`` is untouched and the reason rides on ``park_reason``.
+    Nodes already settled (completed/failed/…) are never rewritten.
+    """
+    registry = build_registry(plan)
+    node_map = plan.node_map()
+    changed: list[str] = []
+    node = node_map.get(node_id)
+    if node is None:
+        return changed
+    if node.status not in SETTLED_STATES:
+        node.status = PlanStatus.PARKED
+        node.park_reason = reason
+        changed.append(node.id)
+    for dep_id in registry.descendants.get(node_id, []):
+        dep = node_map[dep_id]
+        if dep.status in (PlanStatus.DRAFT, PlanStatus.READY, PlanStatus.WAITING):
+            dep.status = PlanStatus.WAITING
+            dep.park_reason = f"waiting on parked node {node_id}: {reason}"
+            changed.append(dep.id)
+    plan.touch()
+    return changed
+
+
+def apply_waiting(plan: ExecutionPlan) -> list[str]:
+    """Mark every un-run node downstream of a parked (or gate-paused)
+    node as WAITING. Called at the end of an executor pass so the
+    persisted plan accounts for the parked branch's remainder —
+    waiting, with a recorded reason — instead of stranding those
+    nodes in DRAFT/READY. Returns the ids changed."""
+    registry = build_registry(plan)
+    node_map = plan.node_map()
+    changed: list[str] = []
+    for node in plan.nodes:
+        if node.status not in PARKING_ANCESTOR_STATES:
+            continue
+        reason = node.park_reason or (
+            "awaiting approval"
+            if node.status == PlanStatus.AWAITING_APPROVAL
+            else "waiting on external input"
+        )
+        for dep_id in registry.descendants.get(node.id, []):
+            dep = node_map[dep_id]
+            if dep.status in (PlanStatus.DRAFT, PlanStatus.READY):
+                dep.status = PlanStatus.WAITING
+                dep.park_reason = f"waiting on parked node {node.id}: {reason}"
+                changed.append(dep.id)
+    if changed:
+        plan.touch()
+    return changed
+
+
+def branch_verdicts(plan: ExecutionPlan) -> dict[str, dict]:
+    """One verdict per branch — the loop's per-branch accounting.
+
+    Verdict precedence inside a branch: failed > parked > waiting >
+    running > completed. A branch is "completed" only when every one
+    of its nodes completed; "parked" names the branch whose walk
+    stopped on external input (its un-run remainder is WAITING and
+    listed, never silently absent).
+    """
+    registry = build_registry(plan)
+    verdicts: dict[str, dict] = {}
+    for key in registry.branch_keys(plan):
+        members = registry.branch_members(plan, key)
+        by_status: dict[str, list[str]] = {}
+        for node in members:
+            by_status.setdefault(node.status.value, []).append(node.id)
+        statuses = {n.status for n in members}
+        if PlanStatus.FAILED in statuses or PlanStatus.NEEDS_TOOL in statuses:
+            verdict = "failed"
+        elif PlanStatus.PARKED in statuses:
+            verdict = "parked"
+        elif PlanStatus.AWAITING_APPROVAL in statuses:
+            verdict = "awaiting_approval"
+        elif PlanStatus.WAITING in statuses:
+            verdict = "waiting"
+        elif statuses and statuses <= {PlanStatus.COMPLETED}:
+            verdict = "completed"
+        elif PlanStatus.CANCELLED in statuses:
+            verdict = "cancelled"
+        else:
+            verdict = "running"
+        verdicts[key] = {
+            "verdict": verdict,
+            "nodes": [n.id for n in members],
+            "by_status": by_status,
+            "park_reasons": {
+                n.id: n.park_reason for n in members if n.park_reason
+            },
+        }
+    return verdicts

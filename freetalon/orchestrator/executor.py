@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING, TypedDict
 
+from .branches import apply_waiting
 from .contract_clauses import clauses_from_metadata
 from .measure import (
     VERDICT_PASS,
@@ -639,6 +640,10 @@ class Executor:
                 continue
 
         plan = self._load_or_raise(plan_id)
+        # BACKLOG #167: account for a parked branch's remainder —
+        # dependents of a parked / gate-paused node are WAITING with
+        # a recorded reason, never stranded in DRAFT/READY.
+        apply_waiting(plan)
         final_status = _derive_plan_status(plan)
         if plan.status != final_status:
             plan.status = final_status
@@ -1091,6 +1096,9 @@ def _is_terminal(status: PlanStatus) -> bool:
         PlanStatus.FAILED,
         PlanStatus.CANCELLED,
         PlanStatus.NEEDS_TOOL,
+        # BACKLOG #167: a parked node is settled for this pass — the
+        # walk stopped there on external input, not on a failure.
+        PlanStatus.PARKED,
     }
 
 
@@ -1154,6 +1162,8 @@ def _derive_plan_status(plan: ExecutionPlan) -> PlanStatus:
         return PlanStatus.CANCELLED
     if PlanStatus.AWAITING_APPROVAL in statuses:
         return PlanStatus.AWAITING_APPROVAL
+    if PlanStatus.PARKED in statuses:
+        return PlanStatus.PARKED
     if all(_is_terminal(s) for s in statuses):
         return PlanStatus.COMPLETED
     return PlanStatus.RUNNING

@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from .branches import apply_waiting
 from .contract_clauses import (
     CLAUSES_METADATA_KEY,
     PROBE_RESULTS_METADATA_KEY,
@@ -947,6 +948,15 @@ class LoopRunner:
                     )
                     break
                 packet = packets[-1]
+                # BACKLOG #167: the gate-paused node is a parked
+                # branch head for accounting purposes — its un-run
+                # dependents are WAITING (recorded, not stranded),
+                # and the pause carries per-branch verdicts so the
+                # finished branches stand separately from the parked
+                # one. The node keeps AWAITING_APPROVAL so the
+                # existing resume_run path is unchanged.
+                apply_waiting(plan)
+                self._store.save(plan)
                 self._gate_packets[run_id] = packet.packet_id
                 escalation = (
                     f"awaiting approval: gate packet {packet.packet_id}"
@@ -957,6 +967,7 @@ class LoopRunner:
                         "version": version,
                         "decision": "awaiting_approval",
                         "reason": escalation,
+                        "branch_verdicts": judge.branch_verdicts(plan),
                     }
                 )
                 self._log(
@@ -1086,7 +1097,7 @@ class LoopRunner:
                 continue
 
             if decision.decision == Decision.REPLAN:
-                judge.replans_used += 1
+                judge.charge_replan(plan)
                 judge.progress.note_replan(progressed)
                 brief = judge.build_replan_brief(
                     contract,

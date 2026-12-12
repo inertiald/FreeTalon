@@ -30,6 +30,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from .branches import branch_verdicts as _branch_verdicts
+from .branches import build_registry as _build_registry
 from .contract_clauses import (
     PROBE_RESULTS_METADATA_KEY,
     WAIVERS_METADATA_KEY,
@@ -1432,6 +1434,12 @@ class Judge:
         self.budget = budget
         self.started = time.monotonic()
         self.replans_used = 0
+        # BACKLOG #167: per-branch re-plan accounting. The run-global
+        # counter above is kept for compatibility, but charges are
+        # recorded per branch (root-ancestor key, see branches.py);
+        # a parked branch is never charged — parking waits on
+        # external input and is not evidence about the work.
+        self.replans_by_branch: dict[str, int] = {}
         self.attempts_by_hypothesis: dict[str, int] = {}
         self.retries_by_node: dict[str, int] = {}
         self.unmeasurable_streak: dict[str, int] = {}
@@ -1498,6 +1506,27 @@ class Judge:
     def wall_clock_exceeded(self) -> bool:
         return (time.monotonic() - self.started) > self.budget.max_wall_clock_s
 
+    def charge_replan(self, plan: ExecutionPlan) -> None:
+        """Charge one re-plan: the global counter plus one unit to
+        each branch that carries a FAILED node in this plan. Parked
+        and waiting branches are never charged (BACKLOG #167)."""
+        self.replans_used += 1
+        registry = _build_registry(plan)
+        charged: set[str] = set()
+        for node in plan.nodes:
+            if node.status == PlanStatus.FAILED:
+                charged.add(registry.branch_key(node.id))
+        for key in sorted(charged):
+            self.replans_by_branch[key] = self.replans_by_branch.get(key, 0) + 1
+
+    def branch_verdicts(self, plan: ExecutionPlan) -> dict[str, dict]:
+        """Per-branch verdicts for this plan (branches.branch_verdicts),
+        each stamped with that branch's re-plan charge so far."""
+        verdicts = _branch_verdicts(plan)
+        for key, entry in verdicts.items():
+            entry["replans_charged"] = self.replans_by_branch.get(key, 0)
+        return verdicts
+
     def remaining_budget(self) -> dict[str, Any]:
         return {
             "replans": max(self.budget.max_replans - self.replans_used, 0),
@@ -1535,6 +1564,21 @@ class Judge:
 
         failed = [n for n in plan.nodes if n.status == PlanStatus.FAILED]
         if not failed:
+            # BACKLOG #167: a plan whose only unfinished business is a
+            # parked branch (a node waiting on external input, its
+            # dependents WAITING) is not an escalation and spends no
+            # budget. The walk stops at the parked node; every other
+            # branch has already run. Report per-branch and continue.
+            parked = [n for n in plan.nodes if n.status == PlanStatus.PARKED]
+            if parked:
+                return JudgeDecision(
+                    Decision.CONTINUE,
+                    "branch parked on external input: "
+                    + "; ".join(
+                        f"{n.id}: {n.park_reason or 'waiting on external input'}"
+                        for n in parked
+                    ),
+                )
             # Plan is not COMPLETED but nothing failed (e.g. cancelled).
             return JudgeDecision(
                 Decision.ESCALATE,

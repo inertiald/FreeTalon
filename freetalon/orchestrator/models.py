@@ -31,6 +31,8 @@ class PlanStatus(str, Enum):
     CANCELLED = "cancelled"
     NEEDS_TOOL = "needs_tool"  # Terminal: missing capability; draft scaffold proposed for human review
     AWAITING_APPROVAL = "awaiting_approval"  # Paused: a gate packet needs a human decision (M4)
+    PARKED = "parked"  # Parked: waiting on external input (OTP/approval); spends no re-plan budget (BACKLOG #167)
+    WAITING = "waiting"  # Waiting: an upstream node is parked; this node waits, it does not fail (BACKLOG #167)
 
 
 class RiskClass(str, Enum):
@@ -148,6 +150,14 @@ class PlanNode(BaseModel):
         description="Completion checks/tests for this node (legacy free text)",
     )
     error: str | None = Field(default=None, description="Last error, if failed")
+    park_reason: str | None = Field(
+        default=None,
+        description=(
+            "Why this node is PARKED or WAITING (the external input it "
+            "waits on, or the parked node it waits behind). System-set; "
+            "a parked node is not a failure and spends no budget."
+        ),
+    )
     # --- Loop fields (M0) ---
     criteria: list[dict[str, Any]] = Field(
         default_factory=list,
