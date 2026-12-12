@@ -7514,7 +7514,7 @@ def _prose_caps_contract_text() -> str:
 
     Derived from _PROSE_FIELD_CAPS / _ACCEPTANCE_ENTRY_CAP so the
     prompt text and the validator can never drift apart: the caps
-    the skeleton prompts state are exactly the caps parse judges
+    the prompts state are exactly the caps parse judges
     (the r2-02 skeleton call at e231ec8 died in part because the
     caps existed only in the validator and in no prompt).
     """
@@ -21275,6 +21275,13 @@ def _replan_from_brief(
         prompt_context: str | None = None,
         prompt_inventory: str | None = None,
     ) -> str:
+        # No FIELD LENGTHS paragraph in this prompt: it is budgeted
+        # against the standing files the delta repairs (campaign
+        # build #9 asserts the prompt stays smaller than the file
+        # under repair, and the base prompt sits within a few dozen
+        # chars of that line). A field_too_long on this path gets
+        # the caps from the repair cycle's FIELD LENGTH block
+        # instead; the initial skeleton prompt states them up front.
         return (
             f"{context if prompt_context is None else prompt_context}{prompt_spec_section}{clauses_section}{inventory_section if prompt_inventory is None else prompt_inventory}\n\n{_format_brief_for_prompt(prompt_brief)}{prompt_diagnostics_block}{node_shape_block}\n\n"
             "Produce a NEW delta plan DAG for the brief above. Do NOT repeat, "
@@ -21293,13 +21300,6 @@ def _replan_from_brief(
             "depends_on, criteria, and inputs.clauses declarations "
             "exactly as a full delta plan would carry them. Bash/command "
             "nodes keep their command in the skeleton as usual.\n"
-            "\nFIELD LENGTHS (hard limits, judged exactly): keep each "
-            f"node's {_prose_caps_contract_text()}. A field over its "
-            "limit rejects the whole skeleton. State only what the node "
-            "does — no justification, background, or extended explanation "
-            "in skeleton fields; detail belongs to the payload fill "
-            "phases, requested separately after the skeleton is "
-            "accepted.\n"
             f"{seed_block}"
             f"{shape_block}\n\n"
             "JSON Output:"

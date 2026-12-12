@@ -156,7 +156,6 @@ class SkeletonPromptCapsTests(unittest.TestCase):
             prompts[0],
         )
 
-
 class _RepairLoopCase(unittest.TestCase):
     def setUp(self) -> None:
         planner_module.drain_pending_planner_attempts(lambda record: None)
@@ -181,7 +180,9 @@ class _RepairLoopCase(unittest.TestCase):
                     "user",
                     SETTINGS,
                     skeleton=True,
-                    attempt_phase="plan_skeleton",
+                    attempt_phase=kwargs.pop(
+                        "phase", "plan_skeleton"
+                    ),
                     **kwargs,
                 )
         return calls, result, records
@@ -210,6 +211,18 @@ class FieldLengthRetryTests(_RepairLoopCase):
         self.assertEqual(len(nodes), 1)
         self.assertIn("FIELD LENGTH", calls[1][1])
         self.assertIn("FIELD LENGTH", calls[2][1])
+
+    def test_replan_phase_repairs_carry_the_length_block(self) -> None:
+        # The replan skeleton prompt is char-budgeted against the
+        # standing files it repairs (campaign build #9 asserts the
+        # prompt stays smaller than the file under repair), so it
+        # carries no up-front caps paragraph; the caps reach that
+        # path through the shared repair cycle, asserted here.
+        calls, (nodes, _metadata), records = self._run(
+            [TOO_LONG, VALID], max_repairs=4, phase="replan_skeleton"
+        )
+        self.assertEqual(len(calls), 2)
+        self.assertIn("FIELD LENGTH — the rejection above", calls[1][1])
 
 
 class RepeatTruncationTests(_RepairLoopCase):
