@@ -7492,6 +7492,53 @@ _PROSE_FIELD_CAPS: dict[str, int] = {
 #: machine-evaluated substance).
 _ACCEPTANCE_ENTRY_CAP = 400
 
+
+def _prose_caps_contract_text() -> str:
+    """The prose field caps as one contract sentence fragment.
+
+    Derived from _PROSE_FIELD_CAPS / _ACCEPTANCE_ENTRY_CAP so the
+    prompt text and the validator can never drift apart: the caps
+    the skeleton prompts state are exactly the caps parse judges
+    (the r2-02 skeleton call at e231ec8 died in part because the
+    caps existed only in the validator and in no prompt).
+    """
+    return (
+        f"\"objective\" at most {_PROSE_FIELD_CAPS['objective']} "
+        f"characters and \"hypothesis\" at most "
+        f"{_PROSE_FIELD_CAPS['hypothesis']} characters — one short "
+        f"sentence each — and every \"acceptance\" entry at most "
+        f"{_ACCEPTANCE_ENTRY_CAP} characters"
+    )
+
+
+def _field_length_steering_block(error_codes) -> str:
+    """The repair block after a field_too_long rejection.
+
+    r2-02 at e231ec8 (2026-12-12): the skeleton repair loop
+    answered field-length rejections by writing LONGER — the
+    prompt grew 22,028 -> 33,140 chars across six attempts while
+    the model's fields stayed over their caps, until a reply
+    filled the whole window and truncated mid-string. The
+    rejection messages name each over-long field, but nothing in
+    the repair prompt states the direction of the fix. This block
+    states it: the caps, numerically, and that the excess text is
+    DELETED — not rephrased at the same length, and not moved
+    into another field or node.
+    """
+    if "field_too_long" not in error_codes:
+        return ""
+    return (
+        "FIELD LENGTH — the rejection above is a LENGTH rejection: "
+        "the fix is SHORTER fields, not fuller ones. Hard limits: "
+        + _prose_caps_contract_text()
+        + ". Cut every over-long field down to its limit — delete "
+        "the excess text; do not rephrase it at the same length "
+        "and do not move it into another field or another node. "
+        "In a skeleton, everything past the short statement "
+        "belongs to the payload fill phases, which are requested "
+        "separately.\n"
+    )
+
 #: A prose string at or under this length cannot be the runaway the
 #: detector exists for; longer strings are judged (the assessment's
 #: measurement gate was the same 200 chars).
@@ -13998,7 +14045,10 @@ def _attempt_anchoring_block(attempts: list[dict[str, Any]]) -> str:
     With two or more: one measured line per prior attempt, the
     DO-NOT-REGRESS constraints (when any fired), and the standing
     instruction that the next plan must satisfy all validators at
-    once.
+    once. Attempts older than the newest two are compacted (errors
+    and clause counts only, no writes lists) so the block's growth
+    per repair stays bounded — the constraints still derive from
+    the full history.
     """
     if len(attempts) < 2:
         return ""
@@ -14031,16 +14081,27 @@ def _attempt_anchoring_block(attempts: list[dict[str, Any]]) -> str:
                 f"clause mapping: {attempt.get('nodes_declared')}/"
                 f"{attempt.get('nodes_total')}."
             )
-        line += (
-            f" Implementation writes: "
-            f"{_fact_file_list(attempt.get('implementation_writes') or [])}."
-            f" Test writes: new "
-            f"{_fact_file_list(attempt.get('test_writes_new') or [])}, "
-            f"existing "
-            f"{_fact_file_list(attempt.get('test_writes_existing') or [])}."
-            f" Existing files scaffolded whole: "
-            f"{_fact_file_list(attempt.get('scaffolded_existing') or [])}."
-        )
+        if index >= len(attempts) - 1:
+            # Skeleton budget fix (2026-12-12): only the two
+            # newest attempts carry the full writes lists. Older
+            # attempts keep their errors and clause counts above —
+            # the DO-NOT-REGRESS constraints below are computed
+            # from the WHOLE history regardless — but their fact
+            # lines stop re-listing every file, so the block grows
+            # by a short line per attempt instead of a full one
+            # (r2-02 at e231ec8: the repair apparatus grew ~11K
+            # chars across six attempts while the window stayed
+            # fixed).
+            line += (
+                f" Implementation writes: "
+                f"{_fact_file_list(attempt.get('implementation_writes') or [])}."
+                f" Test writes: new "
+                f"{_fact_file_list(attempt.get('test_writes_new') or [])}, "
+                f"existing "
+                f"{_fact_file_list(attempt.get('test_writes_existing') or [])}."
+                f" Existing files scaffolded whole: "
+                f"{_fact_file_list(attempt.get('scaffolded_existing') or [])}."
+            )
         lines.append(line)
     constraints = _attempt_anchoring_constraints(attempts)
     if constraints:
@@ -14796,6 +14857,18 @@ def _call_llm_with_repair(
     call. Every other rejection builds its prompt exactly as
     before, and the budget accounting is unchanged — a truncation
     spends a repair like any other real rejection.
+
+    Skeleton budget fix (2026-12-12): r2-02's initial skeleton
+    call at e231ec8 answered field_too_long rejections by writing
+    longer until a reply truncated — twice in one call. The
+    skeleton prompts now state the prose caps the validator judges
+    (they were in no prompt); a field_too_long repair carries the
+    FIELD LENGTH block (shorter, numerically capped, delete —
+    don't rephrase); a second truncated reply in one call
+    escalates immediately instead of building build #31's
+    tightened retry (the compact retry keeps its one chance); and
+    the anchoring block compacts attempts older than the newest
+    two, so the repair apparatus stops growing linearly.
     """
     # Retry #22: derive the effective settings once, before the loop,
     # so every call in this planning call (initial + repairs) gets
@@ -15204,6 +15277,20 @@ def _call_llm_with_repair(
                 empty_count += 1
             else:
                 empty_streak = 0
+            if "response_truncated" in error_codes and truncation_count >= 1:
+                # Skeleton budget fix (2026-12-12): the truncation
+                # has repeated in this call — build #31's compact
+                # retry had its chance and the reply still filled
+                # the window (r2-02 at e231ec8 truncated at
+                # attempts 3 and 6; the second cut-off reply wasted
+                # 49,037 chars). Stop burning attempts: escalate
+                # with the truncation error instead of building
+                # another repair prompt. truncation_count counts
+                # the truncation repair prompts already built in
+                # this call — one per earlier truncated reply that
+                # earned a retry — so >= 1 here means this
+                # truncated reply is a repeat.
+                break
             if isinstance(exc, CheapRejectionError) and free_used < max_free_reprompts:
                 free_used += 1
                 spent_repair = False
@@ -15276,6 +15363,7 @@ def _call_llm_with_repair(
                 spent_repair,
             )
             steering_block = _shape_steering_block(response_text, error_codes)
+            length_block = _field_length_steering_block(error_codes)
             extension_block = _extension_steering_block(
                 response_text, error_codes, repo_root
             )
@@ -15359,6 +15447,7 @@ def _call_llm_with_repair(
                 )
                 forbidden_block = ""
                 steering_block = ""
+                length_block = ""
                 extension_block = ""
                 materialization_block = ""
                 grounding_block = ""
@@ -15391,6 +15480,7 @@ def _call_llm_with_repair(
                 f"{previous_output_line}"
                 f"{dropped_fields_line}"
                 f"{truncation_block}"
+                f"{length_block}"
                 f"{forbidden_block}"
                 f"{steering_block}"
                 f"{extension_block}"
@@ -19581,6 +19671,13 @@ def _plan_task_intent(
         "depends_on, criteria, and inputs.clauses declarations "
         "exactly as a full plan would carry them. Bash/command "
         "nodes keep their command in the skeleton as usual.\n"
+        "\nFIELD LENGTHS (hard limits, judged exactly): keep each "
+        f"node's {_prose_caps_contract_text()}. A field over its "
+        "limit rejects the whole skeleton. State only what the node "
+        "does — no justification, background, or extended explanation "
+        "in skeleton fields; detail belongs to the payload fill "
+        "phases, requested separately after the skeleton is "
+        "accepted.\n"
         f"{shape_block}\n\n"
         "JSON Output:"
     )
@@ -20983,6 +21080,13 @@ def _replan_from_brief(
             "depends_on, criteria, and inputs.clauses declarations "
             "exactly as a full delta plan would carry them. Bash/command "
             "nodes keep their command in the skeleton as usual.\n"
+            "\nFIELD LENGTHS (hard limits, judged exactly): keep each "
+            f"node's {_prose_caps_contract_text()}. A field over its "
+            "limit rejects the whole skeleton. State only what the node "
+            "does — no justification, background, or extended explanation "
+            "in skeleton fields; detail belongs to the payload fill "
+            "phases, requested separately after the skeleton is "
+            "accepted.\n"
             f"{seed_block}"
             f"{shape_block}\n\n"
             "JSON Output:"
