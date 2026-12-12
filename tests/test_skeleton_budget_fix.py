@@ -459,5 +459,3 @@ class ExistingFilesDietTests(unittest.TestCase):
         self.assertEqual(_existing_files_section([], small), expected)
 if __name__ == "__main__":
     unittest.main()
-
-    unittest.main()
