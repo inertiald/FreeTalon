@@ -455,6 +455,18 @@ def build_repo_index(repo_root: str | Path | None = None) -> RepoIndex:
     for path in sorted(package.rglob("*.py")):
         if "__pycache__" in path.parts or path.name.endswith(".bak"):
             continue
+        # Gate-calibration battery (BACKLOG #166 fix): the calibration
+        # package is reporting-only measurement tooling, not planner
+        # contract surface. Its generic module stems (registry, schema,
+        # runner, ...) entered index.modules and made
+        # duplicate_scaffold_error reject unrelated new packages --
+        # e.g. a plan scaffolding freetalon/probe_reask/registry.py was
+        # rejected as duplicating calibration/registry.py, which spent
+        # the repair budget on extra LLM calls. Exclude the whole
+        # calibration package from the planner repo index so the
+        # battery cannot alter planner behaviour for real surface.
+        if path.relative_to(package).parts[:2] == ("orchestrator", "calibration"):
+            continue
         rel = path.relative_to(root).as_posix()
         try:
             source = path.read_text(encoding="utf-8")
