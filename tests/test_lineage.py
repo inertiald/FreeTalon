@@ -131,6 +131,14 @@ class DefectIdentityTests(unittest.TestCase):
 
 
 class SinkTests(unittest.TestCase):
+    def setUp(self):
+        # _PENDING_LINEAGE is process-global: an earlier test module
+        # in the same process (e.g. test_contract_fill_139) can leave
+        # buffered initial-phase records behind. These tests assert
+        # drain counts for their own records only, so start each one
+        # from an empty buffer.
+        drain_pending_lineage(lambda record: None)
+
     def test_prompt_record_reaches_installed_sink(self):
         seen: list[dict] = []
         with lineage_sink(seen.append):
