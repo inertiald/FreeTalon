@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .branches import apply_waiting
+from .branches import apply_waiting, branch_verdicts, build_registry
 from .contract_clauses import (
     CLAUSES_METADATA_KEY,
     PROBE_RESULTS_METADATA_KEY,
@@ -533,6 +533,23 @@ class LoopRunner:
                 plan_id=plan.plan_id,
                 error=str(planning_failure["error"]),
             )
+            self._persist_run_state(
+                run_id,
+                judge=judge,
+                plan=plan,
+                version=1,
+                attempts=[],
+                decision_history=[],
+                version_outcomes={},
+                version_probe_results={},
+                declared_targets_all=set(),
+                repair_candidate_versions=set(),
+                branch_records={},
+                branch_causes={},
+                park_first_seen={},
+                started_at=started_at,
+                finished=True,
+            )
             return self._finish_run(
                 run_id,
                 plan,
@@ -597,6 +614,36 @@ class LoopRunner:
         # repair candidate), and a RETRY of the parent plan
         # version leaves the candidate's records untouched.
         repair_candidate_versions: set[int] = set()
+        # BACKLOG #167 step 2: run_state.json accumulators. The
+        # branch records accumulate across plan versions (a branch's
+        # members span every version that touched it); the causes
+        # map carries the structured cause stamped at each decision;
+        # park_first_seen keeps a park's first-seen timestamp stable
+        # across rewrites. _persist_state rewrites run_state.json
+        # from the live locals at every decision point, park, and
+        # finish — see _persist_run_state.
+        branch_records: dict[str, dict[str, Any]] = {}
+        branch_causes: dict[str, dict[str, str]] = {}
+        park_first_seen: dict[tuple[str, str, int], str] = {}
+
+        def _persist_state(**kwargs: Any) -> None:
+            self._persist_run_state(
+                run_id,
+                judge=judge,
+                plan=plan,
+                version=version,
+                attempts=attempts,
+                decision_history=decision_history,
+                version_outcomes=version_outcomes,
+                version_probe_results=version_probe_results,
+                declared_targets_all=declared_targets_all,
+                repair_candidate_versions=repair_candidate_versions,
+                branch_records=branch_records,
+                branch_causes=branch_causes,
+                park_first_seen=park_first_seen,
+                started_at=started_at,
+                **kwargs,
+            )
 
         # M2: before executing, the planner's retrieval — a second run of
         # the same goal must not repeat a measured-failed approach. A node
@@ -919,6 +966,8 @@ class LoopRunner:
                 # parent version's stale ones.
                 probe_failures_now = repair["failures"]
 
+            _persist_state()
+
             # M4: a node paused at a gate ends this pass — the run waits
             # for a human decision, it does not push through.
             awaiting = [
@@ -946,6 +995,7 @@ class LoopRunner:
                     decision_history.append(
                         {"version": version, "decision": "escalate", "reason": escalation}
                     )
+                    _persist_state(terminal_stamp=("gate_denied", escalation))
                     break
                 packet = packets[-1]
                 # BACKLOG #167: the gate-paused node is a parked
@@ -980,6 +1030,7 @@ class LoopRunner:
                 # terminal finish — the run may resume and keep
                 # building on this tree, so shipping never settles
                 # here.
+                _persist_state()
                 paused_at_gate = True
                 break
 
@@ -990,6 +1041,7 @@ class LoopRunner:
                 self._record_experiments(
                     run_id, goal_key, domain, ran, version_measurements, "CONTINUE"
                 )
+                _persist_state()
                 break
 
             decision = judge.decide(plan, version_measurements)
@@ -1078,6 +1130,8 @@ class LoopRunner:
                 decision=decision.decision.value,
                 reason=decision.reason,
             )
+            _persist_state(decision=decision)
+
             # M2: lessons are written at judge time, from the measurements.
             self._record_experiments(
                 run_id,
@@ -1099,6 +1153,7 @@ class LoopRunner:
             if decision.decision == Decision.REPLAN:
                 judge.charge_replan(plan)
                 judge.progress.note_replan(progressed)
+                _persist_state()
                 brief = judge.build_replan_brief(
                     contract,
                     plan,
@@ -1300,6 +1355,9 @@ class LoopRunner:
                     )
                     if _replan_escalation is not None:
                         escalation = _replan_escalation
+                        _persist_state(
+                            terminal_stamp=("replan_failed", escalation)
+                        )
                         break
                 rejection = judge.validate_delta_plan(
                     brief,
@@ -1398,6 +1456,9 @@ class LoopRunner:
                         )
                         if _replan_escalation is not None:
                             escalation = _replan_escalation
+                            _persist_state(
+                                terminal_stamp=("replan_failed", escalation)
+                            )
                             break
                         rejection = judge.validate_delta_plan(
                             brief,
@@ -1427,6 +1488,7 @@ class LoopRunner:
                     except Exception:  # noqa: BLE001 -- observability never fails a run
                         pass
                     escalation = f"delta plan rejected: {rejection}"
+                    _persist_state(terminal_stamp=("delta_rejected", escalation))
                     break
                 version += 1
                 # Campaign build #32: a plan version never takes
@@ -1585,6 +1647,7 @@ class LoopRunner:
                 final_version=max(version_outcomes),
                 lineage_recorder=lineage,
             )
+        _persist_state(finished=True)
         return self._finish_run(
             run_id,
             plan,
@@ -1723,6 +1786,237 @@ class LoopRunner:
                 reason=verdict.reason,
             )
         return bool(review.hollow)
+
+    def _persist_run_state(
+        self,
+        run_id: str,
+        *,
+        judge: Judge,
+        plan: ExecutionPlan,
+        version: int,
+        attempts: list[dict[str, Any]],
+        decision_history: list[dict[str, Any]],
+        version_outcomes: dict[int, dict[str, Any]],
+        version_probe_results: dict[int, list[dict[str, Any]]],
+        declared_targets_all: set[str],
+        repair_candidate_versions: set[int],
+        branch_records: dict[str, dict[str, Any]],
+        branch_causes: dict[str, dict[str, str]],
+        park_first_seen: dict[tuple[str, str, int], str],
+        started_at: str,
+        finished: bool = False,
+        decision: JudgeDecision | None = None,
+        terminal_stamp: tuple[str, str] | None = None,
+    ) -> None:
+        """Rewrite run_state.json from the loop's live state.
+
+        BACKLOG #167 step 2 (blocked-branch design §3): one persisted
+        state file per run carrying the judge's counters, the loop's
+        bookkeeping, and one record per branch with a structured
+        cause for every parked or failed branch — sufficient for a
+        later resume to reconcile from the file alone (step 3).
+        Called at every decision point, at every park, and at
+        finish; the write itself is atomic (RunStore.write_run_state),
+        so the file is always complete up to the last call even if
+        the process dies mid-run.
+
+        Branch identity across versions: a node whose ``responds_to``
+        names a node already recorded joins that node's branch;
+        every other node groups under its own version's branch key.
+        The accumulators (branch_records / branch_causes /
+        park_first_seen) are mutated in place so the next call sees
+        the full history.
+        """
+        registry = build_registry(plan)
+        known: dict[str, str] = {}
+        for acc_key, acc in branch_records.items():
+            for _v, nid in acc["members"]:
+                known.setdefault(nid, acc_key)
+
+        def _key(node: PlanNode) -> str:
+            if node.responds_to and node.responds_to in known:
+                return known[node.responds_to]
+            return registry.branch_key(node.id)
+
+        verdicts = branch_verdicts(plan, key_fn=_key)
+        node_map = plan.node_map()
+        failed_keys = {
+            _key(node) for node in plan.nodes if node.status == PlanStatus.FAILED
+        }
+        if decision is not None:
+            # The decision being recorded stamps the branches that
+            # carry this plan's failures with its classified cause
+            # (the judge's failure_class vocabulary). An unclassified
+            # decision keeps the first reason a branch was stamped
+            # with; a classified one replaces it.
+            if decision.failure_class:
+                for key in failed_keys:
+                    branch_causes[key] = {
+                        "cause": decision.failure_class,
+                        "detail": decision.reason,
+                    }
+            else:
+                for key in failed_keys:
+                    branch_causes.setdefault(
+                        key, {"cause": "", "detail": decision.reason}
+                    )
+        if terminal_stamp is not None:
+            # A loop-originated terminal break (gate denial, re-plan
+            # failure, delta rejection) names its own cause.
+            cause, detail = terminal_stamp
+            for key in failed_keys:
+                branch_causes[key] = {"cause": cause, "detail": detail}
+        if decision_history:
+            # The entry recorded for this version carries the
+            # decision's failure class and the branches that failed
+            # under it, so a resumer reading only the history can
+            # route each failure to its branch. Stamped once, at the
+            # first persist that follows the append.
+            entry = decision_history[-1]
+            if "branch_ids" not in entry:
+                if decision is not None:
+                    entry["failure_class"] = decision.failure_class
+                elif terminal_stamp is not None:
+                    entry["failure_class"] = terminal_stamp[0]
+                else:
+                    entry["failure_class"] = ""
+                entry["branch_ids"] = sorted(failed_keys)
+                entry["branch_id"] = (
+                    entry["branch_ids"][0]
+                    if len(entry["branch_ids"]) == 1
+                    else None
+                )
+        now_iso = datetime.now(UTC).isoformat()
+        for key, vent in verdicts.items():
+            acc = branch_records.setdefault(
+                key,
+                {
+                    "branch_id": key,
+                    "root_node_id": key.split("+")[0],
+                    "root_node_ids": key.split("+"),
+                    "members": [],
+                    "state": vent["verdict"],
+                    "cause": "",
+                    "detail": "",
+                    "replans_used": 0,
+                    "nodes_by_status": {},
+                    "parks": [],
+                },
+            )
+            seen = {(v, nid) for v, nid in acc["members"]}
+            for nid in vent["nodes"]:
+                if (version, nid) not in seen:
+                    acc["members"].append([version, nid])
+                    seen.add((version, nid))
+            acc["state"] = vent["verdict"]
+            acc["nodes_by_status"] = vent["by_status"]
+            acc["replans_used"] = judge.replans_by_branch.get(key, 0)
+            parks: list[dict[str, Any]] = []
+            for nid in vent["nodes"]:
+                node = node_map[nid]
+                if node.status not in (
+                    PlanStatus.PARKED,
+                    PlanStatus.AWAITING_APPROVAL,
+                ):
+                    continue
+                parked_at = park_first_seen.setdefault(
+                    (key, nid, version), now_iso
+                )
+                action = str(
+                    node.inputs.get("action") or node.assigned_claw or node.id
+                )
+                if node.status == PlanStatus.AWAITING_APPROVAL:
+                    packet_id = self._gate_packets.get(run_id)
+                    parks.append(
+                        {
+                            "node_id": nid,
+                            "state": node.status.value,
+                            "cause": "awaiting_approval",
+                            "detail": node.park_reason
+                            or "awaiting approval at the gate",
+                            "needed_from": "operator",
+                            "needed_what": (
+                                "approval decision for gate packet "
+                                f"{packet_id}"
+                                if packet_id
+                                else "an approval decision at the gate"
+                            ),
+                            "parked_at": parked_at,
+                            "plan_version": version,
+                            "resume_ref": packet_id,
+                            "inputs_hash": compute_packet_hash(
+                                action, node.id, dict(node.inputs)
+                            ),
+                        }
+                    )
+                else:
+                    parks.append(
+                        {
+                            "node_id": nid,
+                            "state": node.status.value,
+                            "cause": "external_input",
+                            "detail": node.park_reason
+                            or "waiting on external input",
+                            "needed_from": "operator",
+                            "needed_what": node.park_reason
+                            or "external input",
+                            "parked_at": parked_at,
+                            "plan_version": version,
+                            "resume_ref": None,
+                            "inputs_hash": compute_packet_hash(
+                                action, node.id, dict(node.inputs)
+                            ),
+                        }
+                    )
+            acc["parks"] = parks
+            if vent["verdict"] == "completed":
+                # The branch's failure was answered; its cause is
+                # history, and the members list already tells it.
+                branch_causes.pop(key, None)
+                acc["cause"] = ""
+                acc["detail"] = ""
+            elif parks and vent["verdict"] in ("parked", "awaiting_approval"):
+                acc["cause"] = parks[0]["cause"]
+                acc["detail"] = parks[0]["detail"]
+            elif key in branch_causes:
+                acc["cause"] = branch_causes[key]["cause"]
+                acc["detail"] = branch_causes[key]["detail"]
+            elif vent["verdict"] == "failed" and not acc["detail"]:
+                for nid in vent["nodes"]:
+                    node = node_map[nid]
+                    if node.status in (
+                        PlanStatus.FAILED,
+                        PlanStatus.NEEDS_TOOL,
+                    ) and node.error:
+                        acc["detail"] = node.error
+                        break
+        state = {
+            "schema": 1,
+            "run_id": run_id,
+            "plan_id": plan.plan_id,
+            "written_at": now_iso,
+            "started_at": started_at,
+            "finished": finished,
+            "version": version,
+            "judge": judge.snapshot_state(),
+            "loop": {
+                "version": version,
+                "repair_candidate_versions": sorted(repair_candidate_versions),
+                "attempts": attempts,
+                "decision_history": decision_history,
+                "version_outcomes": {
+                    str(v): outcome
+                    for v, outcome in sorted(version_outcomes.items())
+                },
+                "version_probe_results": {
+                    str(v): records
+                    for v, records in sorted(version_probe_results.items())
+                },
+                "declared_targets_all": sorted(declared_targets_all),
+            },
+            "branches": [branch_records[key] for key in sorted(branch_records)],
+        }
+        self._run_store.write_run_state(run_id, state)
 
     def _finish_run(
         self,

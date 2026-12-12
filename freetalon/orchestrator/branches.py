@@ -202,7 +202,7 @@ def apply_waiting(plan: ExecutionPlan) -> list[str]:
     return changed
 
 
-def branch_verdicts(plan: ExecutionPlan) -> dict[str, dict]:
+def branch_verdicts(plan: ExecutionPlan, key_fn=None) -> dict[str, dict]:
     """One verdict per branch — the loop's per-branch accounting.
 
     Verdict precedence inside a branch: failed > parked > waiting >
@@ -210,11 +210,20 @@ def branch_verdicts(plan: ExecutionPlan) -> dict[str, dict]:
     of its nodes completed; "parked" names the branch whose walk
     stopped on external input (its un-run remainder is WAITING and
     listed, never silently absent).
+
+    ``key_fn`` (BACKLOG #167 step 2) optionally overrides the key a
+    node groups under — the loop's run-state persistence passes one
+    so a delta node answering an earlier version's failure joins
+    that failure's branch instead of starting a new one. With no
+    key_fn the registry's own key is used, exactly as before.
     """
     registry = build_registry(plan)
+    key_of = key_fn or (lambda node: registry.branch_key(node.id))
+    groups: dict[str, list[PlanNode]] = {}
+    for node in plan.nodes:
+        groups.setdefault(key_of(node), []).append(node)
     verdicts: dict[str, dict] = {}
-    for key in registry.branch_keys(plan):
-        members = registry.branch_members(plan, key)
+    for key, members in groups.items():
         by_status: dict[str, list[str]] = {}
         for node in members:
             by_status.setdefault(node.status.value, []).append(node.id)

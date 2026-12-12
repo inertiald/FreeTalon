@@ -18,6 +18,9 @@ Every run gets a directory Pat can inspect directly::
         lineage.md           # rendered lineage table (campaign build #29)
         gates/               # approval requests and decisions (M4)
         summary.md           # human-readable run report
+        run_state.json       # judge/loop/branch state, rewritten by the
+                             # loop at every decision point, park, and
+                             # finish (BACKLOG #167 step 2)
         logs/                # service-level logs, as today
 
 A run that cannot be reconstructed from its directory afterwards did not
@@ -29,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -356,6 +360,33 @@ class RunStore:
             encoding="utf-8",
         )
         return path
+
+    def write_run_state(self, run_id: str, state: dict) -> Path:
+        """Persist the run's live state (BACKLOG #167 step 2).
+
+        Written by the loop at every decision point, at every park,
+        and at finish, so the file always carries the run as of the
+        last completed boundary — including after the loop process
+        dies. The write is atomic (temp file in the run directory,
+        then os.replace): a reader sees either the previous complete
+        state or the new one, never a torn file.
+        """
+        path = self.run_dir(run_id) / "run_state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(state, indent=2, default=json_default) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+        return path
+
+    def read_run_state(self, run_id: str) -> dict | None:
+        """Read the persisted run state, or None when none exists."""
+        path = self.run_dir(run_id) / "run_state.json"
+        if not path.exists():
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
 
     # ── Gates (M4) ───────────────────────────────────────────────────────
 

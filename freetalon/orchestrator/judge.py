@@ -1519,6 +1519,66 @@ class Judge:
         for key in sorted(charged):
             self.replans_by_branch[key] = self.replans_by_branch.get(key, 0) + 1
 
+    def snapshot_state(self) -> dict[str, Any]:
+        """The judge's full live state as a JSON-safe dict.
+
+        BACKLOG #167 step 2: the loop persists this into
+        run_state.json at every decision point, park, and finish, so
+        a later resume can reconcile from the file alone. Sets and
+        frozensets become sorted lists; the check history's integer
+        version keys become strings. The wall clock is the one field
+        that cannot persist as a raw value — a monotonic reading is
+        meaningless in another process — so it is stored as the
+        elapsed seconds against the budget, which is all a resumer
+        needs to reconstruct the remaining budget.
+        """
+        return {
+            "budget": self.budget.model_dump(mode="json"),
+            "elapsed_s": time.monotonic() - self.started,
+            "replans_used": self.replans_used,
+            "replans_by_branch": dict(self.replans_by_branch),
+            "attempts_by_hypothesis": dict(self.attempts_by_hypothesis),
+            "retries_by_node": dict(self.retries_by_node),
+            "unmeasurable_streak": self.unmeasurable_streak,
+            "progress": {
+                "passed_signatures": sorted(self.progress.passed_signatures),
+                "stale_replans": self.progress.stale_replans,
+            },
+            "briefed_diagnostics": sorted(self._briefed_diagnostics),
+            "previous_failing_tests": (
+                sorted(self._previous_failing_tests)
+                if self._previous_failing_tests is not None
+                else None
+            ),
+            "failing_tests_since": self._failing_tests_since,
+            "previous_failing_definitions": dict(
+                self._previous_failing_definitions
+            ),
+            "stagnation_feedback_episodes": [
+                {
+                    "failing_tests": sorted(failing),
+                    "unchanged_since_version": since,
+                }
+                for failing, since in sorted(
+                    self._stagnation_feedback_episodes,
+                    key=lambda episode: (episode[1], sorted(episode[0])),
+                )
+            ],
+            "file_last_written": dict(self._file_last_written),
+            "declared_targets": sorted(self._declared_targets),
+            "repair_noops": [dict(noop) for noop in self._repair_noops],
+            "repeat_warnings": list(self.repeat_warnings),
+            "check_history": {
+                check: {
+                    str(version): passed
+                    for version, passed in sorted(versions.items())
+                }
+                for check, versions in sorted(self._check_history.items())
+            },
+            "check_labels": dict(self._check_labels),
+            "check_details": dict(self._check_details),
+        }
+
     def branch_verdicts(self, plan: ExecutionPlan) -> dict[str, dict]:
         """Per-branch verdicts for this plan (branches.branch_verdicts),
         each stamped with that branch's re-plan charge so far."""
