@@ -1,0 +1,67 @@
+{
+ "version": 1,
+ "entries": [
+  {
+   "fixture_id": "pv22-holdout-sed-ban-001",
+   "nonce": "hZQZ0+U3yWq5J6KUG7+5Sw==",
+   "ciphertext": "ljGt0WPKoFz0Za0Y6v3jC8T7oMdEFTUh6fwA7zV/DuoDyPhCneFcVSB1rB5pUSoJxFzb8omP1WzowikrdDg/zsuhm6STC/9M5hjuFCgzQBLnpS5nL5mmZdQfszPCA4gd1MrxlvOOzohBzvAK1Luijp3JI+AkGx+ptiU7pyOgtI79nIZQqGq3yFNpGYZtfq0FfpgU+p1e/tkJ5dpmRT8BF5qJy9J8D0fUuPYwr74BqvRVPf58hdrM7B05NcNsJHhPUOe1TufWy+7CuAbErNQdHssNEzTAc7yS3Vkp3fx29fCSjBS+ixbkU/vEckEvgITMC1BtDzSE/vjyZGLWeuJl5SePvXPRrL65fktfejzpL+QqkSClQsSrHbalp6MsMIntBJpJDPis1pToHYLDPC1I+b9CCXTQuJGx5xpprVKJFXgxvuMQejIk2XODyapuNuFjBq7kA/DBkJjVDparsfzlt0YgJfzQUlkPfgbZ9wObuE1mzgTP+xNEdPSRhPAP+6qnra6VJ8y4Itr+0cN9bb16w1j0aU95CHHATz1on/YYEkZijJEE+EiE45n5RuifglQXC9M31lAAT3+FDNo2a9OL/1Gk+XMlBk+mHj6yzzvOGNkhrhR7JAJ6PNsxXrqT95tg6k/Am3dfWvCyCdYUt1M/kyPx2jQhxLUsE7+EEF3/cKW84lCW/UaWvo+i/dDqoGHbOIUVjdxSaTqGxx/1JBHozEqjkF+kKRYRDkhLPrvy9Ihc+36DE/+nrWFtgwxEINuxKBUBgJwEklZIalBZmksNV7g5P1EShmm/CtKfHWWZx875d+bnTEfaw/wT9sipR8wptajtW9Ud/YUu50bZL+af28IZaQTysnCdHbGemFF/yLGPot6ttnFBzHS6jKZWXOquLX/3DyuPJ56QtgAkEOd6j6V79qJ2miUUjWEdC3P6lF5CIqe0La0c7dFegDg1IJNdbQeyjT+SCBC+Ksqw9WOuQ6tmKdSiztQd1k0k+XX3YFsgriMLobSueQkQMMazJbLE1xXMQWAv27OLIIeBbFHpIAwHiTxf/uxP52BAXda2aj9/1JD298RLxn70YpBZaEXvtxO3TxHurvcKmMDMWkoct84RfR17lj+OQirFmwRrkUOK58SRvdpRz7Lp8a4ZHwXxdnkA6YdCfOTLel+UNTzHhKAbROtXNmfsNgC+fMje9lwx7P8PdeonEyChgw=="
+  },
+  {
+   "fixture_id": "ej04-holdout-exact-eq-001",
+   "nonce": "/5l7hxj6taaBU9xQRCppDA==",
+   "ciphertext": "i9KMi/XnB/zV1NfkGPiAA1geYb2jxiWAZ6zeAYqv3noXSu6juokBJ2n2mK8uT4OH/ATDoaJ1aXOtjD8S2C9jJFx+cgU2OHdvISNNCC+oIlxja65rHSEmdV2OhNxaNq+OZQwcjjBOzLUtihMXhZDWd/hoPhJg0UetCsFHgkbRwmpiOWKWC1vDNc3Et5a409/SMd/+akXlGinnPA5zw6hq24NAsNEYIbyGTbnAw2Gs8d+1yzQt7Umq3CuNQnTR+W1kBfJibfkq9LAHffDREEOb79o8E2fPRCNlNNLoy4ajLUoz6I5rvvBw464Ot6/KRjacveC6vrFKewi5pb23SLQnEEbBhWgQJ0KEBzn5mu78t72GH6GqoPDTUvJtIlmGmMGCLllwRSuFHFMHUVvKxu7PnT61CPTRlGRrpDo2bcDONu5575y1eGZqKqyR3TyzubvtMlaGDP4s3BA+ZicMKkMEEDX210qGd3Egfxvs40qX3Oe/KfwkLt1gsJF8wibKqyLcjZxUCYi0A04XTJNOvy6ydTsNXPE0rAtraBrYQcEvzTGnlJWrpKcxutM90M/jOZpaeL3WFdETVxJBfLWjpA2Ec5Ea17gSU8bqaR9cJNbqscjGGDn0m1Y1e3CBqZIl1wYIp9xEPP5pP6nW1HbpQtl+0hzK0j6yfPqeeWYV2wsq4NPE/CIjEQf1Aiehpuj4dvnht5JueFvZm6OMbyCRjqk15FWvbtE2lGXAPq93YX4wYemngYG7mUqbcmtUR4VDXkfUs3NpgPbopcTMbdIPvZtKnlKf2Bn/Icr155cS/BeilGXuKgLnDS2fyyw5KDm1R9+wSxjEBfHkDYF5iBRZXj9+HOvnIPNfCpsEiOVFfi2UA0NPc1v/eus8x5Z+pcjQkMOUpzSywAWNDYSGrubgH/POoFJ6I3IKoEzH5IgzEFDhYzywDb4X58HwRg=="
+  },
+  {
+   "fixture_id": "ej07-holdout-missing-artifact-001",
+   "nonce": "vIXgsywd2NMvJKH3bledeQ==",
+   "ciphertext": "mvL3+zAnXVGPbo8mENJbptOotvTYEGuM46aGOHFuXu3yokq2b9/yVWT/QZ8UN/YmH9m87kRpa4ZcGBCLfZXHWlKHzn58U00ssEX6eX5iG5lox2pfhqUhBCIjlrjzCBQjqjI1JwRpheLpH1/LZ18UqShzK4YwIkCxZlLDOiRomqU/7pJ/x/q9qYYuEO6kbrQdHQKsbfhYzSfp4OZIvpGsgdo0VVM+zmS4tUjBSm3fDN83rMqkkPjGoldcBkBmsaSjuu9K4gYp1P8JBwIxVFsfy2x1O99QO2cOngdo5FCmytxhofJTV+OfiuHrxvWGWQ/zHcR5ZwQPnbBBztCaqn0/b+e/aYDyN0Mae2ZILW63VR5+dU0hp3WsoqJMr12EJAivkED8jplhLwgwt4rzU3lbU3EKeJVmULz3DQPeTX3FAnbU7k1BdVDJMmZ4LlMp2+8io5Fgv5aYZ7hEXglL/K4AKzpqQfEs8/WbqYaOjvqXn6dyR32Ra69JjjIIFgH4Uy97EYptvo9UNB07nn/kmC8NBnB2e1qAtgO5CWAbSYBXiSughSzCS0SbGDuQuhHVaxNgQwYNpceCB1/nIzxrsC/4pHCRQUZGNCTIJ67ljIeZJUwk45ciYfMbNegG+oar12ey30UcugSlBwGW5gz6VRkq6orFY8ZG6+NBgjtTyB4RFNhQvuCVITPjC6CrL0QhS3v+xmE6rAxkfBQ8wkxtwCHLjUWCybDsB6deibcp4m2KkfZhDWwJn1dactzTb/r9niyv9uCPc4LvUAv6/7M2l/L+Kx8v5UN1+qkZyK2fPKJkSyjTvu/Amu/P8bsBOlmve9+FhjtITn1HZ5SIXyMf3REH2sfvrmULONKcpkHGSEHWbTesV5Ff20D7KHyjXOttuWjj+gWcx/FEAkU0db0BMBUvHXAqCIhpMGoTwmHCS3PFfWLHKWX05DWWNA8/+3f1TRynEtoi785ODROMS9GfDsj8qOGg3QOA13b0i3uzcz9kQNPBfD2BxenirJCETCccXp1fpqApf/Pvfndh2leUn6VjMkyG1s2UW4k+VjBf++lqQdfEElv1mOaglMX4"
+  },
+  {
+   "fixture_id": "pv17-holdout-parent-001",
+   "nonce": "UKT1F5oJotEk3ZgY1nGfng==",
+   "ciphertext": "odH7tD0PirqZqm3xTiMPC9VgO7HtfHlLEwl7rKuFknWsUcV7cpQyBTzvX7mBANViP/nvpMl4JPagcdQ714Kpy3eD419CBLgObTMkNYlSKYleuXa1wjP7Dj8f57tPjsGgz6AbSGyfN480y1uQ1o47HCGa8Lja2CknI429DFsLRfmr9bfblNdoqjBjRQiNWq8dOD08GmfdDRadpBVoQjaOZy9Mel9RMw8myi75EeuXboJujF8Aygonihu5mN+KP/jwLycLkRJ22pMmBRrI4K/PTx09choQtpbWDGZFTBwYxKDFxnNUQt70iA/IPyMgRtxpdhvUavh9FIh/Kbfjfqgncv7pUkJ0fKoy8nqMlgXMWH4XIWTvX+H5i/6AexsOs/yx8ejDQkXB9tsIak6XvPOmLMAV+/TTJ5GqdOhAHWY75QirijuCBWg4aK1uCyuWM67u2YNMBmHazTVx6g3fNejhWhkglbCPlcWUv3j5WVLRKWY3r8JpVnXUBc8DKnJmMIvotWRJofd9nJ62KfJspkZ1Kg1SitWUq84xyL6xnzQYXsrcgF1Lz7XqoExXsbZea6p/jo//kePGys5IEw6qeCf/x/ROCwzghcK3qgeKCJOfZ4b8cAGMAjuJ0n38y7mlpRD0hJSb8MTGl+NJ5VvrtCFeBG0XnBfRhdtYxgHgRF03WmczMfeCy4M09DuLZG+yTh0Gf063Vl7M95lVQ8ewMENskfK3TIKStmj7bVdxA1XOnoVOm5NxCaVwvL5JeJJMdXeNY7a6AzkhB5Wi7J8VKQDxBpZC3jO20izahCSopnu9Jc6nUuX58ELITuMuiyars8IFfFQictYOhAU53CdUf5Rl9ZV5Vn3iQrcgKxuZsm2mKhfu50KO+Ta3npyCp34MYRz+aCT0KQ5/nVgkE+l7YHg7l561azvfx4Qd6SoyHg1/6uPCCMXLHOY4K6h5aTvwBc1OWg26MfqDz7ot5Dw+a2NsKx01G8tH/qVNpQk7TDOYHLd8c+sFuYlc8YcUwwmrsTGK4GmAqKGMLKjo2aHNGGYlvUAWdqeXLKcNdevVArorcWn6f8nd9Zk0EVWL+LiMd7yxY6JI1w62k+/py49Si4nsx0d8z+eZ4ksciE0TJRauU8Rydz6Dw75j7ZZEODnTdOLXJ9hQb0K5FRKlvXitbSSefcQsADctkxJeXN/ipmVArRBAzshxj1TH9a0DTYIg7pfIopTCRDdHFNvT+Ukw"
+  },
+  {
+   "fixture_id": "pv17-holdout-mut-hollow-001",
+   "nonce": "QO60jfQNpJtpNQ8tocgwEg==",
+   "ciphertext": "5thMich0wTAcoWZx1uqtoqSOgM0OeNwb3UIKrUtCHEFu/vMGMxHhMa9kDIhbwUcC5bHwsGFsjgxeKuL38/32v+Tw0dsE+bZ4ttWaEp6wa389kyJ1Kcsf3qMry/bT+bZcacy5bvR1g0VZbHnH28fNpBcRHj6VxlFo9jgx22rQ7Ea4VvjnhjH8ayNwgnw9IM/P2cR76ovQXUvSlKuV9KZ0gLI+EgpSG94sWXo0/gLpke4Xun7EdDhYBc0NxdN9KsihjMei6EL7ydibje7l8J66ONcq1iZcpYO+PevXlpkLXTMcp7XxQLqvhw6/eoIEGK01w+V+y3XEhk/X7Ugy/QUVYWK3HKNpCzxaKwfppMxxXaIYTBtQM5ZiCm1xfDJCOWqsZsT7svdRqMmivv8u9dLrBfDgI+RVwtJ3rvVR/WjHI5i/No+P5Am+wZEGd84eqhz5+eXQUWZnt9IwNvMSrLsBDcP3sAGmbyx1VFK+g2wABhSdv5zklG36K48j2wC9MWLGreGPyObY+nGR3ORRfzU8zY+vIwZYXtHkZ95X2tBdfhAT+hDeeDXtFlXNZw3e5QYxbSKnhKfkwHX062jA9QYZ78PJ4oFHWTEGIHFrDLducVOjh3v7qC1snVHRiojFrUYYJZ/i6M8jO5NAg0MAEjXeL155pQ83vc/XsrmkIzXstN9pDQu6anJfrI0kq1LxsbY4FB6mY3kEIwWQ+jUuvHZAJ3cyY8Z3DLxgy7fgIs7v2RXjBD0TMQYhpgK1ALZpYlJYgYxQC9OaZPqNHnY+TTcxnhzRE3c6+t2Bz2R3TlaGvvmbhN9dHVXqRQIg8ndA4+ule3Xpp/4evpAUS2IcjLRuigskIhAedqUYkPYYq9d8N0A1+gkVWDD2xdP84I5rEbPcnqibBIzb2Hyp9FcQnGVfFI2T4sgBUeSw9IIeHF4K2V4ppnpELoSOEbA0Jf7SkNbvOpbubsX4UNlJpSOnNuZvvaYKviSpF/9wvhqK8eEfFa/698swhbbw9cf+zAGcjMg7Y5vq7NEUxJSBtA8YQBxzee8RhzZwOmaRvsg9EruknfNGxZnyLuzyT+yCZ6M4BXx1kbU2otSziIA0K/LjFp0BWvk65HpFtfgggqGLyzBfFKezNGKVmo2xsvtTLwvAtv1fTe3Ce7zE677OimMVt1Pi9E2bls8dBqZYnN+R+kPYlbRui/ziQlPEjPb0sDi24QyxzGEAvUo+AOUZok+dUivAlvzbOCqDmpKHPThDFBwfegAb69G9pEWdnTyN20a6xe26ZnjvoHQjnD9jOsAli87WzFnO8u62FBMwPLdr5AA+wEP1CFURc+KWZo3jH4s/BYZr6nTDhFwaRkAXoPQiztdypzpwi1FS/00FMCbeXGQ22mWdR8f0fHjG+12MF5QUoY57gBZha1J+uw4GIeY0UyW5R5YQ4vN1Y551dnPN9KtTfHteADbx/HesyK71AEmrfN/A8R4QX6tIK7qDkWpRjt6qHTMMnmqNbigoM8HqO/Wpa52A13ZXCPA5+nPZmPSB9wIHLQAwXpq7wt+h"
+  }
+ ],
+ "manifest": [
+  {
+   "fixture_id": "pv22-holdout-sed-ban-001",
+   "gate_id": "PV-22",
+   "failure_category": "substitution",
+   "severity": "cliff",
+   "plaintext_sha256": "5d9caa19b8138b9e83a6cbc467955da5e09c9113958bf86658a68c30163fe69b"
+  },
+  {
+   "fixture_id": "ej04-holdout-exact-eq-001",
+   "gate_id": "EJ-04",
+   "failure_category": "boundary",
+   "severity": "ordinary",
+   "plaintext_sha256": "4c14dad38351ed8c19faad5ae293e063cb84cb94add13f501234e42d2ff490ef"
+  },
+  {
+   "fixture_id": "ej07-holdout-missing-artifact-001",
+   "gate_id": "EJ-07",
+   "failure_category": "evidence-missing",
+   "severity": "cliff",
+   "plaintext_sha256": "2673ae604400321f0871f4d318b15f0f33750c3f584f676ba175da15335b2c32"
+  },
+  {
+   "fixture_id": "pv17-holdout-parent-001",
+   "gate_id": "PV-17",
+   "failure_category": "placeholder/hollow",
+   "severity": "ordinary",
+   "plaintext_sha256": "063160694872b02bcc7aa8d0c50972c2f243e3e2970d10ce747f19d39bb336c5"
+  },
+  {
+   "fixture_id": "pv17-holdout-mut-hollow-001",
+   "gate_id": "PV-17",
+   "failure_category": "placeholder/hollow",
+   "severity": "ordinary",
+   "plaintext_sha256": "434f4836ff0b3b1b7f87d4028373874b833ee8b1898b5a14f619f4064773f921"
+  }
+ ]
+}
