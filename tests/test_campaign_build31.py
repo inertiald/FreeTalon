@@ -42,11 +42,15 @@ The build is tested at the levels it operates:
   itself, so different truncated replies are different
   signatures and the identical reply keys identically;
 - the repair loop with a mocked call_llm: a truncation earns
-  the compact retry prompt (truncation block, tightened budget
-  on the second), the attempt record carries the new code, a
-  non-truncation rejection builds its prompt exactly as before,
-  and three different truncations end on the repair budget with
-  the truncation error — never on StuckRepairError;
+  the compact retry prompt (truncation block), the attempt
+  record carries the new code, a non-truncation rejection
+  builds its prompt exactly as before, and different
+  truncations end with the truncation error — never on
+  StuckRepairError. (The tightened second-truncation retry
+  this list originally described was retired by the skeleton
+  budget fix, 2026-12-12: a repeated truncation in one call
+  escalates instead of building the 3,000-char prompt — see
+  RepairLoopTruncationTests.test_second_truncation_escalates.)
 - the pre-filled reroute (_fill_plan_contents): a re-plan
   repair node whose carried content is byte-identical to the
   standing file is rerouted through the fill (patch form
@@ -264,15 +268,41 @@ class RepairLoopTruncationTests(unittest.TestCase):
         self.assertEqual(len(rejected), 1)
         self.assertEqual(rejected[0]["error_codes"], ["response_truncated"])
 
-    def test_second_truncation_escalates_the_budget(self) -> None:
+    def test_second_truncation_escalates(self) -> None:
+        # Skeleton budget fix (2026-12-12): the tightened
+        # second-truncation retry is retired. The first cut-off
+        # still earns the compact retry (4,000-char budget); a
+        # SECOND truncated reply in the same call escalates with
+        # the truncation error instead of building another
+        # prompt — the valid third response is never requested.
         payload = _valid_payload()
-        calls, (_nodes, _metadata), _records = self._run(
-            [_truncated(payload, 0.5), _truncated(payload, 0.55), payload]
-        )
-        self.assertEqual(len(calls), 3)
+        responses = [
+            _truncated(payload, 0.5),
+            _truncated(payload, 0.55),
+            payload,
+        ]
+        calls: list[tuple[str, str]] = []
+
+        def fake_call_llm(system_prompt, user_prompt, settings=None):
+            calls.append((system_prompt, user_prompt))
+            index = min(len(calls) - 1, len(responses) - 1)
+            return responses[index]
+
+        with mock.patch.object(planner_module, "call_llm", fake_call_llm):
+            with planner_module.planner_attempt_sink(lambda record: None):
+                with self.assertRaises(LLMResponseError) as caught:
+                    planner_module._call_llm_with_repair(
+                        "system",
+                        "user",
+                        SETTINGS,
+                        skeleton=True,
+                        attempt_phase="replan_skeleton",
+                        max_repairs=5,
+                    )
+        self.assertEqual(len(calls), 2)
         self.assertIn("4,000 characters", calls[1][1])
-        self.assertIn("SECOND cut-off", calls[2][1])
-        self.assertIn("3,000 characters", calls[2][1])
+        self.assertNotIsInstance(caught.exception, StuckRepairError)
+        self.assertIn("truncated", str(caught.exception))
 
     def test_non_truncation_retry_prompt_is_unchanged(self) -> None:
         payload = _valid_payload()
@@ -285,7 +315,12 @@ class RepairLoopTruncationTests(unittest.TestCase):
         rejected = [r for r in records if r["outcome"] == "rejected"]
         self.assertEqual(rejected[0]["error_codes"], [])
 
-    def test_distinct_truncations_end_on_budget_not_stuck(self) -> None:
+    def test_distinct_truncations_end_on_truncation_not_stuck(self) -> None:
+        # Since the skeleton budget fix the call ends on the
+        # repeat-truncation escalation (the second response)
+        # rather than on the repair budget; the pinned properties
+        # are unchanged: the truncation error, not a stuck
+        # escalation, and never StuckRepairError.
         payload = _valid_payload()
         responses = [
             _truncated(payload, 0.5),
