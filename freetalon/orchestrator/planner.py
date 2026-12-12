@@ -15049,9 +15049,8 @@ def _call_llm_with_repair(
     addendum (same day): a whole-response repetition guard
     (response_repetitive — r2-02's attempt 6 was a two-paragraph
     loop wearing a truncation's clothes), the NODE SHAPE block
-    after the initial prompt's "JSON Output:" heading (every
-    sibling prompt carried the shape; the first-attempt skeleton
-    prompt never did), and a char budget on the EXISTING FILES
+    in the initial prompt's tail (every sibling prompt carried
+    the shape; the first-attempt skeleton prompt never did), and a char budget on the EXISTING FILES
     section.
     """
     # Retry #22: derive the effective settings once, before the loop,
