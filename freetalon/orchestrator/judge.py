@@ -1579,6 +1579,113 @@ class Judge:
             "check_details": dict(self._check_details),
         }
 
+    @classmethod
+    def from_snapshot(
+        cls,
+        budget: RunBudget,
+        snapshot: dict[str, Any],
+        *,
+        current_version: int = 1,
+    ) -> "Judge":
+        """Rebuild a judge from a snapshot_state() dict.
+
+        BACKLOG #167 step 3: resume restores the judge from
+        run_state.json instead of starting a fresh one with a full
+        budget (one of the two named defects of the old resume_run).
+        The budget is the caller's — the contract handed to the
+        resume — because contracts change between runs by a human
+        act; every counter comes from the snapshot. The wall clock
+        accumulates across segments: ``started`` is backdated by
+        the persisted elapsed seconds, so wall_clock_exceeded
+        compares the run's total against the budget, as the design
+        specifies. One field restores conservatively:
+        briefed_diagnostics persists as bare fingerprints (the
+        snapshot keeps no first-briefed version), so each is
+        restored as briefed at ``current_version`` — a later brief
+        may cite the resume's version for a diagnostic first
+        briefed earlier, never the reverse.
+        """
+        judge = cls(budget)
+        if not snapshot:
+            return judge
+        judge.started = time.monotonic() - float(snapshot.get("elapsed_s") or 0.0)
+        judge.replans_used = int(snapshot.get("replans_used") or 0)
+        judge.replans_by_branch = {
+            str(key): int(value)
+            for key, value in (snapshot.get("replans_by_branch") or {}).items()
+        }
+        judge.attempts_by_hypothesis = {
+            str(key): int(value)
+            for key, value in (snapshot.get("attempts_by_hypothesis") or {}).items()
+        }
+        judge.retries_by_node = {
+            str(key): int(value)
+            for key, value in (snapshot.get("retries_by_node") or {}).items()
+        }
+        judge.unmeasurable_streak = {
+            str(key): int(value)
+            for key, value in (snapshot.get("unmeasurable_streak") or {}).items()
+        }
+        progress = snapshot.get("progress") or {}
+        judge.progress.passed_signatures = set(
+            progress.get("passed_signatures") or []
+        )
+        judge.progress.stale_replans = int(progress.get("stale_replans") or 0)
+        judge._briefed_diagnostics = {
+            str(fingerprint): int(current_version)
+            for fingerprint in snapshot.get("briefed_diagnostics") or []
+        }
+        previous_failing = snapshot.get("previous_failing_tests")
+        judge._previous_failing_tests = (
+            frozenset(str(test) for test in previous_failing)
+            if previous_failing is not None
+            else None
+        )
+        judge._failing_tests_since = snapshot.get("failing_tests_since")
+        judge._previous_failing_definitions = {
+            str(key): str(value)
+            for key, value in (
+                snapshot.get("previous_failing_definitions") or {}
+            ).items()
+        }
+        judge._stagnation_feedback_episodes = {
+            (
+                frozenset(
+                    str(test) for test in episode.get("failing_tests") or []
+                ),
+                episode.get("unchanged_since_version"),
+            )
+            for episode in snapshot.get("stagnation_feedback_episodes") or []
+        }
+        judge._file_last_written = {
+            str(key): int(value)
+            for key, value in (snapshot.get("file_last_written") or {}).items()
+        }
+        judge._declared_targets = {
+            str(target) for target in snapshot.get("declared_targets") or []
+        }
+        judge._repair_noops = [
+            dict(noop) for noop in snapshot.get("repair_noops") or []
+        ]
+        judge.repeat_warnings = [
+            str(warning) for warning in snapshot.get("repeat_warnings") or []
+        ]
+        judge._check_history = {
+            str(check): {
+                int(version): bool(ok) for version, ok in versions.items()
+            }
+            for check, versions in (snapshot.get("check_history") or {}).items()
+        }
+        judge._check_labels = {
+            str(key): str(value)
+            for key, value in (snapshot.get("check_labels") or {}).items()
+        }
+        judge._check_details = {
+            str(key): str(value)
+            for key, value in (snapshot.get("check_details") or {}).items()
+        }
+        return judge
+
     def branch_verdicts(self, plan: ExecutionPlan) -> dict[str, dict]:
         """Per-branch verdicts for this plan (branches.branch_verdicts),
         each stamped with that branch's re-plan charge so far."""
