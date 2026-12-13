@@ -42,6 +42,7 @@ from .substitutions import (
     node_substitution_declaration,
     substitutions_from_metadata,
 )
+from .escalation import render_operator_message
 from .executor import Executor
 from .gates import GateStatus, GateStore, build_packet, compute_packet_hash
 from .judge import (
@@ -331,6 +332,12 @@ class RunResult:
     plan_versions: int = 1
     attempts: list[dict[str, Any]] = field(default_factory=list)
     escalation: str | None = None
+    # BACKLOG #167 step 5: the operator message rendered from
+    # the persisted branch record at finish (escalation.py).
+    # None when the run did not escalate — every branch
+    # completed and no stand-in in force — or when no
+    # run_state exists (the M4 gate-only resume path).
+    operator_message: str | None = None
     decision_history: list[dict[str, Any]] = field(default_factory=list)
     gate_packet_id: str | None = None
     # Campaign build #18: the version whose tree the run shipped
@@ -2424,6 +2431,30 @@ class LoopRunner:
             self._store.save(plan)
         if terminal_status is None:
             terminal_status = plan.status.value
+        # BACKLOG #167 step 5: the operator message is rendered
+        # from the persisted branch record — run_state.json,
+        # which every finish path rewrites (finished=True)
+        # immediately before this call — never narrated from
+        # the loop's live memory. Reading it back from the
+        # store is deliberate: the message provably comes from
+        # the file alone. A run whose branches all completed
+        # (and no stand-in in force) renders no message; the
+        # M4 gate-only resume path has no state file and is
+        # unchanged.
+        operator_message: str | None = None
+        try:
+            operator_message = render_operator_message(
+                self._run_store.read_run_state(run_id)
+            )
+        except Exception:  # noqa: BLE001 - the message never fails a run
+            self._log(
+                "loop.operator_message.failed", run_id=run_id
+            )
+            operator_message = None
+        if operator_message is not None:
+            self._run_store.write_operator_message(
+                run_id, operator_message
+            )
         summary_path = str(
             self._write_summary(
                 run_id,
@@ -2440,6 +2471,7 @@ class LoopRunner:
                 escalation=escalation,
                 shipping=shipping,
                 terminal_status=terminal_status,
+                operator_message=operator_message,
             )
         )
         self._log(
@@ -2475,6 +2507,7 @@ class LoopRunner:
             plan_versions=version,
             attempts=attempts,
             escalation=escalation,
+            operator_message=operator_message,
             decision_history=decision_history,
             gate_packet_id=self._gate_packets.get(run_id),
             shipped_version=(
@@ -4317,6 +4350,7 @@ class LoopRunner:
         escalation: str | None,
         shipping: dict[str, Any] | None = None,
         terminal_status: str | None = None,
+        operator_message: str | None = None,
     ) -> Path:
         lines = [
             f"# Run {run_id}",
@@ -4395,6 +4429,13 @@ class LoopRunner:
                 if record.get("status", "active") == "active":
                     for limit in record.get("functional_limits") or []:
                         lines.append(f"  - limit: {limit}")
+        if operator_message:
+            # BACKLOG #167 step 5: the operator message,
+            # rendered from the persisted branch record — the
+            # same text operator_message.md carries and the
+            # RunResult returns, embedded so the summary tells
+            # the whole story in one file.
+            lines += ["", "## Operator message", "", operator_message]
         lines += ["", "## Nodes (final version)", ""]
         by_id = {m.get("node_id"): m for m in measurements}
         for node in plan.nodes:

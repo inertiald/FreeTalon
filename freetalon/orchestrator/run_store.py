@@ -21,6 +21,9 @@ Every run gets a directory Pat can inspect directly::
         run_state.json       # judge/loop/branch state, rewritten by the
                              # loop at every decision point, park, and
                              # finish (BACKLOG #167 step 2)
+        operator_message.md  # the operator message rendered from
+                             # run_state.json at finish, when the
+                             # run escalated (BACKLOG #167 step 5)
         logs/                # service-level logs, as today
 
 A run that cannot be reconstructed from its directory afterwards did not
@@ -412,6 +415,18 @@ class RunStore:
         """Write summary.md for a run. Returns the path."""
         path = self.run_dir(run_id) / "summary.md"
         path.write_text(summary_md, encoding="utf-8")
+        return path
+
+    def write_operator_message(self, run_id: str, message: str) -> Path:
+        """Write operator_message.md for a run (BACKLOG #167 step 5).
+
+        The message is rendered from run_state.json by
+        escalation.render_operator_message at finish; this is
+        its standalone artifact, next to summary.md (which also
+        embeds it). Returns the path.
+        """
+        path = self.run_dir(run_id) / "operator_message.md"
+        path.write_text(message, encoding="utf-8")
         return path
 
     @staticmethod
