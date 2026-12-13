@@ -29,6 +29,9 @@ THE WALK (the loop). Execution and judgment walk this tree:
     re-plan budget, and it is not evidence about the work;
   * every not-yet-run transitive dependent of a parked node is
     WAITING — it waits on the parked node, it does not fail;
+  * every not-yet-run transitive dependent of a node whose branch
+    closed for good is SKIPPED — terminal, with the closing
+    ancestor and its cause recorded on the node (``apply_skipped``);
   * the judge renders one verdict PER BRANCH (``branch_verdicts``)
     and charges re-plans PER BRANCH (``Judge.replans_by_branch``):
     a parked branch's verdict is "parked" and its budget charge is
@@ -60,8 +63,11 @@ SETTLED_STATES = frozenset(
         PlanStatus.CANCELLED,
         PlanStatus.NEEDS_TOOL,
         PlanStatus.PARKED,
+        PlanStatus.SKIPPED,
     }
 )
+
+
 
 
 @dataclass
@@ -202,6 +208,91 @@ def apply_waiting(plan: ExecutionPlan) -> list[str]:
     return changed
 
 
+def apply_skipped(
+    plan: ExecutionPlan, causes: dict[str, str] | None = None
+) -> list[str]:
+    """Mark every un-run node stranded behind a closed ancestor SKIPPED.
+
+    BACKLOG #167 (design §1's sweep): when a branch closes for good —
+    an ancestor failed terminally or was cancelled — the descendants
+    that never ran are not left in DRAFT/READY with no state of their
+    own. Each becomes SKIPPED (terminal), and its ``error`` names the
+    nearest closed ancestor and the cause it closed with, so the
+    summary, the branch record, and the operator message account for
+    every node instead of noting an absence. The sweep is transitive:
+    a node skipped by this pass closes its own dependents under the
+    same reason. Nodes downstream of a PARKED ancestor are NOT
+    skipped — they WAITING (see apply_waiting); a parked branch has a
+    live path back, a closed one does not.
+
+    ``causes`` maps a closing node's id to the cause text it closed
+    with (the judge's failure class and reason, as the loop recorded
+    them); a closing node with no entry falls back to its own error
+    text, then its status. Returns the ids changed, in plan order.
+    """
+    causes = causes or {}
+    node_map = plan.node_map()
+    changed: list[str] = []
+
+    def closing_ancestor(node: PlanNode) -> PlanNode | None:
+        """The terminal node this node's chain closes behind: the
+        nearest FAILED/CANCELLED ancestor, looking through SKIPPED
+        nodes (a skipped node is transparent — the terminal node
+        behind it is the root cause) and through un-run nodes. A
+        chain that reaches a SKIPPED node but no terminal node
+        behind it (a record written by an earlier sweep of a plan
+        since replaced) names that SKIPPED node instead."""
+        seen: set[str] = set()
+        stack = list(node.depends_on)
+        skipped_seen: PlanNode | None = None
+        while stack:
+            current_id = stack.pop(0)
+            if current_id in seen:
+                continue
+            seen.add(current_id)
+            current = node_map.get(current_id)
+            if current is None:
+                continue
+            if current.status in (
+                PlanStatus.FAILED,
+                PlanStatus.CANCELLED,
+            ):
+                return current
+            if current.status == PlanStatus.SKIPPED:
+                if skipped_seen is None:
+                    skipped_seen = current
+                stack.extend(current.depends_on)
+                continue
+            if current.status in PARKING_ANCESTOR_STATES:
+                continue  # a parked chain waits; it does not close
+            stack.extend(current.depends_on)
+        return skipped_seen
+
+    # Iterate to a fixpoint: skipping one node can strand its own
+    # dependents, which the next pass of the sweep then closes.
+    progress = True
+    while progress:
+        progress = False
+        for node in plan.nodes:
+            if node.status not in (PlanStatus.DRAFT, PlanStatus.READY):
+                continue
+            ancestor = closing_ancestor(node)
+            if ancestor is None:
+                continue
+            cause = (
+                causes.get(ancestor.id)
+                or ancestor.error
+                or f"closed ({ancestor.status.value})"
+            )
+            node.status = PlanStatus.SKIPPED
+            node.error = f"skipped: ancestor {ancestor.id} closed ({cause})"
+            changed.append(node.id)
+            progress = True
+    if changed:
+        plan.touch()
+    return changed
+
+
 def branch_verdicts(plan: ExecutionPlan, key_fn=None) -> dict[str, dict]:
     """One verdict per branch — the loop's per-branch accounting.
 
@@ -236,10 +327,15 @@ def branch_verdicts(plan: ExecutionPlan, key_fn=None) -> dict[str, dict]:
             verdict = "awaiting_approval"
         elif PlanStatus.WAITING in statuses:
             verdict = "waiting"
-        elif statuses and statuses <= {PlanStatus.COMPLETED}:
-            verdict = "completed"
         elif PlanStatus.CANCELLED in statuses:
             verdict = "cancelled"
+        elif PlanStatus.SKIPPED in statuses:
+            # The branch's remainder was closed out by the sweep:
+            # it did not complete, and the skipped nodes' errors
+            # name the ancestor that closed it.
+            verdict = "skipped"
+        elif statuses and statuses <= {PlanStatus.COMPLETED}:
+            verdict = "completed"
         else:
             verdict = "running"
         verdicts[key] = {

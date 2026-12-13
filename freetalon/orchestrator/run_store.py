@@ -101,7 +101,11 @@ class RunStore:
     # ── Node outputs ─────────────────────────────────────────────────────
 
     def write_replan_brief(
-        self, run_id: str, version: int, brief: dict[str, Any]
+        self,
+        run_id: str,
+        version: int,
+        brief: dict[str, Any],
+        branch_id: str | None = None,
     ) -> Path:
         """Write the judge's re-plan brief for a plan version (#143 Bundle 2).
 
@@ -112,8 +116,17 @@ class RunStore:
         BEFORE the re-planner runs, exactly as the judge built it;
         planner write-backs made during the re-plan are not
         retro-stamped into this copy.
+
+        BACKLOG #167 (per-branch decide): one version can now
+        produce several briefs — one per re-planning branch. The
+        first brief of a version keeps the canonical filename;
+        later ones carry their branch id as a suffix so no brief
+        overwrites another's record.
         """
-        path = self.run_dir(run_id) / f"replan-brief-v{version:03d}.json"
+        suffix = f"-{branch_id}" if branch_id else ""
+        path = (
+            self.run_dir(run_id) / f"replan-brief-v{version:03d}{suffix}.json"
+        )
         path.write_text(
             json.dumps(brief, indent=2, sort_keys=True, default=json_default),
             encoding="utf-8",

@@ -123,7 +123,12 @@ class TestLoopRunnerM0(unittest.TestCase):
             store.save(plan)
             result = runner.run_plan(plan, _contract(), replan_fn=_no_replanner)
             self.assertEqual(result.plan.status, PlanStatus.FAILED)
-            self.assertEqual(result.plan.nodes[1].status, PlanStatus.DRAFT)
+            # BACKLOG #167 (per-branch decide): the downstream node
+            # still never runs — but it no longer strands in DRAFT.
+            # Its branch closed for good, so the sweep marks it
+            # SKIPPED with the closing ancestor and cause recorded.
+            self.assertEqual(result.plan.nodes[1].status, PlanStatus.SKIPPED)
+            self.assertIn("node-1", result.plan.nodes[1].error or "")
 
     def test_goal_success_measures_evaluated(self):
         with tempfile.TemporaryDirectory() as tmp:

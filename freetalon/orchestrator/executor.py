@@ -1099,6 +1099,9 @@ def _is_terminal(status: PlanStatus) -> bool:
         # BACKLOG #167: a parked node is settled for this pass — the
         # walk stopped there on external input, not on a failure.
         PlanStatus.PARKED,
+        # BACKLOG #167: a skipped node is terminal — its branch
+        # closed before it could run; it never executes.
+        PlanStatus.SKIPPED,
     }
 
 

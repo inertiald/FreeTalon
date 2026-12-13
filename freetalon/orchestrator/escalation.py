@@ -33,6 +33,7 @@ _COMPLETED = "completed"
 _PARKED_STATES = ("parked", "awaiting_approval")
 _FAILED_STATES = ("failed",)
 _CANCELLED_STATES = ("cancelled",)
+_SKIPPED_STATES = ("skipped",)
 # Anything else ("waiting", "running") means the record was written
 # before the branch settled — the run died or is still in flight.
 
@@ -76,11 +77,18 @@ def render_operator_message(state: dict[str, Any] | None) -> str | None:
     parked = [b for b in branches if b.get("state") in _PARKED_STATES]
     failed = [b for b in branches if b.get("state") in _FAILED_STATES]
     cancelled = [b for b in branches if b.get("state") in _CANCELLED_STATES]
+    skipped = [b for b in branches if b.get("state") in _SKIPPED_STATES]
     unfinished = [
         b
         for b in branches
         if b.get("state")
-        not in (_COMPLETED, *_PARKED_STATES, *_FAILED_STATES, *_CANCELLED_STATES)
+        not in (
+            _COMPLETED,
+            *_PARKED_STATES,
+            *_FAILED_STATES,
+            *_CANCELLED_STATES,
+            *_SKIPPED_STATES,
+        )
     ]
     completed = [b for b in branches if b.get("state") == _COMPLETED]
 
@@ -107,7 +115,7 @@ def render_operator_message(state: dict[str, Any] | None) -> str | None:
         lines += ["", "## Failed", ""]
         for branch in failed:
             lines += _failed_lines(branch)
-    if cancelled:
+    if cancelled or skipped:
         lines += ["", "## Closed without running", ""]
         for branch in cancelled:
             lines.append(
@@ -115,6 +123,21 @@ def render_operator_message(state: dict[str, Any] | None) -> str | None:
                 + _cause_suffix(branch)
                 + " — the branch is closed; its nodes never ran."
             )
+        for branch in skipped:
+            skipped_nodes = _node_list(branch, "skipped")
+            lines.append(
+                f"- branch `{branch.get('branch_id')}` was skipped"
+                + _cause_suffix(branch)
+                + " — the branch closed before its remaining nodes "
+                "could run; nodes skipped: "
+                + _quoted(skipped_nodes)
+                + "."
+            )
+            done = _node_list(branch, "completed")
+            if done:
+                lines.append(
+                    f"  - completed before it closed: {_quoted(done)}"
+                )
     if unfinished:
         lines += ["", "## Unfinished in the record", ""]
         for branch in unfinished:

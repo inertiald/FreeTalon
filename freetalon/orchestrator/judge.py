@@ -85,12 +85,46 @@ class JudgeDecision:
     failure_class: str = ""
 
 
+@dataclass
+class BranchDecision:
+    """One branch's decision from a finished pass (BACKLOG #167,
+    per-branch decide): the whole-plan ladder of ``Judge.decide``,
+    scoped to the failures of a single branch, against that
+    branch's own re-plan budget and stall counter."""
+
+    branch_id: str
+    decision: JudgeDecision
+    failed_node_ids: list[str] = field(default_factory=list)
+
+
+@dataclass
+class BranchDecisionSet:
+    """``Judge.decide_branches``' return: either one run-level
+    decision (``run_decision`` set, ``branches`` empty) — the
+    outcomes that stay run-level: a completed plan, a missing
+    capability, the wall clock, a parked-only plan, an
+    underspecified plan — or one decision per branch that carries
+    failures in this pass."""
+
+    run_decision: JudgeDecision | None = None
+    branches: list[BranchDecision] = field(default_factory=list)
+
+
 class ProgressTracker:
     """The progress rule: re-plans must earn new passing criteria.
 
     If no criterion anywhere has newly passed after a set number of
     re-plans, the run escalates instead of continuing — this bounds
     endless re-planning and budget burn with no progress.
+
+    BACKLOG #167 (per-branch decide): the stall rule is also kept
+    per branch — a branch stalls when its own re-plans stop
+    producing newly passed criteria among its own nodes'
+    measurements (measurements carry node ids, so attribution is
+    mechanical). The run-wide set and counter above stay as they
+    are: the record keeps them, and the whole-plan ``decide`` still
+    reads them. A branch with no attributed measurements yet has
+    never progressed, exactly like a fresh run-wide tracker.
     """
 
     STALL_LIMIT = 2
@@ -98,6 +132,8 @@ class ProgressTracker:
     def __init__(self) -> None:
         self.passed_signatures: set[str] = set()
         self.stale_replans = 0
+        self.passed_signatures_by_branch: dict[str, set[str]] = {}
+        self.stale_replans_by_branch: dict[str, int] = {}
 
     def observe(self, measurements: list[dict[str, Any]]) -> bool:
         """Record newly passing criteria. Returns True if any is new."""
@@ -117,6 +153,37 @@ class ProgressTracker:
 
     def stalled(self) -> bool:
         return self.stale_replans >= self.STALL_LIMIT
+
+    def observe_branch(
+        self, branch_key: str, measurements: list[dict[str, Any]]
+    ) -> bool:
+        """Record one branch's newly passing criteria (its own
+        nodes' measurements only). Returns True if any is new to
+        that branch."""
+        seen = self.passed_signatures_by_branch.setdefault(branch_key, set())
+        progressed = False
+        for measurement in measurements:
+            for result in measurement.get("results", []):
+                if result.get("passed"):
+                    sig = json.dumps(
+                        result.get("criterion"), sort_keys=True, default=str
+                    )
+                    if sig not in seen:
+                        seen.add(sig)
+                        progressed = True
+        return progressed
+
+    def note_branch_replan(self, branch_key: str, progressed: bool) -> None:
+        """Call after a branch's re-plan is charged: resets that
+        branch's stall count on progress, increments it otherwise."""
+        self.stale_replans_by_branch[branch_key] = (
+            0 if progressed else self.stale_replans_by_branch.get(branch_key, 0) + 1
+        )
+
+    def branch_stalled(self, branch_key: str) -> bool:
+        return (
+            self.stale_replans_by_branch.get(branch_key, 0) >= self.STALL_LIMIT
+        )
 
 
 def _is_timeout(node: PlanNode) -> bool:
@@ -1520,6 +1587,27 @@ class Judge:
         for key in sorted(charged):
             self.replans_by_branch[key] = self.replans_by_branch.get(key, 0) + 1
 
+    def charge_branch_replan(self, branch_key: str) -> None:
+        """Charge one re-plan to exactly one branch (BACKLOG #167,
+        per-branch decide): the global counter keeps counting every
+        re-plan the run produces, and the branch's own ledger takes
+        the unit. The loop calls this when a branch's re-plan is
+        actually produced — one branch per plan version — so a
+        sibling branch's budget is never spent by this branch's
+        failures."""
+        self.replans_used += 1
+        self.replans_by_branch[branch_key] = (
+            self.replans_by_branch.get(branch_key, 0) + 1
+        )
+
+    def branch_remaining(self, branch_key: str) -> int:
+        """Re-plans one branch still holds under the per-branch
+        reading of the budget (max_replans per branch, design §2)."""
+        return max(
+            self.budget.max_replans - self.replans_by_branch.get(branch_key, 0),
+            0,
+        )
+
     def snapshot_state(self) -> dict[str, Any]:
         """The judge's full live state as a JSON-safe dict.
 
@@ -1544,6 +1632,15 @@ class Judge:
             "progress": {
                 "passed_signatures": sorted(self.progress.passed_signatures),
                 "stale_replans": self.progress.stale_replans,
+                "passed_signatures_by_branch": {
+                    key: sorted(signatures)
+                    for key, signatures in sorted(
+                        self.progress.passed_signatures_by_branch.items()
+                    )
+                },
+                "stale_replans_by_branch": dict(
+                    self.progress.stale_replans_by_branch
+                ),
             },
             "briefed_diagnostics": sorted(self._briefed_diagnostics),
             "previous_failing_tests": (
@@ -1632,6 +1729,22 @@ class Judge:
             progress.get("passed_signatures") or []
         )
         judge.progress.stale_replans = int(progress.get("stale_replans") or 0)
+        # BACKLOG #167 (per-branch decide): the per-branch stall
+        # state restores when the snapshot carries it; records
+        # written before it existed restore empty — a resumed branch
+        # then starts with a fresh stall count, never a spent one.
+        judge.progress.passed_signatures_by_branch = {
+            str(key): {str(sig) for sig in signatures or []}
+            for key, signatures in (
+                progress.get("passed_signatures_by_branch") or {}
+            ).items()
+        }
+        judge.progress.stale_replans_by_branch = {
+            str(key): int(value)
+            for key, value in (
+                progress.get("stale_replans_by_branch") or {}
+            ).items()
+        }
         judge._briefed_diagnostics = {
             str(fingerprint): int(current_version)
             for fingerprint in snapshot.get("briefed_diagnostics") or []
@@ -1708,10 +1821,79 @@ class Judge:
 
     # ── Decisions ────────────────────────────────────────────────────────
 
+    def _run_level_decision(
+        self, plan: ExecutionPlan
+    ) -> JudgeDecision | None:
+        """The outcomes that stay run-level under per-branch decide
+        (design §2: the per-branch ladder plus "the run-level checks
+        that stay run-level: wall clock, and the plan-COMPLETED
+        case" — and, as landed, a missing capability and a repeated
+        UNMEASURABLE, which are verdicts on the plan as specified,
+        not on one branch's work). Returns the decision when one of
+        them governs this pass, else None: the pass's failures are
+        branch business. The constructions are decide()'s own head,
+        shared verbatim so the two entry points cannot drift."""
+        if plan.status == PlanStatus.COMPLETED:
+            return JudgeDecision(Decision.CONTINUE, "all nodes succeeded")
+
+        needs_tool = [n for n in plan.nodes if n.status == PlanStatus.NEEDS_TOOL]
+        if needs_tool:
+            return JudgeDecision(
+                Decision.ESCALATE,
+                "missing capability: "
+                + ", ".join(n.assigned_claw or n.id for n in needs_tool),
+                failure_class="missing_tool",
+            )
+        if self.wall_clock_exceeded():
+            return JudgeDecision(
+                Decision.ESCALATE,
+                f"wall-clock budget spent ({self.budget.max_wall_clock_s}s)",
+                failure_class="wall_clock",
+            )
+
+        failed = [n for n in plan.nodes if n.status == PlanStatus.FAILED]
+        if not failed:
+            # BACKLOG #167: a plan whose only unfinished business is a
+            # parked branch (a node waiting on external input, its
+            # dependents WAITING) is not an escalation and spends no
+            # budget. The walk stops at the parked node; every other
+            # branch has already run. Report per-branch and continue.
+            parked = [n for n in plan.nodes if n.status == PlanStatus.PARKED]
+            if parked:
+                return JudgeDecision(
+                    Decision.CONTINUE,
+                    "branch parked on external input: "
+                    + "; ".join(
+                        f"{n.id}: {n.park_reason or 'waiting on external input'}"
+                        for n in parked
+                    ),
+                )
+            # Plan is not COMPLETED but nothing failed (e.g. cancelled).
+            return JudgeDecision(
+                Decision.ESCALATE,
+                f"plan ended in state {plan.status.value}",
+                failure_class="plan_state",
+            )
+
+        # Repeated UNMEASURABLE is an escalation, not a re-plan: the plan
+        # is underspecified and re-planning the same way will not fix it.
+        for node in failed:
+            if self.unmeasurable_streak.get(node.id, 0) >= 2:
+                return JudgeDecision(
+                    Decision.ESCALATE,
+                    f"node {node.id!r} unmeasurable twice in a row; "
+                    "the plan is underspecified",
+                    failure_class="unmeasurable",
+                )
+        return None
+
     def decide(
         self, plan: ExecutionPlan, measurements: list[dict[str, Any]]
     ) -> JudgeDecision:
         """Decide the next step from a finished executor pass."""
+        run_level = self._run_level_decision(plan)
+        if run_level is not None:
+            return run_level
         if plan.status == PlanStatus.COMPLETED:
             return JudgeDecision(Decision.CONTINUE, "all nodes succeeded")
 
@@ -1852,6 +2034,172 @@ class Judge:
             + "; ".join(f"{n.id}: {n.error or 'failed'}" for n in failed),
         )
 
+    def decide_branches(
+        self,
+        plan: ExecutionPlan,
+        measurements: list[dict[str, Any]],
+        key_fn: Any = None,
+    ) -> BranchDecisionSet:
+        """Decide the next step per branch (BACKLOG #167, design §2).
+
+        The run-level outcomes are checked first and returned as
+        ``run_decision`` (see _run_level_decision). Otherwise the
+        pass's FAILED nodes are grouped by branch — ``key_fn`` maps
+        a node to its branch key (the loop passes the run's
+        effective key: responds_to grouping, then the version's
+        provenance branch, then the plan registry's root key; with
+        no key_fn the registry key is used) — and each branch gets
+        decide()'s own ladder scoped to its failures: its timeouts
+        retry within the branch, its environment failures close it
+        without a charge, and its informative failures re-plan
+        against ITS OWN budget (``replans_by_branch``) and stall
+        counter, closing FAILED with cause ``replan_budget_spent``
+        or ``stalled`` when either is spent — scoped to itself, so
+        a sibling branch's budget and verdict are untouched.
+        """
+        run_level = self._run_level_decision(plan)
+        if run_level is not None:
+            return BranchDecisionSet(run_decision=run_level, branches=[])
+        failed = [n for n in plan.nodes if n.status == PlanStatus.FAILED]
+        registry = _build_registry(plan)
+        key_of = key_fn or (lambda node: registry.branch_key(node.id))
+        groups: dict[str, list[PlanNode]] = {}
+        order: list[str] = []
+        for node in failed:
+            key = key_of(node)
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(node)
+        return BranchDecisionSet(
+            run_decision=None,
+            branches=[
+                self._decide_branch(key, groups[key]) for key in order
+            ],
+        )
+
+    def _decide_branch(
+        self, branch_key: str, failed: list[PlanNode]
+    ) -> BranchDecision:
+        """decide()'s ladder, scoped to one branch's failed nodes.
+
+        The classifications and reason strings are decide()'s own;
+        what changes is the scope: retries are this branch's nodes,
+        the budget read is this branch's ledger, the stall read is
+        this branch's counter, and an ESCALATE here closes this
+        branch — the loop, not the judge, decides what the run does
+        with the branches that remain.
+        """
+        failed_ids = [n.id for n in failed]
+        # Transient failures only: retry the timed-out nodes, unchanged.
+        timeout_nodes = [n for n in failed if _is_timeout(n)]
+        # Environment failures (build #21): the node's command never
+        # started — its interpreter/binary does not exist here. That
+        # is not evidence about the work and re-planning cannot fix
+        # it, so such nodes are not informative either; a branch whose
+        # only failures are environmental closes as an environment
+        # failure instead of spending its re-plan budget.
+        environment_nodes = [n for n in failed if _is_environment_failure(n)]
+        informative = [
+            n
+            for n in failed
+            if n not in timeout_nodes and n not in environment_nodes
+        ]
+        if environment_nodes and not informative and not timeout_nodes:
+            return BranchDecision(
+                branch_key,
+                JudgeDecision(
+                    Decision.ESCALATE,
+                    "environment failure: "
+                    + "; ".join(
+                        f"{n.id}: {n.error or 'command could not start'}"
+                        for n in environment_nodes
+                    )
+                    + " — the command's interpreter/binary does not exist "
+                    "in this environment (exit 127); re-planning cannot fix it",
+                    failure_class="environment",
+                ),
+                failed_ids,
+            )
+        if timeout_nodes and not informative:
+            retryable = [
+                n
+                for n in timeout_nodes
+                if self.retries_by_node.get(n.id, 0) < n.max_retries
+                and self.attempts_by_hypothesis.get(n.hypothesis or n.id, 0)
+                < self.budget.max_attempts_per_hypothesis
+            ]
+            if retryable:
+                # BACKLOG #160 (F5): a retry never replays a
+                # timed-out verify command byte-identically (see
+                # decide()). Each retryable node gets the varied
+                # invocation for its retry number when one can be
+                # derived; the loop applies the overrides as it
+                # resets the nodes.
+                overrides: dict[str, str] = {}
+                for node in retryable:
+                    self.retries_by_node[node.id] = (
+                        self.retries_by_node.get(node.id, 0) + 1
+                    )
+                    varied = _varied_timeout_retry_command(
+                        node, self.retries_by_node[node.id]
+                    )
+                    if varied:
+                        overrides[node.id] = varied
+                return BranchDecision(
+                    branch_key,
+                    JudgeDecision(
+                        Decision.RETRY,
+                        "transient timeout; retries remain",
+                        retry_node_ids=[n.id for n in retryable],
+                        retry_command_overrides=overrides,
+                    ),
+                    failed_ids,
+                )
+            return BranchDecision(
+                branch_key,
+                JudgeDecision(
+                    Decision.ESCALATE,
+                    "timed-out nodes exhausted their retries",
+                    failure_class="timeout_retries_exhausted",
+                ),
+                failed_ids,
+            )
+
+        # Informative failure: re-plan if the BRANCH's budget and
+        # the BRANCH's progress allow (design §2: max_replans reads
+        # as re-plans per branch).
+        if self.replans_by_branch.get(branch_key, 0) >= self.budget.max_replans:
+            return BranchDecision(
+                branch_key,
+                JudgeDecision(
+                    Decision.ESCALATE,
+                    f"re-plan budget spent ({self.budget.max_replans} re-plans)",
+                    failure_class="replan_budget_spent",
+                ),
+                failed_ids,
+            )
+        if self.progress.branch_stalled(branch_key):
+            return BranchDecision(
+                branch_key,
+                JudgeDecision(
+                    Decision.ESCALATE,
+                    "no criterion has newly passed across "
+                    f"{ProgressTracker.STALL_LIMIT} re-plans; stalled",
+                    failure_class="stalled",
+                ),
+                failed_ids,
+            )
+        return BranchDecision(
+            branch_key,
+            JudgeDecision(
+                Decision.REPLAN,
+                "informative failure: "
+                + "; ".join(f"{n.id}: {n.error or 'failed'}" for n in failed),
+            ),
+            failed_ids,
+        )
+
     # ── Re-plan briefs ───────────────────────────────────────────────────
 
     def build_replan_brief(
@@ -1861,9 +2209,24 @@ class Judge:
         measurements: list[dict[str, Any]],
         memory: list[dict[str, Any]],
         plan_version: int,
+        failed_node_ids: set[str] | None = None,
     ) -> dict[str, Any]:
-        """Structured brief for the planner: same goal, new information."""
-        failed = [n for n in plan.nodes if n.status == PlanStatus.FAILED]
+        """Structured brief for the planner: same goal, new information.
+
+        BACKLOG #167 (per-branch decide): with ``failed_node_ids``
+        given, the brief is scoped to those failed nodes — one
+        branch's failures, the brief that branch's re-plan decision
+        produced. The plan-wide context (clauses, check history,
+        regression facts) is unchanged; only the failed-node entries
+        and the anchoring built from them narrow. Without it, the
+        brief covers every FAILED node in the plan, exactly as
+        before."""
+        failed = [
+            n
+            for n in plan.nodes
+            if n.status == PlanStatus.FAILED
+            and (failed_node_ids is None or n.id in failed_node_ids)
+        ]
         failed_entries: list[dict[str, Any]] = []
         new_fingerprints: dict[str, int] = {}
         for n in failed:

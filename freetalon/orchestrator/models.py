@@ -33,6 +33,7 @@ class PlanStatus(str, Enum):
     AWAITING_APPROVAL = "awaiting_approval"  # Paused: a gate packet needs a human decision (M4)
     PARKED = "parked"  # Parked: waiting on external input (OTP/approval); spends no re-plan budget (BACKLOG #167)
     WAITING = "waiting"  # Waiting: an upstream node is parked; this node waits, it does not fail (BACKLOG #167)
+    SKIPPED = "skipped"  # Skipped: never ran because its branch closed for good (an ancestor failed terminally or was cancelled); terminal, the error names the ancestor and the cause (BACKLOG #167)
 
 
 class RiskClass(str, Enum):
