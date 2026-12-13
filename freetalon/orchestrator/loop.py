@@ -33,6 +33,15 @@ from .contract_clauses import (
     run_contract_probes,
 )
 from .critic import CriticSettings, critic_settings_from_env, review_write_nodes
+from .substitutions import (
+    SUBSTITUTIONS_METADATA_KEY,
+    active_substitution_records,
+    build_substitution_record,
+    clause_substitution_cap,
+    declared_substitutions,
+    node_substitution_declaration,
+    substitutions_from_metadata,
+)
 from .executor import Executor
 from .gates import GateStatus, GateStore, build_packet, compute_packet_hash
 from .judge import (
@@ -1696,6 +1705,77 @@ class LoopRunner:
                         correction_record["plan_version"] = version
                         correction_history.append(correction_record)
                     metadata["intent_corrections"] = correction_history
+                sub_pending: list[dict[str, Any]] = []
+                sub_declarations = declared_substitutions(brief, new_nodes)
+                if sub_declarations:
+                    # BACKLOG #167 step 4 (blocked-branch design
+                    # §5): the loop writes the substitution record
+                    # from the brief's declared fields at delta
+                    # acceptance. The judge has already validated
+                    # the declaration's completeness
+                    # (validate_delta_plan: no record, no
+                    # stand-in). What is resolved here, against the
+                    # outgoing plan, is the record's context — the
+                    # branch the blocked node belongs to and the
+                    # blocked node's recorded cause — and the
+                    # stand-in is bound to the blocked node
+                    # (responds_to) when the system has not bound
+                    # it already, so the branch accounting credits
+                    # its work to the branch it answers. The record
+                    # itself is stamped after build_execution_plan
+                    # (below): normalization renames every delta
+                    # node, and the record must name the id the
+                    # stand-in actually runs under.
+                    sub_registry = build_registry(plan)
+                    sub_known: dict[str, str] = {}
+                    for acc_key, acc in branch_records.items():
+                        for _v, _nid in acc["members"]:
+                            sub_known.setdefault(_nid, acc_key)
+                    old_nodes = plan.node_map()
+                    new_by_id = {node.id: node for node in new_nodes}
+                    brief_errors = {
+                        str(entry.get("id")): entry.get("error")
+                        for entry in brief.get("failed_nodes") or []
+                        if isinstance(entry, dict)
+                    }
+                    for entry in sub_declarations:
+                        declaration = entry["declaration"]
+                        standin = new_by_id[entry["node_id"]]
+                        blocked_id = str(
+                            declaration.get("blocked_node_id") or ""
+                        )
+                        blocked_node = old_nodes.get(blocked_id)
+                        if (
+                            blocked_node is not None
+                            and blocked_node.responds_to
+                            and blocked_node.responds_to in sub_known
+                        ):
+                            sub_branch = sub_known[blocked_node.responds_to]
+                        elif blocked_node is not None:
+                            sub_branch = sub_registry.branch_key(
+                                blocked_node.id
+                            )
+                        else:
+                            sub_branch = blocked_id
+                        if not standin.responds_to:
+                            standin.responds_to = blocked_id
+                        sub_reason = str(
+                            brief_errors.get(blocked_id)
+                            or (
+                                blocked_node.error
+                                if blocked_node is not None
+                                else ""
+                            )
+                            or ""
+                        )
+                        sub_pending.append(
+                            {
+                                "declaration": declaration,
+                                "branch_id": sub_branch,
+                                "reason": sub_reason,
+                                "blocked_node_id": blocked_id,
+                            }
+                        )
                 if judge.repeat_warnings:
                     # Cross-run signature matches the substance check
                     # cleared: the historical warnings ride into the
@@ -1732,6 +1812,61 @@ class LoopRunner:
                 plan = build_execution_plan(
                     plan.intent, new_nodes, plan_id=plan.plan_id, metadata=metadata
                 )
+                if sub_pending:
+                    # BACKLOG #167 step 4: the records are stamped
+                    # now, from the built plan — build_execution_plan
+                    # normalizes (renames) every delta node, and
+                    # the record names the id the stand-in runs
+                    # under. The stand-in is found by its
+                    # declaration, which rides the node's inputs
+                    # through normalization untouched. The records
+                    # land in the new version's metadata, next to
+                    # the seam accounting, and are copied forward
+                    # into every later version — the record
+                    # survives version replacement.
+                    sub_history = [
+                        dict(record)
+                        for record in substitutions_from_metadata(
+                            plan.metadata
+                        )
+                    ]
+                    for pending in sub_pending:
+                        declaration = pending["declaration"]
+                        standin = None
+                        for candidate in plan.nodes:
+                            carried = node_substitution_declaration(
+                                candidate
+                            )
+                            if carried is declaration or (
+                                isinstance(carried, dict)
+                                and carried == declaration
+                            ):
+                                standin = candidate
+                                break
+                        record = build_substitution_record(
+                            declaration,
+                            node_id=(
+                                standin.id
+                                if standin is not None
+                                else pending["blocked_node_id"]
+                            ),
+                            branch_id=pending["branch_id"],
+                            reason=pending["reason"],
+                            plan_version=version,
+                            recorded_at=datetime.now(UTC).isoformat(),
+                        )
+                        sub_history.append(record)
+                        self._log(
+                            "loop.replan.substitution_recorded",
+                            run_id=run_id,
+                            plan_id=plan.plan_id,
+                            version=version,
+                            substitution=record["id"],
+                            node_id=record["node_id"],
+                            blocked_node_id=pending["blocked_node_id"],
+                            branch_id=pending["branch_id"],
+                        )
+                    plan.metadata[SUBSTITUTIONS_METADATA_KEY] = sub_history
                 self._store.save(plan)
                 continue
 
@@ -2018,6 +2153,7 @@ class LoopRunner:
                     "replans_used": 0,
                     "nodes_by_status": {},
                     "parks": [],
+                    "substitutions": [],
                 },
             )
             seen = {(v, nid) for v, nid in acc["members"]}
@@ -2107,6 +2243,48 @@ class LoopRunner:
                     ) and node.error:
                         acc["detail"] = node.error
                         break
+        # BACKLOG #167 step 4: an active substitution whose
+        # blocked node has since been answered by an ordinary node
+        # — no stand-in declaration of its own — that COMPLETED
+        # with a non-FAIL measurement is marked replaced: the
+        # original was restored and verified by the ordinary path,
+        # so the verdict cap lifts with no special promotion step.
+        # The refresh reads the live plan (the restoring node
+        # stands COMPLETED in the version that ran it) and mutates
+        # the metadata records in place, so the status rides the
+        # metadata copy-forward into every later version. The
+        # branch records then mirror the metadata list, grouped by
+        # the branch each record answers.
+        sub_records = substitutions_from_metadata(plan.metadata)
+        if sub_records:
+            for record in sub_records:
+                if record.get("status", "active") != "active":
+                    continue
+                blocked_id = str(record.get("blocked_node_id") or "")
+                for node in plan.nodes:
+                    # The restoring node belongs to a LATER version
+                    # than the stand-in's (each version renumbers
+                    # its nodes, so an id comparison cannot tell
+                    # the stand-in from its replacement), answers
+                    # the same blocked node, and carries no
+                    # substitution declaration of its own.
+                    if (
+                        version > int(record.get("plan_version") or 0)
+                        and node.responds_to == blocked_id
+                        and node_substitution_declaration(node) is None
+                        and node.status == PlanStatus.COMPLETED
+                        and (node.measurement or {}).get("verdict")
+                        != "FAIL"
+                    ):
+                        record["status"] = "replaced"
+                        break
+            subs_by_branch: dict[str, list[dict[str, Any]]] = {}
+            for record in sub_records:
+                subs_by_branch.setdefault(
+                    str(record.get("branch_id") or ""), []
+                ).append(dict(record))
+            for acc_key, acc in branch_records.items():
+                acc["substitutions"] = subs_by_branch.get(acc_key, [])
         state = {
             "schema": 1,
             "run_id": run_id,
@@ -3955,6 +4133,41 @@ class LoopRunner:
                 _info["reasons"] = list(_info.get("reasons") or []) + [
                     "verified by an earlier plan version of this run"
                 ]
+        # BACKLOG #167 step 4 (blocked-branch design §5): a live
+        # stand-in caps the verdict. A clause the final plan serves
+        # ONLY through an active substitution whose record does not
+        # allow production counts as unverified, not verified — the
+        # verification on record is the stand-in's own work. The
+        # demotion runs after the #90 promotion above, on the final
+        # plan's own service, so it is the last word on what the
+        # shipped plan itself proves; the ordinary accounting below
+        # then caps the run at PARTIAL for that clause.
+        sub_records = active_substitution_records(plan.metadata)
+        if sub_records:
+            for _cid, _info in states.items():
+                if _info["state"] != "verified":
+                    continue
+                _record = clause_substitution_cap(
+                    _cid, plan.nodes, sub_records
+                )
+                if _record is not None:
+                    _info["state"] = "unverified"
+                    _limits = (
+                        "; ".join(
+                            str(item)
+                            for item in _record.get("functional_limits")
+                            or []
+                        )
+                        or "none declared"
+                    )
+                    _info["reasons"] = list(_info.get("reasons") or []) + [
+                        "served only by active substitution "
+                        f"{_record.get('id')} (stand-in node "
+                        f"'{_record.get('node_id')}' for blocked node "
+                        f"'{_record.get('blocked_node_id')}', "
+                        "production_allowed: false); functional "
+                        f"limits: {_limits}"
+                    ]
         verified = sorted(
             cid for cid, info in states.items() if info["state"] == "verified"
         )
@@ -4163,6 +4376,25 @@ class LoopRunner:
             )
         if escalation:
             lines += ["", f"Escalation: {escalation}", ""]
+        sub_records = substitutions_from_metadata(plan.metadata)
+        if sub_records:
+            # BACKLOG #167 step 4: the run's stand-ins on the
+            # summary's own account — what each replaced, its
+            # status, and (while active) the functional limits the
+            # record declares. The operator message (step 5)
+            # renders from the branch record; this is the same
+            # facts in the run's summary.
+            lines += ["", "## Substitutions", ""]
+            for record in sub_records:
+                lines.append(
+                    f"- `{record.get('node_id')}` stands in for "
+                    f"`{record.get('blocked_node_id')}` "
+                    f"({record.get('status', 'active')}): "
+                    f"{record.get('substitute')}"
+                )
+                if record.get("status", "active") == "active":
+                    for limit in record.get("functional_limits") or []:
+                        lines.append(f"  - limit: {limit}")
         lines += ["", "## Nodes (final version)", ""]
         by_id = {m.get("node_id"): m for m in measurements}
         for node in plan.nodes:

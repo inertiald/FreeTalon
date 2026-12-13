@@ -112,6 +112,7 @@ from .stagnation import (
     repair_stagnation_limit,
 )
 from .models import ExecutionPlan, PlanNode, PlanStatus, TaskIntent
+from .substitutions import node_substitution_declaration
 from .prompts import (
     FORMATTER_SYSTEM_PROMPT,
     LOCAL_REPAIR_SYSTEM_PROMPT,
@@ -21635,6 +21636,22 @@ def _replan_from_brief(
         brief["intent_corrections"] = metadata[
             INTENT_CORRECTIONS_METADATA_KEY
         ]
+    # BACKLOG #167 step 4 (blocked-branch design §5): the delta's
+    # declared stand-ins ride back on the same write-back channel.
+    # A delta node declares a stand-in in its inputs (the
+    # inputs["clauses"] precedent for planner-declared structured
+    # data); the declarations are collected here so the brief the
+    # judge validates — and the run store preserves — names every
+    # stand-in the delta carries. The judge's completeness check
+    # (validate_delta_plan) reads the brief and the nodes alike;
+    # the loop stamps the record itself at acceptance.
+    declared_substitutions = [
+        {"node_id": node.id, "declaration": node_substitution_declaration(node)}
+        for node in nodes
+        if node_substitution_declaration(node) is not None
+    ]
+    if declared_substitutions:
+        brief["substitutions"] = declared_substitutions
     if specs:
         brief[SPEC_CONTEXT_METADATA_KEY] = [
             spec.record() for spec in specs

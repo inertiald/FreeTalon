@@ -52,6 +52,7 @@ from .memory import (
     write_targets_for_nodes,
 )
 from .models import ExecutionPlan, GoalContract, PlanNode, PlanStatus, RunBudget
+from .substitutions import substitution_declaration_error
 
 
 class Decision(str, Enum):
@@ -2456,6 +2457,19 @@ class Judge:
         )
         if suspect_binding_error is not None:
             return suspect_binding_error
+        # BACKLOG #167 step 4 (blocked-branch design §5): no
+        # record, no stand-in. A delta that declares a stand-in
+        # for a blocked node must carry a complete substitution
+        # record — the loop stamps it into the new version's
+        # metadata at acceptance, and a live non-production record
+        # caps the verdict — so an incomplete declaration is
+        # rejected here, naming the missing fields. A delta that
+        # declares no stand-in passes this check untouched.
+        substitution_error = substitution_declaration_error(
+            brief, new_nodes
+        )
+        if substitution_error is not None:
+            return substitution_error
         if not failed_signatures and not cross_run_records:
             return None
         for node in new_nodes:
