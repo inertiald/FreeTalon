@@ -365,7 +365,12 @@ class ChunkedFillLoopTests(unittest.TestCase):
 
     def test_truncated_without_boundary_still_rejects_and_retries(self):
         target = Path(self.root) / "DECISIONS.md"
-        truncated = _truncated_mid_string("x" * 5000, cut=10)
+        # Varied text: a pure x-run is now (correctly)
+        # diagnosed response_repetitive on the fill path;
+        # this test pins the truncation diagnosis, so its
+        # fixture must not be degenerate repetition.
+        varied = " ".join(f"word{i}" for i in range(900))
+        truncated = _truncated_mid_string(varied, cut=10)
         prompts, _r, candidate, attempts, exc = self._run_fill(
             target, [truncated, SINGLE_DONE]
         )
@@ -377,7 +382,12 @@ class ChunkedFillLoopTests(unittest.TestCase):
 
     def test_unrecoverable_truncation_exhaustion_text_unchanged(self):
         target = Path(self.root) / "DECISIONS.md"
-        truncated = _truncated_mid_string("x" * 5000, cut=10)
+        # Varied text: a pure x-run is now (correctly)
+        # diagnosed response_repetitive on the fill path;
+        # this test pins the truncation diagnosis, so its
+        # fixture must not be degenerate repetition.
+        varied = " ".join(f"word{i}" for i in range(900))
+        truncated = _truncated_mid_string(varied, cut=10)
         _p, _r, candidate, _a, exc = self._run_fill(target, [truncated])
         self.assertIsNotNone(exc)
         self.assertIsNone(candidate)
@@ -421,14 +431,24 @@ class ChunkedFillLoopTests(unittest.TestCase):
             self.last_settings[0].num_predict, _PROSE_CHUNK_NUM_PREDICT
         )
 
-    def test_never_done_fill_hits_the_chunk_cap(self) -> None:
+    def test_never_done_fill_salvage_completes_at_chunk_cap(self) -> None:
+        # 2026-12-12 fill-path fix: a never-done fill no longer
+        # aborts the whole plan discarding every chunk; the
+        # final chunk force-completes and the assembled file is
+        # judged by the ordinary validators.
         target = Path(self.root) / "DECISIONS.md"
         never_done = json.dumps({"content": "- more.\n", "done": False})
-        _p, _r, candidate, _a, exc = self._run_fill(target, [never_done])
-        self.assertIsNotNone(exc)
-        self.assertIsNone(candidate)
-        self.assertIn(
-            f"exceeded {_PROSE_CHUNK_MAX_COUNT} bounded chunks", str(exc)
+        prompts, _r, candidate, _a, exc = self._run_fill(
+            target, [never_done]
+        )
+        self.assertIsNone(exc)
+        self.assertIsNotNone(candidate)
+        self.assertEqual(len(prompts), _PROSE_CHUNK_MAX_COUNT)
+        self.assertIn("FINAL CHUNK", prompts[-1])
+        self.assertIn("NO next chunk", prompts[-1])
+        self.assertEqual(
+            candidate["inputs"]["content"].count("- more."),
+            _PROSE_CHUNK_MAX_COUNT,
         )
 
     def test_later_chunk_failure_discards_earlier_chunks(self) -> None:

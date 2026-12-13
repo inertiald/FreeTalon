@@ -17086,6 +17086,20 @@ _PROSE_CHUNK_MAX_CHARS = 3000
 #: signals completion.
 _PROSE_CHUNK_MAX_COUNT = 8
 
+#: Total assembled-prose budget for one chunked fill. The chunk
+#: count alone allows ~24K chars, and completion was purely
+#: model-discretionary (the done flag): at 87ce820 two r2-02
+#: DECISIONS.md fills enumerated 42 and 53 hypothetical silence
+#: entries across 8 chunks, never signalled done, and the whole
+#: plan aborted with nothing applied. 12,000 chars is the #94
+#: conciseness target ("well under 12,000") made mechanical:
+#: once the assembled file reaches it, the fill is complete by
+#: construction and no further chunk is requested. A file that
+#: legitimately needs more is cut at a chunk boundary and judged
+#: by the ordinary validators / clause probes on what exists --
+#: best-effort completion, never a whole-plan abort for prose.
+_PROSE_FILL_MAX_CHARS = 12000
+
 #: Generation ceiling for ONE prose chunk turn (Ollama
 #: num_predict), BACKLOG #102, tightened BACKLOG #104. #97
 #: bounded chunk content only after the fact, so a non-compliant
@@ -17338,11 +17352,16 @@ def _fill_prose_node_payload_chunked(
     budget (_CONTENT_FILL_MAX_ATTEMPTS, with the #94 truncation
     diagnosis naming a cut-off chunk a length failure). Returns
     (candidate node dict, total attempts used) once a chunk
-    signals done and the ASSEMBLED file passes the ordinary
-    per-node validators. Any chunk exhausting its attempts, a
-    fill exceeding _PROSE_CHUNK_MAX_COUNT chunks, or an assembled
-    file failing validation raises LLMResponseError and returns
+    signals done -- or completion is forced mechanically (the
+    chunk cap, or the _PROSE_FILL_MAX_CHARS total budget: the
+    87ce820 DECISIONS.md fills enumerated hypothetical entries
+    for 8 chunks without ever signalling done) -- and the
+    ASSEMBLED file passes the ordinary per-node validators.
+    Any chunk exhausting its attempts, or an assembled file
+    failing validation, raises LLMResponseError and returns
     nothing — the fill is atomic, no partial prose is applied.
+    Forced completion is recorded in the outcome's errors list
+    as a named salvage note, never silently.
     """
     target = _node_write_target(node) or ""
     # BACKLOG #102 (fix 2): chunk turns run under a chunk-sized
@@ -17361,6 +17380,13 @@ def _fill_prose_node_payload_chunked(
     total_attempts = 0
     done = False
     chunk_index = 0
+    forced_completion: str | None = None
+
+    def _force_complete(reason: str) -> None:
+        nonlocal done, forced_completion
+        done = True
+        if forced_completion is None:
+            forced_completion = reason
     # BACKLOG #104 (fix 3): content carried over from a salvaged
     # oversize payload, emitted as the next chunk(s) locally --
     # the model already wrote this text, in order; re-asking for
@@ -17371,25 +17397,31 @@ def _fill_prose_node_payload_chunked(
         if pending_content:
             chunk_index += 1
             if chunk_index > _PROSE_CHUNK_MAX_COUNT:
-                record_fill_outcome(
-                    phase=attempt_phase,
-                    attempt=total_attempts,
-                    node_id=node.id,
-                    target=target,
-                    intent=intent,
-                    outcome="failed",
-                    errors=[
-                        f"prose fill exceeded {_PROSE_CHUNK_MAX_COUNT} "
-                        "chunks without a chunk signalling completion"
-                    ],
+                # Salvage-complete: the model already wrote this
+                # text; discarding the whole fill (and plan) over
+                # a chunk-count overflow of carried content is
+                # the 87ce820 failure shape. Keep what fits the
+                # total budget at a boundary, drop the rest.
+                assembled = _assemble_prose_chunks(chunks)
+                room = _PROSE_FILL_MAX_CHARS - len(assembled)
+                if room > 0:
+                    split = _split_prose_chunk(
+                        pending_content[:room]
+                    )
+                    head = (
+                        split[0] if split is not None
+                        else pending_content[:room]
+                    )
+                    if head.strip():
+                        chunks.append(head)
+                _force_complete(
+                    f"prose fill salvage-completed at the "
+                    f"{_PROSE_CHUNK_MAX_COUNT}-chunk cap with "
+                    "carried content remaining; remainder beyond "
+                    f"the {_PROSE_FILL_MAX_CHARS}-character total "
+                    "budget was dropped"
                 )
-                raise LLMResponseError(
-                    f"Content fill for planner node '{node.id}' "
-                    f"(target {target!r}, intent {intent!r}) failed: "
-                    f"prose fill exceeded {_PROSE_CHUNK_MAX_COUNT} "
-                    "bounded chunks without completing the file. "
-                    "No partial content was applied."
-                )
+                break
             split = _split_prose_chunk(pending_content)
             if split is None:
                 head, pending_content = pending_content, ""
@@ -17398,9 +17430,28 @@ def _fill_prose_node_payload_chunked(
             chunks.append(head)
             if not pending_content:
                 done = pending_done
+            if not done and len(
+                _assemble_prose_chunks(chunks)
+            ) >= _PROSE_FILL_MAX_CHARS:
+                _force_complete(
+                    f"prose fill salvage-completed at the "
+                    f"{_PROSE_FILL_MAX_CHARS}-character total "
+                    "budget without a done signal"
+                )
             continue
         chunk_index += 1
         if chunk_index > _PROSE_CHUNK_MAX_COUNT:
+            # Unreachable by construction (the final chunk and
+            # the total budget both force completion below);
+            # salvage-complete rather than abort if a future
+            # path ever lands here with content in hand.
+            if chunks:
+                _force_complete(
+                    f"prose fill salvage-completed past the "
+                    f"{_PROSE_CHUNK_MAX_COUNT}-chunk cap without "
+                    "a done signal"
+                )
+                break
             record_fill_outcome(
                 phase=attempt_phase,
                 attempt=total_attempts,
@@ -17434,22 +17485,48 @@ def _fill_prose_node_payload_chunked(
         chunk_done = False
         for _chunk_attempt in range(1, _CONTENT_FILL_MAX_ATTEMPTS + 1):
             total_attempts += 1
-            form = (
-                f"PROSE FILL CHUNK {chunk_index} of at most "
-                f"{_PROSE_CHUNK_MAX_COUNT} — this node writes the "
-                f"prose file {target} in bounded chunks (BACKLOG "
-                "#97). Write ONLY the next part of the file: at "
-                f"most {_PROSE_CHUNK_MAX_CHARS} characters, ending "
-                "at a section or paragraph boundary. Do NOT write "
-                "or repeat any part already written. Return "
-                '{"content": "<this chunk only>", "done": true} '
-                "when this chunk COMPLETES the file, otherwise "
-                '{"content": "<this chunk only>", "done": false} '
-                "and the next chunk turn will continue it. One "
-                "short entry per point the spec actually raises; "
-                "do not enumerate hypothetical questions the spec "
-                "does not raise."
-            )
+            written_chars = len(written_so_far)
+            if chunk_index >= _PROSE_CHUNK_MAX_COUNT:
+                form = (
+                    f"PROSE FILL CHUNK {chunk_index} of at most "
+                    f"{_PROSE_CHUNK_MAX_COUNT} — FINAL CHUNK. "
+                    f"{written_chars} of at most "
+                    f"{_PROSE_FILL_MAX_CHARS} characters are "
+                    "already written. There is NO next chunk "
+                    "turn: close the file in this chunk and "
+                    'return {"content": "<this chunk only>", '
+                    '"done": true}. Start no new entry you '
+                    "cannot finish inside this chunk (at most "
+                    f"{_PROSE_CHUNK_MAX_CHARS} characters); a "
+                    "short closing chunk is correct."
+                )
+            else:
+                form = (
+                    f"PROSE FILL CHUNK {chunk_index} of at most "
+                    f"{_PROSE_CHUNK_MAX_COUNT} — this node writes "
+                    f"the prose file {target} in bounded chunks "
+                    "(BACKLOG #97). The COMPLETE file is at most "
+                    f"{_PROSE_FILL_MAX_CHARS} characters; "
+                    f"{written_chars} are already written. Write "
+                    "ONLY the next part of the file: at "
+                    f"most {_PROSE_CHUNK_MAX_CHARS} characters, "
+                    "ending at a section or paragraph boundary. "
+                    "Do NOT write or repeat any part already "
+                    "written. Return "
+                    '{"content": "<this chunk only>", '
+                    '"done": true} '
+                    "when this chunk COMPLETES the file, "
+                    "otherwise "
+                    '{"content": "<this chunk only>", '
+                    '"done": false} '
+                    "and the next chunk turn will continue it. "
+                    "One short entry per point the spec actually "
+                    "raises; do not enumerate hypothetical "
+                    "questions the spec does not raise. A file "
+                    "that covers the points the spec raises is "
+                    "complete -- signal done instead of "
+                    "inventing further entries."
+                )
             prompt = (
                 f"CONTENT FILL — node '{node.id}' writes {target} "
                 f"(content_intent: {intent}).\n\n"
@@ -17490,12 +17567,34 @@ def _fill_prose_node_payload_chunked(
                 payload = parse_json_object(response_text)
             except Exception as exc:  # noqa: BLE001 — named to repair
                 payload = None
-                truncation = json_truncation_diagnosis(response_text)
+                # Fill-path parity with the skeleton parse: a
+                # degenerate repetition loop is diagnosed as
+                # its own class (the skeleton fix added
+                # response_repetitive there only). Unlike the
+                # skeleton, a truncated chunk has a recovery
+                # path (#118) -- recovery wins when it can
+                # salvage a boundary head; repetition names the
+                # failure only when nothing is recoverable.
+                repetition = _response_repetition_detail(
+                    response_text
+                )
+                truncation = json_truncation_diagnosis(
+                    response_text
+                )
                 if truncation is not None:
                     trunc_recovery = _prose_truncation_recovery(
                         response_text
                     )
-                if truncation is not None:
+                if repetition is not None and trunc_recovery is None:
+                    last_errors = [
+                        "your previous chunk payload degenerated "
+                        "into repetition (response_repetitive: "
+                        f"{repetition}) -- state each thing ONCE, "
+                        "do not restate or pad, and return one "
+                        f"chunk of at most {_PROSE_CHUNK_MAX_CHARS} "
+                        "characters"
+                    ]
+                elif truncation is not None:
                     last_errors = [
                         "your previous chunk payload was not a "
                         "JSON object: it was truncated "
@@ -17635,10 +17734,33 @@ def _fill_prose_node_payload_chunked(
             )
         chunks.append(chunk_content)
         done = chunk_done
+        if not done and chunk_index >= _PROSE_CHUNK_MAX_COUNT:
+            _force_complete(
+                f"prose fill salvage-completed on the final "
+                f"({_PROSE_CHUNK_MAX_COUNT}th) chunk, which "
+                "returned done=false; the assembled file is "
+                "judged as-is instead of aborting the plan"
+            )
+        elif not done and len(
+            _assemble_prose_chunks(chunks)
+        ) >= _PROSE_FILL_MAX_CHARS:
+            _force_complete(
+                f"prose fill salvage-completed at the "
+                f"{_PROSE_FILL_MAX_CHARS}-character total "
+                "budget without a done signal"
+            )
     candidate = node.model_dump(mode="json")
     candidate_inputs = dict(candidate.get("inputs") or {})
     candidate_inputs.pop("content_intent", None)
-    candidate_inputs["content"] = _assemble_prose_chunks(chunks)
+    assembled = _assemble_prose_chunks(chunks)
+    if forced_completion and len(assembled) > _PROSE_FILL_MAX_CHARS:
+        # Forced completion honours the stated total budget:
+        # cut at the last paragraph/line boundary inside it.
+        window = assembled[:_PROSE_FILL_MAX_CHARS]
+        cut = max(window.rfind("\n\n"), window.rfind("\n"))
+        if cut >= _PROSE_FILL_MAX_CHARS // 2:
+            assembled = window[:cut].rstrip("\n") + "\n"
+    candidate_inputs["content"] = assembled
     candidate["inputs"] = candidate_inputs
     validation_errors = _filled_candidate_errors(
         candidate,
@@ -17674,6 +17796,7 @@ def _fill_prose_node_payload_chunked(
         outcome="accepted",
         candidate_inputs=candidate_inputs,
         existing_source=None,
+        errors=[forced_completion] if forced_completion else [],
     )
     return candidate, total_attempts
 
