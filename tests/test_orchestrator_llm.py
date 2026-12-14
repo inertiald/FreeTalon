@@ -822,12 +822,15 @@ class TestPlannerHardening(unittest.TestCase):
         self.assertNotIn("script", KNOWN_CLAW_NAMES)
         self.assertIn("scaffold", KNOWN_CLAW_NAMES)
         self.assertIn("bash", KNOWN_CLAW_NAMES)
+        from freetalon.orchestrator.claws.fleet import register_fleet_claw
+
         registry = ToolRegistry(strict=True)
         register_default_claws(registry)
         register_research_claws(registry)
         register_sandbox_claws(registry)
         register_finance_claws(registry)
         register_ecu_claws(registry)
+        register_fleet_claw(registry)
         self.assertEqual(set(registry.capabilities()), set(KNOWN_CLAW_NAMES))
 
 
