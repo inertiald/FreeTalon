@@ -1797,6 +1797,16 @@ def parse_planner_response(
         effective_contract = _derive_contract_entries(
             nodes, effective_contract, repo_root
         )
+    # Contract ground-truth augmentation (2026-12-13): union the
+    # effective contract's defines with each contracted module's
+    # own top-level public names, on the pinned path too — a pin
+    # formed before a module grew a name (or from clause metadata
+    # alone) must not reject a later import of a name the module
+    # on disk truly defines. See
+    # _augment_contract_defines_from_modules.
+    effective_contract = _augment_contract_defines_from_modules(
+        nodes, effective_contract, repo_root
+    )
     module_cache = _ModuleSourceCache()
     intent_corrections: list[dict[str, Any]] = []
     if skeleton:
@@ -8061,6 +8071,99 @@ def _content_defined_names(source: str) -> set[str]:
                 if isinstance(sub, ast.Name):
                     names.add(sub.id)
     return names
+
+
+def _content_top_level_public_names(source: str) -> set[str]:
+    """The public names a module's own content defines at top level.
+
+    AST ground truth for the contract augmentation below: top-level
+    defs and classes, and top-level assignment targets. Imported
+    names do NOT count — a re-export is not the module's own
+    interface, and counting imports would stuff a module's defines
+    with its dependencies' names. Names starting with "_" are
+    private and excluded. Empty for unparseable content — the
+    syntax validators own that failure; this helper judges names,
+    not syntax.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return set()
+    names: set[str] = set()
+    for node in tree.body:
+        if isinstance(
+            node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+        ):
+            if not node.name.startswith("_"):
+                names.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                for sub in ast.walk(target):
+                    if isinstance(sub, ast.Name) and not sub.id.startswith("_"):
+                        names.add(sub.id)
+        elif isinstance(node, ast.AnnAssign):
+            for sub in ast.walk(node.target):
+                if isinstance(sub, ast.Name) and not sub.id.startswith("_"):
+                    names.add(sub.id)
+    return names
+
+
+def _augment_contract_defines_from_modules(
+    nodes: list[PlanNode],
+    contract: list[dict[str, Any]] | None,
+    repo_root: str | Path | None,
+) -> list[dict[str, Any]] | None:
+    """Union each contract entry's defines with the module's real names.
+
+    Contract ground-truth augmentation (2026-12-13, r2-02 run 5):
+    a defines list formed from clause metadata and the reliance
+    set at pin time names only what earlier files already import.
+    A name the module defines but nobody has imported YET is
+    omitted — server.py's ``main`` in run 5: the prose contract
+    required ``server.main()``, the module defined it, and the
+    pinned contract said defines = ["make_server"], so the
+    re-plan that finally wrote ``__main__.py`` importing ``main``
+    was rejected at assembly and the correct fix never executed.
+
+    The rule here is one-directional: declared defines are
+    requirements and are never removed (metadata may add promises
+    — a name the module is yet to grow, a method relied on by
+    attribute access), but a contracted module's own top-level
+    public names, read from its effective content (the plan's
+    write when the plan writes it, else the file on disk), are
+    ground truth and always join the set. Assembly then cannot
+    reject an import of a name the module truly defines. Returns
+    the input unchanged when nothing needed adding.
+    """
+    if not contract:
+        return contract
+    root = resolve_repo_root(repo_root)
+    contents = _plan_written_python_contents(nodes, root)
+    entries: list[dict[str, Any]] = []
+    augmented = False
+    for entry in contract:
+        content = _contract_module_content(entry["module"], contents, root)
+        if content is None:
+            entries.append(entry)
+            continue
+        extra = sorted(
+            name
+            for name in _content_top_level_public_names(content)
+            if name not in entry["defines"]
+        )
+        if not extra:
+            entries.append(entry)
+            continue
+        entries.append(
+            {**entry, "defines": [*entry["defines"], *extra]}
+        )
+        augmented = True
+    if not augmented:
+        return contract
+    merged, errors = _normalize_contract(entries)
+    if errors or merged is None:
+        return contract
+    return merged
 
 
 def _dotted_module_candidates(dotted: str) -> list[str]:
