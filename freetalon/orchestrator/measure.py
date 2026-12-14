@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import sys
 from datetime import UTC, datetime
@@ -217,6 +218,34 @@ def _eval_file_exists(
 def _eval_file_matches(
     criterion: dict[str, Any], workdir: Path
 ) -> dict[str, Any]:
+    """Evaluate a file_matches criterion against the file on disk.
+
+    One match key decides the verdict; when several are present
+    they are tried in the order below (the order the planner
+    validator has always used):
+
+    - ``sha256``: the file's bytes must hash to the given hex
+      digest.
+    - ``json_keys``: the file must parse as a JSON object holding
+      every listed key.
+    - ``pattern``: the file's text must contain at least one
+      match of the given regular expression (Python ``re``
+      syntax, applied with ``re.search`` over the whole
+      content — the pattern is NOT implicitly anchored and no
+      flags are added; a pattern that wants line anchors or
+      dotall says so itself, with (?m) / (?s)). The file is
+      decoded as UTF-8 with errors="replace", so undecodable
+      bytes become U+FFFD and simply fail to match ordinary
+      patterns — the verdict stays deterministic for binary
+      content. An invalid regex is a measured failure here;
+      the planner validator rejects it at planning time, so
+      this is only the backstop.
+
+    A missing file is UNMEASURABLE under every key (passed=
+    False, measured=False): the plan asked for an artifact the
+    run never produced, which is a finding for the re-planner,
+    not a verdict on content.
+    """
     raw_path = criterion.get("path", "")
     path = _resolve(str(raw_path), workdir)
     if not path.exists():
@@ -261,11 +290,45 @@ def _eval_file_matches(
             measured=True,
             detail=f"missing JSON keys: {missing}",
         )
+    if "pattern" in criterion:
+        pattern = criterion["pattern"]
+        try:
+            regex = re.compile(pattern)
+        except (re.error, TypeError) as exc:
+            return _result(
+                criterion,
+                passed=False,
+                measured=True,
+                detail=f"invalid 'pattern' regular expression: {exc}",
+            )
+        try:
+            text = path.read_bytes().decode("utf-8", errors="replace")
+        except OSError as exc:
+            return _result(
+                criterion,
+                passed=False,
+                measured=True,
+                detail=f"cannot read file: {exc}",
+            )
+        match = regex.search(text)
+        if match is not None:
+            return _result(
+                criterion,
+                passed=True,
+                measured=True,
+                detail=f"pattern {pattern!r} matches at offset {match.start()}",
+            )
+        return _result(
+            criterion,
+            passed=False,
+            measured=True,
+            detail=f"pattern {pattern!r} not found in {path}",
+        )
     return _result(
         criterion,
         passed=False,
         measured=False,
-        detail="file_matches needs 'sha256' or 'json_keys'",
+        detail="file_matches needs 'sha256', 'json_keys' or 'pattern'",
     )
 
 

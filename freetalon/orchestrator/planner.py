@@ -2232,8 +2232,29 @@ def _usable_criterion_error(
         path = criterion.get("path")
         if not isinstance(path, str) or not path:
             return "file_matches criterion needs a non-empty 'path'"
-        if "sha256" not in criterion and "json_keys" not in criterion:
-            return "file_matches criterion needs 'sha256' or 'json_keys'"
+        if (
+            "sha256" not in criterion
+            and "json_keys" not in criterion
+            and "pattern" not in criterion
+        ):
+            return (
+                "file_matches criterion needs 'sha256', 'json_keys' "
+                "or 'pattern'"
+            )
+        if "pattern" in criterion:
+            pattern = criterion["pattern"]
+            if not isinstance(pattern, str) or not pattern:
+                return (
+                    "file_matches criterion 'pattern' must be a "
+                    "non-empty string"
+                )
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                return (
+                    "file_matches criterion 'pattern' is not a valid "
+                    f"regular expression: {exc}"
+                )
         if not _criterion_path_is_credited(path, node, plan_written):
             return (
                 f"file_matches path {path!r} is not a file this node "
@@ -5830,7 +5851,11 @@ def _unwritten_file_matches_errors(
             path = criterion.get("path")
             if not isinstance(path, str) or not path:
                 continue  # _usable_criterion_error already flags this
-            if "sha256" not in criterion and "json_keys" not in criterion:
+            if (
+                "sha256" not in criterion
+                and "json_keys" not in criterion
+                and "pattern" not in criterion
+            ):
                 continue  # _usable_criterion_error already flags this
             if any(_same_path(path, target) for target in written):
                 continue
