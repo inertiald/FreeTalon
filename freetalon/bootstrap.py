@@ -12,6 +12,7 @@ from freetalon.orchestrator.research import register_research_claws
 from freetalon.orchestrator.sandbox import register_sandbox_claws
 from freetalon.orchestrator.finance import register_finance_claws
 from freetalon.orchestrator.ecu import register_ecu_claws
+from freetalon.orchestrator.claws.fleet import register_fleet_claw
 from freetalon.orchestrator.tool_scaffolder import ToolScaffolder
 from freetalon.orchestrator.intake import LLMSettings, call_llm
 
@@ -33,6 +34,12 @@ def initialize_orchestrator():
     # capture; the flash/invest handlers refuse — the gate is the boundary).
     register_finance_claws(registry)
     register_ecu_claws(registry)
+
+    # 1d. FleetClaw (slice 2): a plan node assigned to "fleet" runs
+    # on a fleet node through the job channel; placement reads the
+    # census, never a node name. With no census present the handler
+    # returns a named placement failure instead of scaffolding.
+    register_fleet_claw(registry)
 
     # 2. Configure LLM codegen backend for dynamic capability generation
     def llm_codegen_backend(capability: str, node_inputs: dict) -> str:

@@ -146,6 +146,7 @@ def _make_docker_handler(
 #   backtest/train_model/paper_trade/invest/engage_kill_switch:
 #       finance.register_finance_claws
 #   can_capture/verify_backup/tune_surface/flash_ecu: ecu.register_ecu_claws
+#   fleet: claws.fleet.register_fleet_claw (plan node -> fleet job channel)
 KNOWN_CLAW_NAMES: frozenset[str] = frozenset(
     {
         "scaffold",
@@ -168,6 +169,7 @@ KNOWN_CLAW_NAMES: frozenset[str] = frozenset(
         "verify_backup",
         "tune_surface",
         "flash_ecu",
+        "fleet",
     }
 )
 
@@ -222,6 +224,7 @@ CLA_METRICS: dict[str, frozenset[str]] = {
     "verify_backup": frozenset({"backup_verified"}),
     "tune_surface": frozenset({"maps_found", "risk_terms"}),
     "flash_ecu": frozenset(),
+    "fleet": frozenset(),
 }
 
 
