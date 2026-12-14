@@ -22,6 +22,7 @@ from .contract_clauses import (
     CLAUSES_METADATA_KEY,
     PROBE_RESULTS_METADATA_KEY,
     WAIVERS_METADATA_KEY,
+    clause_evidence,
     clause_states,
     clauses_from_metadata,
     node_clause_declaration,
@@ -701,6 +702,16 @@ class LoopRunner:
         # promotion in _evaluate_goal never overrides a clause the
         # final evidence marks failed.
         verified_clause_ids: set[str] = set()
+        # BACKLOG #172 (slice 2): per-clause evidence accumulated
+        # SEPARATELY across versions -- the latest version whose
+        # probes were green for the clause, the latest executing-
+        # verifier pass (version + node), and the latest version
+        # that wrote the clause (an implement node ran). Composed
+        # in _evaluate_goal only when the verifier pass is
+        # at-or-after the last write (the staleness guard).
+        clause_probe_green_version: dict[str, int] = {}
+        clause_verifier_pass: dict[str, dict[str, Any]] = {}
+        clause_last_write_version: dict[str, int] = {}
         # BACKLOG #96: behavioural nodes that timed out, per
         # version, and versions in which a behavioural node
         # completed successfully. A timed-out behavioural check
@@ -1746,6 +1757,19 @@ class LoopRunner:
                     for cid, info in _states_now.items()
                     if info["state"] in ("verified", "waived")
                 )
+                _evidence_now = clause_evidence(
+                    _clauses_now, plan.nodes, probe_results_list
+                )
+                for _cid, _ev in _evidence_now.items():
+                    if _ev["probe_green"]:
+                        clause_probe_green_version[_cid] = version
+                    for _nid in _ev["executing_verifier_pass_nodes"]:
+                        clause_verifier_pass[_cid] = {
+                            "version": version,
+                            "node": _nid,
+                        }
+                    if _ev["write_nodes"]:
+                        clause_last_write_version[_cid] = version
                 version_clause_states[version] = _clause_state_records(
                     _states_now
                 )
@@ -2327,6 +2351,15 @@ class LoopRunner:
             shipping=shipping,
             lineage_recorder=lineage_recorder,
             prior_verified_clause_ids=verified_clause_ids,
+            prior_clause_evidence={
+                _cid: {
+                    "probe_version": clause_probe_green_version.get(_cid),
+                    "verifier_version": _ev["version"],
+                    "verifier_node": _ev["node"],
+                    "last_write_version": clause_last_write_version.get(_cid),
+                }
+                for _cid, _ev in clause_verifier_pass.items()
+            },
             version_clause_states=version_clause_states,
             unresolved_behavioural_timeouts=sorted(
                 {
@@ -2827,6 +2860,7 @@ class LoopRunner:
         shipping: dict[str, Any] | None = None,
         lineage_recorder: LineageRecorder | None = None,
         prior_verified_clause_ids: set[str] | None = None,
+        prior_clause_evidence: dict[str, dict[str, Any]] | None = None,
         unresolved_behavioural_timeouts: list[str] | None = None,
         version_clause_states: dict[int, dict[str, dict[str, Any]]]
         | None = None,
@@ -2859,6 +2893,7 @@ class LoopRunner:
             elapsed_s,
             escalation,
             prior_verified_clause_ids=prior_verified_clause_ids,
+            prior_clause_evidence=prior_clause_evidence,
             unresolved_behavioural_timeouts=unresolved_behavioural_timeouts,
             shipped_clause_states=_shipped_clause_states,
             shipped_version=_shipped_version,
@@ -4560,6 +4595,7 @@ class LoopRunner:
         escalation: str | None,
         *,
         prior_verified_clause_ids: set[str] | None = None,
+        prior_clause_evidence: dict[str, dict[str, Any]] | None = None,
         unresolved_behavioural_timeouts: list[str] | None = None,
         shipped_clause_states: dict[str, dict[str, Any]] | None = None,
         shipped_version: int | None = None,
@@ -4657,6 +4693,68 @@ class LoopRunner:
                 _info["state"] = "verified"
                 _info["reasons"] = list(_info.get("reasons") or []) + [
                     "verified by an earlier plan version of this run"
+                ]
+        # BACKLOG #172 (slice 2): cross-version evidence
+        # composition with a staleness guard. A clause the final
+        # version leaves unverified -- but whose final probes are
+        # green -- composes to verified when an executing verifier
+        # passed for it in some version AT-OR-AFTER the last version
+        # that wrote the clause's files (a write after the verifier
+        # pass makes that pass stale; do not compose across it).
+        # A final-version in-scope verifier that ran and failed
+        # blocks composition exactly as it blocks #90 promotion
+        # (#161 F-B). The reason names both evidence versions.
+        _evidence = prior_clause_evidence or {}
+        if _evidence:
+            _probe_list = (
+                probe_results if isinstance(probe_results, list) else []
+            )
+            _final_probe_green: dict[str, bool] = {}
+            for _rec in _probe_list:
+                if isinstance(_rec, dict):
+                    _cid2 = str(_rec.get("clause_id"))
+                    _final_probe_green[_cid2] = (
+                        _final_probe_green.get(_cid2, True)
+                        and bool(_rec.get("ok"))
+                    )
+            for _cid, _ev in _evidence.items():
+                _info = states.get(_cid)
+                if _info is None or _info["state"] != "unverified":
+                    continue
+                if not _final_probe_green.get(_cid):
+                    continue
+                _vv = _ev.get("verifier_version")
+                if not isinstance(_vv, int):
+                    continue
+                _lw = _ev.get("last_write_version")
+                if isinstance(_lw, int) and _vv < _lw:
+                    _info["reasons"] = list(_info.get("reasons") or []) + [
+                        "cross-version evidence not composed: "
+                        f"executing verifier {_ev.get('verifier_node')} "
+                        f"passed in version {_vv}, before the last "
+                        f"write to the clause in version {_lw} "
+                        "(stale, BACKLOG #172)"
+                    ]
+                    continue
+                _ran_failed = [
+                    _nid
+                    for _nid in (_info.get("verify_nodes") or [])
+                    if _final_node_status.get(_nid) == PlanStatus.FAILED
+                ]
+                if _ran_failed:
+                    _info["reasons"] = list(_info.get("reasons") or []) + [
+                        "cross-version evidence not composed: "
+                        "final-version verification node(s) "
+                        + ", ".join(_ran_failed)
+                        + " ran and failed (BACKLOG #161 F-B)"
+                    ]
+                    continue
+                _info["state"] = "verified"
+                _info["reasons"] = list(_info.get("reasons") or []) + [
+                    "composed cross-version evidence (BACKLOG #172): "
+                    f"executing verifier {_ev.get('verifier_node')} "
+                    f"passed in version {_vv} (at-or-after last write "
+                    f"version {_lw}); probes green in the final version"
                 ]
         # BACKLOG #167 step 4 (blocked-branch design §5): a live
         # stand-in caps the verdict. A clause the final plan serves

@@ -4290,6 +4290,11 @@ def clause_states(
         for probe in failed_probes:
             reasons.append(f"probe {probe.get('probe')} failing: {probe.get('detail')}")
         verify_ids = entry["verify"]
+        executing_verify_ids = [
+            nid
+            for nid in verify_ids
+            if _node_executes_verification(by_id.get(nid))
+        ]
         any_verify_passed = any(node_passed(nid) for nid in verify_ids)
         # Campaign build #27 (class-7): a full-suite verify node's
         # failure is out-of-scope evidence for this clause — the
@@ -4396,7 +4401,16 @@ def clause_states(
         elif shared_partial or veto_shared_ids:
             state = "unverified"
         elif probes and not failed_probes:
-            if verify_ids and not any_verify_passed:
+            # BACKLOG #172 (slice 1): the probe-branch gate runs
+            # over EXECUTING verifies-nodes only. A non-executing
+            # (scaffold / file_writer) verifies declaration is
+            # ignored for credit (A1, #162) and must not BLOCK
+            # probe-only verification either: declaring a scaffold
+            # test-authoring node was worse than declaring nothing
+            # (the C05 shape, #171 rule 3). Failed-executing veto
+            # (A2), shared-partial (#147) and full-suite
+            # out-of-scope (build #27) are computed above, unchanged.
+            if executing_verify_ids and not any_verify_passed:
                 reasons.append("verification node has not passed")
                 state = "unverified"
             else:
@@ -4417,6 +4431,77 @@ def clause_states(
             "verify_nodes": list(in_scope_verify_ids),
         }
     return states
+
+
+def clause_evidence(
+    clauses: list[dict[str, Any]],
+    nodes: list["PlanNode"],
+    probe_results: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Per-clause evidence facts for one plan version (BACKLOG #172).
+
+    Slice 2's raw material: probe evidence and executing-verifier
+    evidence recorded SEPARATELY, plus which nodes wrote the clause
+    (its implement nodes that actually ran), so the loop can compose
+    evidence across versions with a staleness guard instead of the
+    single-version conjunction that stranded clauses in #171.
+    A verifier "passed" here is exactly clause_states' credit rule:
+    an executing (bash / shell_exec) node, COMPLETED, measurement
+    verdict not FAIL, and not presence-only criteria (#96 / #162 A1).
+    """
+    from .models import PlanStatus
+
+    coverage = coverage_map(nodes)
+    by_id = {node.id: node for node in nodes}
+    probes_by_clause: dict[str, list[dict[str, Any]]] = {}
+    for record in probe_results:
+        if isinstance(record, dict):
+            probes_by_clause.setdefault(str(record.get("clause_id")), []).append(record)
+
+    def _verifier_passed(node_id: str) -> bool:
+        node = by_id.get(node_id)
+        if node is None or node.status != PlanStatus.COMPLETED:
+            return False
+        if (node.measurement or {}).get("verdict") == "FAIL":
+            return False
+        criteria = node.criteria or []
+        if criteria and all(isinstance(c, dict) for c in criteria) and all(
+            str(c.get("type", "")) in _PRESENCE_ONLY_CRITERION_TYPES
+            for c in criteria
+            if isinstance(c, dict)
+        ):
+            return False
+        return _node_executes_verification(node)
+
+    evidence: dict[str, dict[str, Any]] = {}
+    for clause in clauses:
+        clause_id = str(clause["id"])
+        entry = coverage.get(clause_id) or {"implement": [], "verify": []}
+        probes = probes_by_clause.get(clause_id) or []
+        verify_ids = list(entry["verify"])
+        implement_ids = list(entry["implement"])
+        evidence[clause_id] = {
+            "probe_green": bool(probes) and all(p.get("ok") for p in probes),
+            "probe_failed": any(not p.get("ok") for p in probes),
+            "executing_verifier_pass_nodes": [
+                nid for nid in verify_ids if _verifier_passed(nid)
+            ],
+            "executing_verifier_failed_nodes": [
+                nid
+                for nid in verify_ids
+                if _node_executes_verification(by_id.get(nid))
+                and by_id.get(nid) is not None
+                and by_id[nid].status == PlanStatus.FAILED
+            ],
+            "write_nodes": [
+                nid
+                for nid in implement_ids
+                if by_id.get(nid) is not None
+                and by_id[nid].status
+                in (PlanStatus.COMPLETED, PlanStatus.FAILED)
+            ],
+        }
+    return evidence
 
 
 def uncovered_clauses(
