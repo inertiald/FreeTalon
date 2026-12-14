@@ -23317,6 +23317,231 @@ def try_scoped_edit_repair(
             )
         return None
 
+_CRITERION_REPAIR_TYPES = ("file_matches", "file_exists", "exit_code")
+
+
+def _criterion_repair_diagnostics(
+    brief: dict[str, Any], root: Path
+) -> tuple[str, dict[str, dict[str, Any]], list[str]]:
+    """Criterion-only diagnostics for the scoped-edit seam (#175).
+
+    Diagnosis #173: a write node that fails ONLY on deterministic
+    criteria (file_matches / file_exists / exit_code) -- no failing
+    tests, no probe flows -- had no repair-note channel at all:
+    local_repair declines because the failed node is itself a
+    write node, and this seam declined no_diagnostics because the
+    brief names no failing tests. The failed criteria themselves
+    are the diagnostics: each names the file the node wrote and
+    the check detail the measurer recorded. When EVERY failed
+    entry in the brief is a write node whose measured failures are
+    all deterministic-criterion failures, this returns a
+    diagnostics block, a suspect map naming each failed node's own
+    written file, and synthetic failing ids (one per failed
+    criterion). Any other shape returns ("", {}, []) and the seam
+    declines exactly as before.
+    """
+    entries = [
+        entry
+        for entry in brief.get("failed_nodes") or []
+        if isinstance(entry, dict)
+    ]
+    if not entries:
+        return "", {}, []
+    lines = [
+        "Criterion diagnostics (system -- computed from this run's "
+        "own criterion measurements, not from a model's account of "
+        "them):"
+    ]
+    suspect_map: dict[str, dict[str, Any]] = {}
+    failing: list[str] = []
+    for entry in entries:
+        node_id = entry.get("id")
+        inputs = entry.get("inputs") or {}
+        target = inputs.get("file_path") or inputs.get("path")
+        if not isinstance(node_id, str) or not isinstance(target, str):
+            return "", {}, []
+        measurement = entry.get("measurement") or {}
+        if not isinstance(measurement, dict):
+            return "", {}, []
+        if measurement.get("verdict") != "FAIL":
+            return "", {}, []
+        failed_results = [
+            result
+            for result in measurement.get("results") or []
+            if isinstance(result, dict)
+            and result.get("measured")
+            and not result.get("passed")
+        ]
+        if not failed_results:
+            return "", {}, []
+        relative = _root_relative(str(target), root)
+        for result in failed_results:
+            criterion = result.get("criterion") or {}
+            ctype = str(criterion.get("type") or "")
+            if ctype not in _CRITERION_REPAIR_TYPES:
+                return "", {}, []
+            synthetic = f"criterion:{node_id}:{ctype}"
+            detail = str(result.get("detail") or "")
+            if synthetic not in suspect_map:
+                suspect_map[synthetic] = {
+                    "file": None,
+                    "modules": [relative],
+                }
+                failing.append(synthetic)
+            lines.append(
+                f"Failed criterion {synthetic} on {relative}: {detail}"
+            )
+    if not failing:
+        return "", {}, []
+    lines.append(
+        "Precedence (system): the criteria above are the system's "
+        "own deterministic checks against the file the failed node "
+        "wrote -- the suspect is that file's content, not the "
+        "check. Repair the file so the recorded criteria pass."
+    )
+    return "\n".join(lines), suspect_map, failing
+
+
+def _criterion_edit_targets(
+    plan: ExecutionPlan,
+    brief: dict[str, Any],
+    root: Path,
+    declines: list[dict[str, Any]] | None = None,
+) -> list[_ScopedEditTarget] | None:
+    """Targets for a criterion-only failure: the failed write
+    nodes themselves (#175).
+
+    Mirrors _scoped_edit_targets' per-file requirements -- exactly
+    one writer of the file in this plan version, node content
+    byte-identical to disk, the seam's size cap -- except the
+    culprit may be the FAILED node itself: a criterion failure
+    means the write executed and its criterion failed, so the
+    node is not COMPLETED and the ordinary completed-writer rule
+    can never name it. That gap is precisely the shape #173
+    diagnosed. Declines append their record exactly as in
+    _scoped_edit_targets.
+    """
+
+    def decline(reason: str, detail: str = "") -> None:
+        if declines is not None:
+            declines.append(
+                {
+                    "seam": "scoped_edit_repair",
+                    "reason": reason,
+                    "detail": detail,
+                }
+            )
+        return None
+
+    nodes_by_id = {node.id: node for node in plan.nodes}
+    targets: list[_ScopedEditTarget] = []
+    seen_files: set[str] = set()
+    for entry in brief.get("failed_nodes") or []:
+        if not isinstance(entry, dict):
+            continue
+        node_id = entry.get("id")
+        node = nodes_by_id.get(node_id) if isinstance(node_id, str) else None
+        if node is None:
+            return decline(
+                "failed_node_unknown",
+                f"failed node {node_id!r} is not in this plan version",
+            )
+        target = _node_write_target(node)
+        if target is None:
+            return decline(
+                "failed_node_not_write",
+                f"failed node {node_id} writes no file this seam can target",
+            )
+        resolved = str(_resolve_plan_target(target, root).resolve())
+        if resolved in seen_files:
+            continue
+        seen_files.add(resolved)
+        writers = [
+            candidate
+            for candidate in plan.nodes
+            if _node_write_target(candidate) is not None
+            and str(
+                _resolve_plan_target(
+                    _node_write_target(candidate) or "", root
+                ).resolve()
+            )
+            == resolved
+        ]
+        if len(writers) != 1:
+            return decline(
+                "multiple_writers",
+                f"{len(writers)} write nodes wrote {target}",
+            )
+        content = (node.inputs or {}).get("content")
+        if not isinstance(content, str) or not content:
+            return decline(
+                "content_missing",
+                f"failed node {node_id} carries no content",
+            )
+        if len(content) > _SCOPED_EDIT_MAX_FILE_CHARS:
+            return decline(
+                "file_too_large",
+                f"{target} is {len(content)} chars, over the "
+                f"{_SCOPED_EDIT_MAX_FILE_CHARS}-char seam cap",
+            )
+        try:
+            disk_source = Path(resolved).read_text(encoding="utf-8")
+        except OSError:
+            return decline(
+                "disk_unreadable",
+                f"the suspect file {target} cannot be read from disk",
+            )
+        if disk_source != content:
+            return decline(
+                "disk_drift",
+                f"the on-disk text of {target} differs from the "
+                "failed node's content",
+            )
+        measurement = entry.get("measurement") or {}
+        details = [
+            str(result.get("detail") or "")
+            for result in measurement.get("results") or []
+            if isinstance(result, dict)
+            and result.get("measured")
+            and not result.get("passed")
+        ]
+        targets.append(
+            _ScopedEditTarget(
+                failed_id=node_id,
+                culprit_id=node.id,
+                target_path=resolved,
+                relative_path=_root_relative(target, root),
+                content=content,
+                failing_tests=[
+                    fid
+                    for fid in (
+                        f"criterion:{node_id}:"
+                        f"{(result.get('criterion') or {}).get('type')}"
+                        for result in measurement.get("results") or []
+                        if isinstance(result, dict)
+                        and result.get("measured")
+                        and not result.get("passed")
+                    )
+                ],
+                criterion_detail=(
+                    f"node {node_id} failed its own criteria: "
+                    + "; ".join(details)
+                ),
+            )
+        )
+    if not targets:
+        return decline(
+            "no_criterion_targets",
+            "no failed write node could be targeted",
+        )
+    if len(targets) > 2:
+        return decline(
+            "suspect_not_unique",
+            f"{len(targets)} criterion-failed files; the seam "
+            "targets one file or a minimal pair",
+        )
+    return targets
+
 
 def _try_scoped_edit_repair(
     plan: ExecutionPlan,
@@ -23360,6 +23585,7 @@ def _try_scoped_edit_repair(
         spec_paths=[spec.path for spec in specs],
     )
     targets_brief = brief
+    criterion_targets: list[_ScopedEditTarget] | None = None
     if not diagnostics_block:
         # Campaign build #12: a brief with no failing tests can
         # still carry the loop's probe evidence — the timeout
@@ -23376,15 +23602,35 @@ def _try_scoped_edit_repair(
             has_spec=bool(specs),
             spec_paths=[spec.path for spec in specs],
         )
-        if not probe_block:
-            return decline(
-                "no_diagnostics",
-                "the brief names no failing tests, so no diagnostics "
-                "block (and no suspect map) was computed",
+        if probe_block:
+            diagnostics_block, suspect_map = probe_block, probe_map
+            targets_brief = {**brief, "failing_tests": probe_failing}
+        else:
+            # QUEUE #175 (diagnosis #173): a criterion-only failure
+            # of a write node -- no failing tests, no probe flows --
+            # still carries diagnostics: the failed criteria
+            # themselves, computed from the brief's measurements.
+            # Mint the repair note through this seam instead of
+            # declining no_diagnostics and leaving the shape with
+            # no repair channel at all.
+            crit_block, crit_map, crit_failing = (
+                _criterion_repair_diagnostics(brief, root)
             )
-        diagnostics_block, suspect_map = probe_block, probe_map
-        targets_brief = {**brief, "failing_tests": probe_failing}
-    targets = _scoped_edit_targets(
+            if not crit_block:
+                return decline(
+                    "no_diagnostics",
+                    "the brief names no failing tests, so no diagnostics "
+                    "block (and no suspect map) was computed",
+                )
+            diagnostics_block, suspect_map = crit_block, crit_map
+            targets_brief = {**brief, "failing_tests": crit_failing}
+            criterion_targets = _criterion_edit_targets(
+                plan, brief, root, declines
+            )
+            if criterion_targets is None:
+                # _criterion_edit_targets recorded the reason itself.
+                return None
+    targets = criterion_targets or _scoped_edit_targets(
         plan, targets_brief, root, suspect_map, declines
     )
     if targets is None:

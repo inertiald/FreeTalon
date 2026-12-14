@@ -43,6 +43,7 @@ from .contract_clauses import (
 from .critic import deterministic_hollow_evidence
 from .measure import VERDICT_UNMEASURABLE
 from .memory import (
+    approach_for,
     approach_payload,
     approach_signature,
     describe_signature,
@@ -2760,10 +2761,25 @@ class Judge:
         signatures recorded in experiment memory (M2) — executed-stage
         measured failures only (see ExperimentStore.failed_approaches).
 
-        The two failure sources are adjudicated differently. The
-        brief's failures are this run's own, measured against this
-        run's code state minutes ago: a signature match there is a
-        repeat, full stop (the cycle-3 rule). Cross-run memory is
+        The two failure sources were once adjudicated differently:
+        the brief's failures are this run's own, and a signature
+        match there used to be a repeat, full stop (the cycle-3
+        rule). QUEUE #175 (diagnosis #173): that content-blind veto
+        made a criterion false failure unrepairable -- the signature
+        excludes content by construction, so a delta whose payload
+        materially fixed the failed criterion was rejected
+        identically to a byte-identical re-send, and the branch died
+        before any verification node ran. In-run matches now
+        escalate to the same substance check as cross-run ones
+        (assess_approach_repeat over records built from the brief's
+        own failed nodes): the veto stands only for a substantively
+        identical or deterministically hollow payload; a
+        changed-content rewrite of the same file by the same claw
+        is a new approach and proceeds with the warning recorded.
+        Command/params-form signatures are their own substance, so
+        they still veto on match, and a write match with no payload
+        evidence on either side still vetoes -- the gate does not
+        guess a difference it cannot establish. Cross-run memory is
         history, and when the caller supplies the records themselves
         (``known_failure_records`` — ExperimentStore
         .executed_approach_records) a match there escalates to the
@@ -2781,18 +2797,30 @@ class Judge:
         (direct unit callers) get exactly the declared-form gate.
         """
         failed_signatures: set[tuple[Any, ...]] = set()
+        in_run_records: list[dict[str, Any]] = []
         for f in brief.get("failed_nodes", []):
-            signature = approach_signature(
-                PlanNode(
-                    id=f["id"],
-                    objective=f["objective"],
-                    assigned_claw=f.get("assigned_claw", ""),
-                    hypothesis=f.get("hypothesis", ""),
-                    inputs=f.get("inputs") or {},
-                )
+            failed_node = PlanNode(
+                id=f["id"],
+                objective=f["objective"],
+                assigned_claw=f.get("assigned_claw", ""),
+                hypothesis=f.get("hypothesis", ""),
+                inputs=f.get("inputs") or {},
             )
+            signature = approach_signature(failed_node)
             if signature is not None:
                 failed_signatures.add(signature)
+                in_run_records.append(
+                    {
+                        "signature": signature,
+                        "verdict": "FAIL",
+                        "approach": approach_for(failed_node),
+                        "run_id": "this run",
+                        "lesson": (
+                            "failed in this run: "
+                            + str(f.get("error") or "measured FAIL")
+                        ),
+                    }
+                )
         cross_run_records: list[dict[str, Any]] = []
         if known_failure_records is not None:
             cross_run_records = list(known_failure_records)
@@ -2840,6 +2868,16 @@ class Judge:
             if signature is None or node.differs_by:
                 continue
             if signature in failed_signatures:
+                assessment = assess_approach_repeat(node, in_run_records)
+                if assessment is not None and not assessment.veto:
+                    self.repeat_warnings.append(assessment.reason)
+                    continue
+                if assessment is not None:
+                    return (
+                        "re-plan repeats failed approach "
+                        f"({assessment.reason}) "
+                        "without a system repair note"
+                    )
                 return (
                     f"re-plan repeats failed approach "
                     f"({describe_signature(signature)}) "

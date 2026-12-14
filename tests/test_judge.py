@@ -190,8 +190,14 @@ class TestValidateDeltaPlan(unittest.TestCase):
         self.assertIsNone(judge.validate_delta_plan(brief, [repeat]))
 
     def test_write_failure_rejects_repeat_write(self):
-        # Cycle 3: same write mechanism on the same file — different
-        # content and wording — is a repeat of the failed approach.
+        # Cycle 3, as amended by QUEUE #175 (diagnosis #173): same
+        # write mechanism on the same file with a substantively
+        # IDENTICAL payload is a repeat of the failed approach.
+        # (The pre-#175 form of this test demanded rejection of a
+        # changed-content rewrite too; that content-blind veto is
+        # the defect #173 diagnosed -- it made a criterion false
+        # failure unrepairable -- so the changed-content leg now
+        # asserts clearance, below.)
         judge = Judge(RunBudget())
         brief = self._brief_for(_node(
             measurement=_measurement(),
@@ -201,12 +207,20 @@ class TestValidateDeltaPlan(unittest.TestCase):
         repeat = _node(
             hypothesis="entirely new wording",
             assigned_claw="scaffold",
-            inputs={"file_path": "/repo/api.py", "content": "# v2\n"},
+            inputs={"file_path": "/repo/api.py", "content": "# v1\n"},
         )
         error = judge.validate_delta_plan(brief, [repeat])
         self.assertIsNotNone(error)
         self.assertIn("repeats failed approach", error)
         self.assertIn("/repo/api.py", error)
+        changed_content = _node(
+            hypothesis="entirely new wording",
+            assigned_claw="scaffold",
+            inputs={"file_path": "/repo/api.py", "content": "# v2\n"},
+        )
+        self.assertIsNone(
+            judge.validate_delta_plan(brief, [changed_content])
+        )
         changed = _node(
             assigned_claw="scaffold",
             inputs={"file_path": "/repo/api.py", "content": "# v2\n"},
