@@ -121,6 +121,21 @@ class TestSystemOwnedDeltaFields(unittest.TestCase):
         # materialized PlanNode, exactly as the repair path writes
         # it. What changed is provenance: the model can no longer
         # inject the note through parse (previous test).
+        #
+        # Amended by QUEUE #175 follow-on (2026-12-14, diagnosis
+        # #173): the pre-#175 form of this test also demanded that
+        # a changed-content rewrite (# v1 -> # v2) WITHOUT a note
+        # be rejected. That premise is superseded by #175 Fix 1:
+        # #173 diagnosed the content-blind in-run veto as the
+        # defect that made a criterion false failure unrepairable,
+        # and Fix 1 adjudicates in-run repeats by substance — a
+        # changed-content rewrite is a new approach and clears on
+        # substance alone (the cycle-3 test in tests/test_judge.py
+        # was updated on the same premise, with the same generic
+        # measurement and the same # v1 -> # v2 shape). The note
+        # remains an exemption, not the sole escape hatch. What
+        # still vetoes without a note is a content-IDENTICAL
+        # repeat, pinned below; the noted leg still clears.
         from freetalon.orchestrator.judge import Judge
         from freetalon.orchestrator.models import (
             ExecutionPlan,
@@ -152,16 +167,25 @@ class TestSystemOwnedDeltaFields(unittest.TestCase):
         brief = judge.build_replan_brief(
             GoalContract(objective="g"), plan, [measurement], [], 1
         )
+        identical = PlanNode(
+            id="step_1",
+            objective="Build the widget, reworded",
+            assigned_claw="scaffold",
+            inputs={"file_path": "/repo/api.py", "content": "# v1\n"},
+        )
+        error = judge.validate_delta_plan(brief, [identical])
+        self.assertIsNotNone(error)
+        self.assertIn("repeats failed approach", error)
+        self.assertIn("without a system repair note", error)
         repeat = PlanNode(
             id="step_1",
             objective="Build the widget, reworded",
             assigned_claw="scaffold",
             inputs={"file_path": "/repo/api.py", "content": "# v2\n"},
         )
-        error = judge.validate_delta_plan(brief, [repeat])
-        self.assertIsNotNone(error)
-        self.assertIn("repeats failed approach", error)
-        self.assertIn("without a system repair note", error)
+        # Superseded leg (see header comment): changed content
+        # without a note now clears on substance under #175 Fix 1.
+        self.assertIsNone(judge.validate_delta_plan(brief, [repeat]))
         noted = repeat.model_copy(
             update={
                 "differs_by": (
