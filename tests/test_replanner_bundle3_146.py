@@ -237,11 +237,33 @@ class TestSkeletonBudgetGate(unittest.TestCase):
             _write(root / "pkg" / "__init__.py", "")
             _write(root / "pkg" / "server.py", SERVER_TEXT)
             _write(root / "tests" / "test_logstream.py", HEAD_TEST_TEXT)
+            # Fixture sizing (#176 follow-on): #176 raised
+            # _PLANNER_NUM_CTX 12288 -> 24576, so the skeleton
+            # budget rose 10240 -> 22528 and this fixture's original
+            # estimate (12,208 tokens: the 1,900-line CONTRACT.md
+            # spec plus the small tree) no longer trips the gate --
+            # compaction never fired and the level >= 1 assertion
+            # failed. The spec cannot carry the extra mass: the
+            # goal-named-spec grounding cap is 32,768 bytes total
+            # (~2,183 SPEC BODY LINEs, estimate ~13.4k tokens).
+            # The over-budget mass therefore rides the failed
+            # node's diagnostics, the brief component the gate's
+            # compaction sheds (spec re-grounding dropped at
+            # level 2, diagnostics tailed at level 3): 2,500
+            # diagnostic lines put the initial estimate at
+            # ~28.6k tokens, over the 22,528 budget, and the
+            # compacted prompt lands back under it.
             brief = {
                 "goal": {"objective": "Build the service in CONTRACT.md"},
                 "failing_tests": [FAILING_ID],
                 "produced_files": ["pkg/server.py"],
-                "failed_nodes": [{"id": "node-9", "diagnostics": "boom"}],
+                "failed_nodes": [
+                    {
+                        "id": "node-9",
+                        "diagnostics": "boom\n"
+                        + ("DIAGNOSTIC OUTPUT LINE\n" * 2500),
+                    }
+                ],
             }
             captured: dict = {}
 
