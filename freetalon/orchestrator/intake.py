@@ -13,6 +13,7 @@ from typing import Any, Literal
 from pydantic import ValidationError
 
 from ..model_fit import model_fit_report
+from .llm_guards import response_repetition_detail
 from .models import TaskIntent
 from .prompts import INTAKE_SYSTEM_PROMPT
 
@@ -756,6 +757,14 @@ def preflight_model_fit(settings: LLMSettings) -> dict[str, Any] | None:
     return report
 
 
+#: Intake guard (2026-12-15): the generation ceiling for intake
+#: calls when the caller sets none. A valid TaskIntent is a few
+#: hundred tokens; 2048 is generous headroom that still ends a
+#: degenerate generation in seconds-to-a-minute instead of the
+#: ~24.6k tokens the unbounded call burned in the battery.
+_INTAKE_NUM_PREDICT = 2048
+
+
 def intake_request(raw_request: str, settings: LLMSettings | None = None) -> TaskIntent:
     """Convert a raw user request into a validated TaskIntent."""
     request_text = raw_request.strip()
@@ -774,15 +783,68 @@ def intake_request(raw_request: str, settings: LLMSettings | None = None) -> Tas
             **llm_settings.__dict__,
             "format_schema": TaskIntent.model_json_schema(),
             "format_mode": "schema",
+            # Intake guard (2026-12-15): a TaskIntent is a few
+            # hundred tokens. The inherited fuse (no ceiling — the
+            # generation ends at the context window) let a
+            # degenerate response burn ~24.6k tokens / ~11 minutes
+            # before anyone read it. Bound the call so a loop ends,
+            # gets read, and gets repaired below. A caller-set
+            # num_predict still wins.
+            "num_predict": (
+                llm_settings.num_predict
+                if llm_settings.num_predict is not None
+                else _INTAKE_NUM_PREDICT
+            ),
         }
     )
-    
+
     # Send strict_settings (NOT settings) to enforce schema output in Ollama.
     # Frame the user message as the request line: with temperature 0 the
     # model otherwise echoes whatever JSON it last saw in the prompt.
+    user_prompt = f"User Request: {request_text}\nJSON Output:"
     response_text = call_llm(
         INTAKE_SYSTEM_PROMPT,
-        f"User Request: {request_text}\nJSON Output:",
+        user_prompt,
         settings=strict_settings,
     )
-    return parse_task_intent_response(response_text, user_request=request_text)
+    try:
+        return parse_task_intent_response(response_text, user_request=request_text)
+    except LLMResponseError as first_error:
+        # Intake guard (2026-12-15): the planner path has absorbed
+        # degenerate generations since the skeleton budget fix — a
+        # repetition census names the cause and the repair loop
+        # re-asks with the error fed back. Intake was single-shot:
+        # the edited-model battery's s23 and t11 both died here, a
+        # 4-word cycle inside project_type running to the fuse,
+        # killing the run before planning started. One repair
+        # re-ask with the failure named and the tightened shape
+        # stated; a second failure raises the ORIGINAL error — the
+        # guard absorbs a degenerate generation, it does not paper
+        # over a model that cannot answer at all.
+        repetition = response_repetition_detail(response_text)
+        cause = (
+            f"it degenerated into repetition ({repetition})"
+            if repetition
+            else f"it was not a valid TaskIntent JSON object ({first_error})"
+        )
+        print(f"\n--- INTAKE REPAIR: first response rejected: {cause} ---\n")
+        repair_prompt = (
+            f"{user_prompt}\n\n"
+            f"REPAIR: your previous response was rejected because "
+            f"{cause}. Emit the complete TaskIntent JSON object "
+            f"again, exactly once. \"project_type\" is ONE short "
+            f"classifier label (for example \"python_package\" or "
+            f"\"web_app\") — never a list, never repeated words. "
+            f"Keep every field short and state each thing once."
+        )
+        repaired_text = call_llm(
+            INTAKE_SYSTEM_PROMPT,
+            repair_prompt,
+            settings=strict_settings,
+        )
+        try:
+            return parse_task_intent_response(
+                repaired_text, user_request=request_text
+            )
+        except LLMResponseError:
+            raise first_error

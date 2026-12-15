@@ -54,6 +54,7 @@ from .scoped_edits import (
     parse_scoped_edits,
     python_syntax_error,
 )
+from .llm_guards import response_repetition_detail as _response_repetition_detail
 from .intake import (
     PLANNER_NUM_CTX,
     LLMBackendError,
@@ -7683,57 +7684,9 @@ _DEGENERATE_RESPONSE_CODES = frozenset(
     {"response_truncated", "response_repetitive"}
 )
 
-#: Whole-response repetition detector bounds (skeleton budget
-#: fix, 2026-12-12). The per-field detector below judges parsed
-#: prose; a response that loops BEFORE it can parse was invisible
-#: to it — r2-02's attempt 6 at e231ec8 looped two paragraphs to
-#: 49,037 chars and surfaced only as a truncation. The bounds are
-#: the measured scan's (every planner_attempts.jsonl on seeker7,
-#: 14 days, 41,083 responses): responses of at least 3,000 chars
-#: whose 240-char shingles repeat at least 3 times across more
-#: than a quarter of the text are degenerate. That rule flagged
-#: 11 of 41,083 historical responses; no healthy plan shape comes
-#: near it (a plan's nodes differ in ids, paths, and commands, so
-#: exact 240-char repeats covering a quarter of the text do not
-#: occur in legitimate output).
-_REPETITION_SHINGLE_CHARS = 240
-_REPETITION_MIN_RESPONSE_CHARS = 3_000
-_REPETITION_MIN_SHINGLE_REPEATS = 3
-_REPETITION_MAX_REPEATED_FRACTION = 0.25
-
-
-def _response_repetition_detail(text: str) -> str | None:
-    """Describe whole-response degenerate repetition, or None.
-
-    Character-shingle census over the raw reply: the fraction of
-    shingle positions whose 240-char shingle occurs at least
-    _REPETITION_MIN_SHINGLE_REPEATS times. Runs only on replies
-    that already failed to parse — never on the happy path.
-    """
-    if len(text) < _REPETITION_MIN_RESPONSE_CHARS:
-        return None
-    width = _REPETITION_SHINGLE_CHARS
-    counts = Counter(
-        text[start : start + width]
-        for start in range(len(text) - width + 1)
-    )
-    total = sum(counts.values())
-    if not total:
-        return None
-    repeated = sum(
-        count
-        for count in counts.values()
-        if count >= _REPETITION_MIN_SHINGLE_REPEATS
-    )
-    fraction = repeated / total
-    if fraction <= _REPETITION_MAX_REPEATED_FRACTION:
-        return None
-    _worst, worst_count = counts.most_common(1)[0]
-    return (
-        f"{fraction:.0%} of the response's {width}-char shingles "
-        f"repeat at least {_REPETITION_MIN_SHINGLE_REPEATS} times "
-        f"(the worst shingle repeats {worst_count} times)"
-    )
+#: The whole-response repetition census moved to
+#: llm_guards.py (2026-12-15), shared with the intake guard;
+#: imported above under its historical name.
 
 
 def _repetition_steering_block(response_text: str) -> str:

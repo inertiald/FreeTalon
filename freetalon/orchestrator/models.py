@@ -109,6 +109,12 @@ class TaskIntent(BaseModel):
     project_type: str = Field(
         default="general",
         min_length=1,
+        # Bounded (intake guard, 2026-12-15): a classifier label is a
+        # word or two. The bound flows into the JSON schema the
+        # intake call sends, so the field the observed repetition
+        # loop lived in (an unbounded project_type string, 99k chars
+        # of a 4-word cycle) is contractually capped.
+        max_length=64,
         description="Classifier output, e.g. trading_system, web_app",
     )
     capabilities: list[str] = Field(
