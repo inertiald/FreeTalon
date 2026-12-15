@@ -55,6 +55,7 @@ from .scoped_edits import (
     python_syntax_error,
 )
 from .intake import (
+    PLANNER_NUM_CTX,
     LLMBackendError,
     LLMPreflightError,
     LLMResponseError,
@@ -13119,7 +13120,11 @@ def _seed_forbidden_block(
 # proves daily; a build that cannot fit is refused loudly by
 # preflight instead of silently offloaded (the gemma-3-abliterated
 # F16 build is refused for plan-class work on exactly that rule).
-_PLANNER_NUM_CTX = 24576
+# INTAKE #35: single source is intake.PLANNER_NUM_CTX (the preflight
+# lives in intake, which this module imports -- the constant cannot
+# live here without a cycle). This alias keeps every existing
+# planner/test reference working against the same value.
+_PLANNER_NUM_CTX = PLANNER_NUM_CTX
 
 # Generation ceiling for planner/replan calls (Ollama num_predict).
 # Planner schema redesign (2026-11-19): the pairing run's planner

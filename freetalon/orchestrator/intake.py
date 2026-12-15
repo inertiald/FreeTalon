@@ -29,6 +29,15 @@ _OPENAI_MODEL = "gpt-4o-mini"
 # (FREETALON_LLM_TIMEOUT_SECONDS=900); the env var still overrides.
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 
+# INTAKE #35: the planner context window (Ollama num_ctx), single
+# source. #176 (2026-12-14) established the 24576 value as
+# planner._PLANNER_NUM_CTX; the constant lives HERE because the
+# planner imports this module (intake cannot import planner without
+# a cycle) and the model-fit preflight below must gate on the same
+# window the planner will actually request. planner._PLANNER_NUM_CTX
+# is an alias of this value -- there is exactly one literal.
+PLANNER_NUM_CTX = 24576
+
 
 class LLMBackendError(RuntimeError):
     """Raised when the configured LLM backend cannot be reached or decoded."""
@@ -707,7 +716,19 @@ def preflight_model_fit(settings: LLMSettings) -> dict[str, Any] | None:
     """
     if settings.backend != "ollama":
         return None
-    key = (settings.backend, settings.base_url, settings.model, settings.num_ctx)
+    # INTAKE #35: the window this preflight must prove fit for is
+    # the window the run will actually use. A caller-set num_ctx
+    # wins; otherwise the run is headed for plan-class calls at
+    # PLANNER_NUM_CTX, so that -- not the 4096 backend default --
+    # is the warm-up window. Before this wiring, a default-settings
+    # run warmed up at 4096: a model whose weights + 4096-token KV
+    # fit but whose weights + 24576-token KV spill passed the
+    # run-start gate, and the planner's own later probe then saw the
+    # model already loaded at the small window and read it as
+    # "fits" -- the #176 comment's "refused loudly by preflight"
+    # was asserted, not implemented, on this path.
+    effective_num_ctx = settings.num_ctx if settings.num_ctx else PLANNER_NUM_CTX
+    key = (settings.backend, settings.base_url, settings.model, effective_num_ctx)
     if key in _PREFLIGHT_PASSED:
         return None
     try:
@@ -721,7 +742,7 @@ def preflight_model_fit(settings: LLMSettings) -> dict[str, Any] | None:
         # loaded footprint -- weights + KV cache at the run's context
         # + the vision projector -- is what actually spills, so load
         # the model at the run's context and ask again.
-        num_ctx = settings.num_ctx if settings.num_ctx else 4096
+        num_ctx = effective_num_ctx
         if _warm_up_model(settings, num_ctx):
             try:
                 report = model_fit_report(
