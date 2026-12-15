@@ -11819,9 +11819,9 @@ class TestPlannerEmptyEscalationFix(unittest.TestCase):
         window — and the caller's settings object was not mutated."""
         from freetalon.orchestrator.planner import _PLANNER_NUM_CTX
 
-        self.assertEqual(_PLANNER_NUM_CTX, 12288)
+        self.assertEqual(_PLANNER_NUM_CTX, 24576)
         for call in call_mock.call_args_list:
-            self.assertEqual(call[1]["settings"].num_ctx, 12288)
+            self.assertEqual(call[1]["settings"].num_ctx, 24576)
         self.assertIsNone(self.settings.num_ctx)
 
     # --- (a) Verbatim retry-#22 outputs: five identical empty plans ---

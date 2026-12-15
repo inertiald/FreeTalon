@@ -308,7 +308,7 @@ class TestCriticReview(unittest.TestCase):
             self.assertEqual(used.base_url, "http://100.87.140.12:11434")
             self.assertEqual(used.model, "llama3:latest")
             self.assertEqual(used.temperature, 0.0)
-            self.assertEqual(used.num_ctx, 12288)
+            self.assertEqual(used.num_ctx, 24576)
             self.assertEqual(used.format_schema, critic_verdict_schema())
             # The prompt carries the goal, the content, and the
             # target's current on-disk source (it exists here).

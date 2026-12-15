@@ -11448,7 +11448,8 @@ def _existing_module_definitions(path: str | Path) -> list[str]:
 # error). The grounding now also carries the module's STRUCTURE.
 # Budget (measured 2026-11-17 with the Gemma 3 tokenizer from
 # models/tokenizer.json; audit in freetalon-workspace/logs/
-# skeleton-grounding-fix-2026-11-17.log): num_ctx is 12288; the
+# skeleton-grounding-fix-2026-11-17.log): num_ctx was 12288
+# (raised to 24576 by #176, 2026-12-14); the
 # initial call for the /health goal is 4,644 tokens; a successful
 # full-module plan costs ~2,642 tokens to emit. Full source for
 # api.py is 2,194 tokens — the worst realistic round (a repair
@@ -13099,14 +13100,26 @@ def _seed_forbidden_block(
 # Measured 2026-11-17 with the Gemma 3 tokenizer from
 # models/tokenizer.json: initial call 4,255 tokens (system 3,030 +
 # user 1,225), first repair 6,415, grounded-plan output 1,687 — a
-# full repair round needs 8,102 tokens of context. 12288 covers
-# that with ~4,000 tokens spare for longer goals and replan briefs.
-# The intake path keeps the 4096 default (its prompts are small);
-# only planner/replan calls get the wider window. KV cost at 12288
-# is ~4.6 GB vs ~1.5 GB at 4096 (0.375 MB/token for this 12B
-# model) — Ollama fits it by offloading a few more layers to CPU
-# if VRAM runs short, which is a speed cost, not a failure.
-_PLANNER_NUM_CTX = 12288
+# full repair round needs 8,102 tokens of context.
+# Raised 12288 -> 24576 (serving-window fix #176, 2026-12-14): the
+# system prompt has since grown 2.4x (7,195 tokens) and the full
+# initial planner call now measures 14,202 tokens, so the 12288
+# window silently truncated it — measured live in the model
+# program (2026-12-14): at num_ctx 12288 Ollama evaluated only
+# 6,147 of 14,202 prompt tokens (43%); at 24576 the same prompt
+# evaluates in full, matching the exam/screening configuration.
+# 24576 leaves 10,374 tokens over the measured prompt for the
+# reply (a healthy plan envelope is ~8,000 output tokens). The
+# intake path keeps the 4096 default (its prompts are small);
+# only planner/replan calls get the wider window. KV cost at
+# 24576 is ~9.2 GB vs ~1.5 GB at 4096 (0.375 MB/token for the 12B
+# model family) — the models that actually serve planning
+# (qwen3.8:27b, Q4_K_M) fit weights + this KV in the 3090's
+# 24.58 GB with room to spare, as the exam configuration already
+# proves daily; a build that cannot fit is refused loudly by
+# preflight instead of silently offloaded (the gemma-3-abliterated
+# F16 build is refused for plan-class work on exactly that rule).
+_PLANNER_NUM_CTX = 24576
 
 # Generation ceiling for planner/replan calls (Ollama num_predict).
 # Planner schema redesign (2026-11-19): the pairing run's planner

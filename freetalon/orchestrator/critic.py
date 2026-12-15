@@ -118,7 +118,10 @@ _WRITE_CLAWS = ("scaffold", "file_writer")
 
 # The planner's context window (retry #22): the critic's prompt
 # carries a node's full content plus the target's current source.
-_CRITIC_NUM_CTX = 12288
+# Raised with the planner window to 24576 (#176, 2026-12-14) so a
+# critic call is never silently truncated by a smaller window than
+# the planner call it reviews.
+_CRITIC_NUM_CTX = 24576
 
 # Prompt bounds: full source at these sizes is the grounded
 # skeleton's budget family (planner: 10,000 chars full-source) — a

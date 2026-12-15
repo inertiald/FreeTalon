@@ -79,7 +79,8 @@ class LLMSettings:
     # prompts do not fit in 4096 (retry #22). FREETALON_LLM_NUM_CTX
     # sets it from the environment; when set, the planner respects
     # it instead of substituting its own default (cycle 14:
-    # qwen3.8's plan verbosity overflows the 12288 planner window).
+    # qwen3.8's plan verbosity overflows the planner window;
+    # that window was 12288 until #176 raised it to 24576).
     num_ctx: int | None = None
     # Ollama per-call generation ceiling (num_predict). None means no
     # ceiling is sent — generation ends only at the context window,
