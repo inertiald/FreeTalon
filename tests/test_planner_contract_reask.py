@@ -286,9 +286,11 @@ class TestConstrainedReask(unittest.TestCase):
         nodes, metadata = _plan_with(fake)
         self.assertEqual(len(fake.calls), 2)
         self.assertEqual(len(nodes), 4)
-        # First pass ran under the default (contract-optional) schema.
+        # First pass ran under the strict (contract-optional)
+        # schema the full-plan path installs (2026-12-15).
         self.assertEqual(
-            fake.calls[0]["settings"].format_schema, plan_envelope_schema()
+            fake.calls[0]["settings"].format_schema,
+            plan_envelope_schema(strict_nodes=True),
         )
         # The re-ask ran under the contract-required variant and
         # named the requirement in the prompt.

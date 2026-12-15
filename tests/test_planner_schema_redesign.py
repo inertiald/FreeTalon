@@ -319,5 +319,67 @@ class TestGenerationFuse(unittest.TestCase):
         self.assertEqual(payloads[1]["options"]["num_predict"], 99)
 
 
+class TestStrictNodeSchema(unittest.TestCase):
+    """Planner contract hardening (2026-12-15): the strict variant.
+
+    The banked edits' 7e12949 product test failed 12/12 runs on
+    schema-legal empty fields under the loose envelope —
+    assigned_claw \"\" (34 node instances), criteria absent (34),
+    clause declarations absent (11/12 runs) — and zero structural
+    JSON errors. The strict variant makes those three classes
+    un-emittable at decode time; the default schema is untouched
+    (the formatter and delta paths keep it).
+    """
+
+    def test_strict_requires_claw_and_criteria(self) -> None:
+        from freetalon.orchestrator.tool_registry import KNOWN_CLAW_NAMES
+
+        schema = planner_module.plan_envelope_schema(strict_nodes=True)
+        node_schema = schema["properties"]["nodes"]["items"]
+        self.assertEqual(
+            node_schema["required"],
+            ["id", "objective", "assigned_claw", "criteria"],
+        )
+        properties = node_schema["properties"]
+        # The "" default is gone: only registered claws are
+        # emittable.
+        self.assertEqual(
+            set(properties["assigned_claw"]["enum"]), set(KNOWN_CLAW_NAMES)
+        )
+        criteria = properties["criteria"]
+        self.assertEqual(criteria["minItems"], 1)
+        self.assertEqual(criteria["items"]["required"], ["type"])
+        self.assertEqual(
+            set(criteria["items"]["properties"]["type"]["enum"]),
+            set(planner_module._CRITERION_TYPES),
+        )
+
+    def test_strict_types_clause_declarations(self) -> None:
+        schema = planner_module.plan_envelope_schema(
+            strict_nodes=True, clause_ids=["C02-b", "C01-a"]
+        )
+        clauses = schema["properties"]["nodes"]["items"]["properties"][
+            "inputs"
+        ]["properties"]["clauses"]["properties"]
+        for key in ("implements", "verifies"):
+            self.assertEqual(
+                clauses[key]["items"]["enum"], ["C01-a", "C02-b"]
+            )
+        # Without named ids the declarations stay plain strings.
+        schema = planner_module.plan_envelope_schema(strict_nodes=True)
+        clauses = schema["properties"]["nodes"]["items"]["properties"][
+            "inputs"
+        ]["properties"]["clauses"]["properties"]
+        self.assertEqual(clauses["implements"]["items"], {"type": "string"})
+
+    def test_strict_composes_with_require_contract(self) -> None:
+        schema = planner_module.plan_envelope_schema(
+            strict_nodes=True, require_contract=True
+        )
+        self.assertEqual(schema["required"], ["nodes", "contract"])
+        node_schema = schema["properties"]["nodes"]["items"]
+        self.assertIn("criteria", node_schema["required"])
+
+
 if __name__ == "__main__":
     unittest.main()

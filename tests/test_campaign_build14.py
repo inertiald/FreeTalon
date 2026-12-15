@@ -207,7 +207,8 @@ class TestJsonExpectingSites(unittest.TestCase):
         for settings in captured:
             self.assertEqual(settings.format_mode, "schema")
             self.assertEqual(
-                settings.format_schema, planner_module.plan_envelope_schema()
+                settings.format_schema,
+                planner_module.plan_envelope_schema(strict_nodes=True),
             )
 
     def test_formatter_states_schema_mode(self):

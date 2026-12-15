@@ -18317,10 +18317,12 @@ class TestPlannerCycle2(unittest.TestCase):
         ):
             plan_task_intent(intent, settings=self._settings())
         # The Ollama path carries the envelope schema (and the
-        # planner context window, as before).
+        # planner context window, as before). Since the planner
+        # contract hardening (2026-12-15) the full-plan path
+        # installs the strict node variant.
         self.assertEqual(
             captured["settings"].format_schema,
-            planner_module.plan_envelope_schema(),
+            planner_module.plan_envelope_schema(strict_nodes=True),
         )
         self.assertEqual(
             captured["settings"].num_ctx, planner_module._PLANNER_NUM_CTX

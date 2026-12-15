@@ -13152,7 +13152,12 @@ _PLANNER_NUM_PREDICT = 16384
 #    planning path is byte-for-byte the one the suite pins today.
 
 
-def plan_envelope_schema(*, require_contract: bool = False) -> dict[str, Any]:
+def plan_envelope_schema(
+    *,
+    require_contract: bool = False,
+    strict_nodes: bool = False,
+    clause_ids: Collection[str] | None = None,
+) -> dict[str, Any]:
     """The plan envelope as a JSON Schema for Ollama's ``format``.
 
     Derived from the PlanNode contract, kept shallow on purpose
@@ -13220,6 +13225,28 @@ def plan_envelope_schema(*, require_contract: bool = False) -> dict[str, Any]:
     pattern would forbid spellings the validator accepts.
     ``statuses`` items stay plain strings — the validator
     demands only non-empty strings there.
+
+    ``strict_nodes`` (planner contract hardening, 2026-12-15) is
+    the full-plan variant the planner installs on its own
+    emission path (see _call_llm_with_repair): the banked edits'
+    measured failure at 7e12949 was schema-legal empty fields —
+    ``assigned_claw`` emitted as \"\" on every rejected node,
+    ``criteria`` omitted entirely, clause declarations absent —
+    12 of 12 Task B runs rejected on exactly those three classes
+    and zero structural JSON errors. Under the strict variant the
+    decoder cannot emit them: each node requires 'assigned_claw'
+    (enum over the registry WITHOUT the \"\" default) and
+    'criteria' (minItems 1, each item requiring a 'type' from the
+    validator's own _CRITERION_TYPES), and 'inputs' types the
+    'clauses' declaration object — implements/verifies items are
+    strings, or the frozen clause ids themselves when
+    ``clause_ids`` names them (the registry injected as
+    structured data, not prose). Clause COVERAGE stays a
+    validator rule: no per-node grammar can express a cross-node
+    constraint. The default (non-strict) schema is unchanged —
+    the formatter pass and the delta-replan path keep it, since
+    both legitimately restate content whose contract fields may
+    already be settled elsewhere.
     """
     node_properties: dict[str, Any] = {
         "id": {"type": "string"},
@@ -13237,6 +13264,48 @@ def plan_envelope_schema(*, require_contract: bool = False) -> dict[str, Any]:
         "max_retries": {"type": "integer"},
         "hypothesis": {"type": "string"},
     }
+    node_required = ["id", "objective"]
+    if strict_nodes:
+        node_properties["assigned_claw"] = {
+            "type": "string",
+            "enum": sorted(KNOWN_CLAW_NAMES),
+        }
+        node_properties["criteria"] = {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "enum": sorted(_CRITERION_TYPES),
+                    },
+                },
+                "required": ["type"],
+            },
+        }
+        clause_id_items: dict[str, Any] = {"type": "string"}
+        if clause_ids:
+            clause_id_items["enum"] = sorted(str(c) for c in clause_ids)
+        node_properties["inputs"] = {
+            "type": "object",
+            "properties": {
+                "clauses": {
+                    "type": "object",
+                    "properties": {
+                        "implements": {
+                            "type": "array",
+                            "items": clause_id_items,
+                        },
+                        "verifies": {
+                            "type": "array",
+                            "items": dict(clause_id_items),
+                        },
+                    },
+                },
+            },
+        }
+        node_required = ["id", "objective", "assigned_claw", "criteria"]
     schema: dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -13245,7 +13314,7 @@ def plan_envelope_schema(*, require_contract: bool = False) -> dict[str, Any]:
                 "items": {
                     "type": "object",
                     "properties": node_properties,
-                    "required": ["id", "objective"],
+                    "required": node_required,
                 },
             },
             "contract": {
@@ -15188,9 +15257,27 @@ def _call_llm_with_repair(
         # Build #14: an explicit format_mode is the caller's stated
         # expectation and is never overridden here — the same rule
         # as a caller-supplied schema above.
+        # Planner contract hardening (2026-12-15): the full-plan
+        # emission (clause_mode="full") installs the strict node
+        # variant, with the frozen clause ids injected as the
+        # declaration enum — the 7e12949 product test's rejections
+        # were empty-field collapses the loose envelope permits.
+        # Delta replans keep the envelope variant: a delta node
+        # restates an existing node and does not re-declare its
+        # full contract.
+        strict_clause_ids: list[str] | None = None
+        if clause_mode == "full" and clauses:
+            strict_clause_ids = [
+                str(clause["id"])
+                for clause in clauses
+                if isinstance(clause, dict) and clause.get("id")
+            ] or None
         effective_settings = dataclass_replace(
             effective_settings,
-            format_schema=plan_envelope_schema(),
+            format_schema=plan_envelope_schema(
+                strict_nodes=clause_mode == "full",
+                clause_ids=strict_clause_ids,
+            ),
             format_mode="schema",
         )
         planner_schema_owned = True
