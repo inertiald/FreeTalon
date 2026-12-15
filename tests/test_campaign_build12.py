@@ -34,7 +34,12 @@ three cycles each exposed the same two structural gaps:
 
 No GPU is touched: the seam tests mock call_llm, the loop test
 uses the registered hang claw and an injected replan function,
-and the probe tests boot fixture servers on loopback.
+and the probe tests boot fixture servers on loopback. INTAKE
+#36: build #32 later inserted a direct-repair pass between the
+loop test's probe run and its re-plan brief, and that pass made
+a REAL Ollama call unstubbed — the loop test now stubs
+loop.execute_direct_repair_obligation to decline, restoring
+this file's stated no-LLM premise (see TestLoopStampsProbeSuspect).
 """
 
 from __future__ import annotations
@@ -54,6 +59,7 @@ from freetalon.orchestrator.contract_clauses import (
     run_contract_probes,
 )
 from freetalon.orchestrator.intake import LLMSettings
+from freetalon.orchestrator import loop as loop_module
 from freetalon.orchestrator.loop import LoopRunner
 from freetalon.orchestrator.memory import ExperimentStore
 from freetalon.orchestrator.models import (
@@ -549,7 +555,55 @@ class TestLoopStampsProbeSuspect(unittest.TestCase):
                     )
                 ]
 
-            result = runner.run_plan(plan, contract, replan_fn=replan_fn)
+            # INTAKE #36: build #32 inserted a direct-repair pass
+            # between the probe run and the re-plan brief; unstubbed
+            # it makes a REAL Ollama call (settings=None) and can
+            # patch the 400 defect away, so the brief legitimately
+            # carries no probe suspect and this test flakes with
+            # whatever model happens to be loaded. Stub the
+            # obligation to decline (the planner's own no-change
+            # outcome shape): no LLM call, no file change, no repair
+            # candidate, so the parent version's probe failure
+            # reaches the brief exactly as build #12 intended.
+            direct_repair_calls: list[str] = []
+
+            def declining_direct_repair(
+                *,
+                defect_id,
+                record,
+                target,
+                repo_root,
+                goal_text,
+                scope=None,
+                reprobe=None,
+            ):
+                direct_repair_calls.append(defect_id)
+                return {
+                    "defect_id": defect_id,
+                    "clause_id": record.get("clause_id"),
+                    "probe": record.get("probe"),
+                    "flow": record.get("flow"),
+                    "target": target,
+                    "source": "direct",
+                    "status": "declined",
+                    "reason": "test_stub",
+                    "detail": (
+                        "stubbed by test_campaign_build12 (INTAKE #36): "
+                        "no live model call"
+                    ),
+                    "attempts": [],
+                    "changed": False,
+                    "before_sha256": None,
+                    "after_sha256": None,
+                }
+
+            with mock.patch.object(
+                loop_module,
+                "execute_direct_repair_obligation",
+                declining_direct_repair,
+            ):
+                result = runner.run_plan(plan, contract, replan_fn=replan_fn)
+            self.assertEqual(len(direct_repair_calls), 1)
             self.assertEqual(result.goal_verdict, "PASS")
             self.assertEqual(len(briefs), 1)
             brief = briefs[0]
