@@ -395,6 +395,25 @@ def _attach_suite_relocations(
     return exc
 
 
+def _attach_path_redirects(
+    exc: LLMResponseError, records: Collection[dict[str, Any]]
+) -> LLMResponseError:
+    """Attach this attempt's missing-directory redirects to a rejection.
+
+    Deterministic path redirect (2026-12-16, QUEUE #177 first
+    slice): on the full-plan path, parse rewrites a write target
+    under the nonexistent freetalon/tests/ directory onto the
+    repo's real tests/ directory before validation judges the
+    attempt (see _redirect_missing_directory_paths); when the
+    attempt is still rejected for other defects, the redirects
+    ride the exception on the same channel as the suite
+    relocations, so the repair round's record shows the path was
+    already corrected and the model is not asked to re-derive it.
+    """
+    exc.path_redirects = list(records)  # type: ignore[attr-defined]
+    return exc
+
+
 def _attach_test_suspect_repair_notes(
     exc: LLMResponseError, records: Collection[dict[str, Any]]
 ) -> LLMResponseError:
@@ -1508,6 +1527,7 @@ def parse_planner_response(
     clause_facts: Any = None,
     suite_relocation: bool = False,
     prior_suite_relocations: Collection[dict[str, Any]] | None = None,
+    path_redirect: bool = False,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Validate raw planner output into normalized PlanNodes plus metadata.
 
@@ -1558,6 +1578,17 @@ def parse_planner_response(
     _restamp_suite_relocations); the records are system-computed,
     never model text — any "_suite_relocated" a model emitted
     was stripped from the raw nodes above.
+
+    ``path_redirect`` (2026-12-16, QUEUE #177) opts this parse
+    into the deterministic missing-directory redirect: a write
+    node targeting the nonexistent freetalon/tests/ directory
+    has that target rewritten onto the repo's real tests/
+    directory before validation judges the attempt (see
+    _redirect_missing_directory_paths). Only the full-plan path
+    in _call_llm_with_repair opts in -- the same gate that
+    installs the strict envelope, two-pass emission, and suite
+    relocation -- so every other caller's plans are
+    byte-unchanged.
     """
     raw_text = sanitize_llm_output(raw_text)
     print(f"\n--- RAW PLANNER OUTPUT ---\n{raw_text}\n--------------------------\n")
@@ -1941,6 +1972,33 @@ def parse_planner_response(
         suite_relocations = suite_relocations + (
             _relocate_full_suite_commands(nodes)
         )
+    # Deterministic missing-directory redirect (2026-12-16,
+    # QUEUE #177, planner observation loop first slice): on the
+    # full-plan path (the caller opts in -- the same gate as the
+    # suite relocation above), a write node whose target the
+    # missing_directory validator would reject for the one
+    # shape with a unique ground-truth correction --
+    # freetalon/tests/<name>, whose directory does not exist
+    # while the repo's tests/ directory does -- has that target
+    # rewritten onto tests/<name> HERE, before the validators
+    # judge the attempt. The 9834dfc incumbent batch lost 15 of
+    # 21 assembled-plan cycles partly to exactly this shape
+    # (step_3 writing freetalon/tests/test_tags.py, a path a
+    # pass-2 fill supplied after the skeleton was judged), and
+    # the validator's own hint already names the correction --
+    # the repair loop was being spent re-asking for a mechanical
+    # move code can make. Every other missing-directory shape
+    # has no unique correction and keeps today's rejection,
+    # byte-unchanged. The redirects are recorded, never silent:
+    # they ride the returned metadata on acceptance and the
+    # rejection itself (the _attach_path_redirects channel)
+    # otherwise. A parse the caller did not opt into is
+    # byte-unchanged.
+    path_redirects: list[dict[str, Any]] = []
+    if path_redirect:
+        path_redirects = _redirect_missing_directory_paths(
+            nodes, repo_root, index=index
+        )
     # BACKLOG #156: deterministic test-suspect repair-note stamp --
     # when the caller supplies the system's recorded test-suspect
     # determinations for this brief (re-plan deltas only), a delta
@@ -2061,6 +2119,8 @@ def parse_planner_response(
             )
         if suite_relocations:
             _attach_suite_relocations(rejection, suite_relocations)
+        if path_redirects:
+            _attach_path_redirects(rejection, path_redirects)
         raise rejection
 
     metadata = payload.get("metadata")
@@ -2132,6 +2192,13 @@ def parse_planner_response(
     metadata.pop(SUITE_RELOCATIONS_METADATA_KEY, None)
     if suite_relocations:
         metadata[SUITE_RELOCATIONS_METADATA_KEY] = suite_relocations
+    # The path redirects key is system-owned the same way
+    # (2026-12-16): stamped from this parse's own redirects -- a
+    # model-supplied value under it never survives, and a parse
+    # that redirected nothing carries none.
+    metadata.pop(PATH_REDIRECTS_METADATA_KEY, None)
+    if path_redirects:
+        metadata[PATH_REDIRECTS_METADATA_KEY] = path_redirects
 
     return nodes, metadata
 
@@ -8882,6 +8949,15 @@ SUITE_RELOCATIONS_METADATA_KEY = "suite_relocations"
 #: command itself was rewritten.
 SUITE_RELOCATED_INPUT_KEY = "_suite_relocated"
 
+#: Plan metadata key for the deterministic missing-directory
+#: path redirects (2026-12-16, QUEUE #177): one entry per write
+#: node whose freetalon/tests/ target parse rewrote onto the
+#: repo's real tests/ directory -- {node, from_path, to_path}.
+#: System-owned like the keys above: parse stamps it from its
+#: own redirects and clears any value a model payload carried
+#: under it.
+PATH_REDIRECTS_METADATA_KEY = "path_redirects"
+
 #: Validator codes that judge a write node's payload. At the
 #: skeleton phase their records against a content-less write node
 #: are dropped (see _collect_plan_error_records); at the fill
@@ -10639,6 +10715,149 @@ def _restamp_suite_relocations(
         inputs[SUITE_RELOCATED_INPUT_KEY] = suite
         restamped.append(dict(record))
     return restamped
+
+
+def _redirected_target_text(
+    target: str, rel: str, corrected_rel: str, root: Path
+) -> str:
+    """The corrected spelling of a write target, in its own style.
+
+    A relative target stays relative; an absolute target under
+    this checkout stays absolute under it; an absolute fixture
+    target elsewhere (the CI case _repo_relative_target reads
+    through its repo-relative tail) keeps its own prefix with
+    only the repo-relative tail corrected.
+    """
+    if target == rel:
+        return corrected_rel
+    root_prefix = str(root) + "/"
+    if target.startswith(root_prefix):
+        return str(root / corrected_rel)
+    if rel in target:
+        return target.replace(rel, corrected_rel, 1)
+    return corrected_rel
+
+
+def _rewrite_node_target(
+    node: PlanNode,
+    target: str,
+    rel: str,
+    corrected_rel: str,
+    corrected_target: str,
+    root: Path,
+) -> bool:
+    """Rewrite one node's references to a redirected write target.
+
+    Only the fields that name the target are touched: the write
+    inputs themselves (scaffold file_path/path, bash
+    command/cmd), the node's outputs, and criterion path/suite
+    fields that name the same target. File content and every
+    other field stay byte-identical -- the content is the model's
+    payload, not a path the system may move.
+    """
+    changed = False
+
+    def _fix(value: Any) -> Any:
+        if not isinstance(value, str):
+            return value
+        fixed = value.replace(str(root / rel), str(root / corrected_rel))
+        fixed = fixed.replace(rel, corrected_rel)
+        return fixed
+
+    inputs = node.inputs
+    if isinstance(inputs, dict):
+        for key in ("file_path", "path", "command", "cmd"):
+            if key in inputs:
+                fixed = _fix(inputs[key])
+                if fixed != inputs[key]:
+                    inputs[key] = fixed
+                    changed = True
+    if node.outputs:
+        fixed_outputs = [_fix(entry) for entry in node.outputs]
+        if fixed_outputs != list(node.outputs):
+            node.outputs = fixed_outputs
+            changed = True
+    if node.criteria:
+        for criterion in node.criteria:
+            if not isinstance(criterion, dict):
+                continue
+            for key in ("path", "suite", "file_path"):
+                if key in criterion:
+                    fixed = _fix(criterion[key])
+                    if fixed != criterion[key]:
+                        criterion[key] = fixed
+                        changed = True
+    return changed
+
+
+def _redirect_missing_directory_paths(
+    nodes: list[PlanNode],
+    repo_root: str | Path | None,
+    index: Any | None = None,
+) -> list[dict[str, Any]]:
+    """Rewrite freetalon/tests/ write targets onto tests/.
+
+    The deterministic inverse of the one missing_directory
+    shape whose correction is unique (2026-12-16, QUEUE #177):
+    _missing_directory_errors rejects a write to
+    freetalon/tests/<name> -- a directory that does not exist --
+    with a hint that already names the single correct location,
+    the repo-root tests/ directory. At temperature 0 the repair
+    loop re-emits the same path against that hint (9834dfc:
+    missing_directory in 15 of 21 assembled-plan cycles, the
+    step_3 path itself supplied by a pass-2 fill no phase
+    re-checked). This transform performs the hinted move in
+    code instead of spending a repair round on it.
+
+    A target is redirected only when the validator would
+    actually reject it for this shape: its repo-relative form
+    is under freetalon/tests/, that directory does not exist,
+    the plan itself does not create it (the validator's own
+    mkdir crediting, mirrored here), and the corrected
+    directory tests/ (or the corrected target's own parent
+    under it) exists on disk -- the ground truth the move
+    claims. A target whose corrected parent does not exist
+    either keeps today's rejection: code does not invent a
+    location. Every other missing-directory shape (a bash
+    write into any other missing directory) likewise keeps
+    today's rejection, because no unique correction exists.
+    Every redirect is returned as a record -- the transform
+    is recorded, never silent.
+    """
+    root = index.root if index is not None else resolve_repo_root(repo_root)
+    created_by = _plan_created_directories(nodes, root)
+    ancestors = _ancestor_node_ids(nodes)
+    redirects: list[dict[str, Any]] = []
+    for node in nodes:
+        credited: set[str] = set()
+        for ancestor in ancestors.get(node.id, set()):
+            credited |= created_by.get(ancestor, set())
+        credited |= created_by.get(node.id, set())
+        for target in sorted(_node_written_paths(node)):
+            rel = _repo_relative_target(target, root)
+            if rel is None or not rel.startswith("freetalon/tests/"):
+                continue
+            if (root / Path(rel).parent).exists():
+                continue
+            if _directory_is_created(Path(rel).parent.as_posix(), credited):
+                continue
+            corrected_rel = "tests/" + rel[len("freetalon/tests/"):]
+            if not (root / Path(corrected_rel).parent).exists():
+                continue
+            corrected_target = _redirected_target_text(
+                target, rel, corrected_rel, root
+            )
+            if _rewrite_node_target(
+                node, target, rel, corrected_rel, corrected_target, root
+            ):
+                redirects.append(
+                    {
+                        "node": node.id,
+                        "from_path": target,
+                        "to_path": corrected_target,
+                    }
+                )
+    return redirects
 
 
 # --- Anti-fake validation (retry #2, run-20261117T054715Z-698173) ---
@@ -16549,6 +16768,15 @@ def _call_llm_with_repair(
                 # emission above. Delta replans and caller-schema
                 # calls parse byte-identically to before.
                 suite_relocation=(
+                    planner_schema_owned and clause_mode == "full"
+                ),
+                # Deterministic missing-directory redirect
+                # (2026-12-16): the full-plan path only -- the
+                # same gate as the suite relocation above, so
+                # pass-2 fills that introduce a freetalon/tests/
+                # target are corrected by the parse that judges
+                # the assembled text.
+                path_redirect=(
                     planner_schema_owned and clause_mode == "full"
                 ),
             )
