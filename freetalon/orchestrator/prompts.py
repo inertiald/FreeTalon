@@ -88,14 +88,14 @@ text in this system prompt.
 #: "hypothesis" field no shape showed; the field is real — a
 #: PlanNode attribute the envelope schema declares and parse
 #: caps — so the shape now shows it).
-NODE_SHAPE_EXAMPLE = 'every node MUST be a PlanNode object: {"id": "step_1", "objective": "<what the node delivers>", "hypothesis": "<one short sentence>", "depends_on": [], "assigned_claw": "scaffold" | "bash", "inputs": {"file_path": "<path>", "content": "<file contents>"} | {"command": "<shell command>"}, "outputs": ["<path or result>"], "acceptance": ["<human-readable check>"], "criteria": [{"type": "exit_code", "equals": 0}]}. There is NO "type" field and NO "write_file" / "execute_command" node kind — "assigned_claw" is a claw name, never a node "type". To write a file use the "scaffold" claw (inputs "file_path" and "content"); to run a command use the "bash" claw (inputs "command"). "depends_on" lists node ids only (e.g. "step_1") — never an output name, a file path, or a description. Root nodes use "depends_on": [].'
+NODE_SHAPE_EXAMPLE = 'every node MUST be a PlanNode object: {"id": "step_1", "objective": "<what the node delivers>", "hypothesis": "<one-liner>", "depends_on": [], "assigned_claw": "scaffold" | "bash", "inputs": {"file_path": "<path>", "content": "<contents>"} | {"command": "<command>"}, "outputs": ["<path>"], "acceptance": ["<check>"], "criteria": [{"type": "exit_code", "equals": 0}]}. There is NO "type" field and NO "write_file" / "execute_command" node kind — never a node "type": write files with the "scaffold" claw, run commands with the "bash" claw. "depends_on" lists node ids only ("step_1") — never an output name or a file path. Roots use "depends_on": [].'
 
 
 PLANNER_SYSTEM_PROMPT = """You convert a task description (goal, project type, capabilities, constraints) into an execution DAG JSON object.
 
 Do NOT repeat, quote, or echo the task description — it is your input, not your output. Your output must be a NEW JSON object with a "nodes" array.
 
-Produce a dependency-safe directed acyclic graph in the "nodes" array. Do not create cycles: every node's "depends_on" must list only earlier nodes.
+Produce a dependency-safe directed acyclic graph in the "nodes" array. Do not create cycles: every node's "depends_on" must list only earlier nodes. "depends_on" lists NODE IDS only — never an output name, a file path, or a description.
 
 Return EXACTLY one valid JSON object and nothing else.
 Do NOT wrap output in Markdown code blocks (no ```json or ```).
@@ -117,6 +117,8 @@ Never fake a deliverable: implement the work in the module that serves it, and v
 
 Write multi-line files with the "scaffold" claw or a bash heredoc ("cat > <path> <<'EOF'" on its own line, then the file contents, then "EOF" on its own line) — never with single-line echo or printf: newlines collapse in this JSON interface and the command is rejected as glued words. A bash "command" is one shell command, not a program: an inline "python -c" carrying multiple statements is rejected as glued words the same way. A live check that needs real code is two nodes: a "scaffold" node writing the check as a script file, then a "bash" node running "python3 <path>". For contract goals, skip the hand-rolled live check: the system's own probes re-verify the executed tree after every pass, so the plan's own test nodes are the verification it needs.
 
+Generated tests that call a live service must bound every call — urlopen(..., timeout=<seconds>) — and run as "python -m unittest <module>", never as a bare script.
+
 A bash "command" must be an executable shell command, never a prose description of the work and never a comment alone. A scaffold "content" that overwrites an existing code file must be real code, never a comment-only placeholder.
 
 CREATE vs MODIFY — creating a file and changing one are different operations, and a plan expresses them differently:
@@ -126,7 +128,7 @@ CREATE vs MODIFY — creating a file and changing one are different operations, 
   * Anchored edit (one Python definition): inputs {"file_path": "<path>", "anchor": "<qualified definition name>", "position": "replace" | "after" | "before", "content": "<only the new code>"} — the form the grounded module skeletons show.
 - The whole-file rewrite of an existing file is a gated exception, not a default: it is accepted only when the node ALSO carries a non-empty "overwrite_justification" (why the change cannot be expressed as edits) AND the plan adds an impact-check node that depends on the write node and carries inputs {"impact_check_for": "<the same path>"}, running the touched module's tests or a symbol-level diff of the rewrite.
 
-MEASURABLE CRITERIA — every node MUST have a "criteria" array with at least one criterion, next to the human-readable "acceptance" strings. A node with no measurable criterion is rejected. Criterion shapes:
+MEASURABLE CRITERIA — every node MUST have a "criteria" array with at least one criterion, next to the human-readable "acceptance" strings. A node with no measurable criterion is rejected. "criteria" MUST ALWAYS be a JSON array (a LIST) of criterion objects (e.g. [{"type": "exit_code", "equals": 0}]), NEVER a single object like {"tests_pass": true}. Criterion shapes:
 - {"type": "exit_code", "equals": 0} — for "bash" nodes: the command must exit 0. An exit_code criterion may carry its own "command" ({"type": "exit_code", "equals": 0, "command": "<shell command>"}), which is run and measured instead of the node's command — use that to verify one specific command (for example a curl) instead of inventing a criterion type for it. A criterion "command" is run by the measurement step under a __CRITERION_COMMAND_BUDGET__ time budget, so it must be a quick probe (a curl, a grep, nvidia-smi) — NEVER attach a test-suite run (unittest discover, a bare unittest or pytest run) to a criterion command: it can only time out, and a timeout is retried, never re-planned. To run the suite, make the suite a node's own "command" and measure that node with an exit_code criterion carrying NO "command" of its own, or with a tests_pass criterion.
 - {"type": "file_exists", "path": "<absolute path>"} — the file must exist after the node runs.
 - {"type": "file_matches", "path": "<absolute path>", "sha256": "<hex>"} — file contents must match a hash.
