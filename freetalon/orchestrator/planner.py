@@ -413,6 +413,37 @@ def _attach_path_redirects(
     exc.path_redirects = list(records)  # type: ignore[attr-defined]
     return exc
 
+def _path_redirect_block(records):
+    """Render this attempt's path redirects for the repair prompt.
+
+    Fix for the ebed588 gate collision (2026-12-16): the redirect
+    rewrites the bad target before validation, so the
+    missing-directory rejection naming the original path never
+    fires and a repair prompt built only from the remaining
+    errors never names it -- breaking the grounded-repair
+    contract (the repair prompt must name the original bad
+    path, e.g. freetalon/tests/test_api.py). This note surfaces
+    the from-path on the repair prompt: the model is told the
+    path was already corrected, what it was, and what to use
+    instead, and is not asked to re-derive the move.
+    """
+    if not records:
+        return ""
+    lines = [
+        "\nPATH REDIRECT ALREADY APPLIED -- the following write "
+        "target(s) named a directory that does not exist and "
+        "were redirected by the system before validation; do "
+        "not re-emit the original path, use the corrected path "
+        "instead:"
+    ]
+    for entry in records:
+        lines.append(
+            f"  node {entry.get('node', '?')}: "
+            f"{entry.get('from_path', '?')} -> {entry.get('to_path', '?')}"
+        )
+    return "\n".join(lines) + "\n"
+
+
 
 def _attach_test_suspect_repair_notes(
     exc: LLMResponseError, records: Collection[dict[str, Any]]
@@ -17141,6 +17172,9 @@ def _call_llm_with_repair(
             grounding_block = _scoped_edit_grounding_block(
                 response_text, str(exc), error_codes, repo_root
             )
+            path_redirect_block = _path_redirect_block(
+                getattr(exc, "path_redirects", None) or ()
+            )
             # Campaign build #11: the skeleton target-facts block
             # — deterministic existence facts for the rejected
             # skeleton's write targets (exists on disk / created
@@ -17270,6 +17304,7 @@ def _call_llm_with_repair(
                 f"{extension_block}"
                 f"{materialization_block}"
                 f"{grounding_block}"
+                f"{path_redirect_block}"
                 f"{existence_block}"
                 f"{anchoring_block}"
                 f"\nNODE SHAPE — {_NODE_SHAPE_EXAMPLE}\n"
