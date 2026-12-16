@@ -14710,7 +14710,11 @@ def _record_planner_attempt(
                 f"({type(exc).__name__}: {exc}); the attempt record "
                 "above stands in the log only."
             )
-    elif phase in _INITIAL_PLANNING_PHASES:
+    elif phase.split("/")[0] in _INITIAL_PLANNING_PHASES:
+        # Two-pass emission (2026-12-15): a sub-phase record
+        # ("plan_skeleton/pass1") belongs to its phase and buffers
+        # with it — the split keeps the membership test exact for
+        # every pre-existing phase name (none contains "/").
         # Campaign build #10: no sink is installed — in the
         # driver flow this is the initial planning, which runs
         # before LoopRunner.run_plan installs the run's sink.

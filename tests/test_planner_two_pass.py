@@ -274,6 +274,37 @@ class TestTwoPassComplete(unittest.TestCase):
         self.assertEqual(stats["calls"], 0)
 
 
+class TestPassRecordBuffering(unittest.TestCase):
+    def test_subphase_records_buffer_under_the_initial_phase(self) -> None:
+        # The driver flow plans before any sink is installed; the
+        # initial phases' records wait in the pending buffer for
+        # the run's sink. A pass record belongs to its phase, so
+        # "plan_skeleton/pass1" must buffer exactly like
+        # "plan_skeleton" — otherwise the emissions this build
+        # exists to persist never reach planner_attempts.jsonl.
+        planner_module._PENDING_ATTEMPTS.clear()
+        try:
+            planner_module._record_planner_attempt(
+                phase="plan_skeleton/pass1",
+                attempt=1,
+                outcome="pass1",
+                response_text="{}",
+            )
+            planner_module._record_planner_attempt(
+                phase="replan_skeleton/pass2",
+                attempt=1,
+                outcome="pass2",
+                response_text="{}",
+            )
+            phases = [
+                record["phase"]
+                for record in planner_module._PENDING_ATTEMPTS
+            ]
+            self.assertEqual(phases, ["plan_skeleton/pass1"])
+        finally:
+            planner_module._PENDING_ATTEMPTS.clear()
+
+
 class TestRepairLoopIntegration(unittest.TestCase):
     def test_deficient_emission_accepted_after_pass2(self) -> None:
         with patch.object(
