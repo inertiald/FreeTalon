@@ -134,6 +134,21 @@ ReplanFn = Callable[[dict[str, Any]], list[PlanNode]]
 #   (e.g. cancelled); there is no failure evidence to brief.
 _CONVERTIBLE_FAILURE_CLASSES = frozenset({"timeout_retries_exhausted"})
 
+
+def _replan_repetition_failure(exc: BaseException) -> bool:
+    """True when a re-planner failure is a repetition degeneration.
+
+    QUEUE #178 (slice 2): the parse-time detector names the cause
+    in the failure text ("degenerated into repetition" /
+    "response_repetitive"). Such a failure is not re-briefable:
+    _replan_with_rebrief re-invoking the re-planner reset the
+    planner's per-call degenerate budget, and the sampled runs
+    burned 3 fresh re-plan calls (6-9 full-ceiling degenerate
+    generations) arriving at the same named failure.
+    """
+    text = str(exc)
+    return "response_repetitive" in text or "degenerated into repetition" in text
+
 # Campaign build #18: a produced file larger than this is not
 # snapshotted into the run record (its version simply cannot be
 # shipped back to). Source files the loop writes sit far below it;
@@ -5095,6 +5110,11 @@ class LoopRunner:
                     _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal re-plan failure: {exc}"])
                 except Exception:  # noqa: BLE001 -- observability never fails a run
                     pass
+                if _replan_repetition_failure(exc):
+                    # QUEUE #178: degeneration concludes this
+                    # re-plan; no re-brief unit is spent re-asking
+                    # the identical prompt (see the helper above).
+                    return None, f"re-planner failed: {exc}"
                 if branch_key is not None:
                     if (
                         judge.replans_by_branch.get(branch_key, 0)

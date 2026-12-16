@@ -17079,7 +17079,21 @@ def _call_llm_with_repair(
                 empty_streak = 0
             if error_codes & _DEGENERATE_RESPONSE_CODES:
                 degenerate_responses += 1
-                if degenerate_responses >= 2:
+                # QUEUE #178 (slice 2): a REPETITIVE re-plan skeleton
+                # reply is terminal on the FIRST occurrence in this
+                # call. The compact retry the second-degenerate rule
+                # below grants a plan_skeleton call succeeded 0 times
+                # in the sampled re-plan records (a7ba05c runs 1-6,
+                # 61a2f1e runs 7-8, Coder runs 1/2/4: every compact
+                # retry degenerated again at 45k-102k chars), because
+                # the repair prompt re-injects the full re-plan
+                # prompt whose prose loop caused the degeneration.
+                # Truncation and initial-plan behaviour are unchanged.
+                replan_repetitive = (
+                    attempt_phase == "replan_skeleton"
+                    and "response_repetitive" in error_codes
+                )
+                if degenerate_responses >= 2 or replan_repetitive:
                     # Skeleton budget fix (2026-12-12): a degenerate
                     # reply (cut off at the window, or looped) has
                     # repeated in this call — the compact retry had
