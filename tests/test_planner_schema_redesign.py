@@ -324,7 +324,7 @@ class TestStrictNodeSchema(unittest.TestCase):
 
     The banked edits' 7e12949 product test failed 12/12 runs on
     schema-legal empty fields under the loose envelope —
-    assigned_claw \"\" (34 node instances), criteria absent (34),
+    assigned_claw \"\" (17 node instances), criteria absent (17),
     clause declarations absent (11/12 runs) — and zero structural
     JSON errors. The strict variant makes those three classes
     un-emittable at decode time; the default schema is untouched

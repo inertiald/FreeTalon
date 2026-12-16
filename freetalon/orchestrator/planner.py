@@ -14995,6 +14995,462 @@ def _replan_skeleton_payload_error(response_text: str):
     return None
 
 
+
+# ── Two-pass planner emission (2026-12-15) ─────────────────────────
+#
+# Product test 3 at f53182d measured the boundary of the strict
+# envelope: every field the grammar required arrived (real claws,
+# typed criteria, clause ids — unknown_claw 11→0 node instances,
+# criteria_missing 11→0, clause_no_verifies 20→0 across the batch),
+# and every field it could not type stayed hollow. The residual
+# classes are all claw-conditional `inputs` / criterion-payload
+# fields, counted over the batch's 6 runs:
+#
+#   command           bash/shell_exec node, inputs.command empty
+#                     (_validate_bash_command) — 17 instances
+#   missing_target    scaffold/file_writer node naming no target
+#                     (_missing_target_errors) — 18
+#   skeleton_intent   content-less write node, no content_intent
+#                     (_skeleton_intent_basic_records) — 18
+#   criterion payload file_exists criterion with an empty path
+#                     (_usable_criterion_error) — 18
+#
+# JSON Schema expresses those requirements only via if/then
+# conditionals, which Ollama's schema→GBNF conversion does not
+# reliably support — one-shot grammar cannot type them. But the
+# conditionality exists only INSIDE one schema: once pass 1 has
+# emitted a node, code knows its claw, so a second, short call per
+# deficient node carries a claw-specific schema in which that
+# claw's required fields are simply `required` — no conditionals
+# anywhere. Pass 2 completes exactly the fields the validators
+# name as unconditionally required for the node's claw and its
+# criterion types, merges them deterministically (a fill never
+# overwrites a present, valid field), and the assembled text then
+# goes through parse_planner_response exactly as a single-shot
+# emission would. Semantic judgments stay with the validators (a
+# file_exists path must be a file the node writes; a metric name
+# must be one the claw reports): pass 2 supplies candidates, the
+# validator still judges, and the ordinary repair loop still owns
+# whatever remains.
+#
+# Pass 2 fires only on the full-plan emission path — the same
+# condition that installs the strict envelope (clause_mode="full"
+# under the planner-owned schema). Delta replans, the formatter
+# pass and the contract re-ask are untouched. A pass-2 call that
+# fails, returns unusable JSON, or fills nothing leaves the node
+# exactly as pass 1 emitted it: pass 2 can only complete, never
+# degrade, and never raises into the planning loop.
+#
+# Observability (the planner-contract report's gap — only the
+# validator's rejection survived a failed run): when pass 2
+# engages, the raw pass-1 emission and every pass-2 response are
+# recorded BEFORE parse judges anything, as planner attempts
+# under "<phase>/pass1" and "<phase>/pass2" — the attempt record
+# for the emission itself carries only the ASSEMBLED text, so
+# without these the original emission and the fills are
+# unrecoverable from the run's planner_attempts.jsonl. Records
+# fire only on engagement (a deficient emission): a complete
+# pass-1 plan records nothing extra, so the attempt stream of a
+# clean planning call is byte-identical to before.
+
+_TWO_PASS_INPUT_FIELD_SPECS: dict[str, str] = {
+    "command": (
+        "the shell command this node runs — one non-empty string, "
+        "a real shell invocation, not prose or a comment"
+    ),
+    "file_path": "the file this node writes — its target path",
+    "content_intent": (
+        "how this node's file content is supplied in a later "
+        'phase: "create" for a file that does not exist yet, '
+        '"edit" for an existing file changed by scoped edits, '
+        '"whole_file" for an existing file rewritten in full'
+    ),
+}
+
+_TWO_PASS_CRITERION_FIELD_SPECS: dict[str, str] = {
+    "path": "a file this node writes or runs (its target, or a file its command writes)",
+    "pattern": "a regular expression the file's content must match",
+    "sha256": "the expected sha256 hex digest of the file",
+    "json_keys": "the JSON keys the file's parsed content must carry",
+    "name": "the name this criterion measures",
+    "op": "the comparison operator",
+    "value": "the numeric value the metric is compared against",
+    "suite": "a test file this node writes, or a path that appears in this node's command",
+    "command": "the command whose exit code is measured",
+}
+
+_TWO_PASS_FIELD_SCHEMAS: dict[str, dict[str, Any]] = {
+    "command": {"type": "string"},
+    "file_path": {"type": "string"},
+    "path": {"type": "string"},
+    "suite": {"type": "string"},
+    "name": {"type": "string"},
+    "pattern": {"type": "string"},
+    "sha256": {"type": "string"},
+    "json_keys": {"type": "array", "items": {"type": "string"}},
+    "op": {"type": "string", "enum": sorted(_COMPARISON_OPS)},
+    "value": {"type": "number"},
+    "content_intent": {
+        "type": "string",
+        "enum": list(SKELETON_CONTENT_INTENTS),
+    },
+}
+
+_TWO_PASS_SYSTEM_PROMPT = (
+    "You complete missing fields of ONE node of an execution "
+    "plan. Reply with ONE JSON object containing exactly the "
+    "requested fields and no others — no prose, no explanation."
+)
+
+#: Generation ceiling for a pass-2 completion call: the fills are
+#: a command, a path, an intent — a few dozen tokens of substance.
+_TWO_PASS_NUM_PREDICT = 512
+
+
+def _two_pass_nonempty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _node_inputs_missing(
+    node: dict[str, Any], *, skeleton_phase: bool
+) -> list[str]:
+    """The claw-conditional inputs fields pass 2 must complete.
+
+    Mirrors the validators exactly: _validate_bash_command's
+    non-empty command for bash/shell_exec nodes,
+    _missing_target_errors' target rule for scaffold/file_writer
+    nodes, and _skeleton_intent_basic_records' content_intent rule
+    for content-less write nodes at the skeleton phase.
+    """
+    claw = node.get("assigned_claw")
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+        inputs = {}
+    missing: list[str] = []
+    if claw in ("bash", "shell_exec"):
+        command = inputs.get("command") or inputs.get("cmd")
+        if not _two_pass_nonempty_str(command):
+            missing.append("command")
+    elif claw in ("scaffold", "file_writer"):
+        target = inputs.get("file_path") or inputs.get("path")
+        if not target:
+            outputs = inputs.get("outputs")
+            if isinstance(outputs, (list, tuple)) and outputs:
+                target = outputs[0]
+        if not (isinstance(target, str) and target):
+            missing.append("file_path")
+        if skeleton_phase and not isinstance(inputs.get("content"), str):
+            if inputs.get("content_intent") not in SKELETON_CONTENT_INTENTS:
+                missing.append("content_intent")
+    return missing
+
+
+def _criterion_payload_missing(criterion: Any) -> list[str]:
+    """The per-type payload fields _usable_criterion_error requires.
+
+    Only the unconditional non-empty requirements — the semantic
+    halves of that validator (a path credited to the node, a
+    metric the claw reports) need plan context and stay with the
+    validator; pass 2 cannot settle them and does not try.
+    """
+    if not isinstance(criterion, dict):
+        return []
+    ctype = criterion.get("type")
+    if ctype not in _CRITERION_TYPES:
+        return []
+    missing: list[str] = []
+    if ctype == CRITERION_EXIT_CODE:
+        # A bare exit_code criterion (no command) is valid — it
+        # measures the node's own command. Only a present-but-
+        # empty command is a defect.
+        if "command" in criterion and not _two_pass_nonempty_str(
+            criterion.get("command")
+        ):
+            missing.append("command")
+    elif ctype == CRITERION_FILE_EXISTS:
+        if not _two_pass_nonempty_str(criterion.get("path")):
+            missing.append("path")
+    elif ctype == CRITERION_FILE_MATCHES:
+        if not _two_pass_nonempty_str(criterion.get("path")):
+            missing.append("path")
+        if (
+            "sha256" not in criterion
+            and "json_keys" not in criterion
+            and "pattern" not in criterion
+        ):
+            missing.append("pattern")
+    elif ctype == CRITERION_METRIC:
+        if not _two_pass_nonempty_str(criterion.get("name")):
+            missing.append("name")
+        if criterion.get("op") not in _COMPARISON_OPS:
+            missing.append("op")
+        value = criterion.get("value")
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            missing.append("value")
+    elif ctype == CRITERION_TESTS_PASS:
+        if not _two_pass_nonempty_str(criterion.get("suite")):
+            missing.append("suite")
+    elif ctype == CRITERION_CUSTOM_CHECK:
+        if not _two_pass_nonempty_str(criterion.get("name")):
+            missing.append("name")
+    return missing
+
+
+def _two_pass_field_value_ok(field: str, value: Any) -> bool:
+    """A fill is merged only if it satisfies the field's own rule —
+    the same non-empty / enum / type checks the validators apply,
+    so a merged fill can never introduce a NEW defect of the class
+    it completes."""
+    if field == "content_intent":
+        return value in SKELETON_CONTENT_INTENTS
+    if field == "op":
+        return value in _COMPARISON_OPS
+    if field == "value":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if field == "json_keys":
+        return (
+            isinstance(value, list)
+            and bool(value)
+            and all(_two_pass_nonempty_str(item) for item in value)
+        )
+    if field == "pattern":
+        if not _two_pass_nonempty_str(value):
+            return False
+        try:
+            re.compile(value)
+        except re.error:
+            return False
+        return True
+    return _two_pass_nonempty_str(value)
+
+
+def _two_pass_inputs_prompt(
+    node: dict[str, Any], missing: list[str], goal_text: str | None
+) -> str:
+    lines: list[str] = []
+    if goal_text:
+        lines.append(f"Goal: {goal_text[:600]}")
+    lines.append(f"Node id: {node.get('id')!r}")
+    lines.append(f"Node objective: {node.get('objective')!r}")
+    lines.append(f"Node claw: {node.get('assigned_claw')!r}")
+    lines.append(
+        f"Node inputs so far: {json.dumps(node.get('inputs') or {})}"
+    )
+    if node.get("outputs"):
+        lines.append(f"Node outputs: {json.dumps(node['outputs'])}")
+    lines.append("Supply exactly these missing fields:")
+    for field in missing:
+        lines.append(f"- {field}: {_TWO_PASS_INPUT_FIELD_SPECS[field]}")
+    return "\n".join(lines)
+
+
+def _two_pass_criterion_prompt(
+    node: dict[str, Any],
+    criterion: dict[str, Any],
+    missing: list[str],
+    goal_text: str | None,
+) -> str:
+    ctype = criterion.get("type")
+    lines: list[str] = []
+    if goal_text:
+        lines.append(f"Goal: {goal_text[:600]}")
+    lines.append(f"Node id: {node.get('id')!r}")
+    lines.append(f"Node objective: {node.get('objective')!r}")
+    lines.append(f"Node claw: {node.get('assigned_claw')!r}")
+    lines.append(
+        f"Node inputs: {json.dumps(node.get('inputs') or {})}"
+    )
+    lines.append(f"Criterion so far: {json.dumps(criterion)}")
+    if ctype == CRITERION_METRIC and "name" in missing:
+        reported = metrics_reported_by(str(node.get("assigned_claw") or ""))
+        if reported:
+            lines.append(
+                "This node's claw reports only these metrics: "
+                + ", ".join(sorted(reported))
+            )
+    if ctype == CRITERION_CUSTOM_CHECK and "name" in missing:
+        lines.append(f"Registered checkers: {_custom_checker_registry_text()}")
+    lines.append("Supply exactly these missing criterion fields:")
+    for field in missing:
+        lines.append(
+            f"- {field}: {_TWO_PASS_CRITERION_FIELD_SPECS[field]}"
+        )
+    return "\n".join(lines)
+
+
+def _two_pass_call(
+    settings: LLMSettings,
+    user_prompt: str,
+    schema: dict[str, Any],
+) -> tuple[str, dict[str, Any] | None]:
+    """One short, schema-constrained completion call.
+
+    Returns (raw_text, payload-or-None). Any transport or parse
+    failure yields a None payload: pass 2 degrades to the unfilled
+    node, never to an exception in the planning loop.
+    """
+    pass_settings = dataclass_replace(
+        settings,
+        format_schema=schema,
+        format_mode="schema",
+        num_predict=_TWO_PASS_NUM_PREDICT,
+    )
+    try:
+        raw_text = call_llm(
+            _TWO_PASS_SYSTEM_PROMPT, user_prompt, settings=pass_settings
+        )
+    except Exception:  # noqa: BLE001 — pass 2 degrades, never raises
+        return "", None
+    try:
+        payload = parse_json_object(sanitize_llm_output(raw_text))
+    except Exception:  # noqa: BLE001 — unusable fill text = no fill
+        return raw_text, None
+    return raw_text, payload if isinstance(payload, dict) else None
+
+
+def _two_pass_complete(
+    response_text: str,
+    *,
+    settings: LLMSettings,
+    goal_text: str | None,
+    skeleton_phase: bool,
+    phase: str,
+    attempt: int,
+) -> tuple[str, dict[str, int]]:
+    """Pass 2: complete a full-plan emission's hollow fields.
+
+    Returns (text, stats): the assembled plan text (the original
+    text, byte-identical, when nothing was filled) and this
+    emission's call/fill counts. The pass-1 emission is recorded
+    before anything is judged; every pass-2 response is recorded
+    with its node and claw as its target, filled or not.
+    """
+    stats = {"calls": 0, "fields_filled": 0, "nodes_completed": 0}
+    try:
+        payload = parse_json_object(sanitize_llm_output(response_text))
+    except Exception:  # noqa: BLE001 — not JSON: parse owns the verdict
+        return response_text, stats
+    nodes_raw = payload.get("nodes") if isinstance(payload, dict) else None
+    if not isinstance(nodes_raw, list):
+        return response_text, stats
+    # Scan before recording anything: pass 2 engages only when a
+    # deficiency exists, and only then are the pass records
+    # written — a complete emission leaves the attempt stream
+    # exactly as it was before two-pass existed.
+    work: list[tuple[dict[str, Any], list[str], list[tuple[Any, list[str]]]]] = []
+    for node in nodes_raw:
+        if not isinstance(node, dict):
+            continue
+        missing_inputs = _node_inputs_missing(
+            node, skeleton_phase=skeleton_phase
+        )
+        missing_criteria: list[tuple[Any, list[str]]] = []
+        criteria = node.get("criteria")
+        if isinstance(criteria, list):
+            for criterion in criteria:
+                if not isinstance(criterion, dict):
+                    continue
+                missing_criterion = _criterion_payload_missing(criterion)
+                if missing_criterion:
+                    missing_criteria.append((criterion, missing_criterion))
+        if missing_inputs or missing_criteria:
+            work.append((node, missing_inputs, missing_criteria))
+    if not work:
+        return response_text, stats
+    _record_planner_attempt(
+        phase=f"{phase}/pass1",
+        attempt=attempt,
+        outcome="pass1",
+        response_text=response_text,
+    )
+    changed = False
+    for node, missing_inputs, missing_criteria in work:
+        filled_here = 0
+        if missing_inputs:
+            stats["calls"] += 1
+            schema = {
+                "type": "object",
+                "properties": {
+                    field: dict(_TWO_PASS_FIELD_SCHEMAS[field])
+                    for field in missing_inputs
+                },
+                "required": list(missing_inputs),
+            }
+            raw_fill, fill = _two_pass_call(
+                settings,
+                _two_pass_inputs_prompt(node, missing_inputs, goal_text),
+                schema,
+            )
+            _record_planner_attempt(
+                phase=f"{phase}/pass2",
+                attempt=attempt,
+                outcome="pass2",
+                response_text=raw_fill,
+                node_id=str(node.get("id") or "") or None,
+                target=str(node.get("assigned_claw") or "") or None,
+            )
+            if fill:
+                inputs = node.get("inputs")
+                if not isinstance(inputs, dict):
+                    inputs = {}
+                    node["inputs"] = inputs
+                for field in missing_inputs:
+                    if field in fill and _two_pass_field_value_ok(
+                        field, fill[field]
+                    ):
+                        inputs[field] = fill[field]
+                        filled_here += 1
+        for criterion, missing_criterion in missing_criteria:
+            if True:
+                stats["calls"] += 1
+                ctype = str(criterion.get("type"))
+                properties: dict[str, Any] = {
+                    "type": {"type": "string", "enum": [ctype]}
+                }
+                for field in missing_criterion:
+                    properties[field] = dict(_TWO_PASS_FIELD_SCHEMAS[field])
+                schema = {
+                    "type": "object",
+                    "properties": properties,
+                    "required": list(missing_criterion),
+                }
+                raw_fill, fill = _two_pass_call(
+                    settings,
+                    _two_pass_criterion_prompt(
+                        node, criterion, missing_criterion, goal_text
+                    ),
+                    schema,
+                )
+                _record_planner_attempt(
+                    phase=f"{phase}/pass2",
+                    attempt=attempt,
+                    outcome="pass2",
+                    response_text=raw_fill,
+                    node_id=str(node.get("id") or "") or None,
+                    target=ctype,
+                )
+                if fill:
+                    for field in missing_criterion:
+                        if field in fill and _two_pass_field_value_ok(
+                            field, fill[field]
+                        ):
+                            criterion[field] = fill[field]
+                            filled_here += 1
+        if filled_here:
+            stats["nodes_completed"] += 1
+            stats["fields_filled"] += filled_here
+            changed = True
+    if not changed:
+        return response_text, stats
+    print(
+        "two-pass emission: completed "
+        f"{stats['fields_filled']} field(s) across "
+        f"{stats['nodes_completed']} node(s) in {stats['calls']} "
+        "pass-2 call(s); the assembled plan is judged as emitted."
+    )
+    return json.dumps(payload), stats
+
+
 def _call_llm_with_repair(
     system_prompt: str,
     user_prompt: str,
@@ -15350,6 +15806,10 @@ def _call_llm_with_repair(
     # by ANY earlier attempt anchors every later repair.
     attempt_history: list[dict[str, Any]] = []
     attempt_no = 0
+    # Two-pass emission (2026-12-15): this call's pass-2 totals,
+    # stamped on the accepted plan's metadata like the anchoring
+    # trail — system-owned, never carried in from a payload.
+    two_pass_totals = {"calls": 0, "fields_filled": 0, "nodes_completed": 0}
     while True:
         endorsed_paths |= _prompt_named_paths(prompt)
         try:
@@ -15377,6 +15837,24 @@ def _call_llm_with_repair(
             response_text = reformat_plan_output(
                 response_text, effective_settings, formatter
             )
+        if planner_schema_owned and clause_mode == "full":
+            # Two-pass emission (2026-12-15): pass 1 is the
+            # emission just received, under the strict envelope;
+            # pass 2 completes its claw-conditional inputs and
+            # criterion payloads per node under claw-specific
+            # schemas, and the assembled text is what parse judges
+            # below. Delta replans (clause_mode="delta") and
+            # caller-schema calls never enter here.
+            response_text, pass_stats = _two_pass_complete(
+                response_text,
+                settings=effective_settings,
+                goal_text=goal_text,
+                skeleton_phase=is_skeleton_phase,
+                phase=attempt_phase,
+                attempt=attempt_no,
+            )
+            for key in two_pass_totals:
+                two_pass_totals[key] += pass_stats[key]
         try:
             nodes, metadata = parse_planner_response(
                 response_text,
@@ -15467,6 +15945,8 @@ def _call_llm_with_repair(
             else:
                 metadata.pop(CONTRACT_REASK_METADATA_KEY, None)
             metadata["rejected_approaches"] = list(rejected_approaches)
+            if two_pass_totals["calls"]:
+                metadata["two_pass"] = dict(two_pass_totals)
             # Campaign build #4: the anchoring trail is system-owned
             # like rejected_approaches — stamped from this call's own
             # attempt history when any repair happened, cleared
