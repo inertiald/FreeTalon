@@ -64,6 +64,23 @@ class LLMPreflightError(LLMBackendError):
     """
 
 
+class LLMThinkingOnlyError(LLMBackendError):
+    """Raised when a response carries a thinking stream but no content.
+
+    The model-shots stream read (2026-12-15): with thinking on,
+    Ollama returns reasoning in message.thinking and the answer in
+    message.content, and a call whose generation is spent reasoning
+    returns content empty. That case used to raise the generic
+    empty-content backend error, so the run record read as a
+    generically empty model and the reasoning that would have
+    diagnosed it was discarded unread. A subclass of
+    LLMBackendError so existing backend-error handling applies
+    unchanged; a distinct type, and a message carrying the recorded
+    evidence (thinking length, done_reason, eval_count), so the
+    outcome is named wherever the failure is recorded.
+    """
+
+
 class LLMResponseError(ValueError):
     """Raised when an LLM response does not match the expected JSON contract."""
 
@@ -515,7 +532,110 @@ def _record_transport_metadata(response: dict[str, Any]) -> None:
         value = response.get(key)
         if value is not None:
             metadata[key] = value
+    # Think-stream record (model-shots stream read, 2026-12-15):
+    # a think-on response carries its reasoning in
+    # message.thinking — a field nothing in the orchestrator read,
+    # so a thinking-only failure left no evidence in any artifact
+    # and was undiagnosable after the fact. When a thinking stream
+    # is present it is recorded with the rest of the transport
+    # metadata, so it lands on the attempt record the same way:
+    # the full text (attempt records already preserve raw response
+    # text uncapped — when content is empty, the thinking IS the
+    # response) and its length as a cheap comparable measurement.
+    # No thinking stream, no new keys: think-off records keep
+    # their exact prior shape.
+    message = response.get("message")
+    if isinstance(message, dict):
+        thinking = message.get("thinking")
+        if isinstance(thinking, str) and thinking:
+            metadata["thinking"] = thinking
+            metadata["thinking_chars"] = len(thinking)
     _LAST_TRANSPORT_METADATA = metadata
+
+
+def _merge_transport_metadata(extra: dict[str, Any]) -> None:
+    """Fold extra keys into the most recent transport metadata.
+
+    Exists for the think-off continuation in _call_ollama: the
+    continuation's own metadata replaces the first call's when it
+    is recorded, and the first call's thinking stream — the
+    evidence the continuation was built from — is merged back so
+    the call's record carries both.
+    """
+    global _LAST_TRANSPORT_METADATA
+    merged = dict(_LAST_TRANSPORT_METADATA)
+    merged.update(extra)
+    _LAST_TRANSPORT_METADATA = merged
+
+
+def _response_message_text(
+    response: dict[str, Any], field: str
+) -> str | None:
+    """A non-empty string field of a chat response's message.
+
+    None when the message or the field is absent, not a string,
+    or blank — the shapes "no usable text" takes on the wire.
+    """
+    message = response.get("message")
+    if not isinstance(message, dict):
+        return None
+    value = message.get(field)
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+# Think-on budget split (model-shots stream read, 2026-12-15).
+# With thinking on, reasoning draws from the same generation
+# ceiling as the answer: the shots measured think=1 calls
+# spending the whole ceiling in message.thinking and returning
+# no content (runs 31/32 — minutes of generation, empty
+# content). The caller's num_predict is therefore treated as
+# the CONTENT budget, and a think-on call carries it plus this
+# reasoning allowance on top. 4096 tokens: the planner's own
+# evidence prices useful plan reasoning in the low thousands of
+# tokens, so the allowance is generous for reasoning while
+# remaining a hard cap — and the guarantee itself lives in the
+# think-off continuation (see _call_ollama), not in the
+# allowance: a model that spends allowance and budget alike
+# reasoning still owes an answer, and gets exactly one call,
+# thinking off, in which to produce it.
+_THINK_TOKEN_ALLOWANCE = 4096
+
+_THINK_CONTINUATION_INSTRUCTION = (
+    "Your reasoning is recorded above. Produce the final answer "
+    "now, following the original instructions and the required "
+    "output format exactly."
+)
+
+
+def _think_continuation_payload(
+    payload: dict[str, Any], settings: LLMSettings, thinking: str
+) -> dict[str, Any]:
+    """The think-off continuation of a thinking-only response.
+
+    The original exchange, the model's own reasoning carried as
+    an assistant turn (Ollama's message shape for prior
+    reasoning), and one instruction to answer. Thinking is OFF
+    and num_predict is the caller's own value again — the
+    phase-1 allowance is stripped — so the answer phase spends
+    the caller's content budget in a call where no reasoning
+    runs and none of the budget can be consumed by it.
+    """
+    continuation = dict(payload)
+    continuation["messages"] = [
+        *payload["messages"],
+        {"role": "assistant", "content": "", "thinking": thinking},
+        {"role": "user", "content": _THINK_CONTINUATION_INSTRUCTION},
+    ]
+    continuation["think"] = False
+    options = dict(payload["options"])
+    if settings.num_predict is not None:
+        options["num_predict"] = settings.num_predict
+    else:
+        options.pop("num_predict", None)
+    continuation["options"] = options
+    return continuation
 
 
 def _call_ollama(settings: LLMSettings, system_prompt: str, user_prompt: str) -> str:
@@ -552,16 +672,70 @@ def _call_ollama(settings: LLMSettings, system_prompt: str, user_prompt: str) ->
         # to the pre-redesign one. A generation cut by the ceiling
         # fails parse cheaply instead of filling the context window.
         payload["options"]["num_predict"] = settings.num_predict
+    if settings.think and settings.num_predict is not None:
+        # Think-on budget split (see _THINK_TOKEN_ALLOWANCE): the
+        # configured ceiling is the content budget; reasoning gets
+        # its own capped allowance on top of it, instead of
+        # consuming the budget the caller sized for the answer.
+        # Think-off and unconfigured calls never enter here — at
+        # think=False (the production default) the payload above
+        # is exactly what it was before this branch existed.
+        payload["options"]["num_predict"] = (
+            settings.num_predict + _THINK_TOKEN_ALLOWANCE
+        )
     response = _post_chat_json(
         f"{_normalize_base_url(settings.base_url)}/api/chat",
         payload,
         timeout_seconds=settings.timeout_seconds,
     )
     _record_transport_metadata(response)
-    content = response.get("message", {}).get("content")
-    if not isinstance(content, str) or not content.strip():
-        raise LLMBackendError("Ollama response did not include message.content text.")
-    return content
+    content = _response_message_text(response, "content")
+    if content is not None:
+        return content
+    thinking = _response_message_text(response, "thinking")
+    continued = False
+    if thinking is not None and settings.think:
+        # The generation went to reasoning and no answer arrived.
+        # One continuation, thinking off, with the caller's own
+        # content budget: the answer phase's room is guaranteed
+        # by construction, not by allowance.
+        continued = True
+        response = _post_chat_json(
+            f"{_normalize_base_url(settings.base_url)}/api/chat",
+            _think_continuation_payload(payload, settings, thinking),
+            timeout_seconds=settings.timeout_seconds,
+        )
+        _record_transport_metadata(response)
+        _merge_transport_metadata(
+            {
+                "thinking": thinking,
+                "thinking_chars": len(thinking),
+                "think_continuation": True,
+            }
+        )
+        content = _response_message_text(response, "content")
+        if content is not None:
+            return content
+        thinking = _response_message_text(response, "thinking") or thinking
+    if thinking is not None:
+        # The diagnosable outcome (stream read): thinking present,
+        # content empty names itself, with the measurements, in
+        # whatever record the caller builds from this failure.
+        raise LLMThinkingOnlyError(
+            "Ollama response carried a thinking stream but no "
+            "message.content text "
+            f"(thinking_chars={len(thinking)}, "
+            f"done_reason={response.get('done_reason')!r}, "
+            f"eval_count={response.get('eval_count')!r}"
+            + (
+                "; a think-off continuation call also returned "
+                "no content"
+                if continued
+                else ""
+            )
+            + ")."
+        )
+    raise LLMBackendError("Ollama response did not include message.content text.")
 
 
 def _call_openai_compatible(
