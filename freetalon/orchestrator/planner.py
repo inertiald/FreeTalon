@@ -23,6 +23,8 @@ from pydantic import ValidationError
 from .contract_clauses import (
     _CLOSED_METHODS,
     _EXTRA_METHOD_HANDLERS,
+    _PRESENCE_ONLY_CRITERION_TYPES,
+    _clause_has_probes,
     CLAUSES_METADATA_KEY,
     clause_coverage_errors,
     clause_delta_errors,
@@ -15388,6 +15390,27 @@ def _replan_skeleton_payload_error(response_text: str):
 # fire only on engagement (a deficient emission): a complete
 # pass-1 plan records nothing extra, so the attempt stream of a
 # clean planning call is byte-identical to before.
+#
+# Clause coverage producer (2026-12-16): the incumbent batch at
+# 9834dfc scored 0/6 with clause_coverage failing 21/21 cycles --
+# the diagnosis (incumbent-regression-2026-12-16.md) found
+# inputs.clauses owned by no phase: the strict skeleton's grammar
+# permits the declaration but cannot require it (coverage is a
+# cross-node constraint no per-node grammar expresses), and pass
+# 2's repertoire held only per-node payloads. Pass 2 now carries
+# the clause fill as well: the deficiency -- which frozen clauses
+# lack an implementer or a verifier -- is computed from the
+# frozen list and the emission's own declarations by the
+# validator's own rule; one schema-constrained call per deficient
+# clause asks the model for the node picks (ids as an enum over
+# the plan's roster); the merge validates each pick against the
+# frozen list and the coverage rule (an unknown node, or a
+# presence-only verifier for a probe-less clause, never lands)
+# and only ADDS declarations for clause-roles that are missing --
+# an existing declaration is never altered or removed. The
+# producer is deterministic about everything except the pick
+# itself, and the validator still judges the assembled plan
+# exactly as before.
 
 _TWO_PASS_INPUT_FIELD_SPECS: dict[str, str] = {
     "command": (
@@ -15614,10 +15637,251 @@ def _two_pass_criterion_prompt(
     return "\n".join(lines)
 
 
+_TWO_PASS_CLAUSE_SYSTEM_PROMPT = (
+    "You assign contract-clause coverage for ONE clause of an "
+    "execution plan. Reply with ONE JSON object containing exactly "
+    "the requested fields and no others -- no prose, no explanation."
+)
+
+_TWO_PASS_CLAUSE_ROLE_SPECS: dict[str, str] = {
+    "implements": (
+        "the id of the node that implements this clause -- the "
+        "write node that produces the clause's behaviour"
+    ),
+    "verifies": (
+        "the id of the node that verifies this clause -- the node "
+        "that RUNS the tests or checks proving it, not a node "
+        "whose criteria only check that a file exists"
+    ),
+}
+
+
+def _two_pass_clause_declaration(
+    node: dict[str, Any],
+) -> tuple[list[str], list[str]]:
+    """One raw node's (implements, verifies) clause declaration.
+
+    Mirrors contract_clauses.node_clause_declaration over the raw
+    emission dicts pass 2 works on: an absent declaration is
+    empty; a malformed one (not an object, or a role that is not
+    a list of non-empty strings) contributes nothing here -- the
+    validator owns the malformed-declaration error, and pass 2
+    neither repairs nor relies on it. This matches coverage_map,
+    which likewise reads only the parsed lists.
+    """
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+        return [], []
+    raw = inputs.get("clauses")
+    if not isinstance(raw, dict):
+        return [], []
+    parsed: dict[str, list[str]] = {}
+    for role in ("implements", "verifies"):
+        value = raw.get(role) or []
+        if not isinstance(value, list) or any(
+            not isinstance(item, str) or not item for item in value
+        ):
+            return [], []
+        parsed[role] = list(dict.fromkeys(value))
+    return parsed["implements"], parsed["verifies"]
+
+
+def _two_pass_node_is_presence_only(node: dict[str, Any]) -> bool:
+    """Mirror of contract_clauses._node_is_presence_only over raw
+    dicts: a node whose criteria are ALL presence/content checks
+    (file_exists / file_matches) proves an artifact exists, never
+    a behaviour. A node with no criteria is not presence-only."""
+    criteria = node.get("criteria")
+    if not isinstance(criteria, list) or not criteria:
+        return False
+    return all(
+        isinstance(criterion, dict)
+        and str(criterion.get("type", ""))
+        in _PRESENCE_ONLY_CRITERION_TYPES
+        for criterion in criteria
+    )
+
+
+def _two_pass_clause_deficiencies(
+    nodes: list[dict[str, Any]],
+    clauses: Collection[dict[str, Any]] | None,
+) -> list[tuple[dict[str, Any], list[str]]]:
+    """The frozen clauses the emission leaves uncovered, per role.
+
+    Computed deterministically from the frozen list and the
+    emission's own declarations -- the same rule
+    clause_coverage_errors judges by: every clause needs at least
+    one implementing node and at least one verifying node, and a
+    clause with no system probe is not verified by presence-only
+    nodes alone. Returns (clause, missing roles) pairs in
+    frozen-list order; empty when there is no frozen list or
+    coverage is already complete.
+    """
+    if not clauses:
+        return []
+    frozen: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for clause in clauses:
+        if not isinstance(clause, dict):
+            continue
+        clause_id = clause.get("id")
+        if not isinstance(clause_id, str) or not clause_id:
+            continue
+        if clause_id in seen_ids:
+            continue
+        seen_ids.add(clause_id)
+        frozen.append(clause)
+    if not frozen:
+        return []
+    implementers: dict[str, set[int]] = {
+        str(clause["id"]): set() for clause in frozen
+    }
+    verifiers: dict[str, set[int]] = {
+        str(clause["id"]): set() for clause in frozen
+    }
+    for index, node in enumerate(nodes):
+        implements, verifies = _two_pass_clause_declaration(node)
+        for clause_id in implements:
+            if clause_id in implementers:
+                implementers[clause_id].add(index)
+        for clause_id in verifies:
+            if clause_id in verifiers:
+                verifiers[clause_id].add(index)
+    deficient: list[tuple[dict[str, Any], list[str]]] = []
+    for clause in frozen:
+        clause_id = str(clause["id"])
+        missing: list[str] = []
+        if not implementers[clause_id]:
+            missing.append("implements")
+        verify_nodes = verifiers[clause_id]
+        if not verify_nodes:
+            missing.append("verifies")
+        elif not _clause_has_probes(clause) and all(
+            _two_pass_node_is_presence_only(nodes[index])
+            for index in verify_nodes
+        ):
+            # The validator's presence-only rule (BACKLOG #113
+            # Fix B): the declaration exists but cannot satisfy
+            # verification -- the missing piece is a verifier
+            # that runs something.
+            missing.append("verifies")
+        if missing:
+            deficient.append((clause, missing))
+    return deficient
+
+
+def _two_pass_clause_prompt(
+    clause: dict[str, Any],
+    missing: list[str],
+    nodes: list[dict[str, Any]],
+    goal_text: str | None,
+) -> str:
+    lines: list[str] = []
+    if goal_text:
+        lines.append(f"Goal: {goal_text[:600]}")
+    heading = clause.get("heading")
+    lines.append(
+        f"Contract clause: {clause.get('id')}"
+        + (f" -- {heading}" if isinstance(heading, str) and heading else "")
+    )
+    declared_files = clause.get("declared_files")
+    if isinstance(declared_files, list) and declared_files:
+        lines.append(
+            "Files this clause declares: "
+            + ", ".join(str(path) for path in declared_files)
+        )
+    if clause.get("method_surface"):
+        lines.append(
+            "This clause pins an HTTP method surface (defined "
+            "behaviour for non-GET/POST methods)."
+        )
+    lines.append("Plan nodes:")
+    for node in nodes:
+        criteria = node.get("criteria")
+        ctypes: list[str] = []
+        if isinstance(criteria, list):
+            for criterion in criteria:
+                if isinstance(criterion, dict) and criterion.get("type"):
+                    ctypes.append(str(criterion["type"]))
+        implements, verifies = _two_pass_clause_declaration(node)
+        declared = ""
+        if implements or verifies:
+            declared = (
+                f" declares implements={implements} verifies={verifies}"
+            )
+        lines.append(
+            f"- {node.get('id')!r}: claw {node.get('assigned_claw')!r}, "
+            f"objective {node.get('objective')!r}, "
+            f"criteria [{', '.join(ctypes)}]{declared}"
+        )
+    lines.append("Supply exactly these fields (node ids from the roster):")
+    for role in missing:
+        lines.append(f"- {role}: {_TWO_PASS_CLAUSE_ROLE_SPECS[role]}")
+    return "\n".join(lines)
+
+
+def _two_pass_clause_pick_ok(
+    role: str,
+    value: Any,
+    *,
+    clause: dict[str, Any],
+    nodes_by_id: dict[str, dict[str, Any]],
+) -> bool:
+    """A clause fill is merged only if it passes the coverage
+    rule's own checks: the pick names a node in the plan, and a
+    verifies pick for a clause with no system probe does not land
+    on a presence-only node -- the validator rejects exactly that
+    declaration, so merging it would complete nothing."""
+    if not isinstance(value, str) or value not in nodes_by_id:
+        return False
+    if role == "verifies" and not _clause_has_probes(clause):
+        return not _two_pass_node_is_presence_only(nodes_by_id[value])
+    return True
+
+
+def _two_pass_merge_clause_pick(
+    node: dict[str, Any], clause_id: str, role: str
+) -> bool:
+    """Add clause_id to node's declaration under role.
+
+    Lands only where the declaration is absent or extends an
+    existing well-formed one: a node whose inputs or clauses
+    value is malformed is left exactly as emitted (the validator
+    owns that error). An id already declared is not duplicated.
+    Returns True when the declaration changed.
+    """
+    inputs = node.get("inputs")
+    if inputs is None:
+        inputs = {}
+        node["inputs"] = inputs
+    if not isinstance(inputs, dict):
+        return False
+    declaration = inputs.get("clauses")
+    if declaration is None:
+        declaration = {}
+        inputs["clauses"] = declaration
+    if not isinstance(declaration, dict):
+        return False
+    current = declaration.get(role)
+    if current is None:
+        declaration[role] = [clause_id]
+        return True
+    if not isinstance(current, list) or any(
+        not isinstance(item, str) or not item for item in current
+    ):
+        return False
+    if clause_id in current:
+        return False
+    declaration[role] = [*current, clause_id]
+    return True
+
+
 def _two_pass_call(
     settings: LLMSettings,
     user_prompt: str,
     schema: dict[str, Any],
+    *,
+    system_prompt: str = _TWO_PASS_SYSTEM_PROMPT,
 ) -> tuple[str, dict[str, Any] | None]:
     """One short, schema-constrained completion call.
 
@@ -15633,7 +15897,7 @@ def _two_pass_call(
     )
     try:
         raw_text = call_llm(
-            _TWO_PASS_SYSTEM_PROMPT, user_prompt, settings=pass_settings
+            system_prompt, user_prompt, settings=pass_settings
         )
     except Exception:  # noqa: BLE001 — pass 2 degrades, never raises
         return "", None
@@ -15652,6 +15916,7 @@ def _two_pass_complete(
     skeleton_phase: bool,
     phase: str,
     attempt: int,
+    clauses: Collection[dict[str, Any]] | None = None,
 ) -> tuple[str, dict[str, int]]:
     """Pass 2: complete a full-plan emission's hollow fields.
 
@@ -15660,6 +15925,14 @@ def _two_pass_complete(
     emission's call/fill counts. The pass-1 emission is recorded
     before anything is judged; every pass-2 response is recorded
     with its node and claw as its target, filled or not.
+
+    When ``clauses`` carries the frozen contract list, the scan
+    also computes the plan-level clause deficiency (see
+    _two_pass_clause_deficiencies) and pass 2 produces the
+    missing declarations the same way: a deficient clause engages
+    the pass exactly like a deficient node, its fill is recorded
+    with the clause id as its target, and a node that gains a
+    declaration counts its ``clauses`` field as completed.
     """
     stats = {"calls": 0, "fields_filled": 0, "nodes_completed": 0}
     try:
@@ -15691,7 +15964,10 @@ def _two_pass_complete(
                     missing_criteria.append((criterion, missing_criterion))
         if missing_inputs or missing_criteria:
             work.append((node, missing_inputs, missing_criteria))
-    if not work:
+    clause_work = _two_pass_clause_deficiencies(
+        [node for node in nodes_raw if isinstance(node, dict)], clauses
+    )
+    if not work and not clause_work:
         return response_text, stats
     _record_planner_attempt(
         phase=f"{phase}/pass1",
@@ -15700,6 +15976,7 @@ def _two_pass_complete(
         response_text=response_text,
     )
     changed = False
+    completed_nodes: set[int] = set()
     for node, missing_inputs, missing_criteria in work:
         filled_here = 0
         if missing_inputs:
@@ -15775,7 +16052,62 @@ def _two_pass_complete(
         if filled_here:
             stats["nodes_completed"] += 1
             stats["fields_filled"] += filled_here
+            completed_nodes.add(id(node))
             changed = True
+    if clause_work:
+        dict_nodes = [node for node in nodes_raw if isinstance(node, dict)]
+        nodes_by_id: dict[str, dict[str, Any]] = {}
+        for node in dict_nodes:
+            node_id = node.get("id")
+            if isinstance(node_id, str) and node_id:
+                nodes_by_id.setdefault(node_id, node)
+        if nodes_by_id:
+            roster = list(nodes_by_id)
+            clause_touched: set[int] = set()
+            for clause, missing_roles in clause_work:
+                stats["calls"] += 1
+                schema = {
+                    "type": "object",
+                    "properties": {
+                        role: {"type": "string", "enum": roster}
+                        for role in missing_roles
+                    },
+                    "required": list(missing_roles),
+                }
+                raw_fill, fill = _two_pass_call(
+                    settings,
+                    _two_pass_clause_prompt(
+                        clause, missing_roles, dict_nodes, goal_text
+                    ),
+                    schema,
+                    system_prompt=_TWO_PASS_CLAUSE_SYSTEM_PROMPT,
+                )
+                _record_planner_attempt(
+                    phase=f"{phase}/pass2",
+                    attempt=attempt,
+                    outcome="pass2",
+                    response_text=raw_fill,
+                    target=f"clauses:{clause.get('id')}",
+                )
+                if fill:
+                    for role in missing_roles:
+                        pick = fill.get(role)
+                        if _two_pass_clause_pick_ok(
+                            role,
+                            pick,
+                            clause=clause,
+                            nodes_by_id=nodes_by_id,
+                        ) and _two_pass_merge_clause_pick(
+                            nodes_by_id[pick], str(clause["id"]), role
+                        ):
+                            clause_touched.add(id(nodes_by_id[pick]))
+            for node_key in clause_touched:
+                stats["fields_filled"] += 1
+                if node_key not in completed_nodes:
+                    completed_nodes.add(node_key)
+                    stats["nodes_completed"] += 1
+            if clause_touched:
+                changed = True
     if not changed:
         return response_text, stats
     print(
@@ -16178,9 +16510,11 @@ def _call_llm_with_repair(
             # emission just received, under the strict envelope;
             # pass 2 completes its claw-conditional inputs and
             # criterion payloads per node under claw-specific
-            # schemas, and the assembled text is what parse judges
-            # below. Delta replans (clause_mode="delta") and
-            # caller-schema calls never enter here.
+            # schemas and produces the plan's clause declarations
+            # from the frozen list (2026-12-16), and the assembled
+            # text is what parse judges below. Delta replans
+            # (clause_mode="delta") and caller-schema calls never
+            # enter here.
             response_text, pass_stats = _two_pass_complete(
                 response_text,
                 settings=effective_settings,
@@ -16188,6 +16522,7 @@ def _call_llm_with_repair(
                 skeleton_phase=is_skeleton_phase,
                 phase=attempt_phase,
                 attempt=attempt_no,
+                clauses=clauses,
             )
             for key in two_pass_totals:
                 two_pass_totals[key] += pass_stats[key]
