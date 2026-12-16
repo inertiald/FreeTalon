@@ -40,7 +40,11 @@ from .contract_clauses import (
     normalize_clause_id_declarations,
     probe_suspect_map,
 )
-from .executor import _command_runs_full_suite
+from .executor import (
+    _PYTEST_VALUE_FLAGS,
+    _command_runs_full_suite,
+    _positional_args,
+)
 from .grounding import (
     attribute_grounding_violations,
     edit_grounding_violations,
@@ -372,6 +376,24 @@ def _attach_clause_id_normalizations(
     repaired and the model is not asked to re-derive them.
     """
     exc.clause_id_normalizations = list(records)  # type: ignore[attr-defined]
+    return exc
+
+
+def _attach_suite_relocations(
+    exc: LLMResponseError, records: Collection[dict[str, Any]]
+) -> LLMResponseError:
+    """Attach this attempt's full-suite relocations to a rejection.
+
+    Deterministic relocation (2026-12-15): on the full-plan path,
+    parse moves a bash node's mid-plan full-suite command onto a
+    tests_pass criterion (see _relocate_full_suite_commands); when
+    the attempt is still rejected for other defects, the
+    relocations ride the exception on the
+    _attach_intent_corrections channel, so the repair round's
+    record shows the suite run was already relocated and the
+    model is not asked to re-derive the move.
+    """
+    exc.suite_relocations = list(records)  # type: ignore[attr-defined]
     return exc
 
 
@@ -1486,6 +1508,8 @@ def parse_planner_response(
     replan_skeleton: bool = False,
     test_suspect_files: dict[str, str] | None = None,
     clause_facts: Any = None,
+    suite_relocation: bool = False,
+    prior_suite_relocations: Collection[dict[str, Any]] | None = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Validate raw planner output into normalized PlanNodes plus metadata.
 
@@ -1520,6 +1544,22 @@ def parse_planner_response(
     goal-named spec: when supplied, the clause-coverage rule
     judges the plan's per-node inputs.clauses declarations
     against it; when omitted, that rule does not run at all.
+
+    ``suite_relocation`` (2026-12-15) opts this parse into the
+    deterministic full-suite relocation: a bash node whose own
+    command runs the full test suite mid-plan has that run moved
+    onto a tests_pass criterion before validation judges the
+    attempt (see _relocate_full_suite_commands). Only the
+    full-plan path in _call_llm_with_repair opts in — the same
+    gate that installs the strict envelope and two-pass
+    emission — so every other caller's plans are byte-unchanged.
+    ``prior_suite_relocations`` carries the relocation records
+    an earlier phase's parse stamped into its metadata: the
+    assembly parse in plan_task_intent supplies them so the
+    relocated nodes it re-judges regain their system stamp (see
+    _restamp_suite_relocations); the records are system-computed,
+    never model text — any "_suite_relocated" a model emitted
+    was stripped from the raw nodes above.
     """
     raw_text = sanitize_llm_output(raw_text)
     print(f"\n--- RAW PLANNER OUTPUT ---\n{raw_text}\n--------------------------\n")
@@ -1706,6 +1746,18 @@ def parse_planner_response(
             raw_inputs = node.get("inputs")
             if isinstance(raw_inputs, dict):
                 raw_inputs.pop("_materialized_from", None)
+                # "_suite_relocated" is the same class: the
+                # full-suite relocation stamps it on a bash
+                # node's inputs when parse moves the node's
+                # suite run onto a tests_pass criterion, and
+                # the criterion crediting rule honors the
+                # stamped suite. A model that emits the key
+                # itself could credit a suite its command never
+                # named, so the raw value is stripped here —
+                # only the relocation (or the re-stamp from the
+                # system's own relocation records) may set it,
+                # later in this same function.
+                raw_inputs.pop(SUITE_RELOCATED_INPUT_KEY, None)
 
     # Deterministic interpreter normalization (retry #27): rewrite
     # the model-spelled interpreter tokens in the plan's bash
@@ -1860,6 +1912,37 @@ def parse_planner_response(
         clause_id_normalizations = normalize_clause_id_declarations(
             nodes, clauses
         )
+    # Deterministic full-suite relocation (2026-12-15): on the
+    # full-plan path (the caller opts in — the gate that installs
+    # the strict envelope and two-pass emission in
+    # _call_llm_with_repair), a bash node whose own command runs
+    # the full test suite mid-plan has that run relocated onto a
+    # tests_pass criterion HERE, before the validators judge the
+    # attempt. The suite placement rule can only reject the
+    # shape, and at temperature 0 the repair loop re-emits it
+    # verbatim — product test 4 (2026-12-15) lost all six runs
+    # to exactly this one class. The relocation is the rule's
+    # inverse as a code-owned transform (see
+    # _relocate_full_suite_commands): the suite segment leaves
+    # the command, the model's remaining segments stay verbatim,
+    # and the suite intent rides a tests_pass criterion — the
+    # canonical cycle-9 shape the placement rule exempts. The
+    # assembly parse in plan_task_intent instead supplies the
+    # skeleton parse's records as prior_suite_relocations and
+    # re-stamps the nodes it re-judges. The relocations are
+    # recorded, never silent: they ride the returned metadata on
+    # acceptance and the rejection itself (the
+    # _attach_suite_relocations channel) otherwise. A parse the
+    # caller did not opt into is byte-unchanged.
+    suite_relocations: list[dict[str, Any]] = []
+    if prior_suite_relocations:
+        suite_relocations = _restamp_suite_relocations(
+            nodes, prior_suite_relocations
+        )
+    if suite_relocation:
+        suite_relocations = suite_relocations + (
+            _relocate_full_suite_commands(nodes)
+        )
     # BACKLOG #156: deterministic test-suspect repair-note stamp --
     # when the caller supplies the system's recorded test-suspect
     # determinations for this brief (re-plan deltas only), a delta
@@ -1978,6 +2061,8 @@ def parse_planner_response(
             _attach_declaration_self_repairs(
                 rejection, declaration_self_repairs
             )
+        if suite_relocations:
+            _attach_suite_relocations(rejection, suite_relocations)
         raise rejection
 
     metadata = payload.get("metadata")
@@ -2041,6 +2126,14 @@ def parse_planner_response(
         metadata[DECLARATION_SELF_REPAIRS_METADATA_KEY] = (
             declaration_self_repairs
         )
+    # The suite relocations key is system-owned the same way
+    # (2026-12-15): stamped from this parse's own relocations
+    # (or the re-stamps of an earlier phase's records) — a
+    # model-supplied value under it never survives, and a parse
+    # that relocated nothing carries none.
+    metadata.pop(SUITE_RELOCATIONS_METADATA_KEY, None)
+    if suite_relocations:
+        metadata[SUITE_RELOCATIONS_METADATA_KEY] = suite_relocations
 
     return nodes, metadata
 
@@ -2306,6 +2399,18 @@ def _usable_criterion_error(
         suite = criterion.get("suite")
         if not isinstance(suite, str) or not suite:
             return "tests_pass criterion needs a non-empty 'suite'"
+        if (node.inputs or {}).get(SUITE_RELOCATED_INPUT_KEY) == suite:
+            # Deterministic relocation (2026-12-15): parse moved
+            # this node's own full-suite command onto this
+            # criterion and stamped the suite it derived from
+            # that command (see _relocate_full_suite_commands).
+            # The node DID name the suite — in the command the
+            # system rewrote — and the stamp is system-owned
+            # (stripped from raw model output in parse), so the
+            # criterion is credited exactly for the stamped
+            # suite. A model-authored tests_pass naming any
+            # other suite is judged by the rule below, unchanged.
+            return None
         if not _criterion_path_is_node_path(suite, node):
             # Cycle 9: state the rule in the validator's own terms —
             # qwen2.5-coder named the suite as an absolute directory
@@ -8759,6 +8864,26 @@ TEST_SUSPECT_REPAIR_NOTES_METADATA_KEY = "test_suspect_repair_notes"
 #: clears any value a model payload carried under it.
 DECLARATION_SELF_REPAIRS_METADATA_KEY = "declaration_self_repairs"
 
+#: Plan metadata key for the deterministic full-suite command
+#: relocations (2026-12-15): one entry per bash node whose
+#: mid-plan full-suite command parse relocated onto a tests_pass
+#: criterion -- {node, from_command, suite, remaining_command}.
+#: System-owned like the keys above: parse stamps it from its
+#: own relocations and clears any value a model payload carried
+#: under it.
+SUITE_RELOCATIONS_METADATA_KEY = "suite_relocations"
+
+#: Inputs key the full-suite relocation stamps on the node it
+#: rewrote: the tests_pass suite the system derived from the
+#: node's own command. System-owned like "_materialized_from":
+#: stripped from raw model output in parse, set only by the
+#: relocation (or re-stamped from the system's own relocation
+#: records on the assembly parse), and the tests_pass crediting
+#: rule honors exactly the stamped suite -- the suite the
+#: node's own command ran, carried on the node after the
+#: command itself was rewritten.
+SUITE_RELOCATED_INPUT_KEY = "_suite_relocated"
+
 #: Validator codes that judge a write node's payload. At the
 #: skeleton phase their records against a content-less write node
 #: are dropped (see _collect_plan_error_records); at the fill
@@ -10310,6 +10435,212 @@ def _suite_placement_errors(
             "explaining why the suite must run here."
         )
     return errors
+
+
+def _suite_segment_suite_name(segment: str) -> str | None:
+    """The tests directory a full-suite shell segment runs, or None.
+
+    The suite name is derived from the segment's own words — the
+    only derivation the relocation may honestly record. A
+    unittest discovery names its start directory (-s /
+    --start-directory, in either spelling; the canonical tests
+    directory when the flag is absent, the target every measured
+    plan means by an unnamed discovery); a bare unittest run
+    names the canonical tests directory; a pytest run names it
+    when its target is the tests directory in any spelling, and
+    runs it when its target is the working directory or absent.
+    A segment whose suite cannot be named from its own words
+    returns None and is never relocated.
+    """
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return None
+    for position, token in enumerate(tokens):
+        if (
+            token == "unittest"
+            and position >= 1
+            and tokens[position - 1] == "-m"
+        ):
+            args = tokens[position + 1 :]
+            for index, arg in enumerate(args):
+                if arg in ("-s", "--start-directory"):
+                    if index + 1 < len(args):
+                        return args[index + 1]
+                elif arg.startswith("--start-directory="):
+                    return arg.split("=", 1)[1] or None
+                elif arg.startswith("-s") and len(arg) > 2:
+                    return arg[2:]
+            return "tests"
+        if token.rsplit("/", 1)[-1] == "pytest":
+            positional = _positional_args(
+                tokens[position + 1 :], _PYTEST_VALUE_FLAGS
+            )
+            for target in positional:
+                if target in ("tests", "tests/", "./tests"):
+                    return "tests"
+            if all(target in (".", "./") for target in positional):
+                return "tests"
+            return None
+    return None
+
+
+def _relocate_full_suite_commands(
+    nodes: list[PlanNode],
+) -> list[dict[str, Any]]:
+    """Move mid-plan full-suite node commands onto tests_pass criteria.
+
+    The deterministic inverse of _suite_placement_errors
+    (2026-12-15), of the same family as cycle 12's cheap
+    relocation: that rule names the suite's sound placements and
+    rejects the mid-plan command form; this transform performs
+    the move to a sound placement in code instead of spending a
+    repair round asking the model for a mechanical relocation —
+    at temperature 0 the ask is answered with the same emission
+    (product test 4, 2026-12-15: six runs, one rejection class,
+    this one, after every field-presence class was closed).
+
+    A node is relocated only when the placement rule would
+    reject it for its own command — bash/shell_exec claw, the
+    command runs the full suite (the executor's
+    _command_runs_full_suite, the codebase's one definition of
+    a suite run), no model-supplied "suite_justification", and
+    not the plan's final gate node — and only when the move is
+    lossless: the command holds exactly one suite segment, and
+    the segments around it (the model's own words, separators
+    preserved) survive as the node's command. A command that is
+    nothing but the suite run has no remainder to keep, and a
+    command with several suite segments has no single suite to
+    name: both keep today's rejection, byte-unchanged.
+
+    The move: the suite segment leaves the command; a
+    tests_pass criterion naming the suite the segment ran (see
+    _suite_segment_suite_name) joins the node's criteria — the
+    canonical cycle-9 verification shape the placement rule
+    explicitly exempts, measured through measure's own budget;
+    and the node is stamped (SUITE_RELOCATED_INPUT_KEY) with
+    that suite, so the criterion crediting rule can see the
+    suite was named by this node's own command before the
+    rewrite. The system never writes a "suite_justification":
+    inventing the model's reason would be a fib, not a
+    completion. Every relocation is returned as a record — the
+    transform is recorded, never silent.
+    """
+    relocations: list[dict[str, Any]] = []
+    for node in nodes:
+        if (node.assigned_claw or "") not in ("bash", "shell_exec"):
+            continue
+        inputs = node.inputs
+        if not isinstance(inputs, dict):
+            continue
+        command_key = "command" if inputs.get("command") else "cmd"
+        command = inputs.get(command_key)
+        if not isinstance(command, str) or not _command_runs_full_suite(
+            command
+        ):
+            continue
+        justification = inputs.get("suite_justification")
+        if isinstance(justification, str) and justification.strip():
+            continue
+        if _is_gate_node(node, nodes):
+            continue
+        parts = re.split(r"(&&|\|\||;)", command)
+        segments = parts[0::2]
+        separators = parts[1::2]
+        suite_indexes = [
+            index
+            for index, segment in enumerate(segments)
+            if _command_runs_full_suite(segment)
+        ]
+        if len(suite_indexes) != 1:
+            continue
+        suite_index = suite_indexes[0]
+        suite = _suite_segment_suite_name(segments[suite_index])
+        if suite is None:
+            continue
+        kept = [
+            (index, segment)
+            for index, segment in enumerate(segments)
+            if index != suite_index and segment.strip()
+        ]
+        if not kept:
+            continue
+        remaining = kept[0][1]
+        for index, segment in kept[1:]:
+            remaining += separators[index - 1] + segment
+        remaining = remaining.strip()
+        if not remaining:
+            continue
+        inputs[command_key] = remaining
+        inputs[SUITE_RELOCATED_INPUT_KEY] = suite
+        criteria = list(node.criteria or [])
+        if not any(
+            isinstance(criterion, dict)
+            and criterion.get("type") == CRITERION_TESTS_PASS
+            and criterion.get("suite") == suite
+            for criterion in criteria
+        ):
+            criteria.append(
+                {"type": CRITERION_TESTS_PASS, "suite": suite}
+            )
+            node.criteria = criteria
+        relocations.append(
+            {
+                "node": node.id,
+                "from_command": command,
+                "suite": suite,
+                "remaining_command": remaining,
+            }
+        )
+    return relocations
+
+
+def _restamp_suite_relocations(
+    nodes: list[PlanNode],
+    prior_records: Collection[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Re-stamp nodes an earlier phase's parse relocated.
+
+    The assembly parse in plan_task_intent re-judges the
+    skeleton parse's accepted nodes from their serialized
+    dicts; the raw strip at the top of parse removed the
+    SUITE_RELOCATED_INPUT_KEY stamp along with every other
+    system key, and the relocated command no longer runs the
+    suite, so the relocation cannot re-derive itself. The
+    caller supplies the skeleton parse's own relocation
+    records (its plan metadata — system-computed, never model
+    text); a node regains its stamp when it still carries the
+    record's tests_pass criterion and its command no longer
+    runs the suite. Returns the records actually re-stamped,
+    so the assembly parse's metadata carries the same account.
+    """
+    by_id = {node.id: node for node in nodes}
+    restamped: list[dict[str, Any]] = []
+    for record in prior_records:
+        if not isinstance(record, dict):
+            continue
+        node = by_id.get(record.get("node"))
+        if node is None:
+            continue
+        suite = record.get("suite")
+        if not isinstance(suite, str) or not suite:
+            continue
+        inputs = node.inputs
+        if not isinstance(inputs, dict):
+            continue
+        command = inputs.get("command") or inputs.get("cmd")
+        if isinstance(command, str) and _command_runs_full_suite(command):
+            continue
+        if not any(
+            isinstance(criterion, dict)
+            and criterion.get("type") == CRITERION_TESTS_PASS
+            and criterion.get("suite") == suite
+            for criterion in node.criteria or []
+        ):
+            continue
+        inputs[SUITE_RELOCATED_INPUT_KEY] = suite
+        restamped.append(dict(record))
+    return restamped
 
 
 # --- Anti-fake validation (retry #2, run-20261117T054715Z-698173) ---
@@ -14627,6 +14958,7 @@ def _record_planner_attempt(
     target: str | None = None,
     intent: str | None = None,
     intent_corrections: Collection[dict[str, Any]] = (),
+    suite_relocations: Collection[dict[str, Any]] = (),
     fill_notes: Collection[str] = (),
     transport: dict[str, Any] | None = None,
     prompt_text: str | None = None,
@@ -14672,6 +15004,10 @@ def _record_planner_attempt(
     if intent_corrections:
         record["intent_corrections"] = [
             dict(entry) for entry in intent_corrections
+        ]
+    if suite_relocations:
+        record["suite_relocations"] = [
+            dict(entry) for entry in suite_relocations
         ]
     if fill_notes:
         record["fill_notes"] = [str(note) for note in fill_notes]
@@ -15876,6 +16212,14 @@ def _call_llm_with_repair(
                 replan_skeleton=(attempt_phase == "replan_skeleton"),
                 test_suspect_files=test_suspect_files,
                 clause_facts=clause_facts,
+                # Deterministic full-suite relocation (2026-12-15):
+                # the full-plan path only — the same gate that
+                # installs the strict envelope and two-pass
+                # emission above. Delta replans and caller-schema
+                # calls parse byte-identically to before.
+                suite_relocation=(
+                    planner_schema_owned and clause_mode == "full"
+                ),
             )
             if attempt_phase == "replan_skeleton":
                 payload_error = _replan_skeleton_payload_error(response_text)
@@ -15978,6 +16322,10 @@ def _call_llm_with_repair(
                     INTENT_CORRECTIONS_METADATA_KEY
                 )
                 or (),
+                suite_relocations=metadata.get(
+                    SUITE_RELOCATIONS_METADATA_KEY
+                )
+                or (),
                 transport=attempt_transport or None,
                 prompt_text=prompt if skeleton else None,
             )
@@ -16024,6 +16372,10 @@ def _call_llm_with_repair(
                 errors=[str(exc)],
                 intent_corrections=getattr(
                     exc, "intent_corrections", None
+                )
+                or (),
+                suite_relocations=getattr(
+                    exc, "suite_relocations", None
                 )
                 or (),
                 transport=attempt_transport or None,
@@ -20734,6 +21086,15 @@ def _plan_task_intent(
             workspace=workspace,
             repo_root=repo_root,
             clauses=clauses,
+            # The skeleton parse's own relocation records: the
+            # relocated nodes this parse re-judges regain their
+            # system stamp from them (see
+            # _restamp_suite_relocations). A skeleton that
+            # relocated nothing passes None and this parse is
+            # byte-unchanged.
+            prior_suite_relocations=(metadata or {}).get(
+                SUITE_RELOCATIONS_METADATA_KEY
+            ),
         )
         _restamp_no_change_nodes(assembled_nodes, filled_dicts)
         nodes = assembled_nodes
