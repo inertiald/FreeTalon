@@ -18,6 +18,14 @@ scratch dir, runs argv there, and posts back result.json
 ``{exit_code, timed_out, wall_s, stdout_tail, stderr_tail, ...}``
 plus anything left under ``./outputs/``.
 
+A spec may also carry an opaque ``meta`` object: application-defined
+job metadata (a batch definition, payload/result schema references)
+that the submitting application defines at runtime and the channel
+stores verbatim — in the spec, in the run manifest, and (via the
+spec) on the node. The channel never interprets it; when ``meta`` is
+not supplied the spec and manifest shapes are byte-identical to the
+original slice-1 contract.
+
 This module is the importable form of that contract: the runtime
 executor submits through here instead of shelling out to the operator
 CLI. The layout, spec, manifest, and result shapes are identical to
@@ -151,6 +159,7 @@ class FleetJobsDispatcher:
         env: dict[str, str] | None = None,
         inputs_tar: bytes | Path | str | None = None,
         timeout_s: float = 3600.0,
+        meta: dict[str, Any] | None = None,
     ) -> str:
         """Queue one job for ``node``; return its job_id.
 
@@ -158,6 +167,10 @@ class FleetJobsDispatcher:
         jobs for that node in the run manifest — the same derivation
         the operator CLI uses, so ids never collide across submitters
         sharing a run_id.
+
+        ``meta`` is an opaque application-defined object stored
+        verbatim in the spec and the manifest entry; the channel
+        never reads it. Omit it and the stored shapes are unchanged.
         """
         if not _NAME.match(run_id):
             raise FleetJobsError(f"bad run id: {run_id!r}")
@@ -180,6 +193,8 @@ class FleetJobsDispatcher:
         self.pending_dir.mkdir(parents=True, exist_ok=True)
         self.runs_dir.mkdir(parents=True, exist_ok=True)
         job_dir.mkdir()
+        if meta is not None and not isinstance(meta, dict):
+            raise FleetJobsError("meta must be a dict or None")
         spec = {
             "job_id": job_id,
             "run_id": run_id,
@@ -189,6 +204,8 @@ class FleetJobsDispatcher:
             "timeout_s": float(timeout_s),
             "submitted_at": time.time(),
         }
+        if meta is not None:
+            spec["meta"] = meta
         _save_json(job_dir / "spec.json", spec)
         if inputs_tar is not None:
             data = (
@@ -197,10 +214,11 @@ class FleetJobsDispatcher:
                 else Path(inputs_tar).read_bytes()
             )
             (job_dir / "inputs.tar.gz").write_bytes(bytes(data))
-        manifest.setdefault("jobs", []).append(
-            {"job_id": job_id, "node": node, "argv": list(argv),
-             "timeout_s": float(timeout_s)}
-        )
+        entry = {"job_id": job_id, "node": node, "argv": list(argv),
+                 "timeout_s": float(timeout_s)}
+        if meta is not None:
+            entry["meta"] = meta
+        manifest.setdefault("jobs", []).append(entry)
         _save_json(manifest_path, manifest)
         return job_id
 
