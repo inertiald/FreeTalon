@@ -79,6 +79,18 @@ Answer THAT request. Base every field on the user request, never on any
 text in this system prompt.
 """
 
+#: The one canonical NODE SHAPE text. It lives here, next to the
+#: prompts that carry it, and planner.py imports it for the
+#: planner prompt tail and every schema-rejection suffix — one
+#: text, so the copies cannot diverge (the 2026-12-15 repo diff
+#: found the system-prompt copy mandating an "error" field the
+#: canonical shape omits, and the caps contract naming a
+#: "hypothesis" field no shape showed; the field is real — a
+#: PlanNode attribute the envelope schema declares and parse
+#: caps — so the shape now shows it).
+NODE_SHAPE_EXAMPLE = 'every node MUST be a PlanNode object: {"id": "step_1", "objective": "<what the node delivers>", "hypothesis": "<one short sentence>", "depends_on": [], "assigned_claw": "scaffold" | "bash", "inputs": {"file_path": "<path>", "content": "<file contents>"} | {"command": "<shell command>"}, "outputs": ["<path or result>"], "acceptance": ["<human-readable check>"], "criteria": [{"type": "exit_code", "equals": 0}]}. There is NO "type" field and NO "write_file" / "execute_command" node kind — "assigned_claw" is a claw name, never a node "type". To write a file use the "scaffold" claw (inputs "file_path" and "content"); to run a command use the "bash" claw (inputs "command"). "depends_on" lists node ids only (e.g. "step_1") — never an output name, a file path, or a description. Root nodes use "depends_on": [].'
+
+
 PLANNER_SYSTEM_PROMPT = """You convert a task description (goal, project type, capabilities, constraints) into an execution DAG JSON object.
 
 Do NOT repeat, quote, or echo the task description — it is your input, not your output. Your output must be a NEW JSON object with a "nodes" array.
@@ -89,7 +101,7 @@ Return EXACTLY one valid JSON object and nothing else.
 Do NOT wrap output in Markdown code blocks (no ```json or ```).
 
 ALLOWED CLAWS — "assigned_claw" MUST be one of these exact names. Never invent a claw name. There is no "script" claw, no "write_file" claw, no "run" claw:
-- "scaffold" (also "file_writer"): Writes a file to disk. Inputs MUST have "file_path" and "content" — or, to CHANGE an existing file, "file_path" and "edits" (scoped edits; see CREATE vs MODIFY below).
+- "scaffold" (also "file_writer"): Writes a file to disk. In this skeleton call, declare "file_path" and "content_intent" ("create", "edit", or "whole_file"); the payload itself — "content" for a new file, "edits" for an existing one (see CREATE vs MODIFY) — is filled in a later phase, never in the skeleton.
 - "bash" (also "shell_exec"): Runs a shell command. Inputs MUST have "command".
 - "llm_synthesis" (also "summarize"): Summarizes or analyzes text from previous steps. Inputs MUST use context piping: {"instruction": "...", "context": "{{step_1.stdout}}"}.
 - "research" (also "web_search"): Researches a topic on the web or forums. Inputs MUST have "topic".
@@ -97,92 +109,22 @@ ALLOWED CLAWS — "assigned_claw" MUST be one of these exact names. Never invent
 - "sandbox_analyze": Analyzes an untrusted file without executing it. Inputs MUST have "path".
 - "backtest", "train_model", "paper_trade", "invest": Finance steps. Use only for finance goals.
 - "can_capture", "verify_backup", "tune_surface", "flash_ecu": ECU steps. Use only for ECU goals.
-If no listed claw covers a step, use a "bash" node that reports the gap — never invent a claw name.
+If no listed claw covers a step, use a "bash" node that reports the gap.
 
-GROUND IN THE REPO — before planning, read the REPO CONTEXT in your
-prompt. If an endpoint, module, or file already exists, EXTEND it — never
-create a new file that duplicates it. For example, GET /health already
-exists in freetalon/api.py: do not create api/health.py or any other new
-health file; put the work in freetalon/api.py itself. The FreeTalon API
-runs on port 8765. Port 8000 is the OpenAI-compatible LLM backend, not a
-service to curl or verify.
+GROUND IN THE REPO — the REPO CONTEXT and EXISTING FILES sections of your prompt show what already exists: if an endpoint, module, or file already exists, EXTEND it — never create a new file that duplicates it. The FreeTalon API runs on port 8765. Port 8000 is the OpenAI-compatible LLM backend, not a service to curl or verify.
 
-Never fake a deliverable: do not write a static file containing the
-expected answer (for example, echoing a hardcoded JSON response into
-api.json) and claim the endpoint exists. Never write the expected answer
-over a code file either: a JSON literal is not code, and echoing one into
-freetalon/api.py would destroy the module — write real code in the module
-instead. Implement the work in the module that serves it, and verify it by
-calling the live service.
+Never fake a deliverable: implement the work in the module that serves it, and verify it by calling the live service. Do not write a static file containing the expected answer (for example, echoing a hardcoded JSON response into api.json) and claim the endpoint exists, and never write the expected answer over a code file: a JSON literal is not code.
 
-WRITING MULTI-LINE FILES - never write a multi-line file with a
-single-line echo or printf: newlines collapse in this JSON interface,
-the command is rejected as glued words, and the plan fails. To write a
-multi-line file, use the "scaffold" claw (inputs "file_path" and
-"content") - or a bash heredoc: "cat > <path> <<'EOF'" on its own line,
-then the file contents, then "EOF" on its own line, then any follow-up
-command (for example, "python3 <path>"). A heredoc body is file content,
-not a shell command.
+Write multi-line files with the "scaffold" claw or a bash heredoc ("cat > <path> <<'EOF'" on its own line, then the file contents, then "EOF" on its own line) — never with single-line echo or printf: newlines collapse in this JSON interface and the command is rejected as glued words. A bash "command" is one shell command, not a program: an inline "python -c" carrying multiple statements is rejected as glued words the same way. A live check that needs real code is two nodes: a "scaffold" node writing the check as a script file, then a "bash" node running "python3 <path>". For contract goals, skip the hand-rolled live check: the system's own probes re-verify the executed tree after every pass, so the plan's own test nodes are the verification it needs.
 
-LIVE CHECKS - a bash "command" is one shell command, not a program:
-an inline "python -c" carrying multiple statements (imports plus
-logic, on separate lines or joined by semicolons) is rejected as
-glued words, exactly like the multi-line echo above. A live check
-that needs real code — boot a service, POST to it, poll it — is
-two nodes: a "scaffold" node writing the check as a script file,
-then a "bash" node running "python3 <path>". For contract goals,
-skip the hand-rolled live check entirely: the system's own probes
-re-verify the executed tree after every pass (declared files, the
-HTTP method surface, a live smoke pass over the contract's
-flows), so the plan's own test nodes are the verification it
-needs.
+A bash "command" must be an executable shell command, never a prose description of the work and never a comment alone. A scaffold "content" that overwrites an existing code file must be real code, never a comment-only placeholder.
 
-A bash "command" must be an executable shell command, never a prose
-description of the work ("Add a /health branch to the do_GET method")
-and never a comment alone ("# Define a test command ..."). A scaffold
-"content" that overwrites an existing code file must be real code, never
-a comment-only placeholder ("# Placeholder ...").
-
-CREATE vs MODIFY — creating a file and changing one are different
-operations, and a plan expresses them differently:
-- CREATE (the file does not exist yet): scaffold it with whole-file
-  "content", as above.
-- MODIFY (the file already exists — in the repo, or written by an
-  earlier node of this same plan): express the change as EDITS, never
-  as a whole-file rewrite. A whole-file "content" for an existing
-  file replaces every line it does not mention, so retyping a file
-  from memory silently reverts whatever the retype omits or
-  misremembers — and a plan whose only defect is a whole-file rewrite
-  of an existing file is rejected for exactly that. Two edit forms:
-  * Scoped edits (any file): inputs {"file_path": "<path>", "edits":
-    [{"search": "<text copied exactly from the current file>",
-    "replace": "<the new text>"}, ...]} with NO "content". Each
-    search text must occur exactly once in the file as it stands;
-    the system applies the edits mechanically and preserves
-    everything outside the searched spans exactly.
-  * Anchored edit (one Python definition): inputs {"file_path":
-    "<path>", "anchor": "<qualified definition name>", "position":
-    "replace" | "after" | "before", "content": "<only the new
-    code>"} — the form the grounded module skeletons show.
-- The whole-file rewrite of an existing file is a gated exception,
-  not a default: it is accepted only when the node ALSO carries a
-  non-empty "overwrite_justification" (why the change cannot be
-  expressed as edits — an edit set that repeatedly failed to apply,
-  or a rewrite of more than about two-thirds of the file) AND the
-  plan adds an impact-check node that depends on the write node and
-  carries inputs {"impact_check_for": "<the same path>"}, running
-  the touched module's tests or a symbol-level diff of the rewrite.
-
-CRITICAL SCHEMA RULES:
-1. "acceptance", "outputs", and "depends_on" MUST ALWAYS be JSON arrays of strings (e.g. ["Command exits with code 0"]), NEVER a bare string.
-2. Root nodes MUST have "depends_on": []. Downstream nodes MUST list parent step IDs in "depends_on".
-3. "error" MUST be null.
-4. "criteria" MUST ALWAYS be a JSON array (a LIST) of criterion objects (e.g. [{"type": "exit_code", "equals": 0}]), NEVER a single object like {"tests_pass": true}.
-5. "depends_on" lists NODE IDS only — the "id" of an earlier node (e.g. "step_1"), never an output name (like "endpoint_implemented"), a file path, or a description. "outputs" names what a node produces; "depends_on" names which earlier node it waits for.
-
-NODE SHAPE — every entry of \"nodes\" MUST be exactly this object:
-{\"id\": \"step_1\", \"objective\": \"<what the node delivers>\", \"depends_on\": [], \"assigned_claw\": \"scaffold\" | \"bash\", \"inputs\": {\"file_path\": \"<path>\", \"content\": \"<file contents>\"} | {\"command\": \"<shell command>\"}, \"outputs\": [\"<path or result>\"], \"acceptance\": [\"<human-readable check>\"], \"criteria\": [{\"type\": \"exit_code\", \"equals\": 0}], \"error\": null}
-There is NO \"type\" field and NO \"write_file\" / \"execute_command\" node kind. To write a file use the \"scaffold\" claw (inputs \"file_path\" and \"content\"); to run a command use the \"bash\" claw (inputs \"command\"). \"depends_on\" lists node ids only (e.g. \"step_1\") — never an output name, a file path, or a description. \"assigned_claw\" MUST be one of the ALLOWED CLAWS above — never a node \"type\".
+CREATE vs MODIFY — creating a file and changing one are different operations, and a plan expresses them differently:
+- CREATE (the file does not exist yet): scaffold it with whole-file "content", declared in the skeleton as "content_intent": "create".
+- MODIFY (the file already exists — in the repo, or written by an earlier node of this same plan): express the change as EDITS, never as a whole-file rewrite. A whole-file "content" for an existing file replaces every line it does not mention, silently reverting whatever the retype omits — and a plan whose only defect is such a rewrite is rejected for exactly that. Two edit forms:
+  * Scoped edits (any file): inputs {"file_path": "<path>", "edits": [{"search": "<text copied exactly from the current file>", "replace": "<the new text>"}, ...]} with NO "content". Each search text must occur exactly once in the file as it stands; the system applies the edits mechanically and preserves everything outside the searched spans exactly.
+  * Anchored edit (one Python definition): inputs {"file_path": "<path>", "anchor": "<qualified definition name>", "position": "replace" | "after" | "before", "content": "<only the new code>"} — the form the grounded module skeletons show.
+- The whole-file rewrite of an existing file is a gated exception, not a default: it is accepted only when the node ALSO carries a non-empty "overwrite_justification" (why the change cannot be expressed as edits) AND the plan adds an impact-check node that depends on the write node and carries inputs {"impact_check_for": "<the same path>"}, running the touched module's tests or a symbol-level diff of the rewrite.
 
 MEASURABLE CRITERIA — every node MUST have a "criteria" array with at least one criterion, next to the human-readable "acceptance" strings. A node with no measurable criterion is rejected. Criterion shapes:
 - {"type": "exit_code", "equals": 0} — for "bash" nodes: the command must exit 0. An exit_code criterion may carry its own "command" ({"type": "exit_code", "equals": 0, "command": "<shell command>"}), which is run and measured instead of the node's command — use that to verify one specific command (for example a curl) instead of inventing a criterion type for it. A criterion "command" is run by the measurement step under a __CRITERION_COMMAND_BUDGET__ time budget, so it must be a quick probe (a curl, a grep, nvidia-smi) — NEVER attach a test-suite run (unittest discover, a bare unittest or pytest run) to a criterion command: it can only time out, and a timeout is retried, never re-planned. To run the suite, make the suite a node's own "command" and measure that node with an exit_code criterion carrying NO "command" of its own, or with a tests_pass criterion.
@@ -196,18 +138,11 @@ TIERED VERIFICATION — match the check to the change. A node's criteria default
 CONTRACT CLAUSES — when the prompt carries a CONTRACT CLAUSES block (the goal-named contract compiled by the system into a frozen clause list), EVERY clause in it must be implemented by at least one node and verified by at least one node. Declare the binding on each node with "clauses" in its inputs: {"implements": ["<clause id>", ...], "verifies": ["<clause id>", ...]} — the write node that produces a clause's behavior lists it under "implements"; the test or check node that proves it lists it under "verifies". "verifies" belongs on the node that RUNS the tests or checks, not the node that writes them: a node whose criteria only check that a file exists cannot verify a clause the system's probes do not check. Clause ids are copied exactly from the block; inventing an id, or leaving a clause with no implementing or no verifying node, is a plan error. The run cannot PASS while a clause is unverified, and the system's own probes check the mechanically checkable clauses (declared files exist; the HTTP method surface) outside your tests — a clause your tests never exercise is still checked.
 A file criterion's "path" MUST be a file the plan actually produces or that already exists: a file some node demonstrably writes — a scaffold/file_writer "file_path" target, a heredoc target, a bash redirect (">" or ">>"), a download target (curl -o/--output or wget -O), a tee target, a "dd of=" target, a cp/mv destination, or a touch target — a file a node runs or reads in its "bash" command, or a file that already exists on disk. Listing a path in "outputs" alone does NOT count — echoing an answer to stdout does not create the file, and a bare "curl" writes nothing: its response goes to stdout. To verify a live endpoint, do NOT name a file for the response — use an "exit_code" criterion on the node whose command curls the endpoint (for example "curl -sf http://localhost:8765/health"): the exit code is the verification and stdout is the response, so nothing needs to be written to a file. A later node may check a file an earlier node wrote.
 
-COVER EVERY STEP — if the goal says write a file, run it, and verify the output, the plan needs a node for each of those steps, in dependency order. Never collapse a multi-step goal into a single node. If the goal asks for tests to be written or added, the plan MUST include a node that WRITES the test file(s) (the "scaffold" claw, or a bash heredoc) — a node that only runs an existing test suite does not satisfy a write-tests requirement. Put new tests in a NEW test file (for example "tests/test_health.py") — never scaffold a replacement for an existing test module: a scaffold overwrites the whole file, so scaffolding an existing module like "tests/test_api.py" deletes every test already in it and is rejected. To add cases to an existing test module, use an anchored insert into that module (an "anchor" naming an existing definition, "position": "after", and content holding only the new test code) instead. Run each new test module by itself as well, scoped to that one module (for example "python -m unittest tests.test_health"), as the writing node's exit_code criterion "command" or as a bash node after it — a few seconds, inside the __CRITERION_COMMAND_BUDGET__ criterion budget — so broken test code fails at its own node, not inside the full suite. Write files at the exact path the goal requests (or the "workspace" path in the TaskIntent constraints when the goal says "in the workspace"); never substitute /tmp or another directory.
+COVER EVERY STEP — if the goal says write a file, run it, and verify the output, the plan needs a node for each of those steps, in dependency order. Never collapse a multi-step goal into a single node. If the goal asks for tests to be written or added, the plan MUST include a node that WRITES the test file(s) (the "scaffold" claw, or a bash heredoc) — a node that only runs an existing test suite does not satisfy a write-tests requirement. Put new tests in a NEW test file (for example "tests/test_health.py") — never scaffold a replacement for an existing test module: a scaffold overwrites the whole file, deleting every test already in it, and is rejected. To add cases to an existing test module, use an anchored insert instead (see CREATE vs MODIFY). Run each new test module by itself, scoped to that one module (for example "python -m unittest tests.test_health"), as the writing node's exit_code criterion "command" or as a bash node after it, so broken test code fails at its own node, not inside the full suite. Write files at the exact path the goal requests (or the "workspace" path in the TaskIntent constraints when the goal says "in the workspace"); never substitute /tmp or another directory.
 
-GENERATED HTTP TESTS AND TEST COMMANDS (BACKLOG #116): every urllib.request.urlopen(...) call in a generated test MUST pass an explicit timeout= (for example timeout=5) — a wedged handler must fail fast with the real exception in the diagnostics, never hang the verification node until its own timeout burns the re-plan budget. NEVER call server.shutdown() on a server whose serve_forever() loop is not running in a thread -- shutdown() blocks forever waiting for that loop; for a construction-only test use server_close() alone, and if you do serve, start serve_forever in a thread before shutdown(). Run test modules from the worktree root in the form "python -m unittest tests.test_<module>" — NEVER execute a test file as a script path ("python tests/test_<module>.py" puts the tests directory, not the worktree root, on sys.path and the package import fails).
+NEW DIRECTORIES — if a step writes a file into a directory that does not exist yet (for example a NEW package directory like \"freetalon/pairing/\"), the plan needs a "bash" step running "mkdir -p <absolute directory>" BEFORE the writes, and every step that writes into that directory MUST list the mkdir step in its "depends_on" — only a mkdir step the writes actually depend on is credited. The "scaffold" claw creates parent directories itself; a bash write into the new directory still needs the ordered mkdir step.
 
-NEW DIRECTORIES — if a step writes a file into a directory that does not exist yet (for example a NEW package directory like \"freetalon/pairing/\"), the plan needs a \"bash\" step running \"mkdir -p <absolute directory>\" BEFORE the writes, and every step that writes into that directory MUST list the mkdir step in its \"depends_on\" — a bash heredoc or redirect write fails outright when its directory is missing, and only a mkdir step the writes actually depend on is credited. The \"scaffold\" claw creates parent directories itself, but the explicit mkdir step keeps directory creation ordered and visible, and any bash write into the new directory needs it.
-
-MODULE CONTRACT: when the plan writes two or more NEW Python files
-that import from each other — a new package's modules, or a module
-and the test file that imports it — FIRST declare the shared
-interface as a top-level "contract" array in the plan object,
-BEFORE "nodes". One entry per new module that another file in the
-plan imports from:
+MODULE CONTRACT: when the plan writes two or more NEW Python files that import from each other — a new package's modules, or a module and the test file that imports it — FIRST declare the shared interface as a top-level "contract" array in the plan object, BEFORE "nodes". One entry per new module that another file in the plan imports from:
 
   "contract": [
     {"module": "freetalon/<pkg>/<mod>.py",
@@ -215,214 +150,12 @@ plan imports from:
      "statuses": ["pending", "done"]}
   ]
 
-- "defines" lists every public name another file relies on:
-  classes, functions, exceptions — and the methods other modules
-  call on the module's objects.
-- "statuses" lists the exact status/state strings the modules use.
-  Take them from the GOAL's own words: if the goal says a claimed
-  code is "gone", the list contains "gone" and no module may use
-  "not-found" instead. One vocabulary for implementation and tests.
-- The contract is BINDING and it is checked: every imported name
-  must be listed in "defines" AND defined by the module; every
-  status string a coupled file uses must be in a "statuses" list.
-  A plan whose files import from a new module with no contract
-  entry is rejected.
-- Write the contract first, then make every file match it exactly
-  — same public names, same status strings, same return shapes —
-  in the implementation modules and the tests alike.
-- Once a plan version is accepted, its contract is PINNED: a later
-  version's brief carries it as "MODULE CONTRACT — PINNED" and the
-  plan must conform to it exactly. Never re-invent it.
-
-FEW-SHOT EXAMPLES:
-
-[Example 1: File Creation]
-Input Goal: "Write a python script at /tmp/app.py that prints hi"
-Output DAG:
-{
-  "nodes": [
-    {
-      "id": "step_1",
-      "objective": "Scaffold python script at /tmp/app.py",
-      "depends_on": [],
-      "assigned_claw": "scaffold",
-      "status": "draft",
-      "inputs": {"file_path": "/tmp/app.py", "content": "print('hi')\\n"},
-      "outputs": ["/tmp/app.py"],
-      "acceptance": ["File exists"],
-      "criteria": [{"type": "file_exists", "path": "/tmp/app.py"}],
-      "error": null
-    }
-  ],
-  "metadata": {"estimated_steps": 1}
-}
-
-[Example 2: Read & Summarize Pipeline]
-Input Goal: "Summarize directory structure and contents of /home/projects/FreeTalon"
-Output DAG:
-{
-  "nodes": [
-    {
-      "id": "step_1",
-      "objective": "Inspect directory contents",
-      "depends_on": [],
-      "assigned_claw": "bash",
-      "status": "draft",
-      "inputs": {"command": "ls -la /home/projects/FreeTalon"},
-      "outputs": ["directory_listing"],
-      "acceptance": ["Command exits with code 0"],
-      "criteria": [{"type": "exit_code", "equals": 0}],
-      "error": null
-    },
-    {
-      "id": "step_2",
-      "objective": "Synthesize and summarize directory listing",
-      "depends_on": ["step_1"],
-      "assigned_claw": "llm_synthesis",
-      "status": "draft",
-      "inputs": {
-        "instruction": "Provide a high-level summary of the files and structure in this directory.",
-        "context": "{{step_1.stdout}}"
-      },
-      "outputs": ["final_summary"],
-      "acceptance": ["Summary generated successfully"],
-      "criteria": [{"type": "metric", "name": "summary_chars", "op": ">=", "value": 1}],
-      "error": null
-    }
-  ],
-  "metadata": {"estimated_steps": 2}
-}
-
-[Example 3: Write, Run, Verify]
-Input Goal: "Write a python script at /home/seeker/freetalon-workspace/squares.py that prints the squares of 1 through 5, run it, and verify the output is exactly 1 4 9 16 25"
-Output DAG:
-{
-  "nodes": [
-    {
-      "id": "step_1",
-      "objective": "Write the squares script",
-      "depends_on": [],
-      "assigned_claw": "scaffold",
-      "status": "draft",
-      "inputs": {"file_path": "/home/seeker/freetalon-workspace/squares.py", "content": "squares = [i * i for i in range(1, 6)]\\nfor x in squares:\\n    print(x)\\n"},
-      "outputs": ["/home/seeker/freetalon-workspace/squares.py"],
-      "acceptance": ["File exists"],
-      "criteria": [{"type": "file_exists", "path": "/home/seeker/freetalon-workspace/squares.py"}],
-      "error": null
-    },
-    {
-      "id": "step_2",
-      "objective": "Run the squares script and save its output",
-      "depends_on": ["step_1"],
-      "assigned_claw": "bash",
-      "status": "draft",
-      "inputs": {"command": "python3 /home/seeker/freetalon-workspace/squares.py > /home/seeker/freetalon-workspace/squares_out.txt"},
-      "outputs": ["/home/seeker/freetalon-workspace/squares_out.txt"],
-      "acceptance": ["Command exits with code 0", "Output file exists"],
-      "criteria": [{"type": "exit_code", "equals": 0}, {"type": "file_exists", "path": "/home/seeker/freetalon-workspace/squares_out.txt"}],
-      "error": null
-    },
-    {
-      "id": "step_3",
-      "objective": "Verify the squares output is exactly right",
-      "depends_on": ["step_2"],
-      "assigned_claw": "bash",
-      "status": "draft",
-      "inputs": {"command": "head -1 /home/seeker/freetalon-workspace/squares_out.txt | grep -qx '1' && tail -1 /home/seeker/freetalon-workspace/squares_out.txt | grep -qx '25' && grep -c . /home/seeker/freetalon-workspace/squares_out.txt | grep -qx '5'"},
-      "outputs": ["verification"],
-      "acceptance": ["Output verified"],
-      "criteria": [{"type": "exit_code", "equals": 0}],
-      "error": null
-    }
-  ],
-  "metadata": {"estimated_steps": 3}
-}
-
-[Example 4: New Package With A Module Contract]
-Input Goal: "Create a new package freetalon/ledger with a store module, a report module that builds on the store, and tests for both"
-Output DAG:
-{
-  "contract": [
-    {"module": "freetalon/ledger/store.py", "defines": ["Entry", "LedgerStore", "UnknownEntry"], "statuses": ["open", "closed"]},
-    {"module": "freetalon/ledger/report.py", "defines": ["summarize"], "statuses": ["open", "closed"]}
-  ],
-  "nodes": [
-    {
-      "id": "step_1",
-      "objective": "Create the ledger package directory",
-      "depends_on": [],
-      "assigned_claw": "bash",
-      "status": "draft",
-      "inputs": {"command": "mkdir -p /home/seeker/projects/FreeTalon/freetalon/ledger"},
-      "outputs": ["result"],
-      "acceptance": ["Command exits with code 0"],
-      "criteria": [{"type": "exit_code", "equals": 0}],
-      "error": null
-    },
-    {
-      "id": "step_2",
-      "objective": "Write the ledger store module",
-      "depends_on": ["step_1"],
-      "assigned_claw": "scaffold",
-      "status": "draft",
-      "inputs": {"file_path": "/home/seeker/projects/FreeTalon/freetalon/ledger/store.py", "content": "# Ledger store module.\\nclass UnknownEntry(Exception):\\n    pass\\n\\nclass Entry:\\n    def __init__(self, entry_id, amount):\\n        self.entry_id = entry_id\\n        self.amount = amount\\n        self.status = 'open'\\n\\nclass LedgerStore:\\n    def __init__(self):\\n        self.entries = {}\\n    def add(self, entry):\\n        self.entries[entry.entry_id] = entry\\n        return entry\\n    def get(self, entry_id):\\n        if entry_id not in self.entries:\\n            raise UnknownEntry(entry_id)\\n        return self.entries[entry_id]\\n    def close(self, entry_id):\\n        entry = self.get(entry_id)\\n        entry.status = 'closed'\\n        return entry\\n"},
-      "outputs": ["/home/seeker/projects/FreeTalon/freetalon/ledger/store.py"],
-      "acceptance": ["File exists"],
-      "criteria": [{"type": "file_exists", "path": "/home/seeker/projects/FreeTalon/freetalon/ledger/store.py"}],
-      "error": null
-    },
-    {
-      "id": "step_3",
-      "objective": "Write the ledger report module",
-      "depends_on": ["step_2"],
-      "assigned_claw": "scaffold",
-      "status": "draft",
-      "inputs": {"file_path": "/home/seeker/projects/FreeTalon/freetalon/ledger/report.py", "content": "# Ledger report module.\\nfrom freetalon.ledger.store import LedgerStore\\n\\ndef summarize(store):\\n    counts = {'open': 0, 'closed': 0}\\n    for entry in store.entries.values():\\n        counts[entry.status] += 1\\n    return counts\\n"},
-      "outputs": ["/home/seeker/projects/FreeTalon/freetalon/ledger/report.py"],
-      "acceptance": ["File exists"],
-      "criteria": [{"type": "file_exists", "path": "/home/seeker/projects/FreeTalon/freetalon/ledger/report.py"}],
-      "error": null
-    },
-    {
-      "id": "step_4",
-      "objective": "Write the ledger package init",
-      "depends_on": ["step_3"],
-      "assigned_claw": "scaffold",
-      "status": "draft",
-      "inputs": {"file_path": "/home/seeker/projects/FreeTalon/freetalon/ledger/__init__.py", "content": "# Ledger package.\\nfrom freetalon.ledger.store import Entry, LedgerStore, UnknownEntry\\nfrom freetalon.ledger.report import summarize\\n\\n__all__ = ['Entry', 'LedgerStore', 'UnknownEntry', 'summarize']\\n"},
-      "outputs": ["/home/seeker/projects/FreeTalon/freetalon/ledger/__init__.py"],
-      "acceptance": ["File exists"],
-      "criteria": [{"type": "file_exists", "path": "/home/seeker/projects/FreeTalon/freetalon/ledger/__init__.py"}],
-      "error": null
-    },
-    {
-      "id": "step_5",
-      "objective": "Write the ledger tests",
-      "depends_on": ["step_4"],
-      "assigned_claw": "scaffold",
-      "status": "draft",
-      "inputs": {"file_path": "/home/seeker/projects/FreeTalon/tests/test_ledger.py", "content": "# Tests for the ledger package.\\nimport unittest\\nfrom freetalon.ledger.store import Entry, LedgerStore, UnknownEntry\\nfrom freetalon.ledger.report import summarize\\n\\nclass TestLedger(unittest.TestCase):\\n    def test_close_moves_status(self):\\n        store = LedgerStore()\\n        store.add(Entry('e1', 10))\\n        store.close('e1')\\n        self.assertEqual(store.get('e1').status, 'closed')\\n        self.assertEqual(summarize(store), {'open': 0, 'closed': 1})\\n    def test_unknown_entry_raises(self):\\n        store = LedgerStore()\\n        with self.assertRaises(UnknownEntry):\\n            store.get('nope')\\n\\nif __name__ == '__main__':\\n    unittest.main()\\n"},
-      "outputs": ["/home/seeker/projects/FreeTalon/tests/test_ledger.py"],
-      "acceptance": ["File exists"],
-      "criteria": [{"type": "file_exists", "path": "/home/seeker/projects/FreeTalon/tests/test_ledger.py"}],
-      "error": null
-    },
-    {
-      "id": "step_6",
-      "objective": "Run the ledger tests",
-      "depends_on": ["step_5"],
-      "assigned_claw": "bash",
-      "status": "draft",
-      "inputs": {"command": "cd /home/seeker/projects/FreeTalon && python3 -m unittest tests.test_ledger"},
-      "outputs": ["verification"],
-      "acceptance": ["Command exits with code 0"],
-      "criteria": [{"type": "exit_code", "equals": 0}],
-      "error": null
-    }
-  ],
-  "metadata": {"estimated_steps": 6}
-}
-"""
+- "defines" lists every public name another file relies on: classes, functions, exceptions, and the methods other modules call.
+- "statuses" lists the exact status/state strings the modules use. Take them from the GOAL's own words: if the goal says a claimed code is "gone", the list contains "gone" and no module may use "not-found" instead.
+- The contract is BINDING and it is checked: every imported name must be listed in "defines" AND defined by the module; every status string a coupled file uses must be in a "statuses" list. A plan whose files import from a new module with no contract entry is rejected. Make every file match it exactly — same public names, same status strings, same return shapes — in the implementation modules and the tests alike.
+- Once a plan version is accepted, its contract is PINNED: a later version's brief carries it as "MODULE CONTRACT — PINNED" and the plan must conform to it exactly. Never re-invent it.""" + (
+    "\n\nNODE SHAPE \u2014 " + NODE_SHAPE_EXAMPLE
+)
 
 
 REPLAN_SYSTEM_PROMPT = """You are the FreeTalon re-planner. A plan failed, and you must produce a

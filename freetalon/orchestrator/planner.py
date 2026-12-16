@@ -122,6 +122,7 @@ from .substitutions import node_substitution_declaration
 from .prompts import (
     FORMATTER_SYSTEM_PROMPT,
     LOCAL_REPAIR_SYSTEM_PROMPT,
+    NODE_SHAPE_EXAMPLE,
     PLANNER_SYSTEM_PROMPT,
     REPLAN_SYSTEM_PROMPT,
     planner_system_prompt,
@@ -151,18 +152,13 @@ def _normalized_node_sort_key(node_id: str) -> int:
 # raise never showed it the shape it was supposed to use. Short on
 # purpose: it rides along in every schema rejection and in the planner
 # prompt's schema rules.
-_NODE_SHAPE_EXAMPLE = (
-    'every node MUST be a PlanNode object: {"id": "step_1", "objective": '
-    '"<what the node delivers>", "depends_on": [], "assigned_claw": '
-    '"scaffold" | "bash", "inputs": {"file_path": "<path>", "content": '
-    '"<file contents>"} | {"command": "<shell command>"}, "outputs": '
-    '["<path or result>"], "acceptance": ["<human-readable check>"], '
-    '"criteria": [{"type": "exit_code", "equals": 0}]}. There is NO '
-    '"type" field and NO "write_file" / "execute_command" node kind — '
-    'to write a file use the "scaffold" claw, to run a command use the '
-    '"bash" claw. "depends_on" lists node ids only (e.g. "step_1") — '
-    'never an output name, a file path, or a description.'
-)
+# The canonical text itself lives in prompts.py (NODE_SHAPE_EXAMPLE)
+# so the system prompt, the prompt tails, and these rejection
+# suffixes all carry the same shape — the 2026-12-15 steering
+# cut found the copies diverged (an "error" field mandated in
+# one, absent in the other; a capped "hypothesis" field shown
+# in none).
+_NODE_SHAPE_EXAMPLE = NODE_SHAPE_EXAMPLE
 
 
 # The depends_on shape, spelled out wherever a dependency error is
