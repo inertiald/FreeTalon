@@ -16213,6 +16213,88 @@ def _two_pass_call(
     return raw_text, payload if isinstance(payload, dict) else None
 
 
+def _two_pass_verifies_unfillable(
+    nodes: list[dict[str, Any]],
+    clause_work: list[tuple[dict[str, Any], list[str]]],
+) -> list[dict[str, Any]]:
+    """Probe-less clauses no roster node can verify (TRACKER #186).
+
+    A verifies pick for a clause with no system probe is merged
+    only onto a node that is not presence-only
+    (_two_pass_clause_pick_ok mirrors the validator rule from
+    BACKLOG #113 Fix B). When EVERY roster node is presence-only,
+    the clause verifies role is structurally unfillable: the model
+    can pick the only node there is, the pick is discarded at
+    merge, and the repair loop re-emits the identical assembled
+    plan until the stall detector stops it. The r2-02-waitlist
+    holdout run at e41f907 died exactly there (repair-loop stall,
+    fingerprint 203f9556cebbedcf): its pass-2 records show
+    verifies=step_1 picked for all eight clauses and merged for
+    only the three probed ones (C05/C07/C08). Returns the
+    unfillable clauses, in frozen-list order.
+    """
+    dict_nodes = [node for node in nodes if isinstance(node, dict)]
+    if not dict_nodes:
+        return []
+    if not all(
+        _two_pass_node_is_presence_only(node) for node in dict_nodes
+    ):
+        return []
+    return [
+        clause
+        for clause, missing in clause_work
+        if "verifies" in missing and not _clause_has_probes(clause)
+    ]
+
+
+def _two_pass_clause_verifier_companion(
+    nodes: list[dict[str, Any]], clause_ids: list[str]
+) -> dict[str, Any]:
+    """The synthesized verification node for unfillable clauses.
+
+    The build #26 impact-companion philosophy, one seam over: the
+    node shape is fully determined by the coverage rule itself --
+    a bash node (not presence-only: it runs something) carrying an
+    exit_code criterion, depending on every roster node so it runs
+    after the work it verifies, declaring verifies for exactly the
+    unfillable clauses. Its command is hollow on purpose: the
+    per-node pass-2 fill completes it like any other bash node.
+    Nothing about the clauses content is fabricated -- the node
+    claims only that verification will run, and its criterion
+    judges whether it passed.
+    """
+    existing_ids = {
+        node.get("id") for node in nodes if isinstance(node, dict)
+    }
+    companion_id = "verify_clauses"
+    suffix = 2
+    while companion_id in existing_ids:
+        companion_id = f"verify_clauses_{suffix}"
+        suffix += 1
+    roster = [
+        str(node["id"])
+        for node in nodes
+        if isinstance(node, dict)
+        and isinstance(node.get("id"), str)
+        and node.get("id")
+    ]
+    return {
+        "id": companion_id,
+        "objective": (
+            "Run the tests or checks that verify contract clause(s) "
+            + ", ".join(clause_ids)
+            + " -- every other node in this plan only creates files, "
+            "so this node runs the verification those clauses require"
+        ),
+        "assigned_claw": "bash",
+        "depends_on": roster,
+        "inputs": {
+            "clauses": {"implements": [], "verifies": list(clause_ids)}
+        },
+        "criteria": [{"type": "exit_code", "equals": 0}],
+    }
+
+
 def _two_pass_complete(
     response_text: str,
     *,
@@ -16272,6 +16354,53 @@ def _two_pass_complete(
     clause_work = _two_pass_clause_deficiencies(
         [node for node in nodes_raw if isinstance(node, dict)], clauses
     )
+    # TRACKER #186: a verifies deficiency no roster node can fill
+    # (every node presence-only, the clause probe-less) is not a
+    # model error the repair loop can re-prompt away -- the merge
+    # gate discards the only pick available, deterministically, on
+    # every attempt. Synthesize the verification node the coverage
+    # rule requires, here, before the fills run: its hollow command
+    # joins the per-node work like any other bash node, and the
+    # unfillable clauses verifies roles are declared on it
+    # directly, so their clause fills keep only the roles a pick
+    # can still settle (implements).
+    synthesized_verifies: list[str] = []
+    companion_node: dict[str, Any] | None = None
+    unfillable = _two_pass_verifies_unfillable(
+        [node for node in nodes_raw if isinstance(node, dict)],
+        clause_work,
+    )
+    if unfillable:
+        companion_node = _two_pass_clause_verifier_companion(
+            [node for node in nodes_raw if isinstance(node, dict)],
+            [str(clause["id"]) for clause in unfillable],
+        )
+        synthesized_verifies = list(
+            companion_node["inputs"]["clauses"]["verifies"]
+        )
+        nodes_raw.append(companion_node)
+        work.append(
+            (
+                companion_node,
+                _node_inputs_missing(
+                    companion_node, skeleton_phase=skeleton_phase
+                ),
+                [],
+            )
+        )
+        pruned_work: list[tuple[dict[str, Any], list[str]]] = []
+        for clause, missing in clause_work:
+            roles = [
+                role
+                for role in missing
+                if not (
+                    role == "verifies"
+                    and str(clause.get("id")) in synthesized_verifies
+                )
+            ]
+            if roles:
+                pruned_work.append((clause, roles))
+        clause_work = pruned_work
     if not work and not clause_work:
         return response_text, stats
     _record_planner_attempt(
@@ -16413,6 +16542,18 @@ def _two_pass_complete(
                     stats["nodes_completed"] += 1
             if clause_touched:
                 changed = True
+    if synthesized_verifies and companion_node is not None:
+        stats["fields_filled"] += len(synthesized_verifies)
+        if id(companion_node) not in completed_nodes:
+            completed_nodes.add(id(companion_node))
+            stats["nodes_completed"] += 1
+        changed = True
+        print(
+            "two-pass clause coverage: synthesized verification "
+            f"node {companion_node['id']!r} declaring verifies for "
+            f"{synthesized_verifies} -- no roster node could verify "
+            "a probe-less clause (all presence-only)."
+        )
     if not changed:
         return response_text, stats
     print(

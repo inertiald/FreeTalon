@@ -699,5 +699,149 @@ class TestClauseFillRepairLoopIntegration(unittest.TestCase):
         )
 
 
+# -- Clause verifier companion (TRACKER #186) --------------------
+#
+# Named shape from the r2-02-waitlist holdout run at e41f907
+# (planner_attempts run-20261217T083631Z-574a62): the skeleton
+# pass-1 emission is ONE presence-only scaffold node; pass 2 picks
+# verifies=step_1 for all eight frozen clauses; the merge gate
+# discards the verifies picks for the five probe-less clauses
+# (C01/C02/C03/C04/C06 -- no declared files, no method surface),
+# the assembled plan is rejected with exactly those five
+# clause_coverage errors, and attempts 2/3 re-emit it byte-
+# identically until the stall detector fires. When no roster node
+# can verify a probe-less clause, pass 2 now synthesizes the
+# verification node deterministically instead of asking again.
+
+SINGLE_SCAFFOLD_PASS1 = json.dumps(
+    {
+        "nodes": [
+            {
+                "id": "step_1",
+                "objective": "Create the package __init__.py",
+                "assigned_claw": "scaffold",
+                "inputs": {"file_path": "pkg/__init__.py"},
+                "criteria": [
+                    {"type": "file_exists", "path": "pkg/__init__.py"}
+                ],
+            }
+        ]
+    }
+)
+
+
+def _companion_router(system, user, settings=None):
+    if "verify_clauses" in user and "command" in user:
+        return json.dumps(
+            {"command": "python3 -m unittest tests.test_pkg"}
+        )
+    if "Contract clause: C01" in user:
+        # Probed clause: verifies may land on the presence-only
+        # scaffold, exactly as in the holdout record (C05/C07/C08).
+        return json.dumps({"implements": "step_1", "verifies": "step_1"})
+    if "Contract clause: C02" in user:
+        # Probe-less clause: only implements remains to pick -- the
+        # verifies role is already declared on the companion.
+        return json.dumps({"implements": "step_1"})
+    return "{}"
+
+
+class TestClauseVerifierCompanion(unittest.TestCase):
+    def test_unfillable_shape_detected_from_the_record(self) -> None:
+        nodes = _dict_nodes(SINGLE_SCAFFOLD_PASS1)
+        deficient = planner_module._two_pass_clause_deficiencies(
+            nodes, CLAUSES
+        )
+        unfillable = planner_module._two_pass_verifies_unfillable(
+            nodes, deficient
+        )
+        # C01 carries declared_files (a probe); C02 does not.
+        self.assertEqual(
+            [clause["id"] for clause in unfillable],
+            ["C02-beta-behaviour"],
+        )
+
+    def test_no_synthesis_when_an_eligible_verifier_exists(self) -> None:
+        nodes = _dict_nodes(CLAUSE_PASS1)
+        deficient = planner_module._two_pass_clause_deficiencies(
+            nodes, CLAUSES
+        )
+        self.assertEqual(
+            planner_module._two_pass_verifies_unfillable(
+                nodes, deficient
+            ),
+            [],
+        )
+
+    def test_companion_completes_the_holdout_shape(self) -> None:
+        with patch.object(
+            planner_module, "call_llm", side_effect=_companion_router
+        ), patch.object(
+            planner_module, "_record_planner_attempt", lambda **kw: None
+        ):
+            text, stats = planner_module._two_pass_complete(
+                SINGLE_SCAFFOLD_PASS1,
+                settings=_settings(),
+                goal_text="Implement the pkg contract",
+                skeleton_phase=True,
+                phase="plan_skeleton",
+                attempt=1,
+                clauses=CLAUSES,
+            )
+        payload = json.loads(text)
+        self.assertEqual(len(payload["nodes"]), 2)
+        companion = payload["nodes"][1]
+        self.assertEqual(companion["id"], "verify_clauses")
+        self.assertEqual(companion["assigned_claw"], "bash")
+        self.assertEqual(companion["depends_on"], ["step_1"])
+        self.assertEqual(
+            companion["inputs"]["clauses"],
+            {"implements": [], "verifies": ["C02-beta-behaviour"]},
+        )
+        self.assertEqual(
+            companion["inputs"]["command"],
+            "python3 -m unittest tests.test_pkg",
+        )
+        self.assertEqual(
+            companion["criteria"], [{"type": "exit_code", "equals": 0}]
+        )
+        self.assertEqual(
+            payload["nodes"][0]["inputs"]["clauses"],
+            {
+                "implements": [
+                    "C01-alpha-behaviour",
+                    "C02-beta-behaviour",
+                ],
+                "verifies": ["C01-alpha-behaviour"],
+            },
+        )
+        # The validator itself judges the assembled plan covered:
+        # the exact five-error rejection shape of the holdout run
+        # cannot recur for a single-scaffold roster.
+        self.assertEqual(_coverage_errors(payload), [])
+        self.assertEqual(stats["calls"], 4)
+
+    def test_no_companion_when_roster_has_a_runner(self) -> None:
+        with patch.object(
+            planner_module, "call_llm", side_effect=_clause_router
+        ), patch.object(
+            planner_module, "_record_planner_attempt", lambda **kw: None
+        ):
+            text, _stats = planner_module._two_pass_complete(
+                CLAUSE_PASS1,
+                settings=_settings(),
+                goal_text=None,
+                skeleton_phase=False,
+                phase="plan",
+                attempt=1,
+                clauses=CLAUSES,
+            )
+        payload = json.loads(text)
+        self.assertEqual(
+            [node["id"] for node in payload["nodes"]],
+            ["step_1", "step_2"],
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
