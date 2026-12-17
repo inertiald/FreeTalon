@@ -16968,16 +16968,37 @@ def _call_llm_with_repair(
             response_text = reformat_plan_output(
                 response_text, effective_settings, formatter
             )
-        if planner_schema_owned and clause_mode == "full":
+        if planner_schema_owned and (
+            clause_mode == "full" or attempt_phase == "replan_skeleton"
+        ):
             # Two-pass emission (2026-12-15): pass 1 is the
             # emission just received, under the strict envelope;
             # pass 2 completes its claw-conditional inputs and
             # criterion payloads per node under claw-specific
             # schemas and produces the plan's clause declarations
             # from the frozen list (2026-12-16), and the assembled
-            # text is what parse judges below. Delta replans
-            # (clause_mode="delta") and caller-schema calls never
-            # enter here.
+            # text is what parse judges below. Caller-schema calls
+            # never enter here.
+            # QUEUE #187: the re-plan skeleton path
+            # (attempt_phase="replan_skeleton", clause_mode="delta")
+            # enters for the per-node completion ONLY. The b1ac069
+            # batch measured why the delta exemption was wrong for
+            # this path: 204 of 204 replan_skeleton attempts were
+            # rejected, and 274 of 274 emitted bash nodes carried
+            # inputs={clauses} with NO command at all -- the strict
+            # grammar (#183) cannot require inputs.command (a
+            # claw-conditional field JSON Schema expresses only
+            # via if/then, which the GBNF conversion does not
+            # reliably support), so the command class the full-plan
+            # path closes with pass 2 stayed open here and the
+            # validator rejected every attempt after the fact.
+            # Clause completion does NOT extend to the delta: a
+            # delta coverage rule is the brief's required set, not
+            # the full frozen list, so clauses are passed only on
+            # the full-plan path -- a re-plan's declarations stay
+            # exactly as the strict grammar and the delta
+            # validators judge them. Other delta callers (not the
+            # re-plan skeleton) never enter here.
             response_text, pass_stats = _two_pass_complete(
                 response_text,
                 settings=effective_settings,
@@ -16985,7 +17006,7 @@ def _call_llm_with_repair(
                 skeleton_phase=is_skeleton_phase,
                 phase=attempt_phase,
                 attempt=attempt_no,
-                clauses=clauses,
+                clauses=clauses if clause_mode == "full" else None,
             )
             for key in two_pass_totals:
                 two_pass_totals[key] += pass_stats[key]
