@@ -13823,10 +13823,27 @@ def plan_envelope_schema(
     ``clause_ids`` names them (the registry injected as
     structured data, not prose). Clause COVERAGE stays a
     validator rule: no per-node grammar can express a cross-node
-    constraint. The default (non-strict) schema is unchanged —
-    the formatter pass and the delta-replan path keep it, since
-    both legitimately restate content whose contract fields may
-    already be settled elsewhere.
+    constraint. The default (non-strict) schema is unchanged --
+    the formatter pass keeps it, since it legitimately restates
+    content whose contract fields may already be settled
+    elsewhere.
+
+    QUEUE #183 (re-plan success slice 3): the delta-replan
+    SKELETON path now installs the strict variant too (see
+    _call_llm_with_repair). The e41f907 incumbent batch measured
+    why the old exemption was wrong for that path: across 52
+    parseable replan_skeleton attempts in 6 runs, 449 of 449
+    emitted nodes carried ONLY id/objective/hypothesis --
+    assigned_claw absent (the validator reads the absence as
+    the "" default) and criteria absent -- while the initial
+    strict-grammar pass-1 nodes were 21 of 21 complete. A delta
+    node does NOT inherit its claw or criteria from the node it
+    restates anywhere in code, and the re-plan prompt asks for
+    a full delta plan ("Keep file_path, depends_on, criteria,
+    and inputs.clauses as in a full delta plan"), so the fields
+    the validator requires must be grammar-required on this
+    path exactly as on the full-plan path. The formatter pass
+    and every non-replan delta caller keep the default schema.
     """
     # QUEUE #181 (re-plan success slice 2): ``cap_prose_fields``
     # types the caps the validator already enforces
@@ -16672,13 +16689,21 @@ def _call_llm_with_repair(
         # Planner contract hardening (2026-12-15): the full-plan
         # emission (clause_mode="full") installs the strict node
         # variant, with the frozen clause ids injected as the
-        # declaration enum — the 7e12949 product test's rejections
+        # declaration enum -- the 7e12949 product test's rejections
         # were empty-field collapses the loose envelope permits.
-        # Delta replans keep the envelope variant: a delta node
-        # restates an existing node and does not re-declare its
-        # full contract.
+        # QUEUE #183 (re-plan success slice 3): the re-plan
+        # skeleton (attempt_phase="replan_skeleton", clause_mode
+        # "delta") installs the strict variant too -- the e41f907
+        # batch's re-plan nodes were 449/449 missing assigned_claw
+        # and criteria under the loose envelope, and no code path
+        # inherits either field from the restated node, so the
+        # exemption's premise (fields settled elsewhere) does not
+        # hold on this path. Other delta callers keep the
+        # envelope variant exactly as before.
         strict_clause_ids: list[str] | None = None
-        if clause_mode == "full" and clauses:
+        if (
+            clause_mode == "full" or attempt_phase == "replan_skeleton"
+        ) and clauses:
             strict_clause_ids = [
                 str(clause["id"])
                 for clause in clauses
@@ -16687,7 +16712,10 @@ def _call_llm_with_repair(
         effective_settings = dataclass_replace(
             effective_settings,
             format_schema=plan_envelope_schema(
-                strict_nodes=clause_mode == "full",
+                strict_nodes=(
+                    clause_mode == "full"
+                    or attempt_phase == "replan_skeleton"
+                ),
                 clause_ids=strict_clause_ids,
                 # QUEUE #181: the re-plan skeleton call -- the one
                 # path whose measured degeneration loops inside an
