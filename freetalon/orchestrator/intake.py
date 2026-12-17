@@ -18,7 +18,7 @@ from .models import TaskIntent
 from .prompts import INTAKE_SYSTEM_PROMPT
 
 _OLLAMA_BASE_URL = "http://localhost:11434"
-_OLLAMA_MODEL = "gemma-3-abliterated:latest"
+_OLLAMA_MODEL = "bms2-s22:latest"
 _OPENAI_BASE_URL = "http://localhost:8000/v1"
 _OPENAI_MODEL = "gpt-4o-mini"
 # INTAKE #32: the default used to be 60.0s. The default model
