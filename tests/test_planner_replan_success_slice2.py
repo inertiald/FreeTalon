@@ -43,10 +43,13 @@ The slice: plan_envelope_schema(cap_prose_fields=True) types the
 validator's own caps (_PROSE_FIELD_CAPS / _ACCEPTANCE_ENTRY_CAP)
 into the schema as maxLength, and _call_llm_with_repair installs
 that variant ONLY for attempt_phase="replan_skeleton". Every
-other caller's schema is byte-identical to before. These tests
-pin the fixtures' shape, the schema variant, the default's
-unchanged shape, and the wiring (a healthy re-plan is accepted
-in exactly one call whose settings carry the capped schema).
+other caller's schema was byte-identical to before -- until
+QUEUE #184 sweep P2 made the caps the envelope default for ALL
+callers (see tests/test_sweep_p2_prose_caps_184.py); the
+default-shape test below now pins the P2 invariant. These tests
+pin the fixtures' shape, the schema variant, and the wiring
+(a healthy re-plan is accepted in exactly one call whose
+settings carry the capped schema).
 """
 
 from __future__ import annotations
@@ -191,13 +194,15 @@ class CappedSchemaTests(unittest.TestCase):
         )
 
     def test_default_schema_has_no_prose_maxlength(self) -> None:
-        # Every pre-existing caller keeps its exact schema shape:
-        # no maxLength appears on any prose field by default, in
-        # the strict variant, or in the contract re-ask variant.
+        # SUPERSEDED by QUEUE #184 sweep P2: the caps are now the
+        # envelope default on every variant (the audit named the
+        # uncapped full-plan / formatter / contract re-ask callers
+        # as the class this slice closes). The explicit opt-out
+        # cap_prose_fields=False keeps the pre-P2 shape.
         for schema in (
-            plan_envelope_schema(),
-            plan_envelope_schema(strict_nodes=True),
-            plan_envelope_schema(require_contract=True),
+            plan_envelope_schema(cap_prose_fields=False),
+            plan_envelope_schema(cap_prose_fields=False, strict_nodes=True),
+            plan_envelope_schema(cap_prose_fields=False, require_contract=True),
         ):
             props = _node_props(schema)
             self.assertNotIn("maxLength", props["objective"])

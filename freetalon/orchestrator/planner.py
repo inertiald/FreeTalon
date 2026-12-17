@@ -13736,7 +13736,7 @@ def plan_envelope_schema(
     require_contract: bool = False,
     strict_nodes: bool = False,
     clause_ids: Collection[str] | None = None,
-    cap_prose_fields: bool = False,
+    cap_prose_fields: bool = True,
 ) -> dict[str, Any]:
     """The plan envelope as a JSON Schema for Ollama's ``format``.
 
@@ -13854,9 +13854,17 @@ def plan_envelope_schema(
     # hypothesis: an unbounded string is grammar-legal, so neither
     # the prompt-stated caps (#179) nor the post-parse validator
     # could act before the string closed -- and it never closed
-    # (55k-85k chars, num_predict 16384). Installed only on the
-    # re-plan skeleton path (see _call_llm_with_repair); every
-    # other caller's schema is byte-identical to before.
+    # (55k-85k chars, num_predict 16384). Installed first only
+    # on the re-plan skeleton path (slice 2).
+    # QUEUE #184 sweep P2: the caps are now the envelope DEFAULT
+    # (cap_prose_fields=True), so every envelope caller -- full
+    # plan, initial skeleton, delta re-plan, formatter re-emission
+    # and the contract-constrained re-ask -- carries them, and a
+    # new caller inherits them at build time instead of crashing
+    # into the unbounded-string class on its own surface. The
+    # audit (emission-surface-sweep-2026-12-17) named exactly
+    # those uncapped callers; #179's prose-only caps had already
+    # failed standalone (b93c68b, 42/102) for this reason.
     _prose_max: dict[str, int] = (
         {
             "objective": _PROSE_FIELD_CAPS["objective"],
@@ -16858,12 +16866,13 @@ def _call_llm_with_repair(
                     or attempt_phase == "replan_skeleton"
                 ),
                 clause_ids=strict_clause_ids,
-                # QUEUE #181: the re-plan skeleton call -- the one
-                # path whose measured degeneration loops inside an
-                # unclosed prose string -- gets the validator's
-                # prose caps typed into its grammar (maxLength).
-                # Every other phase keeps the schema it had.
-                cap_prose_fields=attempt_phase == "replan_skeleton",
+                # QUEUE #181/#184-P2: every phase of this caller
+                # gets the validator's prose caps typed into its
+                # grammar (maxLength) -- the re-plan skeleton path
+                # measured the degeneration first, but the audit
+                # showed the same unbounded fields on the full-plan
+                # and skeleton phases of this same call.
+                cap_prose_fields=True,
             ),
             format_mode="schema",
         )
