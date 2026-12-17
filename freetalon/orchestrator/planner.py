@@ -23041,31 +23041,36 @@ def _replan_from_brief(
         prompt_context: str | None = None,
         prompt_inventory: str | None = None,
     ) -> str:
-        # No FIELD LENGTHS paragraph in this prompt: it is budgeted
-        # against the standing files the delta repairs (campaign
-        # build #9 asserts the prompt stays smaller than the file
-        # under repair, and the base prompt sits within a few dozen
-        # chars of that line). A field_too_long on this path gets
-        # the caps from the repair cycle's FIELD LENGTH block
-        # instead; the initial skeleton prompt states them up front.
+        # QUEUE #179: this prompt DOES carry the FIELD LENGTHS
+        # paragraph, reversing the build #9 omission. The 990f481
+        # batch (runs 13-18, 2026-12-16) showed why the repair-cycle
+        # channel cannot reach this path: every degenerate re-plan
+        # skeleton (51k-80k chars, 73-99% shingles) was a single
+        # node whose hypothesis string never closed -- the model
+        # expanded it into a rule-by-rule self-audit of the prompt's
+        # own rule inventory -- so no field_too_long rejection ever
+        # fired to carry the caps in. The initial skeleton prompt,
+        # which states the caps up front, accepted at 3.1-3.2k
+        # chars in the same runs. The caps text is the shared
+        # _prose_caps_contract_text(), so prompt and validator
+        # cannot drift.
         return (
             f"{context if prompt_context is None else prompt_context}{prompt_spec_section}{clauses_section}{inventory_section if prompt_inventory is None else prompt_inventory}\n\n{_format_brief_for_prompt(prompt_brief)}{prompt_diagnostics_block}{node_shape_block}\n\n"
             "Produce a NEW delta plan DAG for the brief above. Do NOT repeat, "
             "quote, or echo the brief — it is your input, not your output.\n"
             "\nSPLIT EMISSION (campaign build #9): emit the delta SKELETON "
-            "only. Do NOT include any file \"content\", \"edits\", or "
-            "\"anchor\" in any node — file payloads are requested "
-            "separately, one node at a time, after the skeleton is "
-            "accepted. For each scaffold/file_writer node, declare "
-            "inputs \"content_intent\": \"create\" for a NEW file (filled "
-            "with its full content), \"edit\" for an EXISTING file "
-            "(filled with scoped/anchored edits), or \"whole_file\" for "
-            "an existing file that must be rewritten whole (which "
-            "requires the overwrite_justification + impact-check pair "
-            "the modify rules demand). Keep each node's file_path, "
-            "depends_on, criteria, and inputs.clauses declarations "
-            "exactly as a full delta plan would carry them. Bash/command "
-            "nodes keep their command in the skeleton as usual.\n"
+            "only — no file \"content\", \"edits\", or \"anchor\" in any "
+            "node; payloads are filled after acceptance. "
+            "Scaffold/file_writer nodes declare inputs "
+            "\"content_intent\": \"create\" (NEW file), \"edit\" "
+            "(EXISTING file, scoped/anchored edits), or \"whole_file\" "
+            "(rewritten whole; requires the overwrite_justification + "
+            "impact-check pair). Keep file_path, depends_on, criteria, "
+            "and inputs.clauses as in a full delta plan; bash nodes "
+            "keep their command.\n"
+            "\nFIELD LENGTHS (hard limits): keep each node's "
+            f"{_prose_caps_contract_text()} -- no rule-by-rule "
+            "self-audit in skeleton fields.\n"
             f"{seed_block}"
             f"{shape_block}\n\n"
             "JSON Output:"
