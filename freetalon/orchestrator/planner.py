@@ -13736,6 +13736,7 @@ def plan_envelope_schema(
     require_contract: bool = False,
     strict_nodes: bool = False,
     clause_ids: Collection[str] | None = None,
+    cap_prose_fields: bool = False,
 ) -> dict[str, Any]:
     """The plan envelope as a JSON Schema for Ollama's ``format``.
 
@@ -13827,6 +13828,27 @@ def plan_envelope_schema(
     both legitimately restate content whose contract fields may
     already be settled elsewhere.
     """
+    # QUEUE #181 (re-plan success slice 2): ``cap_prose_fields``
+    # types the caps the validator already enforces
+    # (_PROSE_FIELD_CAPS / _ACCEPTANCE_ENTRY_CAP) into the schema
+    # as maxLength, so the decoder itself must close a prose
+    # string at its cap instead of looping inside it. The b93c68b
+    # batch's four degenerate re-plans all looped inside step_1's
+    # hypothesis: an unbounded string is grammar-legal, so neither
+    # the prompt-stated caps (#179) nor the post-parse validator
+    # could act before the string closed -- and it never closed
+    # (55k-85k chars, num_predict 16384). Installed only on the
+    # re-plan skeleton path (see _call_llm_with_repair); every
+    # other caller's schema is byte-identical to before.
+    _prose_max: dict[str, int] = (
+        {
+            "objective": _PROSE_FIELD_CAPS["objective"],
+            "hypothesis": _PROSE_FIELD_CAPS["hypothesis"],
+            "acceptance": _ACCEPTANCE_ENTRY_CAP,
+        }
+        if cap_prose_fields
+        else {}
+    )
     node_properties: dict[str, Any] = {
         "id": {"type": "string"},
         "objective": {"type": "string"},
@@ -13843,6 +13865,22 @@ def plan_envelope_schema(
         "max_retries": {"type": "integer"},
         "hypothesis": {"type": "string"},
     }
+    if _prose_max:
+        node_properties["objective"] = {
+            "type": "string",
+            "maxLength": _prose_max["objective"],
+        }
+        node_properties["hypothesis"] = {
+            "type": "string",
+            "maxLength": _prose_max["hypothesis"],
+        }
+        node_properties["acceptance"] = {
+            "type": "array",
+            "items": {
+                "type": "string",
+                "maxLength": _prose_max["acceptance"],
+            },
+        }
     node_required = ["id", "objective"]
     if strict_nodes:
         node_properties["assigned_claw"] = {
@@ -16651,6 +16689,12 @@ def _call_llm_with_repair(
             format_schema=plan_envelope_schema(
                 strict_nodes=clause_mode == "full",
                 clause_ids=strict_clause_ids,
+                # QUEUE #181: the re-plan skeleton call -- the one
+                # path whose measured degeneration loops inside an
+                # unclosed prose string -- gets the validator's
+                # prose caps typed into its grammar (maxLength).
+                # Every other phase keeps the schema it had.
+                cap_prose_fields=attempt_phase == "replan_skeleton",
             ),
             format_mode="schema",
         )
