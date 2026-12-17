@@ -185,6 +185,14 @@ class FillLoopIntegrationTests(unittest.TestCase):
         self.assertEqual(len(prompts), 4)
         self.assertIsInstance(exc, StalledFillError)
         self.assertEqual(exc.outcome, "stalled")
+        # Tracker #184 P3 note: the tracker is no longer
+        # re-minted on the strategy switch -- this count is now
+        # read off the SAME run-scoped tracker instance. It stays
+        # 2 because counts are per-fingerprint and the second
+        # strategy's stalled fingerprint is a distinct fingerprint
+        # reaching the cap on the shared tracker (attempt 4, as
+        # before); what P3 removes is the fresh budget, verified
+        # by the planner-source test in test_sweep_p3.
         self.assertEqual(exc.stagnation_count, 2)
         self.assertTrue(exc.fingerprint)
         self.assertEqual(

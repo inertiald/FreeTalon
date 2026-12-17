@@ -113,6 +113,8 @@ from .stagnation import (
     RepairStagnationTracker,
     StalledFillError,
     StalledRepairError,
+    RunStagnationBudget,
+    current_run_budget,
     fill_stagnation_enabled,
     fill_stagnation_limit,
     repair_fingerprint,
@@ -16596,6 +16598,7 @@ def _call_llm_with_repair(
     attempt_phase: str = "plan",
     test_suspect_files: dict[str, str] | None = None,
     clause_facts: Any = None,
+    run_budget: RunStagnationBudget | None = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Call the LLM and parse the plan, repairing rejected output.
 
@@ -16911,6 +16914,18 @@ def _call_llm_with_repair(
     # streak above resets on each alternation and cannot see a
     # cycle; see _signature_oscillation).
     signature_history: list[frozenset] = []
+    # Tracker #184 P3: when a run-scoped stagnation budget is in
+    # effect (an explicit run_budget, or the run scope opened by
+    # the loop), the oscillation detector's history IS the budget's
+    # history -- shared across every planning call in the run and
+    # never reset by a re-brief, a strategy switch, or a fresh
+    # invocation. Without a budget the per-call history is exactly
+    # the pre-P3 behaviour.
+    _run_budget = (
+        run_budget if run_budget is not None else current_run_budget()
+    )
+    if _run_budget is not None:
+        signature_history = _run_budget.signature_history  # type: ignore[assignment]
     # Repair stagnation (2026-11-29): behind
     # FREETALON_REPAIR_STAGNATION_ENABLED (default off), a
     # tracker fingerprints each failed attempt in this call
@@ -20243,9 +20258,17 @@ def _fill_node_payload(
                 if strategy == "whole_file"
                 else ("scoped_edits" if repair_patch else "edit")
             )
-            fill_stagnation_tracker = FillStagnationTracker(
-                limit=fill_stagnation_limit()
-            )
+            # Tracker #184 P3: the fill stagnation tracker is NOT
+            # re-minted here. Before P3 a strategy switch minted a
+            # fresh tracker (and the extended cap below), so each
+            # strategy carried its own budget and a fill could cycle
+            # strategies without ever exhausting a stagnation
+            # budget. The switch now counts against the SAME
+            # tracker: a second strategy that repeats the stalled
+            # fingerprint reaches the cap on the shared count and
+            # StalledFillError fires. The attempt-cap extension
+            # stays -- it is the total-work budget (#164's per-node
+            # escalation), not the stagnation budget.
             attempt_cap = max(
                 attempt_cap, attempt + _CONTENT_FILL_MAX_ATTEMPTS
             )

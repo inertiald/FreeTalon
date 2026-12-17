@@ -84,6 +84,7 @@ from .models import (
     PlanStatus,
     TaskIntent,
 )
+from .stagnation import run_stagnation_scope
 from .planner import (
     build_execution_plan,
     drain_pending_planner_attempts,
@@ -501,6 +502,30 @@ class LoopRunner:
     # ── Public entry points ──────────────────────────────────────────────
 
     def run_plan(
+        self,
+        plan: ExecutionPlan,
+        contract: GoalContract,
+        *,
+        run_id: str | None = None,
+        replan_fn: ReplanFn | None = None,
+        _resume_state: dict[str, Any] | None = None,
+    ) -> RunResult:
+        # Tracker #184 P3: one run-scoped stagnation budget for the
+        # whole run. Every planner invocation the run makes (initial
+        # re-plans, re-briefs, branch re-plans) counts its rejection
+        # signatures against this single non-resetting history, so
+        # an A/B/A/B oscillation split across invocations escalates
+        # instead of re-minting a fresh per-call budget each time.
+        with run_stagnation_scope():
+            return self._run_plan_in_scope(
+                plan,
+                contract,
+                run_id=run_id,
+                replan_fn=replan_fn,
+                _resume_state=_resume_state,
+            )
+
+    def _run_plan_in_scope(
         self,
         plan: ExecutionPlan,
         contract: GoalContract,

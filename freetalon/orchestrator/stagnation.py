@@ -62,6 +62,9 @@ import hashlib
 import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
+from typing import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Collection
 
@@ -310,6 +313,75 @@ class RepairStagnationTracker:
 
     def stalled(self, fp: RepairFingerprint) -> bool:
         return self.counts.get(fp.fingerprint, 0) >= self.limit
+
+
+# ---------------------------------------------------------------------------
+# Tracker #184 P3: run-scoped stagnation budget.
+#
+# Before P3 every budget on this surface was per-invocation:
+# RepairStagnationTracker was constructed inside each
+# _call_llm_with_repair call, the period-2 oscillation detector's
+# signature_history was a local list in that call, and the fill
+# tracker was re-minted on a strategy switch. A repair oscillation
+# split across planning calls (the fc338e1 batch shape: rejections
+# (clause_coverage, verify_command) alternating with (verify_command)
+# across successive re-plan invocations, 1,920-2,711s per run) never
+# accumulated four signatures in any single call, so no detector ever
+# fired on it. RunStagnationBudget is the shared, non-resetting home
+# for that state: one budget per run, carried across every planning
+# and fill invocation in the run via a context variable.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class RunStagnationBudget:
+    """Run-scoped, non-resetting stagnation state (tracker #184 P3).
+
+    ``signature_history`` is the period-2 oscillation detector's
+    input, shared across every ``_call_llm_with_repair`` invocation
+    in one run instead of being re-created per call. It is never
+    cleared, truncated, or re-minted inside a run: a strategy switch,
+    a re-brief, or a fresh planning call all keep counting against
+    the same history.
+    """
+
+    signature_history: list = field(default_factory=list)
+
+    def observe_signature(self, signature) -> None:
+        """Record one counted rejection signature, run-scoped."""
+        self.signature_history.append(signature)
+
+
+_RUN_STAGNATION_BUDGET: ContextVar = ContextVar(
+    "freetalon_run_stagnation_budget", default=None
+)
+
+
+def current_run_budget() -> "RunStagnationBudget | None":
+    """The run-scoped budget in effect, or None outside a run scope."""
+    return _RUN_STAGNATION_BUDGET.get()
+
+
+@contextmanager
+def run_stagnation_scope(
+    budget: "RunStagnationBudget | None" = None,
+) -> Iterator["RunStagnationBudget"]:
+    """Open the run scope that shares one stagnation budget.
+
+    Nested scopes reuse the budget already in effect (a re-brief or
+    a resumed run segment must not reset the history it inherits);
+    an explicit ``budget`` is used only when no scope is active.
+    """
+    existing = _RUN_STAGNATION_BUDGET.get()
+    if existing is not None:
+        yield existing
+        return
+    active = budget if budget is not None else RunStagnationBudget()
+    token = _RUN_STAGNATION_BUDGET.set(active)
+    try:
+        yield active
+    finally:
+        _RUN_STAGNATION_BUDGET.reset(token)
 
 
 class StalledRepairError(LLMResponseError):
