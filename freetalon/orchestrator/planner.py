@@ -122,6 +122,14 @@ from .stagnation import (
     repair_stagnation_enabled,
     repair_stagnation_limit,
 )
+from .localized_recovery import (
+    ACTION_BLOCKED,
+    ACTION_POLICY_SWITCH,
+    LocalizedRecoveryBlockedError,
+    RecoveryLedger,
+    joint_constraint_block,
+    localized_recovery_enabled,
+)
 from .models import ExecutionPlan, PlanNode, PlanStatus, TaskIntent
 from .substitutions import node_substitution_declaration
 from .prompts import (
@@ -14457,6 +14465,35 @@ def _oscillation_repair_error(
     )
 
 
+def _localized_recovery_blocked_error(
+    exc: LLMResponseError,
+    decision: Any,
+) -> LocalizedRecoveryBlockedError:
+    """The terminal exit a blocked recovery decision raises.
+
+    Localized recovery (2026-12-18, consultation 2026-12-17):
+    a rejection signature that returned after its policy switch
+    is not repaired again and not escalated into another
+    whole-plan re-emission asked in the same words -- the call
+    stops with the signature recorded as blocked, and the
+    run-level machinery decides the route change (rollback /
+    blocked status) from a named, structured failure.
+    """
+    codes = ", ".join(decision.joint_codes)
+    blocked = LocalizedRecoveryBlockedError(
+        "Localized recovery blocked: the rejection "
+        f"({codes}) returned after its policy switch "
+        f"({decision.reason}) -- the same repair is not asked "
+        "again, and this planning call stops instead of "
+        "spending its remaining repairs re-emitting the whole "
+        f"plan against a closed route. Last rejection: {exc}",
+        decision=decision,
+    )
+    return _attach_plan_errors(
+        blocked, getattr(exc, "plan_errors", None) or []
+    )
+
+
 def _rejection_error_dicts(exc: BaseException) -> list[dict[str, Any]]:
     """A rejection exception as plain record dicts for the trail.
 
@@ -16971,6 +17008,18 @@ def _call_llm_with_repair(
         if repair_stagnation_enabled()
         else None
     )
+    # Localized recovery (2026-12-18, consultation 2026-12-17):
+    # behind FREETALON_LOCALIZED_RECOVERY_ENABLED (default off),
+    # a ledger observes this call's counted rejection signatures
+    # and owns the repair policy over them (localized_recovery.py).
+    # Flag off, the ledger is None and nothing in this loop
+    # changes. The joint-constraint block a policy switch arms is
+    # sticky for the rest of the call: the constraints it names
+    # stay jointly binding on every later repair in the call.
+    recovery_ledger = (
+        RecoveryLedger() if localized_recovery_enabled() else None
+    )
+    recovery_block = ""
     # Seed with approaches rejected in an earlier planning call, in
     # order, deduplicated — the first repair prompt of this call already
     # names them (retry #20).
@@ -17361,7 +17410,30 @@ def _call_llm_with_repair(
                     oscillation = _signature_oscillation(
                         signature_history
                     )
-                    if oscillation is not None:
+                    if recovery_ledger is not None:
+                        # Localized recovery (2026-12-18): the
+                        # ledger's policy governs this round. A
+                        # policy switch replaces the oscillation
+                        # raise -- the switch IS the productive
+                        # exit: the next repair prompt carries
+                        # both constraints jointly and is told to
+                        # change only the named nodes. A blocked
+                        # decision stops the call rather than
+                        # spending a repair on a closed route.
+                        decision = recovery_ledger.observe(signature)
+                        if decision.action == ACTION_BLOCKED:
+                            raise _localized_recovery_blocked_error(
+                                exc, decision
+                            ) from exc
+                        if decision.action == ACTION_POLICY_SWITCH:
+                            recovery_block = joint_constraint_block(
+                                decision
+                            )
+                        elif oscillation is not None:
+                            raise _oscillation_repair_error(
+                                exc, oscillation[0], oscillation[1]
+                            ) from exc
+                    elif oscillation is not None:
                         raise _oscillation_repair_error(
                             exc, oscillation[0], oscillation[1]
                         ) from exc
@@ -17571,6 +17643,7 @@ def _call_llm_with_repair(
                 grounding_block = ""
                 existence_block = ""
                 anchoring_block = ""
+                recovery_block = ""
                 skeleton_block = ""
                 contract_block = ""
                 clauses_block = ""
@@ -17614,6 +17687,7 @@ def _call_llm_with_repair(
                 f"{path_redirect_block}"
                 f"{existence_block}"
                 f"{anchoring_block}"
+                f"{recovery_block}"
                 f"\nNODE SHAPE — {_NODE_SHAPE_EXAMPLE}\n"
                 f"{skeleton_block}\n"
                 "Return ONLY a corrected JSON object with a \"nodes\" array that "
