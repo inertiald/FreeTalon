@@ -40,8 +40,10 @@ def response_repetition_detail(text: str) -> str | None:
 
     Character-shingle census over the raw reply: the fraction of
     shingle positions whose 240-char shingle occurs at least
-    _REPETITION_MIN_SHINGLE_REPEATS times. Callers run it on
-    replies that already failed to parse — never on the happy path.
+    _REPETITION_MIN_SHINGLE_REPEATS times. The planner/intake
+    callers run it on replies that already failed to parse; the
+    #184 P5 seams run it on EVERY reply through
+    response_repetition_census below.
     """
     if len(text) < _REPETITION_MIN_RESPONSE_CHARS:
         return None
@@ -67,3 +69,39 @@ def response_repetition_detail(text: str) -> str | None:
         f"repeat at least {_REPETITION_MIN_SHINGLE_REPEATS} times "
         f"(the worst shingle repeats {worst_count} times)"
     )
+
+
+#: The attempt-record / decline prefix a P5 census rejection
+#: carries. The stable "repetition_census:" prefix is the
+#: counting key for the unconstrained seams, on the stagnation
+#: note-prefix precedent in stagnation.py.
+REPETITION_CENSUS_PREFIX = "repetition_census:"
+
+
+def response_repetition_census(text: str, surface: str) -> str | None:
+    """Shared post-emission repetition census (tracker #184 P5).
+
+    The deliberately-unconstrained seams -- local repair (#15),
+    scoped-edit repair (#16), llm_synthesis (#19), and bootstrap
+    codegen (#20) in the #184 audit -- carry no grammar, by a
+    documented design reason (a grammar would corrupt code/edit
+    payloads). Before P5 they also carried NO repetition census:
+    response_repetition_detail was consulted only on replies that
+    had already failed to parse (planner parse, intake), so a
+    degenerate loop that happened to extract/parse -- or that a
+    seam returned raw as its result -- passed silently.
+
+    This is the one shared census every such seam calls on EVERY
+    response, happy path included, so a new unconstrained surface
+    inherits the discipline by calling this function at build
+    time. It reuses the existing census and thresholds unchanged;
+    P5 installs the census on the seams, it does not re-tune it.
+
+    Returns None for a clean response, else a census detail
+    string prefixed for counting:
+    "repetition_census:[<surface>] <detail>".
+    """
+    detail = response_repetition_detail(text)
+    if detail is None:
+        return None
+    return f"{REPETITION_CENSUS_PREFIX}[{surface}] {detail}"

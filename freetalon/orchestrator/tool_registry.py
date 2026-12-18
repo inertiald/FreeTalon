@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from .intake import LLMSettings, call_llm
+from .llm_guards import response_repetition_census
 
 AsyncHandler = Callable[[dict[str, Any]], Coroutine[Any, Any, dict[str, Any]]]
 
@@ -712,6 +713,19 @@ class ToolRegistry:
             summary = await asyncio.to_thread(
                 call_llm, system_prompt, user_prompt, synthesis_settings
             )
+            # #184 P5: shared post-emission census on EVERY
+            # response -- this unconstrained seam previously
+            # returned a degenerate loop raw as a successful
+            # synthesis. A census hit is a rejected result, not
+            # a summary.
+            census = response_repetition_census(summary, "llm_synthesis")
+            if census is not None:
+                return {
+                    "status": "rejected",
+                    "summary": "",
+                    "metrics": {"summary_chars": 0},
+                    "repetition": census,
+                }
             print(f"\n--- SYNTHESIS RESULT ---\n{summary}\n------------------------\n")
             # Report a measurable metric: a plan can assert summary_chars >= 1
             # to prove text was produced (content quality stays the LLM's job).

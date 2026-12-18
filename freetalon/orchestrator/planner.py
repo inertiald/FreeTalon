@@ -60,6 +60,7 @@ from .scoped_edits import (
     parse_scoped_edits,
     python_syntax_error,
 )
+from .llm_guards import response_repetition_census as _response_repetition_census
 from .llm_guards import response_repetition_detail as _response_repetition_detail
 from .intake import (
     PLANNER_NUM_CTX,
@@ -24476,6 +24477,25 @@ def _try_local_repair(
     # before — now with both responses on record.
     seam_target = f"{target.target_path}::{target.qualified_name}"
     response = call_llm(system_prompt, user_prompt, settings=effective)
+    # #184 P5: the shared post-emission census runs on EVERY
+    # response on this unconstrained seam, before extraction --
+    # a looped definition that extracted cleanly was previously
+    # invisible here. A census hit declines without a re-ask:
+    # the re-ask exists for shape failures, and a degenerate
+    # loop is a degeneration failure, not a shape failure.
+    census = _response_repetition_census(response, "local_repair")
+    if census is not None:
+        _record_seam_attempt(
+            seam="local_repair",
+            attempt=1,
+            outcome="rejected",
+            response_text=response,
+            decline_reason="repetition_census",
+            plan_id=plan.plan_id,
+            plan_version=brief.get("plan_version"),
+            target=seam_target,
+        )
+        return decline("repetition_census", census)
     extracted = _extract_repaired_definition(response, target.qualified_name)
     _record_seam_attempt(
         seam="local_repair",
@@ -24503,6 +24523,20 @@ def _try_local_repair(
             + _local_repair_shape_repair_block(target),
             settings=effective,
         )
+        census = _response_repetition_census(response, "local_repair")
+        if census is not None:
+            _record_seam_attempt(
+                seam="local_repair",
+                attempt=2,
+                outcome="rejected",
+                response_text=response,
+                decline_reason="repetition_census",
+                shape_repair=True,
+                plan_id=plan.plan_id,
+                plan_version=brief.get("plan_version"),
+                target=seam_target,
+            )
+            return decline("repetition_census", census)
         extracted = _extract_repaired_definition(
             response, target.qualified_name
         )
@@ -25543,6 +25577,22 @@ def _try_scoped_edit_repair(
     # attempting it.
     seam_target = ", ".join(target.relative_path for target in targets)
     response = call_llm(system_prompt, user_prompt, settings=effective)
+    # #184 P5: shared post-emission census on EVERY response,
+    # before section parsing (see _try_local_repair) -- a looped
+    # response declines as repetition_census, with no re-ask.
+    census = _response_repetition_census(response, "scoped_edit")
+    if census is not None:
+        _record_seam_attempt(
+            seam="scoped_edit",
+            attempt=1,
+            outcome="rejected",
+            response_text=response,
+            decline_reason="repetition_census",
+            plan_id=plan.plan_id,
+            plan_version=brief.get("plan_version"),
+            target=seam_target,
+        )
+        return decline("repetition_census", census)
     sections, problem = _scoped_edit_sections(response, targets)
     if sections is None and _is_fabricated_error_body(response):
         problem = "error_body"
@@ -25568,6 +25618,20 @@ def _try_scoped_edit_repair(
             + _scoped_edit_shape_repair_block(problem, targets),
             settings=effective,
         )
+        census = _response_repetition_census(response, "scoped_edit")
+        if census is not None:
+            _record_seam_attempt(
+                seam="scoped_edit",
+                attempt=2,
+                outcome="rejected",
+                response_text=response,
+                decline_reason="repetition_census",
+                shape_repair=True,
+                plan_id=plan.plan_id,
+                plan_version=brief.get("plan_version"),
+                target=seam_target,
+            )
+            return decline("repetition_census", census)
         sections, problem = _scoped_edit_sections(response, targets)
         if sections is None and _is_fabricated_error_body(response):
             problem = "error_body"

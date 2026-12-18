@@ -15,6 +15,7 @@ from freetalon.orchestrator.ecu import register_ecu_claws
 from freetalon.orchestrator.claws.fleet import register_fleet_claw
 from freetalon.orchestrator.tool_scaffolder import ToolScaffolder
 from freetalon.orchestrator.intake import LLMSettings, call_llm
+from freetalon.orchestrator.llm_guards import response_repetition_census
 
 _BOOTSTRAP_ENV_VAR = "FREETALON_BOOTSTRAPPED"
 
@@ -52,9 +53,16 @@ Return ONLY valid Python code containing the function definition."""
         codegen_settings = dataclass_replace(
             LLMSettings.from_env(), format_mode="unconstrained"
         )
-        return call_llm(
+        response = call_llm(
             "You are a Python code generator.", prompt, settings=codegen_settings
         )
+        # #184 P5: shared post-emission census on EVERY response --
+        # this unconstrained backend previously handed a degenerate
+        # loop to the scaffolder as the proposed handler content.
+        census = response_repetition_census(response, "bootstrap_codegen")
+        if census is not None:
+            raise ValueError(census)
+        return response
 
     # Absolute quarantine dir under the workspace: the relative default
     # ("generated/proposed_tools") always resolves under the cwd, and the
