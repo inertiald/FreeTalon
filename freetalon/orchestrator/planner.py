@@ -17016,10 +17016,34 @@ def _call_llm_with_repair(
     # changes. The joint-constraint block a policy switch arms is
     # sticky for the rest of the call: the constraints it names
     # stay jointly binding on every later repair in the call.
-    recovery_ledger = (
-        RecoveryLedger() if localized_recovery_enabled() else None
-    )
+    # Run-scoped ledger (2026-12-18 slice 2): when a run budget is
+    # in effect, the ledger lives on it -- one ledger per loop run,
+    # carried across planning calls via the same channel that
+    # carries signature_history above, never rebuilt per call.
+    # Without a run budget the per-call ledger is exactly the
+    # pre-slice behaviour. Flag off, no ledger is created or
+    # consulted and the budget fields stay untouched.
+    recovery_ledger = None
     recovery_block = ""
+    if localized_recovery_enabled():
+        if _run_budget is not None:
+            if _run_budget.recovery_ledger is None:
+                _run_budget.recovery_ledger = RecoveryLedger()
+            recovery_ledger = _run_budget.recovery_ledger
+            recovery_block = _run_budget.recovery_block or ""
+            if _run_budget.recovery_blocked is not None:
+                # This run already blocked on this route: do not
+                # spend another LLM call re-briefing it.
+                _prior = _run_budget.recovery_blocked
+                raise LocalizedRecoveryBlockedError(
+                    "Localized recovery blocked: this run already "
+                    "reached a blocked decision for the oscillating "
+                    "rejection route (run-scoped ledger); the same "
+                    "repair is not asked again in this run.",
+                    decision=_prior if hasattr(_prior, "action") else None,
+                )
+        else:
+            recovery_ledger = RecoveryLedger()
     # Seed with approaches rejected in an earlier planning call, in
     # order, deduplicated — the first repair prompt of this call already
     # names them (retry #20).
@@ -17422,6 +17446,8 @@ def _call_llm_with_repair(
                         # spending a repair on a closed route.
                         decision = recovery_ledger.observe(signature)
                         if decision.action == ACTION_BLOCKED:
+                            if _run_budget is not None:
+                                _run_budget.recovery_blocked = decision
                             raise _localized_recovery_blocked_error(
                                 exc, decision
                             ) from exc
@@ -17429,6 +17455,8 @@ def _call_llm_with_repair(
                             recovery_block = joint_constraint_block(
                                 decision
                             )
+                            if _run_budget is not None:
+                                _run_budget.recovery_block = recovery_block
                         elif oscillation is not None:
                             raise _oscillation_repair_error(
                                 exc, oscillation[0], oscillation[1]

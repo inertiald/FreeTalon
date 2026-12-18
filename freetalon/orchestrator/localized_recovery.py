@@ -151,11 +151,15 @@ class RecoveryDecision:
 
 @dataclass
 class RecoveryLedger:
-    """Per-episode rejection-signature policy state.
+    """Rejection-signature policy state for one recovery episode.
 
     ``observe`` is called once per counted rejection signature,
     in order. The ledger never forgets within its episode: a
     signature's occurrence count and switch state only grow.
+    Since 2026-12-18 (slice 2) the planner carries ONE ledger
+    per loop run on the run-scoped stagnation budget, so the
+    episode is the run, not a single planning call; without a
+    run budget the ledger is per planning call, as before.
     """
 
     history: list = field(default_factory=list)

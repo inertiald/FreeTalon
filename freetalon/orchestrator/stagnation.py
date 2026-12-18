@@ -346,6 +346,22 @@ class RunStagnationBudget:
     """
 
     signature_history: list = field(default_factory=list)
+    # Localized recovery run-scoping (2026-12-18): the RecoveryLedger
+    # for this run, carried on this same budget so it survives every
+    # planning call / re-brief in the run exactly as signature_history
+    # does. Typed as Any: localized_recovery imports normalize_delta
+    # from this module, so importing the ledger class here would be
+    # circular. The planner creates it lazily on first flag-on use.
+    recovery_ledger: Any = None
+    # The blocked decision/exception text once the run-scoped ledger
+    # has returned blocked, or None. Once set, no further planning
+    # call in this run re-briefs that branch: the planner re-raises
+    # blocked immediately and the loop closes the branch.
+    recovery_blocked: Any = None
+    # The joint-constraint prompt block armed by the latest policy
+    # switch in this run (sticky across planning calls, as it was
+    # sticky within one call before run-scoping).
+    recovery_block: str = ""
 
     def observe_signature(self, signature) -> None:
         """Record one counted rejection signature, run-scoped."""

@@ -85,6 +85,7 @@ from .models import (
     TaskIntent,
 )
 from .stagnation import run_stagnation_scope
+from .localized_recovery import LocalizedRecoveryBlockedError
 from .planner import (
     build_execution_plan,
     drain_pending_planner_attempts,
@@ -149,6 +150,35 @@ def _replan_repetition_failure(exc: BaseException) -> bool:
     """
     text = str(exc)
     return "response_repetitive" in text or "degenerated into repetition" in text
+
+
+def _is_localized_blocked(exc: BaseException) -> bool:
+    """True when a re-planner failure is a localized-recovery blocked.
+
+    Run-scoped blocked wiring (2026-12-18): a blocked decision is
+    terminal for its branch -- it is not re-briefable while budget
+    remains (that re-brief into a fresh ledger was the runs 5/6
+    leak at e23e417). Detection keys on the structured class /
+    outcome, with the message as fallback for wrapped errors.
+    """
+    return (
+        isinstance(exc, LocalizedRecoveryBlockedError)
+        or getattr(exc, "outcome", None) == "blocked"
+        or "Localized recovery blocked" in str(exc)
+    )
+
+
+def _replan_failure_class(escalation: str | None) -> str:
+    """The closure failure class for a re-plan escalation string.
+
+    A blocked re-plan closes its branch with failure_class
+    "blocked", distinct from "replan_failed" and from the judge's
+    "timeout_retries_exhausted", so the terminal record can carry
+    the blocked classification.
+    """
+    if escalation and escalation.startswith("blocked:"):
+        return "blocked"
+    return "replan_failed"
 
 # Campaign build #18: a produced file larger than this is not
 # snapshotted into the run record (its version simply cannot be
@@ -1201,12 +1231,13 @@ class LoopRunner:
                     progressed=entry["branch_progressed"],
                 )
                 if _replan_escalation is not None:
+                    _fc = _replan_failure_class(_replan_escalation)
                     branch_causes[entry_branch] = {
-                        "cause": "replan_failed",
+                        "cause": _fc,
                         "detail": _replan_escalation,
                     }
                     _persist_state()
-                    return "closed", ("replan_failed", _replan_escalation)
+                    return "closed", (_fc, _replan_escalation)
             rejection = judge.validate_delta_plan(
                 brief,
                 new_nodes,
@@ -1304,12 +1335,13 @@ class LoopRunner:
                         progressed=entry["branch_progressed"],
                     )
                     if _replan_escalation is not None:
+                        _fc = _replan_failure_class(_replan_escalation)
                         branch_causes[entry_branch] = {
-                            "cause": "replan_failed",
+                            "cause": _fc,
                             "detail": _replan_escalation,
                         }
                         _persist_state()
-                        return "closed", ("replan_failed", _replan_escalation)
+                        return "closed", (_fc, _replan_escalation)
                     rejection = judge.validate_delta_plan(
                         brief,
                         new_nodes,
@@ -5140,6 +5172,15 @@ class LoopRunner:
                     # re-plan; no re-brief unit is spent re-asking
                     # the identical prompt (see the helper above).
                     return None, f"re-planner failed: {exc}"
+                if _is_localized_blocked(exc):
+                    # Run-scoped blocked (2026-12-18): the ledger
+                    # has closed this route for the run; no re-brief
+                    # unit is spent and no further planning call is
+                    # made for this branch. The "blocked:" prefix
+                    # lets the caller close the branch with the
+                    # blocked classification (see
+                    # _replan_failure_class).
+                    return None, f"blocked: re-planner failed: {exc}"
                 if branch_key is not None:
                     if (
                         judge.replans_by_branch.get(branch_key, 0)

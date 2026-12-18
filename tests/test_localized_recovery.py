@@ -49,7 +49,12 @@ from freetalon.orchestrator.localized_recovery import (
     partition_locked,
     signature_key,
 )
+from freetalon.orchestrator import loop as loop_module
 from freetalon.orchestrator.models import PlanStatus, TaskIntent
+from freetalon.orchestrator.stagnation import (
+    RunStagnationBudget,
+    run_stagnation_scope,
+)
 
 SETTINGS = LLMSettings(
     backend="mock", base_url="http://localhost:11434", model="test"
@@ -365,6 +370,198 @@ class TestPlannerWiring(unittest.TestCase):
         self.assertTrue(
             any("POLICY SWITCH" in call for call in driver.calls)
         )
+
+
+# ── run-scoped ledger + run-level blocked (slice 2, 2026-12-18) ──
+
+
+class TestRunScopedLedger(unittest.TestCase):
+    """Named shapes (i)-(iii) from the flag-ON diagnosis at e23e417.
+
+    Runs 5/6 shape: the A/B oscillation is split across SEPARATE
+    planning calls in one run (max_repairs=1, so each call makes
+    exactly two attempts and exhausts its own per-call budget).
+    Per-call ledgers never completed switch->blocked; the
+    run-scoped ledger must.
+    """
+
+    def setUp(self):
+        self.addCleanup(
+            planner_module.drain_pending_planner_attempts,
+            lambda record: None,
+        )
+        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+        if self._saved is not None:
+            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
+
+    def _intent(self):
+        return TaskIntent(
+            goal="Run the pairing smoke check", project_type="general"
+        )
+
+    def test_oscillation_across_two_calls_completes_switch_then_blocked(self):
+        # (i) Call 1: A, B. Call 2: A, B (A/B/A/B completes in the
+        # run ledger -> policy switch). Call 3: A returns after its
+        # switch -> blocked, on its FIRST attempt.
+        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
+        driver = _PlanDriver(
+            [
+                _bash_dag(GLUED_A),
+                _bash_dag(GLUED_B),
+                _bash_dag(GLUED_A),
+                _bash_dag(GLUED_B),
+                _bash_dag(GLUED_A),
+            ]
+        )
+        budget = RunStagnationBudget()
+        with mock.patch.object(planner_module, "call_llm", driver):
+            with run_stagnation_scope(budget):
+                first = planner_module.plan_task_intent(
+                    self._intent(), settings=SETTINGS, max_repairs=1
+                )
+                second = planner_module.plan_task_intent(
+                    self._intent(), settings=SETTINGS, max_repairs=1
+                )
+                third = planner_module.plan_task_intent(
+                    self._intent(), settings=SETTINGS, max_repairs=1
+                )
+        for plan in (first, second):
+            self.assertEqual(plan.status, PlanStatus.FAILED)
+            self.assertNotEqual(
+                plan.metadata["planning_failure"]["error_type"],
+                "LocalizedRecoveryBlockedError",
+            )
+        self.assertEqual(third.status, PlanStatus.FAILED)
+        stamp = third.metadata["planning_failure"]
+        self.assertEqual(stamp["error_type"], "LocalizedRecoveryBlockedError")
+        self.assertIn("blocked", stamp["error"])
+        # 2 + 2 + 1 LLM calls: blocked fired on call 3's first
+        # rejection, not after another whole repair cycle.
+        self.assertEqual(len(driver.calls), 5)
+        # The ledger is the budget's single run-scoped instance and
+        # the blocked decision is recorded on the budget.
+        self.assertIsNotNone(budget.recovery_ledger)
+        self.assertIsNotNone(budget.recovery_blocked)
+        self.assertTrue(
+            any("POLICY SWITCH" in call for call in driver.calls)
+        )
+
+    def test_blocked_decision_stops_further_rebriefs(self):
+        # (ii) planner level: after blocked, a further planning
+        # call in the same run raises blocked WITHOUT any LLM call.
+        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
+        driver = _PlanDriver(
+            [
+                _bash_dag(GLUED_A),
+                _bash_dag(GLUED_B),
+                _bash_dag(GLUED_A),
+                _bash_dag(GLUED_B),
+                _bash_dag(GLUED_A),
+            ]
+        )
+        budget = RunStagnationBudget()
+        with mock.patch.object(planner_module, "call_llm", driver):
+            with run_stagnation_scope(budget):
+                for _ in range(3):
+                    planner_module.plan_task_intent(
+                        self._intent(), settings=SETTINGS, max_repairs=1
+                    )
+                calls_at_blocked = len(driver.calls)
+                fourth = planner_module.plan_task_intent(
+                    self._intent(), settings=SETTINGS, max_repairs=1
+                )
+        self.assertEqual(len(driver.calls), calls_at_blocked)
+        self.assertEqual(
+            fourth.metadata["planning_failure"]["error_type"],
+            "LocalizedRecoveryBlockedError",
+        )
+
+    def test_loop_rebrief_does_not_respend_on_blocked(self):
+        # (ii) loop level: _replan_with_rebrief returns the blocked
+        # escalation immediately -- one replan call, no re-brief
+        # unit charged -- and the closure class is "blocked",
+        # distinct from "replan_failed"/"timeout_retries_exhausted".
+        calls = []
+
+        def replan(brief):
+            calls.append(brief)
+            raise LocalizedRecoveryBlockedError(
+                "Localized recovery blocked: the rejection "
+                "(clause_coverage, verify_command) returned after "
+                "its policy switch"
+            )
+
+        class _Progress:
+            def note_replan(self, progressed):
+                raise AssertionError("re-brief unit must not be charged")
+
+            def note_branch_replan(self, branch, progressed):
+                raise AssertionError("re-brief unit must not be charged")
+
+        class _Budget:
+            max_replans = 3
+
+        class _Judge:
+            replans_used = 0
+            replans_by_branch: dict = {}
+            budget = _Budget()
+            progress = _Progress()
+
+        runner = object.__new__(loop_module.LoopRunner)
+        runner._audit_logger = None
+        nodes, escalation = runner._replan_with_rebrief(
+            replan, {}, _Judge(),
+            run_id="run-test", plan_id="plan-test", version=1,
+            progressed=False,
+        )
+        self.assertIsNone(nodes)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(escalation.startswith("blocked:"))
+        self.assertEqual(_Judge.replans_used, 0)
+        self.assertEqual(
+            loop_module._replan_failure_class(escalation), "blocked"
+        )
+        self.assertEqual(
+            loop_module._replan_failure_class("re-planner failed: x"),
+            "replan_failed",
+        )
+        self.assertNotEqual(
+            loop_module._replan_failure_class(escalation),
+            "timeout_retries_exhausted",
+        )
+
+    def test_flag_off_ledger_never_consulted(self):
+        # (iii) Flag off in a run scope: the budget's ledger fields
+        # stay untouched and the pre-slice oscillation escalation
+        # (driven by the shared signature history) is unchanged.
+        driver = _PlanDriver(
+            [
+                _bash_dag(GLUED_A),
+                _bash_dag(GLUED_B),
+                _bash_dag(GLUED_A),
+                _bash_dag(GLUED_B),
+                _bash_dag(GLUED_A),
+            ]
+        )
+        budget = RunStagnationBudget()
+        with mock.patch.object(planner_module, "call_llm", driver):
+            with run_stagnation_scope(budget):
+                planner_module.plan_task_intent(
+                    self._intent(), settings=SETTINGS, max_repairs=1
+                )
+                second = planner_module.plan_task_intent(
+                    self._intent(), settings=SETTINGS, max_repairs=1
+                )
+        self.assertIsNone(budget.recovery_ledger)
+        self.assertIsNone(budget.recovery_blocked)
+        self.assertEqual(budget.recovery_block, "")
+        stamp = second.metadata["planning_failure"]
+        self.assertEqual(stamp["error_type"], "StuckRepairError")
+        self.assertIn("oscillating", stamp["error"])
 
 
 if __name__ == "__main__":
