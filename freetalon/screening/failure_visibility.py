@@ -23,21 +23,28 @@ changes planner, repair, judge, or scoring behaviour.
 
 Classification precedence (first match wins):
 
-1. ``timeout_retries_exhausted`` -- any escalation / decision /
+1. ``blocked`` -- any escalation / decision / detail text
+   naming a localized-recovery blocked closure ("Localized
+   recovery blocked", "blocked: re-planner failed", or a
+   ``cause="blocked"`` evidence shape). Checked before the
+   timeout class: a timeout conversion in an early version's
+   decision history is historical, while a blocked closure is
+   the terminal outcome of the run (0342cd9 batch, 2026-12-18).
+2. ``timeout_retries_exhausted`` -- any escalation / decision /
    detail text naming that judge failure class, or its reason
    text ("timed-out nodes exhausted their retries"). This is
    checked before the later stall / budget classes because a
    converted timeout escalation is the root cause of the
    stall that ends such a run (59257df runs 5-6).
-2. ``test-failure`` -- the external score itself reports failed
+3. ``test-failure`` -- the external score itself reports failed
    or errored tests.
-3. ``judge-inconclusive`` -- the goal verdict is INCONCLUSIVE
+4. ``judge-inconclusive`` -- the goal verdict is INCONCLUSIVE
    with no timeout evidence and no failing tests.
-4. Any other known judge failure class named in the outcome
+5. Any other known judge failure class named in the outcome
    (``replan_budget_spent``, ``stalled``, ``wall_clock``,
    ``missing_tool``, ``unmeasurable``, ``environment``,
    ``plan_state``).
-5. ``plan-failed`` -- a FAILED/INCONCLUSIVE plan with no more
+6. ``plan-failed`` -- a FAILED/INCONCLUSIVE plan with no more
    specific evidence available.
 
 COMPLETED plans keep the historical shape exactly -- both
@@ -63,6 +70,7 @@ from typing import Any, Iterable, Optional
 # goal detail. Ordered only for deterministic scanning; the
 # timeout class is handled explicitly before this list.
 KNOWN_FAILURE_CLASSES = (
+    "blocked",
     "timeout_retries_exhausted",
     "replan_budget_spent",
     "stalled",
@@ -73,6 +81,13 @@ KNOWN_FAILURE_CLASSES = (
     "plan_state",
 )
 
+_BLOCKED_TEXT_MARKERS = (
+    "localized recovery blocked",
+    "blocked: re-planner failed",
+    'cause="blocked"',
+    "cause='blocked'",
+)
+
 _TIMEOUT_TEXT_MARKERS = (
     "timeout_retries_exhausted",
     "timed-out nodes exhausted their retries",
@@ -81,6 +96,7 @@ _TIMEOUT_TEXT_MARKERS = (
 
 LABEL_FLAG_MISLABELLED = "MISLABELLED"
 
+FAILURE_CLASSIFICATION_BLOCKED = "blocked"
 FAILURE_CLASSIFICATION_TIMEOUT = "timeout_retries_exhausted"
 FAILURE_CLASSIFICATION_TEST_FAILURE = "test-failure"
 FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE = "judge-inconclusive"
@@ -163,7 +179,11 @@ def failure_record_fragment(
     texts = _outcome_texts(escalation, goal_detail, decision_history)
     joined = "\n".join(texts).lower()
 
-    if any(marker in joined for marker in _TIMEOUT_TEXT_MARKERS):
+    if any(marker in joined for marker in _BLOCKED_TEXT_MARKERS) or any(
+        text.strip().lower() == FAILURE_CLASSIFICATION_BLOCKED for text in texts
+    ):
+        classification = FAILURE_CLASSIFICATION_BLOCKED
+    elif any(marker in joined for marker in _TIMEOUT_TEXT_MARKERS):
         classification = FAILURE_CLASSIFICATION_TIMEOUT
     elif failed_tests or error_tests:
         classification = FAILURE_CLASSIFICATION_TEST_FAILURE

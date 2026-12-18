@@ -119,6 +119,72 @@ class FailureVisibilityTests(unittest.TestCase):
         self.assertIsNone(record["failure_classification"])
         self.assertIsNone(record["classification_notes"])
 
+    def test_blocked_beats_timeout_text_in_decision_history(self):
+        # Verbatim shape (i) from the 0342cd9 run-scoped batch
+        # (diagnosis 2026-12-18, run 1): branches closed blocked,
+        # but decision_history still carries the stale timeout
+        # escalation-conversion text, and the score is 16/17 with
+        # 1 error test. Today: timeout_retries_exhausted.
+        score = {
+            "total": 17, "passed": 16,
+            "failed_tests": [],
+            "error_tests": ["test_notes.NotesChangeTests.test_bulk"],
+        }
+        fragment = failure_record_fragment(
+            "PlanStatus.FAILED",
+            goal_verdict="FAIL",
+            escalation=(
+                "escalated: multiple branches failed: node-1 "
+                "(blocked: re-planner failed: Localized recovery "
+                "blocked: the rejection (clause_coverage, "
+                "verify_command) returned after its policy switch "
+                "(the A/B oscillation completed again after its "
+                "policy switch; the joint repair did not break "
+                "the cycle)"
+            ),
+            decision_history=[
+                {
+                    "version": 1,
+                    "decision": "replan",
+                    "reason": "escalation converted to re-plan: "
+                    "timed-out nodes exhausted their retries "
+                    "\u2014 re-plan budget remains",
+                    "failure_class": "",
+                }
+            ],
+            score=score,
+        )
+        self.assertEqual(fragment["failure_classification"], "blocked")
+
+    def test_blocked_without_timeout_text_is_blocked_not_plan_failed(self):
+        # Verbatim shape (ii) from the same batch (run 4):
+        # blocked branches, no timeout text, 17/17, verdict FAIL.
+        # Today: plan-failed.
+        fragment = failure_record_fragment(
+            "PlanStatus.FAILED",
+            goal_verdict="FAIL",
+            escalation=(
+                "escalated: multiple branches failed: node-5 "
+                "(blocked: re-planner failed: Localized recovery "
+                "blocked: the rejection (clause_coverage) "
+                "returned after its policy switch); node-6 "
+                "(blocked: re-planner failed: Localized recovery "
+                "blocked: this run already reached a blocked "
+                "decision for the oscillating rejection route "
+                "(run-scoped ledger); the same repair is not "
+                "asked again in this run.)"
+            ),
+            decision_history=[
+                {
+                    "version": 1,
+                    "decision": "escalate",
+                    "reason": "multiple branches failed",
+                }
+            ],
+            score=PASSING_SCORE,
+        )
+        self.assertEqual(fragment["failure_classification"], "blocked")
+
     def test_timeout_beats_later_stall_and_budget_classes(self):
         fragment = failure_record_fragment(
             "PlanStatus.FAILED",
