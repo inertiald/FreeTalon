@@ -127,8 +127,11 @@ from .localized_recovery import (
     ACTION_POLICY_SWITCH,
     LocalizedRecoveryBlockedError,
     RecoveryLedger,
+    SequentialRepairPlan,
     joint_constraint_block,
     localized_recovery_enabled,
+    sequential_constraint_block,
+    signature_codes,
 )
 from .models import ExecutionPlan, PlanNode, PlanStatus, TaskIntent
 from .substitutions import node_substitution_declaration
@@ -17044,6 +17047,19 @@ def _call_llm_with_repair(
                 )
         else:
             recovery_ledger = RecoveryLedger()
+    # Sequential single-constraint repair (2026-12-18 slice 3):
+    # behind the same flag (the plan exists only when the ledger
+    # does), a per-call sequence over the codes of a multi-code
+    # failure -- see localized_recovery.SequentialRepairPlan.
+    # While a step is live, seq_block carries its prompt block
+    # and seq_rejection_text the rejection filtered to the
+    # active code's records. Flag off, both stay inert and no
+    # prompt byte changes.
+    sequential_plan = (
+        SequentialRepairPlan() if recovery_ledger is not None else None
+    )
+    seq_block = ""
+    seq_rejection_text: str | None = None
     # Seed with approaches rejected in an earlier planning call, in
     # order, deduplicated — the first repair prompt of this call already
     # names them (retry #20).
@@ -17451,12 +17467,60 @@ def _call_llm_with_repair(
                             raise _localized_recovery_blocked_error(
                                 exc, decision
                             ) from exc
-                        if decision.action == ACTION_POLICY_SWITCH:
-                            recovery_block = joint_constraint_block(
-                                decision
+                        # Sequential single-constraint repair
+                        # (2026-12-18 slice 3): the codes this
+                        # round would present jointly -- at a
+                        # policy switch, the switch's joint set;
+                        # otherwise this rejection's own codes --
+                        # are folded into the sequential plan.
+                        # 2+ codes in play: the next repair prompt
+                        # presents the active code ALONE (the
+                        # 0342cd9 batch's joint repairs satisfied
+                        # (verify_command) and (clause_coverage)
+                        # together 0 times). The ledger's decision
+                        # is untouched; only the presentation
+                        # changes, and a live sequential step
+                        # replaces the joint-constraint block.
+                        seq_codes = (
+                            decision.joint_codes
+                            if decision.action == ACTION_POLICY_SWITCH
+                            else signature_codes(signature)
+                        )
+                        seq_active = (
+                            sequential_plan.observe(seq_codes)
+                            if sequential_plan is not None
+                            else None
+                        )
+                        if seq_active is not None:
+                            seq_block = sequential_constraint_block(
+                                sequential_plan
                             )
-                            if _run_budget is not None:
-                                _run_budget.recovery_block = recovery_block
+                            recovery_block = ""
+                            _active_records = [
+                                record
+                                for record in _plan_errors
+                                if record.code == seq_active
+                            ]
+                            seq_rejection_text = (
+                                "\n".join(
+                                    record.message
+                                    for record in _active_records
+                                )
+                                if _active_records
+                                else None
+                            )
+                        else:
+                            seq_block = ""
+                            seq_rejection_text = None
+                        if decision.action == ACTION_POLICY_SWITCH:
+                            if seq_active is None:
+                                recovery_block = joint_constraint_block(
+                                    decision
+                                )
+                                if _run_budget is not None:
+                                    _run_budget.recovery_block = (
+                                        recovery_block
+                                    )
                         elif oscillation is not None:
                             raise _oscillation_repair_error(
                                 exc, oscillation[0], oscillation[1]
@@ -17672,6 +17736,7 @@ def _call_llm_with_repair(
                 existence_block = ""
                 anchoring_block = ""
                 recovery_block = ""
+                seq_block = ""
                 skeleton_block = ""
                 contract_block = ""
                 clauses_block = ""
@@ -17696,13 +17761,32 @@ def _call_llm_with_repair(
                 dropped_fields_line = _dropped_fields_note(
                     prev_response_text, response_text
                 )
+            # Sequential presentation (slice 3): while a
+            # sequential step is live, the rejection reason shown
+            # is filtered to the active code's records and the
+            # closing instruction scopes the repair to that one
+            # constraint. No live step -- and always, flag off --
+            # both keep exactly the pre-slice values.
+            presented_rejection = (
+                seq_rejection_text
+                if seq_block and seq_rejection_text is not None
+                else exc
+            )
+            fix_scope_clause = (
+                f"fixes ONLY the {sequential_plan.active} rejection "
+                "presented above -- the deferred rejections are not "
+                "yours to fix in this repair. Every node "
+                if seq_block and sequential_plan is not None
+                else "fixes ALL of the rejection reasons listed "
+                "above. Every node "
+            )
             prompt = (
                 f"{user_prompt}\n\n"
                 "Your previous output was REJECTED. Do not repeat it.\n"
                 f"{task_block}"
                 f"{contract_block}"
                 f"{clauses_block}"
-                f"Rejection reason: {exc}\n"
+                f"Rejection reason: {presented_rejection}\n"
                 f"{previous_output_line}"
                 f"{dropped_fields_line}"
                 f"{truncation_block}"
@@ -17716,10 +17800,11 @@ def _call_llm_with_repair(
                 f"{existence_block}"
                 f"{anchoring_block}"
                 f"{recovery_block}"
+                f"{seq_block}"
                 f"\nNODE SHAPE — {_NODE_SHAPE_EXAMPLE}\n"
                 f"{skeleton_block}\n"
                 "Return ONLY a corrected JSON object with a \"nodes\" array that "
-                "fixes ALL of the rejection reasons listed above. Every node "
+                f"{fix_scope_clause}"
                 "must match the NODE SHAPE above — do not drop a field from it "
                 "and do not invent a field outside it.\n"
                 "JSON Output:"

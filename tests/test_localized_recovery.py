@@ -35,7 +35,7 @@ import unittest
 from unittest import mock
 
 from freetalon.orchestrator import planner as planner_module
-from freetalon.orchestrator.intake import LLMSettings
+from freetalon.orchestrator.intake import LLMResponseError, LLMSettings
 from freetalon.orchestrator.localized_recovery import (
     ACTION_BLOCKED,
     ACTION_LOCALIZED_REPAIR,
@@ -43,10 +43,12 @@ from freetalon.orchestrator.localized_recovery import (
     LOCALIZED_RECOVERY_ENABLED_ENV,
     LocalizedRecoveryBlockedError,
     RecoveryLedger,
+    SequentialRepairPlan,
     apply_delta,
     joint_constraint_block,
     localized_recovery_enabled,
     partition_locked,
+    sequential_constraint_block,
     signature_key,
 )
 from freetalon.orchestrator import loop as loop_module
@@ -566,3 +568,230 @@ class TestRunScopedLedger(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── sequential single-constraint repair (slice 3, 2026-12-18) ──
+#
+# Named shape, from the 0342cd9 run-scoped flag-ON batch
+# (diagnosis: runscoped-batch-diagnosis-2026-12-18.md): first-
+# repair success 1/12 (8.3%), and every oscillation repair
+# scored 0 -- the model never satisfied (verify_command) and
+# (clause_coverage) TOGETHER when both were presented jointly
+# in one repair prompt. The slice: a multi-code failure is
+# presented ONE code at a time in separate repair calls, behind
+# the same flag; flag off, the joint presentation is unchanged.
+
+JOINT_CODES = ("verify_command", "clause_coverage")
+
+
+class TestSequentialRepairPlan(unittest.TestCase):
+    def test_joint_failure_starts_a_sequence_sorted(self):
+        plan = SequentialRepairPlan()
+        active = plan.observe(JOINT_CODES)
+        self.assertEqual(active, "clause_coverage")
+        self.assertEqual(plan.deferred, ("verify_command",))
+        self.assertEqual(plan.step_number, 1)
+        self.assertEqual(plan.total, 2)
+
+    def test_single_code_never_starts_a_sequence(self):
+        plan = SequentialRepairPlan()
+        self.assertIsNone(plan.observe(("verify_command",)))
+        self.assertIsNone(plan.active)
+        self.assertEqual(plan.total, 0)
+
+    def test_active_still_failing_keeps_the_step(self):
+        plan = SequentialRepairPlan()
+        plan.observe(JOINT_CODES)
+        active = plan.observe(JOINT_CODES)
+        self.assertEqual(active, "clause_coverage")
+        self.assertEqual(plan.step_number, 1)
+        self.assertEqual(plan.deferred, ("verify_command",))
+
+    def test_revalidation_advances_to_the_deferred_code(self):
+        plan = SequentialRepairPlan()
+        plan.observe(JOINT_CODES)
+        # The clause repair was re-validated: clause_coverage
+        # cleared, verify_command still failing -- alone now.
+        active = plan.observe(("verify_command",))
+        self.assertEqual(active, "verify_command")
+        self.assertEqual(plan.step_number, 2)
+        self.assertEqual(plan.total, 2)
+        self.assertEqual(plan.deferred, ())
+
+    def test_deferred_code_fixed_as_side_effect_drops_out(self):
+        plan = SequentialRepairPlan()
+        plan.observe(("verify_command", "clause_coverage", "declared_x"))
+        self.assertEqual(plan.active, "clause_coverage")
+        # Re-validation names only verify_command: clause_coverage
+        # AND declared_x both cleared; the sequence advances
+        # straight to verify_command and declared_x never gets a
+        # step (and never inflates the step count).
+        active = plan.observe(("verify_command",))
+        self.assertEqual(active, "verify_command")
+        self.assertEqual(plan.step_number, 2)
+        self.assertEqual(plan.total, 2)
+
+    def test_new_code_joins_the_tail(self):
+        plan = SequentialRepairPlan()
+        plan.observe(JOINT_CODES)
+        active = plan.observe(("verify_command", "scope_widening"))
+        self.assertEqual(active, "verify_command")
+        self.assertEqual(plan.deferred, ("scope_widening",))
+        self.assertEqual(plan.total, 3)
+
+    def test_sequence_exhaustion_returns_to_ordinary_repairs(self):
+        plan = SequentialRepairPlan()
+        plan.observe(JOINT_CODES)
+        plan.observe(("verify_command",))
+        # verify_command then clears too, and an unrelated
+        # single-code rejection arrives: no sequence is live,
+        # the repair is ordinary.
+        self.assertIsNone(plan.observe(("scope_widening",)))
+        self.assertIsNone(plan.active)
+        # And a fresh joint failure starts a fresh sequence.
+        self.assertEqual(plan.observe(JOINT_CODES), "clause_coverage")
+        self.assertEqual(plan.step_number, 1)
+        self.assertEqual(plan.total, 2)
+
+    def test_sequential_block_names_one_target_and_defers_the_rest(self):
+        plan = SequentialRepairPlan()
+        plan.observe(JOINT_CODES)
+        block = sequential_constraint_block(plan)
+        self.assertIn("SEQUENTIAL REPAIR", block)
+        self.assertIn("STEP 1 OF 2", block)
+        self.assertIn("ONE constraint only: clause_coverage", block)
+        self.assertIn("DEFERRED", block)
+        self.assertIn("verify_command", block)
+        # The joint framing this slice replaces:
+        self.assertNotIn("satisfy ALL of them at once", block)
+
+
+def _joint_rejection():
+    """One rejection carrying (verify_command)+(clause_coverage)."""
+    error = LLMResponseError(
+        "VERIFY-MSG: the verify command is not a test runner; "
+        "CLAUSE-MSG: a required clause is not declared"
+    )
+    return planner_module._attach_plan_errors(
+        error,
+        [
+            planner_module.PlanError(
+                code="verify_command",
+                message="VERIFY-MSG: the verify command is not a test runner",
+                node_id="step_5",
+            ),
+            planner_module.PlanError(
+                code="clause_coverage",
+                message="CLAUSE-MSG: a required clause is not declared",
+                node_id=None,
+            ),
+        ],
+    )
+
+
+def _verify_only_rejection():
+    error = LLMResponseError(
+        "VERIFY-MSG: the verify command is not a test runner"
+    )
+    return planner_module._attach_plan_errors(
+        error,
+        [
+            planner_module.PlanError(
+                code="verify_command",
+                message="VERIFY-MSG: the verify command is not a test runner",
+                node_id="step_5",
+            )
+        ],
+    )
+
+
+class _ParseScript:
+    """A scripted parse_planner_response: outcomes in order."""
+
+    def __init__(self, outcomes):
+        self.outcomes = list(outcomes)
+
+    def __call__(self, response_text, **kwargs):
+        outcome = self.outcomes.pop(0)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+
+class TestSequentialPlannerWiring(unittest.TestCase):
+    """The 0342cd9 joint failure, driven through the repair loop."""
+
+    def setUp(self):
+        self.addCleanup(
+            planner_module.drain_pending_planner_attempts,
+            lambda record: None,
+        )
+        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+        self.addCleanup(self._restore_env)
+
+    def _restore_env(self):
+        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+        if self._saved is not None:
+            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
+
+    def _run_joint_call(self):
+        driver = _PlanDriver([_bash_dag(GLUED_A)])
+        parse = _ParseScript(
+            [_joint_rejection(), _verify_only_rejection(), ([], {})]
+        )
+        with mock.patch.object(planner_module, "call_llm", driver), (
+            mock.patch.object(
+                planner_module, "parse_planner_response", parse
+            )
+        ):
+            nodes, _metadata = planner_module._call_llm_with_repair(
+                "system prompt",
+                "user prompt",
+                SETTINGS,
+                max_repairs=4,
+                goal_text="Run the pairing smoke check",
+            )
+        self.assertEqual(nodes, [])
+        return driver.calls
+
+    def test_flag_on_presents_the_joint_failure_sequentially(self):
+        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
+        calls = self._run_joint_call()
+        self.assertEqual(len(calls), 3)
+        first_repair = calls[1]
+        # Step 1: clause_coverage alone is the repair target; the
+        # rejection shown is filtered to its records, and
+        # verify_command is named only as DEFERRED.
+        self.assertIn("SEQUENTIAL REPAIR", first_repair)
+        self.assertIn("STEP 1 OF 2", first_repair)
+        self.assertIn("CLAUSE-MSG", first_repair)
+        self.assertNotIn("VERIFY-MSG", first_repair)
+        self.assertIn("DEFERRED", first_repair)
+        self.assertIn("fixes ONLY the clause_coverage rejection", first_repair)
+        self.assertNotIn(
+            "fixes ALL of the rejection reasons", first_repair
+        )
+        self.assertNotIn("satisfy ALL of them at once", first_repair)
+        # Step 2: the clause repair was re-validated and cleared;
+        # verify_command is presented, alone, in its own call.
+        second_repair = calls[2]
+        self.assertIn("SEQUENTIAL REPAIR", second_repair)
+        self.assertIn("STEP 2 OF 2", second_repair)
+        self.assertIn("VERIFY-MSG", second_repair)
+        self.assertNotIn("CLAUSE-MSG", second_repair)
+        self.assertIn("fixes ONLY the verify_command rejection", second_repair)
+
+    def test_flag_off_presents_the_joint_failure_jointly_unchanged(self):
+        calls = self._run_joint_call()
+        self.assertEqual(len(calls), 3)
+        for repair_prompt in calls[1:]:
+            self.assertNotIn("SEQUENTIAL REPAIR", repair_prompt)
+        first_repair = calls[1]
+        # Pre-slice presentation, pinned: the full joint rejection
+        # and the fix-ALL closing instruction, byte for byte.
+        self.assertIn("CLAUSE-MSG", first_repair)
+        self.assertIn("VERIFY-MSG", first_repair)
+        self.assertIn(
+            "fixes ALL of the rejection reasons listed above",
+            first_repair,
+        )

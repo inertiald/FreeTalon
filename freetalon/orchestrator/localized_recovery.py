@@ -70,6 +70,28 @@ partition_locked / apply_delta are the apply half for delta
 callers; no existing caller routes deltas through them yet (the
 repair cycle still receives whole envelopes) -- that routing is
 the follow-on slice, and this module's tests pin the shape.
+
+Sequential single-constraint repair (2026-12-18, slice 3): the
+0342cd9 run-scoped flag-ON batch measured first-repair success
+at 1/12 (8.3%), and every oscillation repair scored 0 -- the
+model never satisfied (verify_command) and (clause_coverage)
+TOGETHER when both were presented jointly in one repair prompt
+(diagnosis: stewbert/tracking/runscoped-batch-diagnosis-2026-
+12-18.md). The joint presentation this module introduced at a
+policy switch is therefore itself the suspect for multi-code
+failures. ``SequentialRepairPlan`` is the counter-mechanism:
+when a repair would present 2+ jointly-failing constraint
+codes, they are presented ONE AT A TIME, in deterministic
+(sorted) order, in separate repair calls -- fix the active
+code, let the normal validation judge the result, then present
+the next deferred code. The planner wires it behind the same
+flag, only where the ledger already governs the round: a
+sequential step replaces the joint-constraint block for a
+multi-code policy switch, and the repair prompt's rejection
+reason is filtered to the active code's records. The ledger's
+decisions (localized repair / policy switch / blocked) are
+unchanged -- only the PRESENTATION of a multi-code failure
+changes. Flag off, nothing here is consulted.
 """
 
 from __future__ import annotations
@@ -273,6 +295,120 @@ def joint_constraint_block(decision: RecoveryDecision) -> str:
         "rejections name, and return every other node exactly "
         "as it stood in the rejected plan -- the nodes no "
         "rejection named are locked and already validated.\n"
+    )
+
+
+@dataclass
+class SequentialRepairPlan:
+    """One-at-a-time presentation state for a joint failure.
+
+    ``observe`` is called once per counted rejection in a
+    planning call, with the codes that rejection (or, at a
+    policy switch, the switch's joint set) would present. When
+    2+ codes are in play, the plan queues them in sorted order
+    and names one ACTIVE code; the rest are DEFERRED. Each later
+    observation is the re-validation verdict on the active
+    step: the active code still failing keeps the step; the
+    active code cleared advances the queue to the next deferred
+    code the re-validation still names (codes the re-validation
+    no longer names drop out -- they were fixed as a side
+    effect); a code never seen before joins the queue's tail.
+    When nothing is queued, ``observe`` returns None and the
+    repair prompt is the ordinary one. Step numbering counts
+    PRESENTED steps only, so a dropped deferred code never
+    inflates it.
+    """
+
+    queue: list = field(default_factory=list)
+    presented: list = field(default_factory=list)
+
+    @property
+    def active(self) -> str | None:
+        """The one code the next repair prompt presents."""
+        return self.queue[0] if self.queue else None
+
+    @property
+    def deferred(self) -> tuple:
+        """Codes held back for later repair calls, in order."""
+        return tuple(self.queue[1:])
+
+    @property
+    def step_number(self) -> int:
+        """1-based count of presented steps, active included."""
+        return len(self.presented) if self.active is not None else 0
+
+    @property
+    def total(self) -> int:
+        """Presented steps plus the steps still queued."""
+        if self.active is None:
+            return len(self.presented)
+        return len(self.presented) + len(self.queue) - 1
+
+    def observe(self, codes: Collection) -> str | None:
+        """Fold one re-validation verdict in; return the active code."""
+        codes = sorted({str(code) for code in codes})
+        if not codes:
+            return None
+        if not self.queue:
+            if len(codes) < 2:
+                return None
+            self.queue = list(codes)
+            self.presented = [codes[0]]
+            return self.active
+        active = self.queue[0]
+        if active in codes:
+            for code in codes:
+                if code not in self.queue and code not in self.presented:
+                    self.queue.append(code)
+            return active
+        # The active code cleared re-validation: advance.
+        self.queue.pop(0)
+        self.queue = [code for code in self.queue if code in codes]
+        if not self.queue:
+            # Every sequenced code cleared; what re-validation
+            # names now is a FRESH failure, not a continuation:
+            # 2+ new codes start a new sequence, a lone new code
+            # is an ordinary repair.
+            self.presented = []
+            if len(codes) >= 2:
+                self.queue = list(codes)
+                self.presented = [codes[0]]
+                return self.active
+            return None
+        for code in codes:
+            if code not in self.queue and code not in self.presented:
+                self.queue.append(code)
+        self.presented.append(self.queue[0])
+        return self.active
+
+
+def sequential_constraint_block(plan: SequentialRepairPlan) -> str:
+    """The sequential-step prompt block: one constraint, alone.
+
+    The counter-presentation to ``joint_constraint_block`` for
+    a multi-code failure, on the 0342cd9 evidence: a repair
+    asked to satisfy (verify_command) and (clause_coverage) in
+    one prompt satisfied neither, 0-for-every-oscillation. This
+    block names ONLY the active code as this repair's target
+    and names the deferred codes as explicitly not this
+    repair's business -- they return, one at a time, in later
+    repair calls after this repair is re-validated.
+    """
+    deferred = ", ".join(plan.deferred) or "(none -- this is the last step)"
+    return (
+        "\nSEQUENTIAL REPAIR -- STEP "
+        f"{plan.step_number} OF {plan.total}: this repair fixes "
+        f"ONE constraint only: {plan.active}.\n"
+        "The rejection above is filtered to that constraint. "
+        f"Other constraints from the same rejection are DEFERRED "
+        f"({deferred}): they will be presented one at a time in "
+        "later repair calls, after this repair is re-validated. "
+        "Do not change anything aimed at them in this repair -- "
+        "attempting every constraint in a single repair is the "
+        "joint repair that has already failed repeatedly.\n"
+        f"Make a MINIMAL change aimed only at the {plan.active} "
+        "rejection, and return every other node exactly as it "
+        "stood in the rejected plan.\n"
     )
 
 
