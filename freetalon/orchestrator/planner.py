@@ -15753,15 +15753,49 @@ _TWO_PASS_CRITERION_FIELD_SPECS: dict[str, str] = {
     "command": "the command whose exit code is measured",
 }
 
+#: Grammar length caps (chars) for the two-pass field schemas
+#: (#184 sweep P4). The validators (_two_pass_field_value_ok)
+#: declare only non-empty / enum / regex-compiles, so before this
+#: slice every bare string field was unbounded in the grammar and
+#: a looping completion burned the whole num_predict fuse inside
+#: one field. The caps sit far above every legitimate value of
+#: each field's own contract (a command line, a filesystem path,
+#: a criterion name, a regex, a 64-char sha256 hex digest) and
+#: below any loop's appetite: the decoder itself must close the
+#: field. Enum fields (op, content_intent) already carry a value
+#: bound and gain nothing from a length cap.
+_TWO_PASS_FIELD_CAPS: dict[str, int] = {
+    "command": 2000,
+    "file_path": 1024,
+    "path": 1024,
+    "suite": 1024,
+    "name": 200,
+    "pattern": 1000,
+    "sha256": 64,
+}
+
+#: Cap for the json_keys completion: key count and per-key length.
+_TWO_PASS_JSON_KEYS_MAX_ITEMS = 64
+_TWO_PASS_JSON_KEY_CAP = 200
+
+
+def _two_pass_string_schema(field: str) -> dict[str, Any]:
+    return {"type": "string", "maxLength": _TWO_PASS_FIELD_CAPS[field]}
+
+
 _TWO_PASS_FIELD_SCHEMAS: dict[str, dict[str, Any]] = {
-    "command": {"type": "string"},
-    "file_path": {"type": "string"},
-    "path": {"type": "string"},
-    "suite": {"type": "string"},
-    "name": {"type": "string"},
-    "pattern": {"type": "string"},
-    "sha256": {"type": "string"},
-    "json_keys": {"type": "array", "items": {"type": "string"}},
+    "command": _two_pass_string_schema("command"),
+    "file_path": _two_pass_string_schema("file_path"),
+    "path": _two_pass_string_schema("path"),
+    "suite": _two_pass_string_schema("suite"),
+    "name": _two_pass_string_schema("name"),
+    "pattern": _two_pass_string_schema("pattern"),
+    "sha256": _two_pass_string_schema("sha256"),
+    "json_keys": {
+        "type": "array",
+        "maxItems": _TWO_PASS_JSON_KEYS_MAX_ITEMS,
+        "items": {"type": "string", "maxLength": _TWO_PASS_JSON_KEY_CAP},
+    },
     "op": {"type": "string", "enum": sorted(_COMPARISON_OPS)},
     "value": {"type": "number"},
     "content_intent": {
@@ -17623,6 +17657,58 @@ _CONTENT_FILL_SYSTEM_PROMPT = (
 _CONTENT_FILL_MAX_ATTEMPTS = 3
 
 
+#: Grammar bounds for the fill payload's bounded fields
+#: (#184 sweep P4): the anchor is by contract ONE line copied
+#: exactly from the current file (or a qualified definition
+#: name), so 2,000 chars is generous; an edits list past 64
+#: search/replace pairs is a whole-file rewrite wearing an edit
+#: costume and belongs in the content form.
+_FILL_ANCHOR_CAP = 2000
+_FILL_EDITS_MAX_ITEMS = 64
+
+
+def _fill_payload_schema() -> dict[str, Any]:
+    """The content-fill payload as a JSON Schema for Ollama's ``format``.
+
+    One shallow object covering every form _fill_payload_shape
+    accepts — whole-file ``content``, an ``edits`` list, an
+    anchored edit (``anchor``/``position``/``content``), and the
+    chunked prose form's ``done`` flag. No key is required here:
+    which form a payload must take depends on the node's intent,
+    and _fill_payload_shape remains the judge of that, exactly
+    as before. What the grammar adds (#184 sweep P4, replacing
+    the bare "json" directive this call carried through build
+    #14) is decode-time bounds on the fields whose own contracts
+    are bounded: the anchor's length, the position enum, and the
+    edits list's size. The payload-carrying strings (``content``,
+    ``search``, ``replace``) deliberately carry NO maxLength —
+    a whole file has no field-length contract; the num_predict
+    fuse and the truncation-repair budgets are their bound, and
+    a grammar cap here would forbid legitimate files.
+    """
+    return {
+        "type": "object",
+        "properties": {
+            "content": {"type": "string"},
+            "edits": {
+                "type": "array",
+                "maxItems": _FILL_EDITS_MAX_ITEMS,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "search": {"type": "string"},
+                        "replace": {"type": "string"},
+                    },
+                    "required": ["search", "replace"],
+                },
+            },
+            "anchor": {"type": "string", "maxLength": _FILL_ANCHOR_CAP},
+            "position": {"type": "string", "enum": list(_EDIT_POSITIONS)},
+            "done": {"type": "boolean"},
+        },
+    }
+
+
 def _content_fill_settings(
     settings: LLMSettings | None,
 ) -> LLMSettings:
@@ -17632,11 +17718,12 @@ def _content_fill_settings(
     num_predict is respected), except the format directive: the plan
     envelope schema constrains the SKELETON phase only — a fill
     response is one node's payload object, not a plan envelope, so
-    any envelope schema is dropped here and the mode is stated
-    explicitly as "json" (build #14): the payload IS parsed as a
-    JSON object downstream, so the bare JSON directive the
-    transport used to substitute for a dropped schema is now the
-    call's declared expectation, not an accident of None.
+    the envelope schema is dropped here and replaced with the
+    fill payload schema (_fill_payload_schema, #184 sweep P4),
+    stated explicitly as mode "schema": the payload IS parsed as
+    a JSON object downstream, and since P4 its bounded fields are
+    grammar-bounded at decode time instead of merely shape-judged
+    after the fact.
     """
     if settings is None:
         effective = LLMSettings.from_env()
@@ -17649,7 +17736,9 @@ def _content_fill_settings(
             effective, num_predict=_PLANNER_NUM_PREDICT
         )
     effective = dataclass_replace(
-        effective, format_schema=None, format_mode="json"
+        effective,
+        format_schema=_fill_payload_schema(),
+        format_mode="schema",
     )
     return effective
 

@@ -168,6 +168,20 @@ def critic_settings_from_env() -> CriticSettings | None:
     return CriticSettings(base_url=base_url, model=model)
 
 
+#: Grammar length caps for the critic verdict schema
+#: (#184 sweep P4). The reason is by contract one line (see
+#: critic_verdict_schema's docstring), capped at the planner's
+#: prose-field convention of 400 chars; evidence items are lines
+#: quoted verbatim from the shown content, capped at 2,000 chars
+#: per line and 32 lines — far above any real quote, far below
+#: a repetition loop's appetite. Before this slice the schema
+#: bounded only the verdict enum, so reason/evidence were
+#: unbounded in the grammar.
+_CRITIC_REASON_CAP = 400
+_CRITIC_EVIDENCE_CAP = 2000
+_CRITIC_EVIDENCE_MAX_ITEMS = 32
+
+
 def critic_verdict_schema() -> dict[str, Any]:
     """The critic verdict as a JSON Schema for Ollama's ``format``.
 
@@ -183,11 +197,18 @@ def critic_verdict_schema() -> dict[str, Any]:
         "type": "object",
         "properties": {
             "verdict": {"type": "string", "enum": ["substantive", "hollow"]},
-            "reason": {"type": "string"},
+            "reason": {"type": "string", "maxLength": _CRITIC_REASON_CAP},
             "evidence": {
                 "anyOf": [
-                    {"type": "string"},
-                    {"type": "array", "items": {"type": "string"}},
+                    {"type": "string", "maxLength": _CRITIC_EVIDENCE_CAP},
+                    {
+                        "type": "array",
+                        "maxItems": _CRITIC_EVIDENCE_MAX_ITEMS,
+                        "items": {
+                            "type": "string",
+                            "maxLength": _CRITIC_EVIDENCE_CAP,
+                        },
+                    },
                 ]
             },
         },

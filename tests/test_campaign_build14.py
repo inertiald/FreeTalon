@@ -231,14 +231,22 @@ class TestJsonExpectingSites(unittest.TestCase):
 
     def test_content_fill_states_json_mode(self):
         # Fill's payload is parsed as a JSON object downstream —
-        # the envelope schema goes, the JSON directive stays, now
-        # as a declared mode instead of a transport accident.
+        # the envelope schema goes. Through build #14 the bare
+        # JSON directive stayed as the declared mode; #184 sweep
+        # P4 replaces it with the fill payload schema, so the
+        # declared mode is now "schema" and the payload object
+        # itself is the grammar the transport carries.
         effective = planner_module._content_fill_settings(
             LLMSettings(format_schema={"type": "object"})
         )
-        self.assertIsNone(effective.format_schema)
-        self.assertEqual(effective.format_mode, "json")
-        self.assertEqual(_payload_for(effective)["format"], "json")
+        self.assertEqual(
+            effective.format_schema, planner_module._fill_payload_schema()
+        )
+        self.assertEqual(effective.format_mode, "schema")
+        self.assertEqual(
+            _payload_for(effective)["format"],
+            planner_module._fill_payload_schema(),
+        )
 
 
 # ── (a) The seams state unconstrained ───────────────────────────
