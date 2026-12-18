@@ -20,6 +20,7 @@ import re
 from typing import Any, Callable
 
 from ..orchestrator.intake import LLMSettings, _normalize_base_url, _post_json
+from ..orchestrator.llm_guards import response_repetition_census
 from .queue_client import ContentQueueError
 
 # describe(image_bytes) -> description text
@@ -111,6 +112,16 @@ def make_ollama_vision(
         content = response.get("message", {}).get("content")
         if not isinstance(content, str) or not content.strip():
             raise ContentQueueError("vision response did not include message.content text.")
+        # Tracker #184 P6: the P5 shared repetition census runs on
+        # the RAW reply, before clean_description -- cap_words
+        # would otherwise truncate a looping reply into a silently
+        # repetitive 120-word description. The existing word cap
+        # remains this surface's length bound. A census hit raises
+        # ContentQueueError, which the generator failure-isolates
+        # to metadata-only drafting, exactly like any vision error.
+        census = response_repetition_census(content, "content_vision")
+        if census is not None:
+            raise ContentQueueError(census)
         return clean_description(content)
 
     return describe

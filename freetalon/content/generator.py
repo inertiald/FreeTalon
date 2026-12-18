@@ -57,6 +57,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 from ..orchestrator.intake import LLMSettings, _normalize_base_url, _post_json
+from ..orchestrator.llm_guards import response_repetition_census
 from .frames import TimedFrame
 from .media_info import image_dimensions
 from .prompts import PROMPT_BUILDERS, VOICE_SYSTEM_PROMPT
@@ -102,6 +103,41 @@ def clean_draft(text: str) -> str:
     if fence:
         cleaned = fence.group(1).strip()
     return re.sub(r"\n{3,}", "\n\n", cleaned)
+
+
+#: Draft length bound (tracker #184 P6). The longest draft
+#: contract in prompts.py is the blog post at 350-650 words
+#: (~4,600 chars at the high end); 8,000 chars leaves generous
+#: headroom over every contracted draft while bounding a
+#: rambling or looping reply. This is NOT a payload-carrier cap
+#: of the P4 kind: fill content/search/replace carry whole files
+#: (no field-length contract, fuse-bound), while a content draft
+#: is free-text product output whose length is itself part of
+#: its contract -- the same reason vision descriptions already
+#: carry cap_words. No grammar: free text is the product here.
+MAX_DRAFT_CHARS = 8000
+
+
+def bound_draft(text: str) -> str:
+    """The shared content-draft bound every draft output passes
+    through at build time (tracker #184 P6): the P5 shared
+    repetition census on EVERY response (a looping draft is a
+    degeneration failure, not a draft), then clean_draft, then
+    the MAX_DRAFT_CHARS length bound. Any new output added to
+    PROMPT_BUILDERS inherits both by passing through
+    generate_drafts. Raises ContentQueueError on a census hit or
+    an over-length draft, so the entry fails back cleanly under
+    the existing process_entry discipline."""
+    census = response_repetition_census(text, "content_draft")
+    if census is not None:
+        raise ContentQueueError(census)
+    draft = clean_draft(text)
+    if len(draft) > MAX_DRAFT_CHARS:
+        raise ContentQueueError(
+            f"model draft exceeds the {MAX_DRAFT_CHARS}-char draft bound "
+            f"({len(draft)} chars)"
+        )
+    return draft
 
 
 def parse_youtube_draft(text: str) -> dict[str, str]:
@@ -361,9 +397,10 @@ class ContentGenerator:
                 raise ContentQueueError(f"unknown output requested: {output}")
             raw = self._chat(VOICE_SYSTEM_PROMPT, builder(enriched))
             if output == "youtube":
+                bound_draft(raw)
                 drafts["youtube"] = parse_youtube_draft(raw)
             else:
-                draft = clean_draft(raw)
+                draft = bound_draft(raw)
                 if not draft:
                     raise ContentQueueError(f"model returned an empty {output} draft")
                 drafts[output] = draft
