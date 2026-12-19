@@ -17272,6 +17272,40 @@ def _call_llm_with_repair(
                     ],
                 )
             else:
+                if localized_recovery_enabled():
+                    # Delta pass-2 completion (2026-12-19, delta
+                    # re-price diagnosis): a delta attempt otherwise
+                    # skips the formatter and two-pass passes, so the
+                    # claw-conditional inputs pass 2 exists to fill
+                    # (bash command, scaffold file_path /
+                    # content_intent) stayed missing on frontier
+                    # nodes and every applied delta failed full
+                    # revalidation (32/32 at 95e1acd). Behind the
+                    # localized-recovery flag, the delta reply's
+                    # nodes now run through the same per-node pass-2
+                    # completion BEFORE apply_delta / revalidation.
+                    # Clauses stay None: a delta's coverage rule is
+                    # the brief's required set, not the frozen list.
+                    # An unparseable completed text keeps the raw
+                    # delta nodes -- completion is never a gate.
+                    # Flag off, this block never runs and the delta
+                    # path is byte-identical to before.
+                    _delta_text, _delta_stats = _two_pass_complete(
+                        json.dumps(
+                            {"nodes": _delta_nodes, "metadata": {}}
+                        ),
+                        settings=effective_settings,
+                        goal_text=goal_text,
+                        skeleton_phase=is_skeleton_phase,
+                        phase=attempt_phase,
+                        attempt=attempt_no,
+                        clauses=None,
+                    )
+                    for _key in two_pass_totals:
+                        two_pass_totals[_key] += _delta_stats[_key]
+                    _completed_nodes = parse_delta_nodes(_delta_text)
+                    if _completed_nodes is not None:
+                        _delta_nodes = _completed_nodes
                 _merged, _violations = apply_delta(
                     _candidate_nodes, _failing_ids, _delta_nodes
                 )
@@ -22258,6 +22292,7 @@ def _record_planning_failure(
     try:
         store = RunStore(base / "runs")
         run_id = new_run_id()
+        _delta_recovery = getattr(exc, "delta_recovery", None)
         effective_plan_id = plan_id or _plan_id_for_intent(intent)
         store.create_run(
             run_id,
@@ -22268,6 +22303,11 @@ def _record_planning_failure(
                     "error_type": type(exc).__name__,
                     "plan_id": effective_plan_id,
                     "recorded_at": datetime.now(UTC).isoformat(),
+                    **(
+                        {"delta_recovery": _delta_recovery}
+                        if isinstance(_delta_recovery, dict)
+                        else {}
+                    ),
                 },
             },
         )
@@ -22388,6 +22428,14 @@ def plan_task_intent(
             "error_type": type(exc).__name__,
             "run_id": run_id,
         }
+        # Delta pass-2 build (2026-12-19) slice 2: the terminal
+        # exception's delta_recovery attribute (attach_delta_accounting)
+        # is serialized into the planning_failure stamp, so the loop's
+        # run_state record and any other metadata consumer can read
+        # the counters instead of reconstructing them from prompts.
+        delta_recovery = getattr(exc, "delta_recovery", None)
+        if isinstance(delta_recovery, dict):
+            failure["delta_recovery"] = delta_recovery
         error_records = getattr(exc, "plan_errors", None)
         if error_records:
             failure["error_codes"] = sorted(

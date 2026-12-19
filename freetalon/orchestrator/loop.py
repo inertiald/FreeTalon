@@ -2915,6 +2915,20 @@ class LoopRunner:
             },
             "branches": [branch_records[key] for key in sorted(branch_records)],
         }
+        # Delta pass-2 build (2026-12-19) slice 2: serialize the
+        # run's delta_recovery accounting into run_state when the
+        # plan carries it -- stamped directly on accepted metadata,
+        # or inside the planning_failure stamp on terminal paths.
+        # Absent otherwise, so a run with no delta activity keeps
+        # exactly its previous state shape.
+        _delta_recovery = (plan.metadata or {}).get("delta_recovery")
+        if not isinstance(_delta_recovery, dict):
+            _pf = (plan.metadata or {}).get("planning_failure")
+            _delta_recovery = (
+                _pf.get("delta_recovery") if isinstance(_pf, dict) else None
+            )
+        if isinstance(_delta_recovery, dict):
+            state["delta_recovery"] = _delta_recovery
         self._run_store.write_run_state(run_id, state)
 
     def _finish_run(
@@ -5167,6 +5181,20 @@ class LoopRunner:
                     _record_planner_attempt(phase="replan_skeleton", attempt=0, outcome="rejected", response_text="", errors=[f"terminal re-plan failure: {exc}"])
                 except Exception:  # noqa: BLE001 -- observability never fails a run
                     pass
+                # Delta pass-2 build (2026-12-19) slice 2: a terminal
+                # re-plan failure's delta_recovery accounting (set as
+                # an exception attribute by attach_delta_accounting)
+                # is serialized to the audit log here, the one
+                # consumer that sees every terminal re-plan failure.
+                _delta_recovery = getattr(exc, "delta_recovery", None)
+                if isinstance(_delta_recovery, dict):
+                    self._log(
+                        "loop.replan.delta_recovery",
+                        run_id=run_id,
+                        plan_id=plan_id,
+                        version=version,
+                        delta_recovery=_delta_recovery,
+                    )
                 if _replan_repetition_failure(exc):
                     # QUEUE #178: degeneration concludes this
                     # re-plan; no re-brief unit is spent re-asking
