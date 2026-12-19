@@ -10872,6 +10872,9 @@ def _is_pure_full_suite_command(command: Any) -> bool:
     command holds exactly one shell segment and that segment runs
     the full suite (the executor's _command_runs_full_suite), so
     there is no remainder to keep and no targeted part to preserve.
+    A sole leading ``cd <dir> &&`` segment counts as a prefix on
+    that one segment, not as a second segment (the measured replan
+    shape, 2026-12-19); every other compound stays excluded.
     """
     if not isinstance(command, str) or not command.strip():
         return False
@@ -10880,7 +10883,30 @@ def _is_pure_full_suite_command(command: Any) -> bool:
         for segment in re.split(r"(&&|\|\||;)", command)[0::2]
         if segment.strip()
     ]
-    return len(segments) == 1 and _command_runs_full_suite(command)
+    if len(segments) == 1:
+        return _command_runs_full_suite(command)
+    if len(segments) == 2:
+        # Measured replan shape (suite-placement smoke diagnosis,
+        # 2026-12-19): the replan skeleton prefixes the suite run
+        # with a sole leading ``cd <worktree> &&`` segment. That cd
+        # is a prefix, not a second command: strip it and judge the
+        # remainder by the same one-segment rule. The join must be
+        # ``&&`` and the first segment must be nothing but the cd;
+        # any other compound (a non-cd first segment, a ``||``/``;``
+        # join, or a remainder that is not itself a pure full-suite
+        # run) stays excluded, exactly as before.
+        cd_match = re.match(
+            r"\s*cd\s+(?:'[^']+'|\"[^\"]+\"|\S+)\s*&&\s*(.+)$",
+            command,
+            flags=re.DOTALL,
+        )
+        if cd_match is None:
+            return False
+        remainder = cd_match.group(1).strip()
+        if re.search(r"&&|\|\||;", remainder):
+            return False
+        return _command_runs_full_suite(remainder)
+    return False
 
 
 def _complete_suite_gate_depends_on(
@@ -17392,6 +17418,14 @@ def _call_llm_with_repair(
     # per planning call. Flag off, it stays None and nothing in
     # this loop consults it.
     delta_accounting = None
+    # Suite-gate completion engagement counter (2026-12-19): the
+    # _complete_suite_gate_depends_on callsite below records each
+    # consultation as fired (records returned) or not-fired, and
+    # the totals are stamped into the plan metadata beside
+    # delta_recovery so a smoke reads engagement in one line
+    # instead of inferring it outcome-side. Flag off, the delta
+    # path never runs and nothing is stamped.
+    suite_gate_completion_counts = {"fired": 0, "not_fired": 0}
     if recovery_ledger is not None:
         if _run_budget is not None:
             if _run_budget.delta_accounting is None:
@@ -17594,9 +17628,17 @@ def _call_llm_with_repair(
                     # rejection shape leaves the merged plan
                     # byte-identical. This block runs only on a
                     # delta attempt, which exists only flag-on.
-                    _complete_suite_gate_depends_on(
-                        _merged, _suite_records
+                    _suite_completion_records = (
+                        _complete_suite_gate_depends_on(
+                            _merged, _suite_records
+                        )
                     )
+                    if _suite_completion_records:
+                        suite_gate_completion_counts["fired"] += len(
+                            _suite_completion_records
+                        )
+                    else:
+                        suite_gate_completion_counts["not_fired"] += 1
                     response_text = json.dumps(
                         {"nodes": _merged, "metadata": {}}
                     )
@@ -17771,6 +17813,14 @@ def _call_llm_with_repair(
             metadata.pop("delta_recovery", None)
             if delta_accounting is not None and delta_accounting.requested:
                 metadata["delta_recovery"] = delta_accounting.as_dict()
+            metadata.pop("suite_gate_completions", None)
+            if (
+                suite_gate_completion_counts["fired"]
+                or suite_gate_completion_counts["not_fired"]
+            ):
+                metadata["suite_gate_completions"] = dict(
+                    suite_gate_completion_counts
+                )
             if two_pass_totals["calls"]:
                 metadata["two_pass"] = dict(two_pass_totals)
             # Campaign build #4: the anchoring trail is system-owned

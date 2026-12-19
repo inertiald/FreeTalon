@@ -47,6 +47,15 @@ SETTINGS = LLMSettings(
 )
 
 SUITE_COMMAND = "./.venv/bin/python -m unittest discover -v"
+CD_PREFIX = (
+    "cd /home/seeker/freetalon-workspace/tools/heldout/"
+    "worktrees/b-run20 && "
+)
+MEASURED_COMMAND = (
+    CD_PREFIX
+    + "./.venv/bin/python -m unittest discover "
+    + "-s freetalon/notes/tests -v"
+)
 SUITE_MESSAGE = (
     "Planner node 'step_6' runs the full test suite as its own "
     "command -- the full suite takes ~13 minutes on this repo"
@@ -220,6 +229,40 @@ class TestCompleteSuiteGateDependsOn(unittest.TestCase):
         self.assertEqual(records, [])
         self.assertEqual(candidate, before)
 
+    def test_cd_prefixed_sole_suite_command_completes(self):
+        candidate = _candidate(self.root)
+        step_6 = next(n for n in candidate if n["id"] == "step_6")
+        step_6["inputs"] = {"command": MEASURED_COMMAND}
+        records = planner_module._complete_suite_gate_depends_on(
+            candidate, [_suite_record()]
+        )
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["node"], "step_6")
+        self.assertEqual(
+            records[0]["depends_on"], ["step_2", "step_3", "step_4"]
+        )
+        completed = next(n for n in candidate if n["id"] == "step_6")
+        self.assertEqual(
+            completed["depends_on"], ["step_2", "step_3", "step_4"]
+        )
+        self.assertEqual(completed["inputs"]["command"], MEASURED_COMMAND)
+        nodes = _to_plan_nodes(candidate)
+        self.assertEqual(
+            planner_module._suite_placement_errors(nodes, self.root),
+            [],
+        )
+
+    def test_non_cd_multi_segment_command_stands(self):
+        candidate = _candidate(self.root)
+        step_6 = next(n for n in candidate if n["id"] == "step_6")
+        step_6["inputs"] = {"command": "echo start && " + SUITE_COMMAND}
+        before = copy.deepcopy(candidate)
+        records = planner_module._complete_suite_gate_depends_on(
+            candidate, [_suite_record()]
+        )
+        self.assertEqual(records, [])
+        self.assertEqual(candidate, before)
+
     def test_write_node_depending_on_suite_node_stands(self):
         candidate = _candidate(self.root)
         step_2 = next(n for n in candidate if n["id"] == "step_2")
@@ -240,6 +283,28 @@ class TestCompleteSuiteGateDependsOn(unittest.TestCase):
         self.assertFalse(pure("true"))
         self.assertFalse(pure(""))
         self.assertFalse(pure(None))
+
+    def test_is_pure_full_suite_command_cd_prefix(self):
+        # The measured replan shape (smoke diagnosis 2026-12-19): a
+        # sole leading ``cd <worktree> &&`` segment is a prefix, not
+        # a second segment.
+        pure = planner_module._is_pure_full_suite_command
+        self.assertTrue(pure(CD_PREFIX + SUITE_COMMAND))
+        self.assertTrue(pure(MEASURED_COMMAND))
+        # Non-cd multi-segment compounds stay excluded.
+        self.assertFalse(pure("echo start && " + SUITE_COMMAND))
+        self.assertFalse(pure(SUITE_COMMAND + " && echo done"))
+        # A cd prefix does not rescue a longer compound, a
+        # non-``&&`` join, or a non-suite remainder.
+        self.assertFalse(pure(CD_PREFIX + SUITE_COMMAND + " && echo done"))
+        self.assertFalse(
+            pure("cd /tmp/worktree || " + SUITE_COMMAND)
+        )
+        self.assertFalse(pure("cd /tmp/worktree; " + SUITE_COMMAND))
+        self.assertFalse(pure(CD_PREFIX + "true"))
+        self.assertFalse(
+            pure(CD_PREFIX + "./.venv/bin/python -m unittest -v tests.test_notes")
+        )
 
 
 def _envelope(*nodes):
@@ -353,6 +418,34 @@ class TestSuitePlacementDeltaIntegration(_DeltaCase):
             },
         )
 
+    def test_flag_on_cd_prefixed_delta_completes_and_counter_stamped(self):
+        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
+        candidate = _candidate(self.root)
+        step_6 = next(n for n in candidate if n["id"] == "step_6")
+        step_6["inputs"] = {"command": MEASURED_COMMAND}
+        candidate_text = _envelope(*candidate)
+        delta = _envelope(_bash_dict("step_6", MEASURED_COMMAND))
+        driver = _PlanDriver([candidate_text, delta])
+        parse = _ParseScript(
+            [
+                _rejection("suite_placement", SUITE_MESSAGE, "step_6"),
+                ([], {}),
+            ]
+        )
+        _nodes, metadata = self._run(driver, parse)
+        merged = json.loads(parse.texts[1])
+        by_id = {n["id"]: n for n in merged["nodes"]}
+        self.assertEqual(
+            by_id["step_6"]["depends_on"], ["step_2", "step_3", "step_4"]
+        )
+        self.assertEqual(
+            by_id["step_6"]["inputs"]["command"], MEASURED_COMMAND
+        )
+        self.assertEqual(
+            metadata["suite_gate_completions"],
+            {"fired": 1, "not_fired": 0},
+        )
+
     def test_flag_on_non_suite_delta_merged_unchanged(self):
         os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(*_candidate(self.root))
@@ -389,6 +482,7 @@ class TestSuitePlacementDeltaIntegration(_DeltaCase):
         _nodes, metadata = self._run(driver, parse)
         self.assertEqual(parse.texts[1], whole_plan)
         self.assertNotIn("delta_recovery", metadata)
+        self.assertNotIn("suite_gate_completions", metadata)
         self.assertIn(
             "Return ONLY a corrected JSON object", driver.calls[1]
         )
