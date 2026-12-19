@@ -71,6 +71,39 @@ callers; no existing caller routes deltas through them yet (the
 repair cycle still receives whole envelopes) -- that routing is
 the follow-on slice, and this module's tests pin the shape.
 
+Delta caller (2026-12-18, slice 4 -- the last untested leg of
+the consultation prescription): the routing above now exists.
+``extract_plan_nodes`` / ``parse_delta_nodes`` read node dicts
+leniently out of raw model text (a rejected candidate never
+survived parse, so its nodes exist only as raw dicts in the
+rejected envelope -- that raw envelope, at the rejection point
+in planner._call_llm_with_repair, is where the validated-as-
+standing nodes are available to lock). ``delta_repair_prompt``
+presents the locked prefix verbatim, the frontier nodes, and
+the EXACT validator payload (the rejection's structured
+records); the model answers with a minimal delta (``{"nodes":
+[...]}`` -- only replacements / additions). Deterministic code
+applies it via apply_delta and the merged plan goes through the
+planner's full parse, so a delta that fixes one constraint and
+breaks another is revalidated and rejected, never silently
+accepted; a delta that mutates a locked node is refused whole
+by apply_delta and the caller converts the refusal into a named
+rejection (``delta_locked_mutation``), never a partial apply.
+``DeltaAccounting`` counts requested / applied / refused /
+revalidation-failed, so a pricing batch can prove the caller
+actually fired. Lifetime: the accounting is RUN-SCOPED, carried
+on the run stagnation budget beside the ledger (created lazily
+by the planner on first flag-on use; per planning call when no
+run budget is in effect). Against the sequential queue: since
+this slice the SequentialRepairPlan is carried on the same
+budget when a run budget is in effect (per planning call
+otherwise, exactly as slice 3 landed it), so a delta repair
+consults the ONE sequential plan for its call -- it filters the
+validator payload to the active code and carries the deferred
+codes in its prompt -- and never resets the deferred queue;
+deferred codes survive across planning calls in a run exactly
+as ledger counts do. Flag off, nothing here is consulted.
+
 Sequential single-constraint repair (2026-12-18, slice 3): the
 0342cd9 run-scoped flag-ON batch measured first-repair success
 at 1/12 (8.3%), and every oscillation repair scored 0 -- the
@@ -96,6 +129,7 @@ changes. Flag off, nothing here is consulted.
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from typing import Any, Collection
@@ -479,6 +513,147 @@ def apply_delta(
     ]
     merged.extend(additions)
     return merged, []
+
+
+@dataclass
+class DeltaAccounting:
+    """Run-scoped counts for the delta caller (slice 4).
+
+    requested: delta prompts issued. applied: deltas apply_delta
+    accepted and handed to full revalidation. refused_locked:
+    deltas refused whole for mutating a locked node (or carrying
+    no parseable node list). revalidation_failed: applied deltas
+    whose merged plan the full validator then rejected. Carried
+    on the run stagnation budget by the planner when a run budget
+    is in effect -- one accounting per run, never reset by a
+    planning call, a re-brief, or a delta repair itself.
+    """
+
+    requested: int = 0
+    applied: int = 0
+    refused_locked: int = 0
+    revalidation_failed: int = 0
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "requested": self.requested,
+            "applied": self.applied,
+            "refused_locked": self.refused_locked,
+            "revalidation_failed": self.revalidation_failed,
+        }
+
+
+def _json_object_from_text(text: str) -> dict[str, Any] | None:
+    """The first JSON object in raw model text, or None.
+
+    Lenient on purpose (code fences, surrounding prose): a
+    rejected candidate / a delta reply is judged by the caller's
+    validators, not by this reader -- this only recovers the
+    node dicts. Never raises.
+    """
+    if not text:
+        return None
+    candidates = [text]
+    start, end = text.find("{"), text.rfind("}")
+    if 0 <= start < end:
+        candidates.append(text[start : end + 1])
+    for candidate in candidates:
+        try:
+            payload = json.loads(candidate)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(payload, dict):
+            return payload
+    return None
+
+
+def extract_plan_nodes(response_text: str) -> list[dict[str, Any]] | None:
+    """Node dicts from a (possibly rejected) plan envelope.
+
+    This is where the rejected candidate's nodes are available
+    to lock: parse_planner_response raised, so no PlanNodes
+    exist -- the raw envelope's dicts are the only form. Returns
+    None when no node list can be recovered (the caller then
+    falls back to the whole-plan repair, unchanged).
+    """
+    payload = _json_object_from_text(response_text)
+    if payload is None:
+        return None
+    nodes = payload.get("nodes")
+    if not isinstance(nodes, list):
+        return None
+    dicts = [node for node in nodes if isinstance(node, dict)]
+    if len(dicts) != len(nodes) or not dicts:
+        return None
+    if any(node.get("id") is None for node in dicts):
+        return None
+    return dicts
+
+
+def parse_delta_nodes(response_text: str) -> list[dict[str, Any]] | None:
+    """Node dicts from a delta reply (``{"nodes": [...]}``)."""
+    return extract_plan_nodes(response_text)
+
+
+def delta_repair_prompt(
+    *,
+    user_prompt: str,
+    nodes: list[dict[str, Any]],
+    failing_node_ids: Collection[str],
+    validator_records: list[dict[str, Any]],
+    node_shape_example: str = "",
+    recovery_block: str = "",
+    sequential_block: str = "",
+    sequential_active: str | None = None,
+) -> str:
+    """The delta repair prompt: locked prefix + exact payload.
+
+    The locked nodes are presented verbatim and named locked;
+    the frontier nodes are the only ones a delta may replace;
+    the validator payload is the rejection's structured records
+    exactly as the validator produced them (when a sequential
+    step is live the CALLER passes only the active code's
+    records, and the sequential block names the deferred codes
+    -- a delta repair never resets that queue). The model is
+    asked for a minimal delta only, never the whole plan.
+    """
+    locked, frontier = partition_locked(nodes, failing_node_ids)
+    payload_json = json.dumps(validator_records, indent=2, sort_keys=True)
+    locked_json = json.dumps(locked, indent=2, sort_keys=True)
+    frontier_json = json.dumps(frontier, indent=2, sort_keys=True)
+    shape_line = (
+        f"\nNODE SHAPE -- {node_shape_example}\n" if node_shape_example else ""
+    )
+    scope_line = (
+        f"fixes ONLY the {sequential_active} rejection presented "
+        "above -- the deferred rejections are not yours to fix "
+        "in this repair. "
+        if sequential_active
+        else "fixes ALL of the rejection reasons listed above. "
+    )
+    return (
+        f"{user_prompt}\n\n"
+        "Your previous output was REJECTED. Do not repeat it.\n"
+        "LOCALIZED RECOVERY -- DELTA REPAIR: this repair is a "
+        "MINIMAL DELTA over the rejected plan, not a new plan.\n"
+        f"Rejection reason (exact validator payload): {payload_json}\n"
+        "LOCKED NODES -- already validated as they stand; return "
+        "them NEVER, change them NEVER (a delta that alters a "
+        f"locked node is refused whole): {locked_json}\n"
+        "FRONTIER NODES -- the only nodes the rejection names, "
+        f"and the only ones your delta may replace: {frontier_json}\n"
+        f"{recovery_block}"
+        f"{sequential_block}"
+        f"{shape_line}"
+        "Return ONLY a JSON object with a \"nodes\" array that "
+        f"{scope_line}"
+        "The array carries ONLY the nodes you replace (same id, "
+        "corrected) or add (new id); every node you do not "
+        "mention stands exactly as it stood. Do not return the "
+        "locked nodes, do not return unchanged frontier nodes, "
+        "and do not invent a field outside the NODE SHAPE.\n"
+        "JSON Output:"
+    )
 
 
 class LocalizedRecoveryBlockedError(LLMResponseError):

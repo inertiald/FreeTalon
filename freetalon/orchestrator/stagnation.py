@@ -362,6 +362,22 @@ class RunStagnationBudget:
     # switch in this run (sticky across planning calls, as it was
     # sticky within one call before run-scoping).
     recovery_block: str = ""
+    # Sequential repair queue (2026-12-18 slice 4): as landed in
+    # slice 3 the SequentialRepairPlan was per planning call.
+    # The delta caller consults the queue to filter its validator
+    # payload to the active code, and a delta repair must never
+    # reset the deferred codes -- so when a run budget is in
+    # effect the planner carries the ONE sequential plan here,
+    # beside the ledger, and deferred codes survive planning
+    # calls in a run exactly as ledger counts do. Per planning
+    # call when no run budget is in effect (slice 3 behaviour).
+    sequential_plan: Any = None
+    # Delta caller accounting (2026-12-18 slice 4): the
+    # DeltaAccounting for this run (requested / applied /
+    # refused / revalidation-failed), created lazily by the
+    # planner on first flag-on use. Typed as Any for the same
+    # circular-import reason as recovery_ledger above.
+    delta_accounting: Any = None
 
     def observe_signature(self, signature) -> None:
         """Record one counted rejection signature, run-scoped."""

@@ -125,11 +125,16 @@ from .stagnation import (
 from .localized_recovery import (
     ACTION_BLOCKED,
     ACTION_POLICY_SWITCH,
+    DeltaAccounting,
     LocalizedRecoveryBlockedError,
     RecoveryLedger,
     SequentialRepairPlan,
+    apply_delta,
+    delta_repair_prompt,
+    extract_plan_nodes,
     joint_constraint_block,
     localized_recovery_enabled,
+    parse_delta_nodes,
     sequential_constraint_block,
     signature_codes,
 )
@@ -17055,11 +17060,46 @@ def _call_llm_with_repair(
     # and seq_rejection_text the rejection filtered to the
     # active code's records. Flag off, both stay inert and no
     # prompt byte changes.
-    sequential_plan = (
-        SequentialRepairPlan() if recovery_ledger is not None else None
-    )
+    # Delta caller (2026-12-18 slice 4): the accounting lives
+    # beside the ledger -- on the run budget when one is in
+    # effect (run-scoped, never reset by a planning call), else
+    # per planning call. Flag off, it stays None and nothing in
+    # this loop consults it.
+    delta_accounting = None
+    if recovery_ledger is not None:
+        if _run_budget is not None:
+            if _run_budget.delta_accounting is None:
+                _run_budget.delta_accounting = DeltaAccounting()
+            delta_accounting = _run_budget.delta_accounting
+        else:
+            delta_accounting = DeltaAccounting()
+    # Sequential lifetime vs the delta caller (slice 4): when a
+    # run budget is in effect the sequential plan is carried on
+    # it, beside the ledger -- a delta repair consults the one
+    # queue for its call and never resets the deferred codes,
+    # which therefore survive planning calls in a run exactly as
+    # ledger counts do. Without a run budget the plan is per
+    # planning call, exactly as slice 3 landed it.
+    sequential_plan = None
+    if recovery_ledger is not None:
+        if _run_budget is not None:
+            if _run_budget.sequential_plan is None:
+                _run_budget.sequential_plan = SequentialRepairPlan()
+            sequential_plan = _run_budget.sequential_plan
+        else:
+            sequential_plan = SequentialRepairPlan()
     seq_block = ""
     seq_rejection_text: str | None = None
+    # The pending delta for the NEXT attempt: (candidate node
+    # dicts, failing node ids) when the repair prompt just built
+    # was a delta prompt, else None. The next response is then
+    # read as a minimal delta, applied via apply_delta, and the
+    # merged plan is what parse judges. Per planning call by
+    # construction (it names one rejected candidate); the
+    # accounting it feeds is run-scoped above.
+    delta_pending: tuple | None = None
+    delta_refusal: LLMResponseError | None = None
+    delta_attempt_applied = False
     # Seed with approaches rejected in an earlier planning call, in
     # order, deduplicated — the first repair prompt of this call already
     # names them (retry #20).
@@ -17107,7 +17147,82 @@ def _call_llm_with_repair(
         # formatter/parse call would overwrite the intake record.
         attempt_transport = last_transport_metadata()
         attempt_no += 1
-        if formatter is not None:
+        # Delta caller (slice 4): when the previous repair prompt
+        # was a delta prompt, this response is a MINIMAL DELTA,
+        # not a whole envelope. Deterministic code applies it
+        # over the rejected candidate via apply_delta; the merged
+        # plan (serialized back to an envelope) is what parse
+        # judges below -- full revalidation, so a delta that
+        # fixes one constraint and breaks another is rejected by
+        # the validator, never silently accepted. A locked-node
+        # mutation refuses the whole delta: the refusal becomes
+        # this attempt's named rejection (delta_locked_mutation)
+        # and the loop repairs from the unmutated candidate. The
+        # formatter and two-pass passes are skipped for a delta
+        # attempt: they judge/re-emit whole envelopes, and the
+        # merged envelope here is deterministic code output.
+        delta_attempt = delta_pending is not None
+        delta_attempt_applied = False
+        delta_refusal = None
+        if delta_pending is not None:
+            _candidate_nodes, _failing_ids = delta_pending
+            delta_pending = None
+            _delta_nodes = parse_delta_nodes(response_text)
+            if _delta_nodes is None:
+                if delta_accounting is not None:
+                    delta_accounting.refused_locked += 1
+                delta_refusal = _attach_plan_errors(
+                    LLMResponseError(
+                        "Delta repair refused: the delta reply "
+                        "carried no parseable node list, so no "
+                        "part of it was applied; the rejected "
+                        "plan stands unchanged."
+                    ),
+                    [
+                        PlanError(
+                            code="delta_locked_mutation",
+                            message=(
+                                "delta reply carried no parseable "
+                                "node list; delta refused whole"
+                            ),
+                            node_id=None,
+                        )
+                    ],
+                )
+            else:
+                _merged, _violations = apply_delta(
+                    _candidate_nodes, _failing_ids, _delta_nodes
+                )
+                if _violations:
+                    if delta_accounting is not None:
+                        delta_accounting.refused_locked += 1
+                    delta_refusal = _attach_plan_errors(
+                        LLMResponseError(
+                            "Delta repair refused whole: "
+                            + ", ".join(_violations)
+                            + " -- a delta that mutates a locked "
+                            "node is never partially applied; the "
+                            "rejected plan stands unchanged."
+                        ),
+                        [
+                            PlanError(
+                                code="delta_locked_mutation",
+                                message=(
+                                    f"delta refused whole: {violation}"
+                                ),
+                                node_id=violation.split(":", 1)[-1],
+                            )
+                            for violation in _violations
+                        ],
+                    )
+                else:
+                    if delta_accounting is not None:
+                        delta_accounting.applied += 1
+                    delta_attempt_applied = True
+                    response_text = json.dumps(
+                        {"nodes": _merged, "metadata": {}}
+                    )
+        if formatter is not None and not delta_attempt:
             # Steal #7 plumbing: the configured formatter pass
             # re-emits the response under the envelope schema before
             # parsing. What is parsed — and described back to the
@@ -17116,7 +17231,7 @@ def _call_llm_with_repair(
             response_text = reformat_plan_output(
                 response_text, effective_settings, formatter
             )
-        if planner_schema_owned and (
+        if not delta_attempt and planner_schema_owned and (
             clause_mode == "full" or attempt_phase == "replan_skeleton"
         ):
             # Two-pass emission (2026-12-15): pass 1 is the
@@ -17159,6 +17274,12 @@ def _call_llm_with_repair(
             for key in two_pass_totals:
                 two_pass_totals[key] += pass_stats[key]
         try:
+            if delta_refusal is not None:
+                # Delta caller (slice 4): a refused delta is this
+                # attempt's rejection -- recorded, signature-counted
+                # and budgeted by the same except path as any
+                # validator rejection below.
+                raise delta_refusal
             nodes, metadata = parse_planner_response(
                 response_text,
                 goal_text=goal_text,
@@ -17265,6 +17386,13 @@ def _call_llm_with_repair(
             else:
                 metadata.pop(CONTRACT_REASK_METADATA_KEY, None)
             metadata["rejected_approaches"] = list(rejected_approaches)
+            # Delta caller (slice 4): the accounting is system-owned
+            # trail like rejected_approaches -- stamped from this
+            # run's counts when any delta was requested, cleared
+            # otherwise (a model-supplied value never survives).
+            metadata.pop("delta_recovery", None)
+            if delta_accounting is not None and delta_accounting.requested:
+                metadata["delta_recovery"] = delta_accounting.as_dict()
             if two_pass_totals["calls"]:
                 metadata["two_pass"] = dict(two_pass_totals)
             # Campaign build #4: the anchoring trail is system-owned
@@ -17304,6 +17432,12 @@ def _call_llm_with_repair(
             return nodes, metadata
         except LLMResponseError as exc:
             last_error = exc
+            # Delta caller (slice 4): an applied delta whose merged
+            # plan this rejection just judged is a revalidation
+            # failure -- counted, never silently accepted.
+            if delta_attempt_applied and delta_accounting is not None:
+                delta_accounting.revalidation_failed += 1
+            delta_attempt_applied = False
             # Steering keys off the rejection's structured codes
             # (A/B refactor) — never off substrings of its message.
             error_codes = {
@@ -17809,6 +17943,67 @@ def _call_llm_with_repair(
                 "and do not invent a field outside it.\n"
                 "JSON Output:"
             )
+            # Delta caller (slice 4): behind the localized-recovery
+            # flag, a repair whose rejected candidate's nodes can
+            # be recovered from the raw envelope and whose rejection
+            # names at least one of them becomes a DELTA repair
+            # instead of a whole-plan re-emission: the prompt
+            # presents the locked prefix + the exact validator
+            # payload, and the next response is read as a minimal
+            # delta (see the transform at the top of the loop).
+            # The rejected candidate's validated-as-standing nodes
+            # are available to lock ONLY here, as raw dicts in
+            # response_text -- parse raised, so no PlanNodes exist.
+            # When a sequential step is live, the payload is
+            # filtered to the active code's records and the
+            # sequential block rides along: the delta consults the
+            # one sequential plan for this call and never resets
+            # its deferred queue. Ineligible rejections (no
+            # recoverable nodes, no named node, degenerate replies)
+            # keep the whole-plan prompt above, byte-identical.
+            if (
+                recovery_ledger is not None
+                and not isinstance(exc, EmptyPlanError)
+                and not (error_codes & _DEGENERATE_RESPONSE_CODES)
+                # A refused delta's own reply is not a candidate:
+                # its nodes may carry the very locked mutation
+                # that was refused. The next repair is a whole-plan
+                # prompt against the original rejection instead.
+                and "delta_locked_mutation" not in error_codes
+            ):
+                _candidate = extract_plan_nodes(response_text)
+                _failing_ids = [
+                    str(record.node_id)
+                    for record in _plan_errors
+                    if getattr(record, "node_id", None)
+                ]
+                if _candidate and _failing_ids and any(
+                    str(node.get("id")) in _failing_ids
+                    for node in _candidate
+                ):
+                    if seq_block and sequential_plan is not None:
+                        _payload_records = [
+                            record_dict
+                            for record_dict in _rejection_error_dicts(exc)
+                            if record_dict["code"] == sequential_plan.active
+                        ] or _rejection_error_dicts(exc)
+                    else:
+                        _payload_records = _rejection_error_dicts(exc)
+                    prompt = delta_repair_prompt(
+                        user_prompt=user_prompt,
+                        nodes=_candidate,
+                        failing_node_ids=_failing_ids,
+                        validator_records=_payload_records,
+                        node_shape_example=_NODE_SHAPE_EXAMPLE,
+                        recovery_block=recovery_block,
+                        sequential_block=seq_block,
+                        sequential_active=(
+                            sequential_plan.active if seq_block else None
+                        ),
+                    )
+                    delta_pending = (_candidate, _failing_ids)
+                    if delta_accounting is not None:
+                        delta_accounting.requested += 1
             prev_response_text = response_text
     assert last_error is not None
     if isinstance(last_error, EmptyPlanError):
