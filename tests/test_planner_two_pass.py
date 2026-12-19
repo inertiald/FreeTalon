@@ -183,7 +183,9 @@ def _fill_router(system, user, settings=None):
     if "file_path" in required:
         return json.dumps({"file_path": "notes.py"})
     if "command" in required:
-        return json.dumps({"command": "python3 -m unittest tests.test_notes"})
+        return json.dumps(
+            {"command": "./.venv/bin/python -m unittest tests.test_notes"}
+        )
     if "path" in required:
         return json.dumps({"type": "file_exists", "path": "notes.py"})
     return "{}"
@@ -733,7 +735,7 @@ SINGLE_SCAFFOLD_PASS1 = json.dumps(
 def _companion_router(system, user, settings=None):
     if "verify_clauses" in user and "command" in user:
         return json.dumps(
-            {"command": "python3 -m unittest tests.test_pkg"}
+            {"command": "./.venv/bin/python -m unittest tests.test_pkg"}
         )
     if "Contract clause: C01" in user:
         # Probed clause: verifies may land on the presence-only
@@ -800,7 +802,7 @@ class TestClauseVerifierCompanion(unittest.TestCase):
         )
         self.assertEqual(
             companion["inputs"]["command"],
-            "python3 -m unittest tests.test_pkg",
+            "./.venv/bin/python -m unittest tests.test_pkg",
         )
         self.assertEqual(
             companion["criteria"], [{"type": "exit_code", "equals": 0}]

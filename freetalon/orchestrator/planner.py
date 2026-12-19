@@ -4254,6 +4254,33 @@ _WORKTREE_INTERPRETER_WORDS = (
     ".venv/bin/python3",
 )
 
+#: The worktree's established test runner -- the SINGLE source of
+#: this fact. The verify_command validator
+#: (_delta_verify_command_error_items) enforces it at validation,
+#: and the two-pass command fill
+#: (_TWO_PASS_INPUT_FIELD_SPECS / _TWO_PASS_CRITERION_FIELD_SPECS
+#: / _two_pass_field_value_ok) carries the same fact, read from
+#: here, so a pass-2-completed command is born valid instead of
+#: born rejected (delta-pass2 re-price diagnosis, 2026-12-19:
+#: pass 2 filled step_5/step_6 verify commands with
+#: ``python -m pytest ...``, which the validator rejects
+#: deterministically -- 3/3 applied deltas failed revalidation).
+#: Before this constant the fact existed only as literals inside
+#: the validator's docstring and error message; no shared
+#: constant/helper carried it to the fill surface.
+_WORKTREE_TEST_RUNNER = "./.venv/bin/python -m unittest"
+
+#: The runner constraint as a fill instruction, derived from
+#: _WORKTREE_TEST_RUNNER so the prompt/spec surface and the
+#: validator can never drift apart.
+_WORKTREE_TEST_RUNNER_CONSTRAINT = (
+    "when the command runs tests, it must use the worktree's "
+    f"established test runner, {_WORKTREE_TEST_RUNNER} -- pytest "
+    "cannot execute in the worktree, so never emit a pytest "
+    "command, and name no Python interpreter other than "
+    "./.venv/bin/python"
+)
+
 
 # BACKLOG #161 (F-A): trivial prefix wrappers that can stand
 # between a segment's head and its real command word. Verification
@@ -4368,6 +4395,27 @@ def _non_worktree_interpreter_word(shell: str) -> str | None:
     return None
 
 
+def _command_invokes_pytest(command: str) -> bool:
+    """True when a shell command invokes pytest, in any form the
+    verify_command validator rejects: a ``pytest`` token (bare or
+    path-prefixed) or ``-m pytest``. Shared by the validator and
+    the two-pass fill gate (_two_pass_field_value_ok) so both
+    surfaces judge the same fact the same way."""
+    shell = _strip_heredoc_bodies(command)
+    try:
+        tokens = shlex.split(shell)
+    except ValueError:
+        return False
+    if not tokens:
+        return False
+    return any(
+        tok.rsplit("/", 1)[-1] == "pytest" for tok in tokens
+    ) or any(
+        tok == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "pytest"
+        for idx, tok in enumerate(tokens)
+    )
+
+
 def _delta_verify_command_error_items(nodes: list[PlanNode]) -> list[tuple[str, str]]:
     """Reject malformed verify commands in a re-plan delta (#147).
 
@@ -4410,17 +4458,12 @@ def _delta_verify_command_error_items(nodes: list[PlanNode]) -> list[tuple[str, 
             continue
         if not tokens:
             continue
-        uses_pytest = any(
-            tok.rsplit("/", 1)[-1] == "pytest" for tok in tokens
-        ) or any(
-            tok == "-m" and idx + 1 < len(tokens) and tokens[idx + 1] == "pytest"
-            for idx, tok in enumerate(tokens)
-        )
+        uses_pytest = _command_invokes_pytest(command)
         if uses_pytest:
             errors.append((node.id,
                 f"node '{node.id}' verify command invokes pytest "
                 f"({command!r}) -- the worktree's established test "
-                "runner is ./.venv/bin/python -m unittest; a pytest "
+                f"runner is {_WORKTREE_TEST_RUNNER}; a pytest "
                 "command cannot execute in the worktree and is "
                 "rejected instead of spending a re-plan on it"
             ))
@@ -15854,7 +15897,8 @@ def _replan_skeleton_payload_error(response_text: str):
 _TWO_PASS_INPUT_FIELD_SPECS: dict[str, str] = {
     "command": (
         "the shell command this node runs — one non-empty string, "
-        "a real shell invocation, not prose or a comment"
+        "a real shell invocation, not prose or a comment; "
+        + _WORKTREE_TEST_RUNNER_CONSTRAINT
     ),
     "file_path": "the file this node writes — its target path",
     "content_intent": (
@@ -15874,7 +15918,10 @@ _TWO_PASS_CRITERION_FIELD_SPECS: dict[str, str] = {
     "op": "the comparison operator",
     "value": "the numeric value the metric is compared against",
     "suite": "a test file this node writes, or a path that appears in this node's command",
-    "command": "the command whose exit code is measured",
+    "command": (
+        "the command whose exit code is measured; "
+        + _WORKTREE_TEST_RUNNER_CONSTRAINT
+    ),
 }
 
 #: Grammar length caps (chars) for the two-pass field schemas
@@ -16053,6 +16100,22 @@ def _two_pass_field_value_ok(field: str, value: Any) -> bool:
         except re.error:
             return False
         return True
+    if field == "command":
+        # Runner-aware fill gate (2026-12-19): a command fill is
+        # merged only if it could survive the verify_command
+        # validator's own runner checks -- it must not invoke
+        # pytest and must not name a non-worktree interpreter
+        # (_WORKTREE_TEST_RUNNER is the single source of that
+        # fact). A fill that fails here is simply not merged:
+        # pass 2 degrades to the unfilled node, exactly like an
+        # unusable fill, instead of completing a command that is
+        # born rejected at revalidation.
+        if not _two_pass_nonempty_str(value):
+            return False
+        if _command_invokes_pytest(value):
+            return False
+        shell = _strip_heredoc_bodies(value)
+        return _non_worktree_interpreter_word(shell) is None
     return _two_pass_nonempty_str(value)
 
 
