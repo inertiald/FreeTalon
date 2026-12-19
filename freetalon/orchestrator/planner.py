@@ -10834,6 +10834,187 @@ def _relocate_full_suite_commands(
     return relocations
 
 
+def _dict_node_written_paths(node: dict[str, Any]) -> set[str]:
+    """Written paths of a raw node dict, by _node_written_paths' rule.
+
+    The delta caller works on raw node dicts (a rejected candidate
+    never survived parse, so no PlanNodes exist); this adapter
+    judges a dict through the one write computation the validators
+    use, by way of a minimal PlanNode carrying only the fields
+    that computation reads. A dict too malformed to judge writes
+    nothing.
+    """
+    if not isinstance(node, dict):
+        return set()
+    inputs = node.get("inputs")
+    outputs = node.get("outputs")
+    try:
+        view = PlanNode(
+            id=str(node.get("id") or "node"),
+            objective=str(node.get("objective") or "objective"),
+            assigned_claw=str(node.get("assigned_claw") or ""),
+            inputs=inputs if isinstance(inputs, dict) else {},
+            outputs=(
+                [str(item) for item in outputs]
+                if isinstance(outputs, list)
+                else []
+            ),
+        )
+    except Exception:
+        return set()
+    return _node_written_paths(view)
+
+
+def _is_pure_full_suite_command(command: Any) -> bool:
+    """True when a command is nothing but one full-suite run.
+
+    The _relocate_full_suite_commands docstring's bare case: the
+    command holds exactly one shell segment and that segment runs
+    the full suite (the executor's _command_runs_full_suite), so
+    there is no remainder to keep and no targeted part to preserve.
+    """
+    if not isinstance(command, str) or not command.strip():
+        return False
+    segments = [
+        segment
+        for segment in re.split(r"(&&|\|\||;)", command)[0::2]
+        if segment.strip()
+    ]
+    return len(segments) == 1 and _command_runs_full_suite(command)
+
+
+def _complete_suite_gate_depends_on(
+    nodes: list[dict[str, Any]],
+    error_records: Collection,
+) -> list[dict[str, Any]]:
+    """Deterministically complete a sole suite_placement delta.
+
+    Suite-placement delta completion (2026-12-19, runner-aware
+    re-price diagnosis Q3/Q5): at 4c0920b, Task B runs 16/17
+    stalled deterministically -- s22's skeleton carries no
+    depends_on on any node, step_6's pure full-suite command is
+    rejected by _suite_placement_errors because _is_gate_node
+    requires transitive depends_on over every write node, and the
+    delta frontier's only fillable field (step_6's command) is
+    refilled byte-identically, so a materially identical delta is
+    guaranteed and the stall detector fires (delta accounting
+    2/2/0/2 per run, revalidation_failed 100%, class
+    suite_placement). This completion is the deterministic
+    inverse for exactly that shape, of the same family as
+    _relocate_full_suite_commands: when the candidate's SOLE
+    rejection is suite_placement on a bash/shell_exec node whose
+    own command is a pure full-suite run, set that node's
+    depends_on to every write-node id in the candidate (candidate
+    order) -- the exact ancestry _is_gate_node tests -- instead of
+    leaving the merged delta to re-fail on a field no delta reply
+    was ever going to change.
+
+    Every other shape stands unchanged and returns no records: a
+    multi-error rejection, a non-suite_placement rejection, a
+    suite run carried by a criterion command or mixed into a
+    longer command, a node already carrying a
+    suite_justification, a candidate with no write nodes, and a
+    flagged node some write node already depends on (completing
+    it would close a cycle and the node would still not be the
+    gate -- the rejection stands for the model to repair). The
+    system never writes a suite_justification: inventing the
+    model's reason would be a fib, not a completion. Mutates the
+    flagged dict in place and returns one record per completion,
+    so the transform is recorded, never silent. The caller gates
+    this behind FREETALON_LOCALIZED_RECOVERY_ENABLED (the delta
+    path itself only exists flag-on); flag off, nothing consults
+    it.
+    """
+    records = list(error_records or [])
+    if len(records) != 1:
+        return []
+    record = records[0]
+    if isinstance(record, dict):
+        code = record.get("code")
+        node_id = record.get("node_id")
+        message = record.get("message")
+    else:
+        code = getattr(record, "code", None)
+        node_id = getattr(record, "node_id", None)
+        message = getattr(record, "message", "")
+    if code != "suite_placement":
+        return []
+    if not node_id:
+        node_id = validator_node_id_from_message(str(message or ""))
+    if not node_id:
+        return []
+    target: dict[str, Any] | None = None
+    for node in nodes or []:
+        if isinstance(node, dict) and str(node.get("id")) == str(node_id):
+            target = node
+            break
+    if target is None:
+        return []
+    if (target.get("assigned_claw") or "") not in ("bash", "shell_exec"):
+        return []
+    inputs = target.get("inputs")
+    if not isinstance(inputs, dict):
+        return []
+    justification = inputs.get("suite_justification")
+    if isinstance(justification, str) and justification.strip():
+        return []
+    command = inputs.get("command") or inputs.get("cmd")
+    if not _is_pure_full_suite_command(command):
+        return []
+    write_ids = [
+        str(node.get("id"))
+        for node in nodes
+        if isinstance(node, dict)
+        and node.get("id") is not None
+        and str(node.get("id")) != str(node_id)
+        and _dict_node_written_paths(node)
+    ]
+    if not write_ids:
+        return []
+    # _is_gate_node's second condition: no write node may depend
+    # (transitively) on the flagged node -- completing its
+    # depends_on cannot change that, so such a shape stands.
+    by_id = {
+        str(node.get("id")): node
+        for node in nodes
+        if isinstance(node, dict) and node.get("id") is not None
+    }
+
+    def _dict_ancestors(node: dict[str, Any]) -> set[str]:
+        ancestors: set[str] = set()
+        stack = list(node.get("depends_on") or [])
+        while stack:
+            current = str(stack.pop())
+            if current in ancestors:
+                continue
+            ancestors.add(current)
+            parent = by_id.get(current)
+            if parent is not None:
+                stack.extend(parent.get("depends_on") or [])
+        return ancestors
+
+    if any(
+        str(node_id) in _dict_ancestors(by_id[write_id])
+        for write_id in write_ids
+    ):
+        return []
+    existing = target.get("depends_on")
+    completed = list(existing) if isinstance(existing, list) else []
+    for write_id in write_ids:
+        if write_id not in completed:
+            completed.append(write_id)
+    if isinstance(existing, list) and completed == existing:
+        return []
+    target["depends_on"] = completed
+    return [
+        {
+            "node": str(node_id),
+            "depends_on": list(completed),
+            "command": command,
+        }
+    ]
+
+
 def _restamp_suite_relocations(
     nodes: list[PlanNode],
     prior_records: Collection[dict[str, Any]],
@@ -17236,7 +17417,7 @@ def _call_llm_with_repair(
     seq_block = ""
     seq_rejection_text: str | None = None
     # The pending delta for the NEXT attempt: (candidate node
-    # dicts, failing node ids) when the repair prompt just built
+    # dicts, failing node ids, rejection records) when the repair prompt just built
     # was a delta prompt, else None. The next response is then
     # read as a minimal delta, applied via apply_delta, and the
     # merged plan is what parse judges. Per planning call by
@@ -17310,7 +17491,9 @@ def _call_llm_with_repair(
         delta_attempt_applied = False
         delta_refusal = None
         if delta_pending is not None:
-            _candidate_nodes, _failing_ids = delta_pending
+            _candidate_nodes, _failing_ids, _suite_records = (
+                delta_pending
+            )
             delta_pending = None
             _delta_nodes = parse_delta_nodes(response_text)
             if _delta_nodes is None:
@@ -17398,6 +17581,22 @@ def _call_llm_with_repair(
                     if delta_accounting is not None:
                         delta_accounting.applied += 1
                     delta_attempt_applied = True
+                    # Suite-placement delta completion
+                    # (2026-12-19): when the rejection that armed
+                    # this delta was SOLELY suite_placement on a
+                    # pure full-suite node, deterministically
+                    # complete the merged node's depends_on over
+                    # the candidate's write nodes (see
+                    # _complete_suite_gate_depends_on) before
+                    # revalidation -- the delta reply's only
+                    # fillable field for that node is its command,
+                    # which cannot change the outcome. Any other
+                    # rejection shape leaves the merged plan
+                    # byte-identical. This block runs only on a
+                    # delta attempt, which exists only flag-on.
+                    _complete_suite_gate_depends_on(
+                        _merged, _suite_records
+                    )
                     response_text = json.dumps(
                         {"nodes": _merged, "metadata": {}}
                     )
@@ -18204,7 +18403,9 @@ def _call_llm_with_repair(
                             sequential_plan.active if seq_block else None
                         ),
                     )
-                    delta_pending = (_candidate, _failing_ids)
+                    delta_pending = (
+                        _candidate, _failing_ids, _plan_errors
+                    )
                     if delta_accounting is not None:
                         delta_accounting.requested += 1
             prev_response_text = response_text
