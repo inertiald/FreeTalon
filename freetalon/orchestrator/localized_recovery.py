@@ -131,6 +131,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Collection
 
@@ -541,6 +542,134 @@ class DeltaAccounting:
             "refused_locked": self.refused_locked,
             "revalidation_failed": self.revalidation_failed,
         }
+
+
+#: Attribution for plan-level clause_coverage rejections
+#: (attribution fix, 2026-12-18). A clause_coverage record names a
+#: CLAUSE, not a node: the clause is implemented by no node and
+#: verified by no node, so there is no validator-named node to
+#: attribute it to. The explicit frontier rule -- named here, not
+#: a silent guess -- is ALL_CANDIDATE_NODES: any node in the
+#: rejected candidate could declare the clause implemented or
+#: verified, so every candidate node is frontier for such a
+#: record and no node is locked against it. Per-node
+#: clause_coverage records (a malformed declaration, an invented
+#: clause id) DO name their node and are attributed to that node
+#: alone; only the plan-level coverage form takes the frontier.
+CLAUSE_COVERAGE_FRONTIER_RULE = "all_candidate_nodes"
+
+_VALIDATOR_NODE_PREFIX_RE = re.compile(r"^(?:Planner node|node) '([^']+)'")
+
+
+def validator_node_id_from_message(message: str) -> str | None:
+    """The node a validator message names, in either prefix form.
+
+    Per-node validators in this codebase open their messages in
+    one of two forms: ``Planner node '<id>' ...`` (the planner's
+    own validators) and ``node '<id>' ...`` (the delta validators,
+    e.g. _delta_verify_command_errors, and the contract-clause
+    declaration errors). planner._node_id_from_message accepts
+    only the first form, which is why the delta caller at f9ec625
+    never fired: every verify_command rejection in its pricing
+    batch parsed to node_id=None. This reader accepts both forms;
+    it is used ONLY on flag-gated attribution paths, so flag-off
+    records keep their historical node_id exactly.
+    """
+    match = _VALIDATOR_NODE_PREFIX_RE.match(message or "")
+    return match.group(1) if match else None
+
+
+def _record_field(record: Any, field: str) -> Any:
+    if isinstance(record, dict):
+        return record.get(field)
+    return getattr(record, field, None)
+
+
+def delta_failing_node_ids(
+    records: Collection,
+    candidate_nodes: Collection,
+    *,
+    active_code: str | None = None,
+) -> list[str]:
+    """Node ids a rejection attributes to the delta frontier.
+
+    The delta caller's eligibility input (attribution fix,
+    2026-12-18), computed from the rejection's structured records
+    and the rejected candidate's node dicts:
+
+      * a record carrying node_id attributes that node;
+      * a record whose message names its node in either validator
+        prefix form attributes that node (validator-carried
+        attribution for the string-form validators);
+      * a plan-level clause_coverage record (no node named)
+        attributes EVERY candidate node, per
+        CLAUSE_COVERAGE_FRONTIER_RULE above;
+      * any other unattributed record attributes nothing.
+
+    When ``active_code`` is set (a sequential repair step is
+    live), only that code's records attribute -- mirroring the
+    payload filtering the caller already applies for the same
+    step; if no record carries the active code, all records
+    attribute, exactly as the payload fallback does. Result order
+    is candidate order, then any attributed id absent from the
+    candidate in record order. Pure function; no state.
+    """
+    selected = list(records or [])
+    if active_code is not None:
+        active = [r for r in selected if _record_field(r, "code") == active_code]
+        if active:
+            selected = active
+    candidate_ids = [
+        str(node.get("id"))
+        for node in candidate_nodes or []
+        if isinstance(node, dict) and node.get("id") is not None
+    ]
+    attributed: list[str] = []
+    frontier_all = False
+    for record in selected:
+        node_id = _record_field(record, "node_id")
+        if node_id:
+            if str(node_id) not in attributed:
+                attributed.append(str(node_id))
+            continue
+        parsed = validator_node_id_from_message(
+            str(_record_field(record, "message") or "")
+        )
+        if parsed:
+            if parsed not in attributed:
+                attributed.append(parsed)
+            continue
+        if _record_field(record, "code") == "clause_coverage":
+            frontier_all = True
+    if frontier_all:
+        for candidate_id in candidate_ids:
+            if candidate_id not in attributed:
+                attributed.append(candidate_id)
+    ordered = [cid for cid in candidate_ids if cid in attributed]
+    ordered.extend(nid for nid in attributed if nid not in ordered)
+    return ordered
+
+
+def attach_delta_accounting(exc: BaseException, accounting: Any) -> BaseException:
+    """Persist DeltaAccounting on a terminal/blocked exception.
+
+    Pure metadata persistence (attribution fix, 2026-12-18): the
+    accepted path stamps the accounting into plan metadata, but a
+    fully rejected or blocked episode returns no plan, so its
+    counters were lost -- a pricing batch could not read
+    requested/applied/refused/revalidation_failed for exactly the
+    runs it priced. The accounting now rides the terminal
+    exception as ``delta_recovery`` (the same key the accepted
+    path stamps into metadata). Attaching it changes no planning
+    decision; the accounting object only ever exists when the
+    localized-recovery flag is on.
+    """
+    if accounting is not None:
+        try:
+            exc.delta_recovery = accounting.as_dict()  # type: ignore[attr-defined]
+        except Exception:
+            pass
+    return exc
 
 
 def _json_object_from_text(text: str) -> dict[str, Any] | None:

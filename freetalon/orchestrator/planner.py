@@ -130,6 +130,8 @@ from .localized_recovery import (
     RecoveryLedger,
     SequentialRepairPlan,
     apply_delta,
+    attach_delta_accounting,
+    delta_failing_node_ids,
     delta_repair_prompt,
     extract_plan_nodes,
     joint_constraint_block,
@@ -137,6 +139,7 @@ from .localized_recovery import (
     parse_delta_nodes,
     sequential_constraint_block,
     signature_codes,
+    validator_node_id_from_message,
 )
 from .models import ExecutionPlan, PlanNode, PlanStatus, TaskIntent
 from .substitutions import node_substitution_declaration
@@ -330,6 +333,31 @@ def _error_records(
             code=code,
             message=message,
             node_id=_node_id_from_message(message),
+            stage=stage,
+        )
+        for message in messages
+    ]
+
+
+def _error_records_with_validator_attribution(
+    code: str, messages: Collection[str], stage: str = STAGE_VALIDATE
+) -> list[PlanError]:
+    """_error_records with validator-carried node attribution.
+
+    Attribution fix (2026-12-18): per-node clause validators open
+    their messages ``node '<id>' ...``, a form the historical
+    extractor (``Planner node '<id>'`` only) reads as no node.
+    This wrapper attributes those records to the node their own
+    message names. Callers gate it behind
+    FREETALON_LOCALIZED_RECOVERY_ENABLED, so flag-off records are
+    byte-identical to _error_records.
+    """
+    return [
+        PlanError(
+            code=code,
+            message=message,
+            node_id=_node_id_from_message(message)
+            or validator_node_id_from_message(message),
             stage=stage,
         )
         for message in messages
@@ -4340,7 +4368,7 @@ def _non_worktree_interpreter_word(shell: str) -> str | None:
     return None
 
 
-def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
+def _delta_verify_command_error_items(nodes: list[PlanNode]) -> list[tuple[str, str]]:
     """Reject malformed verify commands in a re-plan delta (#147).
 
     Task C runs 3+4 at e96a252: both third re-plans carried verify
@@ -4368,7 +4396,7 @@ def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
     ``python`` / ``python3`` token, an absolute path, or any other
     interpreter location is rejected.
     """
-    errors: list[str] = []
+    errors: list[tuple[str, str]] = []
     for node in nodes:
         if (node.assigned_claw or "") not in ("bash", "shell_exec"):
             continue
@@ -4389,17 +4417,17 @@ def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
             for idx, tok in enumerate(tokens)
         )
         if uses_pytest:
-            errors.append(
+            errors.append((node.id,
                 f"node '{node.id}' verify command invokes pytest "
                 f"({command!r}) -- the worktree's established test "
                 "runner is ./.venv/bin/python -m unittest; a pytest "
                 "command cannot execute in the worktree and is "
                 "rejected instead of spending a re-plan on it"
-            )
+            ))
             continue
         bad_interpreter = _non_worktree_interpreter_word(shell)
         if bad_interpreter is not None:
-            errors.append(
+            errors.append((node.id,
                 f"node '{node.id}' verify command names the "
                 f"interpreter as {bad_interpreter!r} ({command!r}) "
                 "-- only the worktree-relative ./.venv/bin/python "
@@ -4408,8 +4436,31 @@ def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
                 "interpreter location cannot execute in the "
                 "worktree and is rejected instead of spending a "
                 "re-plan on it"
-            )
+            ))
     return errors
+
+
+def _delta_verify_command_errors(nodes: list[PlanNode]) -> list[str]:
+    """String view of _delta_verify_command_error_items."""
+    return [message for _node_id, message in _delta_verify_command_error_items(nodes)]
+
+
+def _delta_verify_command_error_records(nodes: list[PlanNode]) -> list[PlanError]:
+    """verify_command records carrying node_id from the validator.
+
+    Attribution fix (2026-12-18): the validator knows exactly
+    which node each message belongs to (it built the message from
+    that node), so the record carries node.id directly instead of
+    re-parsing it out of the message text -- the parse is what
+    failed at f9ec625 (the messages open ``node '<id>'``, the
+    extractor required ``Planner node '<id>'``). Callers gate
+    this behind FREETALON_LOCALIZED_RECOVERY_ENABLED; flag-off
+    keeps the historical _error_records shape.
+    """
+    return [
+        PlanError(code="verify_command", message=message, node_id=node_id)
+        for node_id, message in _delta_verify_command_error_items(nodes)
+    ]
 
 
 def _sibling_implemented_clauses(
@@ -10147,10 +10198,19 @@ def _collect_plan_error_records(
         # pair keeps the gated rhythm between themselves,
         # unchanged.
         if clause_mode == "delta":
-            verify_records = _error_records(
-                "verify_command",
-                _delta_verify_command_errors(nodes),
-            )
+            if localized_recovery_enabled():
+                # Attribution fix (2026-12-18): flag on, the
+                # verify_command records carry their node_id from
+                # the validator itself. Flag off, the historical
+                # _error_records shape (node_id parsed from the
+                # message prefix, i.e. None for these messages) is
+                # byte-identical to before.
+                verify_records = _delta_verify_command_error_records(nodes)
+            else:
+                verify_records = _error_records(
+                    "verify_command",
+                    _delta_verify_command_errors(nodes),
+                )
             records.extend(verify_records)
             test_write_records = _error_records(
                 "test_write_in_delta",
@@ -10178,10 +10238,22 @@ def _collect_plan_error_records(
             )
         else:
             clause_errors = clause_coverage_errors(nodes, clauses)
-        clause_records = _error_records(
-            "clause_coverage",
-            clause_errors,
-        )
+        if localized_recovery_enabled():
+            # Attribution fix (2026-12-18): flag on, per-node
+            # clause records are attributed to the node their
+            # message names; plan-level coverage records keep
+            # node_id=None here -- their frontier is decided by
+            # the named CLAUSE_COVERAGE_FRONTIER_RULE at the delta
+            # caller, not guessed at record time.
+            clause_records = _error_records_with_validator_attribution(
+                "clause_coverage",
+                clause_errors,
+            )
+        else:
+            clause_records = _error_records(
+                "clause_coverage",
+                clause_errors,
+            )
         records.extend(clause_records)
     # Cheap rejection (retry #12): the only errors are stand-in /
     # code-overwrite fakes, so re-prompting costs the model nothing to
@@ -14476,6 +14548,7 @@ def _oscillation_repair_error(
 def _localized_recovery_blocked_error(
     exc: LLMResponseError,
     decision: Any,
+    delta_accounting: Any = None,
 ) -> LocalizedRecoveryBlockedError:
     """The terminal exit a blocked recovery decision raises.
 
@@ -14497,9 +14570,14 @@ def _localized_recovery_blocked_error(
         f"plan against a closed route. Last rejection: {exc}",
         decision=decision,
     )
-    return _attach_plan_errors(
+    _attach_plan_errors(
         blocked, getattr(exc, "plan_errors", None) or []
     )
+    # Attribution fix (2026-12-18): a blocked episode returns no
+    # plan, so the delta accounting persists on the terminal
+    # exception itself (pure metadata; see attach_delta_accounting).
+    attach_delta_accounting(blocked, delta_accounting)
+    return blocked
 
 
 def _rejection_error_dicts(exc: BaseException) -> list[dict[str, Any]]:
@@ -17043,13 +17121,17 @@ def _call_llm_with_repair(
                 # This run already blocked on this route: do not
                 # spend another LLM call re-briefing it.
                 _prior = _run_budget.recovery_blocked
-                raise LocalizedRecoveryBlockedError(
+                _early_blocked = LocalizedRecoveryBlockedError(
                     "Localized recovery blocked: this run already "
                     "reached a blocked decision for the oscillating "
                     "rejection route (run-scoped ledger); the same "
                     "repair is not asked again in this run.",
                     decision=_prior if hasattr(_prior, "action") else None,
                 )
+                attach_delta_accounting(
+                    _early_blocked, _run_budget.delta_accounting
+                )
+                raise _early_blocked
         else:
             recovery_ledger = RecoveryLedger()
     # Sequential single-constraint repair (2026-12-18 slice 3):
@@ -17501,6 +17583,7 @@ def _call_llm_with_repair(
                     failure_signature=stagnation_fp.failure_signature,
                     stagnation_count=stagnation_count,
                 )
+                attach_delta_accounting(stalled_error, delta_accounting)
                 raise _attach_plan_errors(
                     stalled_error,
                     getattr(exc, "plan_errors", None) or [],
@@ -17570,9 +17653,11 @@ def _call_llm_with_repair(
                         last_signature = signature
                         signature_streak = 1
                     if signature_streak >= _STUCK_REPEAT_LIMIT:
-                        raise _stuck_repair_error(
+                        _stuck = _stuck_repair_error(
                             exc, signature, signature_streak
-                        ) from exc
+                        )
+                        attach_delta_accounting(_stuck, delta_accounting)
+                        raise _stuck from exc
                     # BACKLOG #160 (F4): period-2 oscillation —
                     # A/B/A/B across the call's counted signatures
                     # is the streak detector's blind spot (each
@@ -17599,7 +17684,7 @@ def _call_llm_with_repair(
                             if _run_budget is not None:
                                 _run_budget.recovery_blocked = decision
                             raise _localized_recovery_blocked_error(
-                                exc, decision
+                                exc, decision, delta_accounting
                             ) from exc
                         # Sequential single-constraint repair
                         # (2026-12-18 slice 3): the codes this
@@ -17656,13 +17741,17 @@ def _call_llm_with_repair(
                                         recovery_block
                                     )
                         elif oscillation is not None:
-                            raise _oscillation_repair_error(
+                            _osc = _oscillation_repair_error(
                                 exc, oscillation[0], oscillation[1]
-                            ) from exc
+                            )
+                            attach_delta_accounting(_osc, delta_accounting)
+                            raise _osc from exc
                     elif oscillation is not None:
-                        raise _oscillation_repair_error(
+                        _osc = _oscillation_repair_error(
                             exc, oscillation[0], oscillation[1]
-                        ) from exc
+                        )
+                        attach_delta_accounting(_osc, delta_accounting)
+                        raise _osc from exc
             if isinstance(exc, EmptyPlanError):
                 empty_streak += 1
                 empty_count += 1
@@ -17972,11 +18061,28 @@ def _call_llm_with_repair(
                 and "delta_locked_mutation" not in error_codes
             ):
                 _candidate = extract_plan_nodes(response_text)
-                _failing_ids = [
-                    str(record.node_id)
-                    for record in _plan_errors
-                    if getattr(record, "node_id", None)
-                ]
+                # Attribution fix (2026-12-18): failing ids are
+                # computed by delta_failing_node_ids, not by the
+                # historical node_id-only list comp -- that comp
+                # is why the delta caller never fired at f9ec625
+                # (verify_command records carried node_id=None and
+                # clause_coverage records name no node at all, so
+                # _failing_ids was [] for all 19 replan attempts in
+                # the pricing batch). The helper attributes
+                # validator-named nodes and applies the named
+                # CLAUSE_COVERAGE_FRONTIER_RULE to plan-level
+                # clause_coverage records. This block runs only
+                # when recovery_ledger exists (flag on), so flag-off
+                # behaviour is unchanged.
+                _failing_ids = delta_failing_node_ids(
+                    _plan_errors,
+                    _candidate,
+                    active_code=(
+                        sequential_plan.active
+                        if seq_block and sequential_plan is not None
+                        else None
+                    ),
+                )
                 if _candidate and _failing_ids and any(
                     str(node.get("id")) in _failing_ids
                     for node in _candidate
@@ -18021,7 +18127,9 @@ def _call_llm_with_repair(
             _attach_plan_errors(
                 escalation, getattr(last_error, "plan_errors", None) or []
             )
+            attach_delta_accounting(escalation, delta_accounting)
             raise escalation from last_error
+    attach_delta_accounting(last_error, delta_accounting)
     raise last_error
 
 

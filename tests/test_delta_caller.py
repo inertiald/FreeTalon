@@ -329,11 +329,19 @@ class TestDeltaCaller(_DeltaCase):
             merged["nodes"][0]["inputs"]["command"],
             "python3 -m unittest",
         )
+        # Attribution fix (2026-12-18): the clause-only
+        # revalidation rejection now ALSO fires a delta -- under
+        # the named CLAUSE_COVERAGE_FRONTIER_RULE its frontier is
+        # every candidate node (here the single step_5), where at
+        # f9ec625 _failing_ids was [] and the loop fell back to a
+        # whole-plan repair. Hence requested/applied are 2, not 1;
+        # the revalidation failure this test exists to pin is
+        # unchanged.
         self.assertEqual(
             metadata["delta_recovery"],
             {
-                "requested": 1,
-                "applied": 1,
+                "requested": 2,
+                "applied": 2,
                 "refused_locked": 0,
                 "revalidation_failed": 1,
             },
