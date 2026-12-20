@@ -245,7 +245,7 @@ def _clause_has_probes(clause: dict[str, Any]) -> bool:
     """
     return bool(clause.get("declared_files")) or bool(
         clause.get("method_surface")
-    )
+    ) or _notes_clause_key(clause) is not None
 
 
 def _node_is_presence_only(node: "PlanNode") -> bool:
@@ -4099,12 +4099,411 @@ def _pairing_store_behavior_records(
     sys.modules.pop("_freetalon_store_probe", None)
     return records
 
+# ── Notes change-request probes (#171) ─────────────────────────────
+#
+# The notes family's second contract (CHANGE_REQUEST.md) yields
+# four clauses — C01 tags, C02 filtered listing, C03 bulk create,
+# C04 what-does-not-change — with NO mechanically checkable
+# surface under the pre-#171 probe set: their sections name no
+# backticked .py file (declared_files=[]), only C03's section
+# mentions 405 (method_surface is False for C01/C02/C04), no
+# Duplicate* error is declared, and no live runner recognised the
+# family. run_contract_probes therefore returned zero records for
+# C01/C02/C04 and those clauses rode their verification nodes'
+# self-report alone (clause coverage stalling at 0-1/4 while the
+# run's checks reached 48-51/51). This runner is the missing
+# probe: it exercises the tree's real notes store and HTTP server
+# (loaded from the tree under test, in a temp dir, through the
+# contract's own clock seam) and reports per-clause pass/fail from
+# that evidence. C03 is deliberately NOT probed here — its section
+# pins the 405 method surface, so the existing surface owns it.
+
+_NOTES_STORE_PATH = "freetalon/notes/store.py"
+_NOTES_SERVER_PATH = "freetalon/notes/server.py"
+_NOTES_CHANGE_SPEC = "freetalon/notes/CHANGE_REQUEST.md"
+_NOTES_CLAUSE_SLUGS = {
+    "tags": "1-tags-on-notes",
+    "filter": "2-filtered-listing",
+    "invariants": "4-what-does-not-change",
+}
+_NOTES_CLAUSE_NUMBERS = {"C01": "tags", "C02": "filter", "C04": "invariants"}
+
+
+def _notes_clause_key(clause: dict[str, Any]) -> str | None:
+    """The notes-probe key for a clause, or None.
+
+    A clause is a notes change-request clause when its spec is
+    the notes CHANGE_REQUEST.md, or its id carries one of that
+    document's section slugs / numbers (C01 tags, C02 filtered
+    listing, C04 what-does-not-change). C03 (bulk create) returns
+    None: it is not this runner's clause.
+    """
+    clause_id = str(clause.get("id") or "")
+    for key, slug in _NOTES_CLAUSE_SLUGS.items():
+        if clause_id.endswith("-" + slug):
+            return key
+    if str(clause.get("spec") or "") == _NOTES_CHANGE_SPEC:
+        match = _CLAUSE_NUMBER_RE.search(clause_id)
+        if match:
+            return _NOTES_CLAUSE_NUMBERS.get(f"C{int(match.group(1)):02d}")
+    return None
+
+
+def _notes_target_clauses(
+    clauses: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    targets: dict[str, dict[str, Any]] = {}
+    for clause in clauses:
+        key = _notes_clause_key(clause)
+        if key is not None and key not in targets:
+            targets[key] = clause
+    return targets
+
+
+def _load_notes_modules(root: Path):
+    """Load the tree's notes package (store + server) privately.
+
+    The server module's relative import resolves against the
+    private package, so both modules are the tree's own. Raises
+    whatever the import raises; the runner reports it. The
+    caller pops the private names from sys.modules when done.
+    """
+    pkg_name = "_freetalon_notes_probe"
+    notes_dir = root / "freetalon" / "notes"
+    for name in [n for n in sys.modules if n == pkg_name or n.startswith(pkg_name + ".")]:
+        sys.modules.pop(name, None)
+    pkg_spec = importlib.util.spec_from_file_location(
+        pkg_name,
+        notes_dir / "__init__.py",
+        submodule_search_locations=[str(notes_dir)],
+    )
+    if pkg_spec is None or pkg_spec.loader is None:
+        raise ImportError("cannot load freetalon/notes/__init__.py")
+    package = importlib.util.module_from_spec(pkg_spec)
+    sys.modules[pkg_name] = package
+    try:
+        pkg_spec.loader.exec_module(package)
+        store_mod = importlib.import_module(pkg_name + ".store")
+        server_mod = importlib.import_module(pkg_name + ".server")
+    except BaseException:
+        for name in [n for n in sys.modules if n == pkg_name or n.startswith(pkg_name + ".")]:
+            sys.modules.pop(name, None)
+        raise
+    return store_mod, server_mod
+
+
+def _notes_raises(error_type: Any, fn: Any) -> bool:
+    try:
+        fn()
+    except error_type:
+        return True
+    except Exception:  # noqa: BLE001 - a wrong error is a failure
+        return False
+    return False
+
+
+def _notes_flow_tags_normalization(store_mod: Any, workdir: Path):
+    store = store_mod.NoteStore(workdir / "tags-norm.json", now_fn=lambda: 100.0)
+    view = store.create("Alpha", tags=["  Work ", "work", "Home-1"])
+    if view.get("tags") != ["work", "home-1"]:
+        return False, f"tags not normalized/deduped in order: {view.get('tags')!r}"
+    plain = store.create("Beta")
+    if plain.get("tags") != []:
+        return False, f"create without tags gave {plain.get('tags')!r}, expected []"
+    return True, "tags stripped/lowercased, duplicates removed in first-occurrence order, default []"
+
+
+def _notes_flow_tags_validation(store_mod: Any, workdir: Path):
+    invalid = getattr(store_mod, "InvalidNote", None)
+    if invalid is None:
+        return False, "store module does not export InvalidNote"
+    store = store_mod.NoteStore(workdir / "tags-valid.json", now_fn=lambda: 100.0)
+    cases = {
+        "bad pattern": ["bad tag!"],
+        "empty after strip": ["   "],
+        "non-list": "work",
+        "non-string item": [1],
+        "more than 10": [f"t{i}" for i in range(11)],
+    }
+    for label, tags in cases.items():
+        if not _notes_raises(invalid, lambda t=tags: store.create("X", tags=t)):
+            return False, f"create with {label} tags did not raise InvalidNote"
+    return True, "invalid tags (pattern, empty, non-list, non-string, >10) all raise InvalidNote"
+
+
+def _notes_flow_tags_update(store_mod: Any, workdir: Path):
+    store = store_mod.NoteStore(workdir / "tags-update.json", now_fn=lambda: 100.0)
+    view = store.create("Alpha", tags=["one"])
+    kept = store.update(view["id"], title="Alpha2")
+    if kept.get("tags") != ["one"]:
+        return False, f"update with tags=None changed tags to {kept.get('tags')!r}"
+    cleared = store.update(view["id"], tags=[])
+    if cleared.get("tags") != []:
+        return False, f"update with tags=[] gave {cleared.get('tags')!r}"
+    replaced = store.update(view["id"], tags=[" Two "])
+    if replaced.get("tags") != ["two"]:
+        return False, f"update replacement tags gave {replaced.get('tags')!r}"
+    return True, "update tags=None leaves tags unchanged; a provided list (incl. []) replaces, normalized"
+
+
+def _notes_flow_tags_migration(store_mod: Any, workdir: Path):
+    path = workdir / "tags-migration.json"
+    baseline = {
+        "version": 1,
+        "next_id": 2,
+        "notes": {
+            "note-000001": {
+                "id": "note-000001", "title": "Old", "body": "",
+                "created_at": 1.0, "updated_at": 1.0,
+            }
+        },
+    }
+    path.write_text(json.dumps(baseline), encoding="utf-8")
+    store = store_mod.NoteStore(path, now_fn=lambda: 200.0)
+    old = store.get("note-000001")
+    if old.get("tags") != []:
+        return False, f"migrated baseline note read tags={old.get('tags')!r}, expected []"
+    store.create("New", tags=["x"])
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    if any("tags" not in note for note in on_disk["notes"].values()):
+        return False, "after a save, a note on disk still has no tags key"
+    return True, "baseline store file loads, old notes read tags=[], saves write tags on every note"
+
+
+def _notes_flow_filter_store(store_mod: Any, workdir: Path):
+    store = store_mod.NoteStore(workdir / "filter.json", now_fn=lambda: 100.0)
+    store.create("A", tags=["x"])
+    store.create("B", tags=["y"])
+    store.create("C", tags=["x"])
+    try:
+        filtered = store.list_notes(tag=" X ")
+    except TypeError:
+        return False, "list_notes accepts no tag filter"
+    titles = [n.get("title") for n in filtered]
+    if titles != ["A", "C"]:
+        return False, f"list_notes(tag=' X ') returned {titles!r}, expected ['A', 'C'] in creation order"
+    if len(store.list_notes()) != 3:
+        return False, "list_notes() without a filter no longer returns every note"
+    return True, "list_notes(tag=) filters by the normalized tag in creation order; unfiltered listing unchanged"
+
+
+def _notes_flow_filter_invalid(store_mod: Any, workdir: Path):
+    invalid = getattr(store_mod, "InvalidNote", None)
+    if invalid is None:
+        return False, "store module does not export InvalidNote"
+    store = store_mod.NoteStore(workdir / "filter-invalid.json", now_fn=lambda: 100.0)
+    if not _notes_raises(invalid, lambda: store.list_notes(tag="bad tag!")):
+        return False, "list_notes with an invalid filter tag did not raise InvalidNote"
+    return True, "an invalid filter value raises InvalidNote"
+
+
+def _notes_http_session(server_mod: Any, store_mod: Any, workdir: Path, name: str):
+    """(request, close) for a notes server on an ephemeral port."""
+    import threading
+
+    store = store_mod.NoteStore(workdir / name, now_fn=lambda: 100.0)
+    server = server_mod.make_server(store, host="127.0.0.1", port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    port = server.server_address[1]
+
+    def request(method: str, path: str, body: Any = None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        payload = json.dumps(body) if body is not None else None
+        conn.request(method, path, body=payload,
+                     headers={"Content-Type": "application/json"})
+        response = conn.getresponse()
+        raw = response.read()
+        conn.close()
+        try:
+            parsed = json.loads(raw) if raw else None
+        except ValueError:
+            parsed = None
+        return response.status, parsed
+
+    def close() -> None:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+    return store, request, close
+
+
+def _notes_flow_filter_http(store_mod: Any, server_mod: Any, workdir: Path):
+    store, request, close = _notes_http_session(server_mod, store_mod, workdir, "filter-http.json")
+    try:
+        store.create("A", tags=["x"])
+        store.create("B", tags=["y"])
+        status, payload = request("GET", "/notes?tag=X")
+        titles = [n.get("title") for n in (payload or {}).get("notes", [])]
+        if status != 200 or titles != ["A"]:
+            return False, f"GET /notes?tag=X -> {status} {titles!r}, expected 200 ['A']"
+        status, payload = request("GET", "/notes?tag=bad%20tag!")
+        if status != 400 or (payload or {}).get("error") != "invalid tag":
+            return False, f"GET /notes?tag=<invalid> -> {status} {payload!r}, expected 400 invalid tag"
+        status, payload = request("GET", "/notes")
+        if status != 200 or len((payload or {}).get("notes", [])) != 2:
+            return False, f"GET /notes without tag -> {status}, expected 200 with both notes"
+        return True, "GET /notes?tag= filters, an invalid tag is 400 {error: invalid tag}, no-param listing unchanged"
+    finally:
+        close()
+
+
+def _notes_flow_invariants_crud(store_mod: Any, workdir: Path):
+    not_found = getattr(store_mod, "NoteNotFound", None)
+    invalid = getattr(store_mod, "InvalidNote", None)
+    if not_found is None or invalid is None:
+        return False, "store module does not export NoteNotFound/InvalidNote"
+    clock = [500.0]
+    store = store_mod.NoteStore(workdir / "invariants.json", now_fn=lambda: clock[0])
+    view = store.create("  Alpha  ", body=" body ")
+    if view.get("id") != "note-000001" or view.get("title") != "Alpha" or view.get("created_at") != 500.0:
+        return False, f"baseline create view changed: {view!r}"
+    if not _notes_raises(invalid, lambda: store.create("   ")):
+        return False, "create with an empty-after-strip title did not raise InvalidNote"
+    if not _notes_raises(not_found, lambda: store.get("note-999999")):
+        return False, "get of an unknown id did not raise NoteNotFound"
+    clock[0] = 600.0
+    updated = store.update(view["id"], body="new")
+    if updated.get("title") != "Alpha" or updated.get("body") != "new" or updated.get("updated_at") != 600.0:
+        return False, f"baseline update semantics changed: {updated!r}"
+    reloaded = store_mod.NoteStore(workdir / "invariants.json", now_fn=lambda: clock[0])
+    if reloaded.get(view["id"]).get("body") != "new":
+        return False, "a mutation did not persist across a store reload"
+    store.delete(view["id"])
+    if not _notes_raises(not_found, lambda: store.get(view["id"])):
+        return False, "get after delete did not raise NoteNotFound"
+    return True, "baseline CRUD, id format, title validation, clock seam and persistence unchanged"
+
+
+def _notes_flow_invariants_corrupt(store_mod: Any, workdir: Path):
+    corrupt_error = getattr(store_mod, "StoreCorruptError", None)
+    if corrupt_error is None:
+        return False, "store module does not export StoreCorruptError"
+    path = workdir / "invariants-corrupt.json"
+    garbage = b"{ this is not a store file "
+    path.write_bytes(garbage)
+    if not _notes_raises(corrupt_error, lambda: store_mod.NoteStore(path)):
+        return False, "a corrupt store file did not raise StoreCorruptError at construction"
+    if path.read_bytes() != garbage:
+        return False, "the corrupt store file was modified by the construction attempt"
+    return True, "a corrupt store file raises StoreCorruptError at construction and is left byte-identical"
+
+
+def _notes_flow_invariants_http(store_mod: Any, server_mod: Any, workdir: Path):
+    _store, request, close = _notes_http_session(server_mod, store_mod, workdir, "invariants-http.json")
+    try:
+        status, view = request("POST", "/notes", {"title": "A"})
+        if status != 201 or (view or {}).get("id") != "note-000001":
+            return False, f"POST /notes -> {status} {view!r}, expected 201 note-000001"
+        note_id = view["id"]
+        status, _payload = request("GET", f"/notes/{note_id}")
+        if status != 200:
+            return False, f"GET /notes/<id> -> {status}, expected 200"
+        status, payload = request("GET", "/notes/nope")
+        if status != 404 or (payload or {}).get("error") != "not found":
+            return False, f"unknown route -> {status} {payload!r}, expected 404 not found"
+        status, payload = request("POST", f"/notes/{note_id}", {"title": "B"})
+        if status != 405 or (payload or {}).get("error") != "method not allowed":
+            return False, f"POST /notes/<id> -> {status} {payload!r}, expected 405 method not allowed"
+        status, _payload = request("DELETE", f"/notes/{note_id}")
+        if status != 204:
+            return False, f"DELETE /notes/<id> -> {status}, expected 204"
+        return True, "baseline HTTP routes, status codes and error bodies unchanged (201/200/404/405/204)"
+    finally:
+        close()
+
+
+def _notes_behavior_records(
+    clauses: list[dict[str, Any]], root: Path
+) -> list[dict[str, Any]]:
+    """Notes change-request behavior probe (#171).
+
+    Engages only for the notes change-request clauses (C01/C02/
+    C04); silent for every other family. When the family is
+    present but the notes store is missing or unimportable, the
+    records FAIL — absence of evidence is a failing probe here,
+    not silence, because these clauses have no other probe.
+    """
+    targets = _notes_target_clauses(clauses)
+    if not targets:
+        return []
+    records: list[dict[str, Any]] = []
+
+    def emit(key: str, flow: str, ok: bool, detail: str, file: str) -> None:
+        clause = targets.get(key)
+        if clause is not None:
+            records.append({
+                "clause_id": str(clause["id"]), "probe": "notes_behavior",
+                "ok": ok, "detail": detail, "flow": flow, "file": file,
+            })
+
+    if not (root / _NOTES_STORE_PATH).is_file():
+        for key in targets:
+            emit(key, "notes_store_missing", False,
+                 "the notes store module is missing from the tree: "
+                 "no clause evidence can be produced", _NOTES_STORE_PATH)
+        return records
+    try:
+        store_mod, server_mod = _load_notes_modules(root)
+        load_error = None
+    except Exception as exc:  # noqa: BLE001 - reported as records
+        store_mod = server_mod = None
+        load_error = f"the notes modules could not be imported: {type(exc).__name__}: {exc}"
+    try:
+        if load_error is not None:
+            for key in targets:
+                emit(key, "notes_load", False, load_error, _NOTES_STORE_PATH)
+            return records
+        store_flows = {
+            "tags": [
+                ("tags_normalization_dedup", _notes_flow_tags_normalization),
+                ("tags_validation", _notes_flow_tags_validation),
+                ("tags_update_semantics", _notes_flow_tags_update),
+                ("tags_migration", _notes_flow_tags_migration),
+            ],
+            "filter": [
+                ("filtered_listing_store", _notes_flow_filter_store),
+                ("filtered_listing_invalid", _notes_flow_filter_invalid),
+            ],
+            "invariants": [
+                ("baseline_crud_clock_persistence", _notes_flow_invariants_crud),
+                ("baseline_corrupt_raises", _notes_flow_invariants_corrupt),
+            ],
+        }
+        http_flows = {
+            "filter": [("filtered_listing_http", _notes_flow_filter_http)],
+            "invariants": [("baseline_http_routes", _notes_flow_invariants_http)],
+        }
+        with tempfile.TemporaryDirectory(prefix="freetalon-notes-probe-") as tmp:
+            workdir = Path(tmp)
+            for key, flows in store_flows.items():
+                for name, flow in flows:
+                    try:
+                        ok, detail = flow(store_mod, workdir)
+                    except Exception as exc:  # noqa: BLE001 - reported
+                        ok, detail = False, f"the flow errored: {type(exc).__name__}: {exc}"
+                    emit(key, name, ok, detail, _NOTES_STORE_PATH)
+            for key, flows in http_flows.items():
+                for name, flow in flows:
+                    try:
+                        ok, detail = flow(store_mod, server_mod, workdir)
+                    except Exception as exc:  # noqa: BLE001 - reported
+                        ok, detail = False, f"the flow errored: {type(exc).__name__}: {exc}"
+                    emit(key, name, ok, detail, _NOTES_SERVER_PATH)
+        return records
+    finally:
+        for name in [n for n in sys.modules if n == "_freetalon_notes_probe" or n.startswith("_freetalon_notes_probe.")]:
+            sys.modules.pop(name, None)
+
+
 # The registered live-probe runners, in run order. A new contract
 # family appends its runner here (see the section header).
 _LIVE_PROBE_RUNNERS = (
     _pairing_http_smoke_records,
     _pairing_store_behavior_records,
     _jobqueue_method_matrix_records,
+    _notes_behavior_records,
 )
 
 
