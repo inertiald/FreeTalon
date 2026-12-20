@@ -63,6 +63,7 @@ generators flag the row instead of silently absorbing it.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Iterable, Optional
 
 # Judge failure classes (freetalon/orchestrator/judge.py) that may
@@ -331,16 +332,277 @@ def completion_gate(
     }
 
 
-def completion_verdict_for_record(record: dict[str, Any]) -> dict[str, Any]:
-    """Apply :func:`completion_gate` to one exam run record.
+def completion_verdict_for_record(
+    record: dict[str, Any],
+    *,
+    clauses: Optional[list[dict[str, Any]]] = None,
+    verification_pass: Any = None,
+) -> dict[str, Any]:
+    """Apply the verdict seam to one exam run record.
 
     Reads the record's external ``score`` and its preserved
     ``criteria_verdict`` / ``goal_verdict`` (whichever the record
     carries; absence is named, never filled from plan_status).
+    A record that carries a failure classification or a shipped /
+    restored tree root routes through
+    :func:`verdict_seam_resolution`, so a process-terminal ending
+    with a tree gets its verification pass; every other record is
+    exactly :func:`completion_gate`, as before.
     """
     criteria = record.get("criteria_verdict") or record.get("goal_verdict")
+    tree_root = (
+        record.get("shipped_tree_root")
+        or record.get("restored_tree_root")
+        or record.get("tree_root")
+    )
+    classification = record.get("failure_classification")
+    if tree_root or classification:
+        return verdict_seam_resolution(
+            record.get("score"),
+            criteria_verdict=criteria,
+            failure_classification=classification,
+            plan_status=record.get("plan_status"),
+            shipped_tree_root=tree_root,
+            clauses=clauses if clauses is not None else record.get("clauses"),
+            verification_pass=verification_pass,
+        )
     return completion_gate(
         record.get("score"),
         criteria_verdict=criteria,
         plan_status=record.get("plan_status"),
     )
+
+
+# ── Verdict-seam verification pass (judge calibration, 2026-12-20) ──
+#
+# The deterministic gate above calibrates only one direction: it
+# removes the 48 false passes (criteria PASS, suite not full) from
+# the 945-record replay corpus. The dominant direction passes
+# straight through it: 234 records whose shipped/restored tree
+# passes the full external suite were withheld solely because the
+# criteria verdict was not PASS, and 155 of those 234 sit in three
+# process-terminal failure classes that were unanimously not-PASS
+# regardless of the tree -- timeout_retries_exhausted 68/68,
+# judge-inconclusive 50/50, plan-failed 37/37. In those runs the
+# verdict tracks how the run ENDED (timeout / escalation / budget),
+# not the shipped artifact.
+#
+# verdict_seam_resolution is that seam's calibration: when a run
+# ends process-terminal (criteria INCONCLUSIVE, or one of the
+# process-terminal failure classifications) AND a shipped or
+# restored tree exists, the terminal ending is "no verdict yet" --
+# it does not stand as a not-PASS criteria verdict. A verification
+# pass runs over that tree (by default the contract clause probes,
+# contract_clauses.run_contract_probes, which since d5eb154 probe
+# the notes C01/C02/C04 clauses behaviourally) and the criteria
+# verdict is computed from that pass instead of inherited from the
+# process ending.
+#
+# The gate is untouched and still decides completion: COMPLETED
+# requires the real suite full-pass AND the (possibly verified)
+# criteria verdict PASS. A verification PASS over a failing tree
+# still yields NOT_COMPLETED, and a verification FAIL is a real
+# not-PASS. When the pass itself produces no verdict (no clauses,
+# no probe evidence, an error), the outcome stays NOT_COMPLETED
+# with verdict_state "no_verdict_yet" -- distinct from a standing
+# verdict, and never a completion.
+#
+# Without a shipped/restored tree, or for any non-process-terminal
+# ending, the resolution is exactly completion_gate, unchanged,
+# and no verification pass is invoked.
+
+VERDICT_STATE_STANDING = "standing"
+VERDICT_STATE_NO_VERDICT_YET = "no_verdict_yet"
+VERDICT_STATE_VERIFIED = "verified"
+
+PROCESS_TERMINAL_CLASSIFICATIONS = frozenset(
+    {
+        FAILURE_CLASSIFICATION_TIMEOUT,
+        FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE,
+        FAILURE_CLASSIFICATION_PLAN_FAILED,
+    }
+)
+
+_CRITERIA_VERDICTS = frozenset({"PASS", "FAIL", "PARTIAL", "INCONCLUSIVE"})
+
+
+def _is_process_terminal(criteria: str, classification: str) -> bool:
+    if criteria == "PASS":
+        return False
+    return (
+        criteria == "INCONCLUSIVE"
+        or classification in PROCESS_TERMINAL_CLASSIFICATIONS
+    )
+
+
+def _probe_verification_pass(
+    clauses: Optional[list[dict[str, Any]]], tree_root: Path
+) -> tuple[str, list[str]]:
+    """The default verification pass: clause probes over the tree.
+
+    Returns (criteria verdict, reasons). PASS requires every named
+    clause probed with all of its records green; any failing record
+    is FAIL; a clause with no probe evidence, no clauses at all, or
+    a probe error is INCONCLUSIVE -- absence of evidence is never
+    promoted to PASS.
+    """
+    if not clauses:
+        return "INCONCLUSIVE", [
+            "verification pass has no contract clauses to probe"
+        ]
+    try:
+        from freetalon.orchestrator.contract_clauses import (
+            run_contract_probes,
+        )
+
+        records = run_contract_probes(list(clauses), str(tree_root))
+    except Exception as exc:  # noqa: BLE001 - reported, not raised
+        return "INCONCLUSIVE", [
+            f"verification pass errored: {type(exc).__name__}: {exc}"
+        ]
+    if not records:
+        return "INCONCLUSIVE", [
+            "verification pass produced no probe records for the "
+            "shipped tree"
+        ]
+    probed: dict[str, bool] = {}
+    for record in records:
+        if isinstance(record, dict):
+            clause_id = str(record.get("clause_id") or "")
+            if clause_id:
+                probed[clause_id] = probed.get(clause_id, True) and bool(
+                    record.get("ok")
+                )
+    failed = sorted(cid for cid, ok in probed.items() if not ok)
+    if failed:
+        return "FAIL", [
+            "verification pass over the shipped tree fails "
+            f"clause(s): {', '.join(failed)}"
+        ]
+    clause_ids = [
+        str(clause.get("id"))
+        for clause in clauses
+        if isinstance(clause, dict) and clause.get("id")
+    ]
+    unprobed = sorted(cid for cid in clause_ids if cid not in probed)
+    if unprobed:
+        return "INCONCLUSIVE", [
+            "verification pass produced no probe evidence for "
+            f"clause(s): {', '.join(unprobed)}"
+        ]
+    return "PASS", [
+        "verification pass over the shipped tree: every clause "
+        "probed and green"
+    ]
+
+
+def _coerce_verification_result(
+    result: Any,
+) -> tuple[str, list[str]]:
+    if isinstance(result, dict):
+        verdict = (
+            result.get("criteria_verdict") or result.get("verdict") or ""
+        )
+        reasons = result.get("reasons") or result.get("details") or []
+        if isinstance(reasons, str):
+            reasons = [reasons]
+        return str(verdict).strip().upper(), [str(r) for r in reasons]
+    return str(result or "").strip().upper(), []
+
+
+def verdict_seam_resolution(
+    score: Optional[dict[str, Any]] = None,
+    *,
+    criteria_verdict: Optional[str] = None,
+    failure_classification: Optional[str] = None,
+    plan_status: Any = None,
+    shipped_tree_root: Any = None,
+    clauses: Optional[list[dict[str, Any]]] = None,
+    verification_pass: Any = None,
+) -> dict[str, Any]:
+    """Resolve one run's verdict at the seam.
+
+    ``verification_pass`` is an optional callable taking the
+    shipped tree root and returning a criteria verdict string (or a
+    dict carrying ``criteria_verdict`` / ``verdict``); when omitted,
+    the clause-probe pass over the tree is used. The returned dict
+    is the completion gate's dict plus: ``criteria_verdict`` (the
+    effective verdict, None when there is no verdict yet),
+    ``verification_invoked``, ``verdict_state`` ("standing",
+    "verified", or "no_verdict_yet"), and
+    ``verification_reasons``.
+    """
+    criteria = str(criteria_verdict or "").strip().upper()
+    classification = str(failure_classification or "").strip().lower()
+    tree_root: Optional[Path] = None
+    if shipped_tree_root:
+        candidate = Path(str(shipped_tree_root))
+        if candidate.is_dir():
+            tree_root = candidate
+    if not _is_process_terminal(criteria, classification) or tree_root is None:
+        gate = completion_gate(
+            score,
+            criteria_verdict=criteria or None,
+            plan_status=plan_status,
+        )
+        gate.update(
+            {
+                "criteria_verdict": criteria or None,
+                "failure_classification": classification or None,
+                "verification_invoked": False,
+                "verdict_state": VERDICT_STATE_STANDING,
+                "verification_reasons": [],
+            }
+        )
+        return gate
+    if verification_pass is not None:
+        try:
+            verified, verification_reasons = _coerce_verification_result(
+                verification_pass(str(tree_root))
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            verified, verification_reasons = "INCONCLUSIVE", [
+                f"verification pass errored: {type(exc).__name__}: {exc}"
+            ]
+    else:
+        verified, verification_reasons = _probe_verification_pass(
+            clauses, tree_root
+        )
+    if verified not in _CRITERIA_VERDICTS:
+        verification_reasons = verification_reasons + [
+            f"verification pass returned no recognised verdict: "
+            f"{verified!r}"
+        ]
+        verified = "INCONCLUSIVE"
+    if verified in ("PASS", "FAIL", "PARTIAL"):
+        gate = completion_gate(
+            score, criteria_verdict=verified, plan_status=plan_status
+        )
+        verdict_state = VERDICT_STATE_VERIFIED
+        effective: Optional[str] = verified
+    else:
+        gate = completion_gate(
+            score, criteria_verdict=None, plan_status=plan_status
+        )
+        gate["reasons"] = [
+            reason
+            for reason in gate["reasons"]
+            if reason != "no criteria verdict recorded"
+        ] + [
+            "process-terminal ending is no verdict yet: the "
+            "verification pass over the shipped tree produced no "
+            "verdict"
+        ]
+        verdict_state = VERDICT_STATE_NO_VERDICT_YET
+        effective = None
+    gate.update(
+        {
+            "criteria_verdict": effective,
+            "failure_classification": classification or None,
+            "terminal_criteria_verdict": criteria or None,
+            "verification_invoked": True,
+            "verdict_state": verdict_state,
+            "verification_reasons": verification_reasons,
+        }
+    )
+    return gate
