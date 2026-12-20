@@ -23612,6 +23612,25 @@ def _failing_test_exercised_clause_ids(brief: dict[str, Any]) -> set[str]:
     file or the test (tier 2), else -- the diagnosis's fallback --
     every failed node's verifies list. Empty when the brief names
     no failing tests.
+
+    Oscillation guard (2026-12-20): a loader failure
+    (``unittest.loader._FailedTest.*``) names no test file and no
+    test -- it is a verify-attribution failure, not a measurement
+    against any clause's implementation. A loader entry must not
+    exercise a clause whose ``clause_system_facts`` show its
+    implementation passed and no probe failed it
+    (implement_passed=true, probe_failed=false): such clauses
+    stay verify-only per the #143 facts pass. The guard applies
+    to every attribution path in this function, not only the
+    tier-fallback: on the preserved runs-35/36 briefs the failed
+    verifier's captured stderr literally contains the loader id
+    (``test_notes (unittest.loader._FailedTest.test_notes)``),
+    so tier 2's test-id-in-text match fires and a fallback-only
+    guard never engages there (measured on the preserved briefs
+    during the build). Clauses whose facts do not show the
+    clearance (implement_passed=false, a probe failure, or no
+    facts) are still exercised, and real named failing tests
+    keep anchoring must-implement exactly as before.
     """
     failing = [str(t) for t in brief.get("failing_tests") or []]
     if not failing:
@@ -23657,10 +23676,45 @@ def _failing_test_exercised_clause_ids(brief: dict[str, Any]) -> set[str]:
                     matched |= _verifies(entry)
             if matched:
                 break
+        if test_id.startswith("unittest.loader._FailedTest"):
+            # Oscillation guard (see docstring): a loader entry
+            # cannot exercise a clause the system facts clear.
+            facts_raw = brief.get("clause_system_facts")
+            facts = facts_raw if isinstance(facts_raw, dict) else {}
+            kept: set[str] = set()
+            for clause_id in matched:
+                fact = facts.get(clause_id)
+                if (
+                    isinstance(fact, dict)
+                    and fact.get("implement_passed")
+                    and not fact.get("probe_failed")
+                ):
+                    continue
+                kept.add(clause_id)
+            matched = kept
         exercised |= matched
     if not exercised:
+        # Tier-fallback (see docstring): every failed node's
+        # verifies list -- except that a loader-only failure set
+        # cannot exercise a clause the system facts clear
+        # (implementation passed, no probe failure).
+        loader_only = bool(failing) and all(
+            t.startswith("unittest.loader._FailedTest")
+            for t in failing
+        )
+        facts_raw = brief.get("clause_system_facts")
+        facts = facts_raw if isinstance(facts_raw, dict) else {}
         for entry in failed_nodes:
-            exercised |= _verifies(entry)
+            for clause_id in _verifies(entry):
+                if loader_only:
+                    fact = facts.get(clause_id)
+                    if (
+                        isinstance(fact, dict)
+                        and fact.get("implement_passed")
+                        and not fact.get("probe_failed")
+                    ):
+                        continue
+                exercised.add(clause_id)
     return exercised
 
 
@@ -23713,6 +23767,17 @@ def _replan_required_clause_split(
     verifiers cannot attribute, so the anchor guarantee never
     engaged. Failing tests are measurements, not state: a clause
     they exercise stays must-implement regardless of entry state.
+
+    Oscillation guard (2026-12-20): the Fix A pull-back above
+    does not engage for a loader-only failing set
+    (``unittest.loader._FailedTest.*``) on clauses whose facts
+    show implement_passed=true and probe_failed=false -- a
+    test-module loader failure (runs 35/36 at cef3965) converted
+    via the tier-fallback into a must-implement obligation for
+    every clause the failed verifier touched, and the honest
+    verify-only delta then oscillated against #155. Those
+    clauses stay verify-only; loader + implement_passed=false
+    still anchors, as do real named failing tests.
 
     BACKLOG #151: Fix A's anchor keys on failing tests, and a
     version that fails by TIMEOUT attributes none — run 1 of
