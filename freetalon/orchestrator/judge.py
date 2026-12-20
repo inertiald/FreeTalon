@@ -1128,6 +1128,55 @@ def _unittest_target_resolves(target: str, root: Path) -> bool:
     return True
 
 
+def _kept_command_nodes(
+    brief: dict[str, Any],
+    new_nodes: list[PlanNode],
+) -> tuple[list[PlanNode], list[dict[str, str]]]:
+    """The command nodes the command-repair salvage would keep:
+    non-write command nodes whose command changed against a failing
+    command node from the brief, plus new command nodes whose
+    command is not a failing command. Shared by the salvage itself
+    and by command_repair_grounding_rejection, so the refusal probe
+    re-derives exactly the kept set the salvage grounded."""
+    failing: list[tuple[str, str]] = []
+    for entry in brief.get("failed_nodes") or []:
+        if not isinstance(entry, dict):
+            continue
+        inputs = entry.get("inputs") or {}
+        raw = inputs.get("command") or inputs.get("cmd") or ""
+        command = " ".join(str(raw).split())
+        if command:
+            failing.append((str(entry.get("id") or ""), command))
+    if not failing:
+        return [], []
+    failing_commands = {command for _fid, command in failing}
+    kept: list[PlanNode] = []
+    changed: list[dict[str, str]] = []
+    for node in new_nodes:
+        command = _node_command(node)
+        if not command or write_targets_for_node(node):
+            continue
+        matched = [
+            (fid, fcmd)
+            for fid, fcmd in failing
+            if fid and (node.id == fid or node.responds_to == fid)
+        ]
+        if matched:
+            old = matched[0][1]
+            if command == old:
+                continue
+            kept.append(node)
+            changed.append(
+                {"node": node.id, "from": old, "to": command}
+            )
+        elif command not in failing_commands:
+            kept.append(node)
+            changed.append(
+                {"node": node.id, "from": "", "to": command}
+            )
+    return kept, changed
+
+
 def command_repair_delta_nodes(
     brief: dict[str, Any],
     new_nodes: list[PlanNode],
@@ -1178,42 +1227,7 @@ def command_repair_delta_nodes(
     )
     if not noop_impl:
         return None
-    failing: list[tuple[str, str]] = []
-    for entry in brief.get("failed_nodes") or []:
-        if not isinstance(entry, dict):
-            continue
-        inputs = entry.get("inputs") or {}
-        raw = inputs.get("command") or inputs.get("cmd") or ""
-        command = " ".join(str(raw).split())
-        if command:
-            failing.append((str(entry.get("id") or ""), command))
-    if not failing:
-        return None
-    failing_commands = {command for _fid, command in failing}
-    kept: list[PlanNode] = []
-    changed: list[dict[str, str]] = []
-    for node in new_nodes:
-        command = _node_command(node)
-        if not command or write_targets_for_node(node):
-            continue
-        matched = [
-            (fid, fcmd)
-            for fid, fcmd in failing
-            if fid and (node.id == fid or node.responds_to == fid)
-        ]
-        if matched:
-            old = matched[0][1]
-            if command == old:
-                continue
-            kept.append(node)
-            changed.append(
-                {"node": node.id, "from": old, "to": command}
-            )
-        elif command not in failing_commands:
-            kept.append(node)
-            changed.append(
-                {"node": node.id, "from": "", "to": command}
-            )
+    kept, changed = _kept_command_nodes(brief, new_nodes)
     if not kept:
         return None
     # Command grounding (2026-12-19, command-repair smoke diagnosis):
@@ -1250,6 +1264,82 @@ def command_repair_delta_nodes(
         "command_changes": changed,
     }
     return stripped, record
+
+
+def command_repair_grounding_rejection(
+    brief: dict[str, Any],
+    new_nodes: list[PlanNode],
+    repo_root: str | Path | None,
+) -> dict[str, Any] | None:
+    """Why tree-grounding refused a command-repair salvage, if it did.
+
+    Command-grounding feedback (2026-12-20, commandgrounding smoke
+    diagnosis): at dd5ab23 a grounding refusal returned a bare None
+    with no trace -- the 4/4 refusals in runs 28/29 were a
+    reconstruction from delta/brief pairs, not a counter. This probe
+    re-derives the salvage's own preconditions (materialized #163
+    shape, a byte-identical no-op impl write, a non-empty kept
+    command set) and returns a record ONLY when a kept command's
+    unittest target does not resolve against the standing tree --
+    i.e. exactly when grounding, and nothing else, refused the
+    salvage. Every other salvage-None shape returns None here too.
+    It changes nothing about what the salvage accepts or rejects.
+
+    The record also carries a tree-resolved candidate derived from
+    the delta's own test-write path: a test file the delta itself
+    wrote, converted to a dotted module target, kept only when that
+    target resolves against the standing tree (e.g. the delta wrote
+    tests/test_notes_change_request.py and that file stands in the
+    tree -> tests.test_notes_change_request). No candidate is
+    invented: a test write that does not resolve yields "".
+    """
+    if not repo_root:
+        return None
+    if _delta_materialized_implements_error(new_nodes, repo_root) is None:
+        return None
+    declared, materialized = _materialized_delta_paths(new_nodes, repo_root)
+    noop_impl = sorted(
+        path
+        for path in declared
+        if not _is_test_path_j(path) and path not in materialized
+    )
+    if not noop_impl:
+        return None
+    kept, _changed = _kept_command_nodes(brief, new_nodes)
+    if not kept:
+        return None
+    root = Path(str(repo_root))
+    unresolved: tuple[str, str, str] | None = None
+    for node in kept:
+        command = _node_command(node)
+        for target in _unittest_targets(command):
+            if not _unittest_target_resolves(target, root):
+                unresolved = (node.id, command, target)
+                break
+        if unresolved is not None:
+            break
+    if unresolved is None:
+        return None
+    candidate_target = ""
+    candidate_path = ""
+    for node in new_nodes:
+        for target in write_targets_for_node(node):
+            if not _is_test_path_j(target) or not target.endswith(".py"):
+                continue
+            dotted = target[:-3].replace("/", ".")
+            if _unittest_target_resolves(dotted, root):
+                candidate_target = dotted
+                candidate_path = target
+                break
+        if candidate_target:
+            break
+    return {
+        "node": unresolved[0],
+        "kept_command": unresolved[1],
+        "unresolved_target": unresolved[2],
+        "candidate_target": candidate_target,
+        "candidate_path": candidate_path,
+    }
 
 
 def _delta_suspect_binding_error(
@@ -2961,6 +3051,21 @@ class Judge:
         materialized_test_only_delta and the localized-recovery flag
         is on; a non-None result is re-validated before acceptance."""
         return command_repair_delta_nodes(brief, new_nodes, repo_root)
+
+    def command_repair_grounding_rejection(
+        self,
+        brief: dict[str, Any],
+        new_nodes: list[PlanNode],
+        repo_root: str | Path | None = None,
+    ) -> dict[str, Any] | None:
+        """The grounding-refusal record for a refused salvage (see
+        command_repair_grounding_rejection). The loop calls this
+        only after command_repair_delta returned None for a #163
+        rejection, to make the refusal observable and feed it back
+        into the rebrief; it never alters the salvage's verdict."""
+        return command_repair_grounding_rejection(
+            brief, new_nodes, repo_root
+        )
 
     def validate_delta_plan(
         self,

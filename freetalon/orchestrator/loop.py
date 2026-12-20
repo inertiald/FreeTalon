@@ -1353,16 +1353,139 @@ class LoopRunner:
                 # test writes) are dropped, not materialized. The
                 # reduced delta is re-validated in full; anything
                 # else keeps the original rejection untouched.
-                _salvage = judge.command_repair_delta(
-                    brief,
-                    new_nodes,
-                    repo_root=(entry_plan.metadata or {}).get("repo_root"),
-                )
-                if _salvage is not None:
-                    _stripped, _record = _salvage
-                    _retry_rejection = judge.validate_delta_plan(
+                # Command-grounding feedback (2026-12-20,
+                # commandgrounding smoke diagnosis): when grounding
+                # refuses the salvage, the refusal is observable and
+                # fed back -- ONE audit event per refusal, the
+                # refusal stamped into the brief, and one rebrief
+                # retry inside this same re-plan budget unit whose
+                # delta is judged (and, if it again takes the #163
+                # shape, salvaged) exactly as the first was. What
+                # the salvage accepts or rejects does not change;
+                # a second grounding refusal stands terminally.
+                _grounding_fed_back = False
+                while True:
+                    _salvage = judge.command_repair_delta(
                         brief,
-                        _stripped,
+                        new_nodes,
+                        repo_root=(entry_plan.metadata or {}).get(
+                            "repo_root"
+                        ),
+                    )
+                    if _salvage is not None:
+                        _stripped, _record = _salvage
+                        _retry_rejection = judge.validate_delta_plan(
+                            brief,
+                            _stripped,
+                            known_failure_records=(
+                                self._memory_store.executed_approach_records(
+                                    goal_key, domain
+                                )
+                            ),
+                            repo_root=(entry_plan.metadata or {}).get(
+                                "repo_root"
+                            ),
+                        )
+                        if _retry_rejection is None:
+                            new_nodes = _stripped
+                            rejection = None
+                            command_repair_record = _record
+                            self._log(
+                                "loop.replan.command_repair_delta",
+                                run_id=run_id,
+                                plan_id=plan.plan_id,
+                                version=version,
+                                dropped_impl_paths=_record[
+                                    "dropped_impl_paths"
+                                ],
+                                command_nodes=[
+                                    c["node"]
+                                    for c in _record["command_changes"]
+                                ],
+                            )
+                        break
+                    _grounding = None
+                    if getattr(
+                        judge,
+                        "command_repair_grounding_rejection",
+                        None,
+                    ) is not None:
+                        _grounding = (
+                            judge.command_repair_grounding_rejection(
+                                brief,
+                                new_nodes,
+                                repo_root=(
+                                    entry_plan.metadata or {}
+                                ).get("repo_root"),
+                            )
+                        )
+                    if _grounding is None:
+                        break
+                    self._log(
+                        "loop.replan.command_repair_grounding_rejected",
+                        run_id=run_id,
+                        plan_id=plan.plan_id,
+                        version=version,
+                        unresolved_target=_grounding[
+                            "unresolved_target"
+                        ],
+                        kept_command=_grounding["kept_command"],
+                        candidate_target=_grounding[
+                            "candidate_target"
+                        ],
+                        candidate_path=_grounding["candidate_path"],
+                    )
+                    _feedback = (
+                        "command-repair salvage was refused by "
+                        "tree-grounding: the kept command "
+                        f"'{_grounding['kept_command']}' targets "
+                        "unittest module "
+                        f"'{_grounding['unresolved_target']}', which "
+                        "does not resolve against the standing "
+                        "tree, so the materialized_test_only_delta "
+                        "(#163) rejection stands for that delta"
+                    )
+                    if _grounding["candidate_target"]:
+                        _feedback += (
+                            "; the delta's own test write "
+                            f"{_grounding['candidate_path']} resolves "
+                            "against the standing tree as unittest "
+                            f"target '{_grounding['candidate_target']}'"
+                            " -- target that module instead"
+                        )
+                    brief[
+                        "command_repair_grounding_feedback"
+                    ] = _feedback
+                    if _grounding_fed_back:
+                        # One feedback retry per re-plan decision;
+                        # a second refusal is logged above and the
+                        # original rejection stands terminally.
+                        break
+                    _grounding_fed_back = True
+                    new_nodes, _replan_escalation = (
+                        self._replan_with_rebrief(
+                            replan, brief, judge,
+                            run_id=run_id, plan_id=plan.plan_id,
+                            version=entry["source_version"],
+                            progressed=entry["branch_progressed"],
+                        )
+                    )
+                    if _replan_escalation is not None:
+                        _fc = _replan_failure_class(
+                            _replan_escalation
+                        )
+                        branch_causes[entry_branch] = {
+                            "cause": _fc,
+                            "detail": _replan_escalation,
+                        }
+                        _persist_state()
+                        return "closed", (
+                            _fc,
+                            _replan_escalation,
+                        )
+                    rejection = judge.validate_delta_plan(
+                        brief,
+                        new_nodes,
                         known_failure_records=(
                             self._memory_store.executed_approach_records(
                                 goal_key, domain
@@ -1372,20 +1495,12 @@ class LoopRunner:
                             "repo_root"
                         ),
                     )
-                    if _retry_rejection is None:
-                        new_nodes = _stripped
-                        rejection = None
-                        command_repair_record = _record
-                        self._log(
-                            "loop.replan.command_repair_delta",
-                            run_id=run_id,
-                            plan_id=plan.plan_id,
-                            version=version,
-                            dropped_impl_paths=_record["dropped_impl_paths"],
-                            command_nodes=[
-                                c["node"] for c in _record["command_changes"]
-                            ],
-                        )
+                    if (
+                        rejection is None
+                        or "materialized_test_only_delta"
+                        not in rejection
+                    ):
+                        break
             if rejection is not None and replan_source == "replan_from_brief":
                 # BACKLOG #151 Fix C: a first-hit stagnation
                 # rejection is feedback, not a verdict. The

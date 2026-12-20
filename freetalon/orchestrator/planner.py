@@ -12049,6 +12049,20 @@ def _format_brief_for_prompt(brief: dict[str, Any]) -> str:
             "approach: change the mechanism, or widen the write "
             "set to the unexamined suspects the gate names."
         )
+    # Command-grounding feedback (2026-12-20): a command-repair
+    # salvage refused by tree-grounding rides back into the rebrief
+    # (the loop stamps the refusal, with the tree-resolved candidate
+    # derived from the delta's own test write, here). Rendered only
+    # when stamped; a brief without it renders exactly as before.
+    grounding_feedback = brief.get(
+        "command_repair_grounding_feedback"
+    )
+    if isinstance(grounding_feedback, str) and grounding_feedback:
+        lines.append(
+            "Command-grounding feedback (system): "
+            f"{grounding_feedback}. Do not target a unittest "
+            "module that does not exist in the standing tree."
+        )
     # BACKLOG #159 (F1, from the #158 diagnosis): the loop's
     # re-brief feedback -- #154(c) stamps this key when a whole-task
     # re-plan call fails and judge re-plan budget remains, but until
