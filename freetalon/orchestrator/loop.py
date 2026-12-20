@@ -1448,8 +1448,8 @@ class LoopRunner:
                     if _grounding["candidate_target"]:
                         _feedback += (
                             "; the delta's own test write "
-                            f"{_grounding['candidate_path']} resolves "
-                            "against the standing tree as unittest "
+                            f"{_grounding['candidate_path']} gives "
+                            "unittest "
                             f"target '{_grounding['candidate_target']}'"
                             " -- target that module instead"
                         )

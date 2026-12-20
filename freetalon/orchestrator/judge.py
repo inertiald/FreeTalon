@@ -1285,13 +1285,22 @@ def command_repair_grounding_rejection(
     salvage. Every other salvage-None shape returns None here too.
     It changes nothing about what the salvage accepts or rejects.
 
-    The record also carries a tree-resolved candidate derived from
-    the delta's own test-write path: a test file the delta itself
-    wrote, converted to a dotted module target, kept only when that
-    target resolves against the standing tree (e.g. the delta wrote
-    tests/test_notes_change_request.py and that file stands in the
-    tree -> tests.test_notes_change_request). No candidate is
-    invented: a test write that does not resolve yields "".
+    The record also carries a candidate derived from the delta's
+    OWN test-write set: a test file the delta itself wrote,
+    converted to a dotted module target (e.g. the delta wrote
+    tests/test_notes_change_request.py ->
+    tests.test_notes_change_request). The candidate is kept when
+    that target resolves against the standing tree OR when the
+    write's parent directory stands in the tree -- the file itself
+    need not stand, because this probe fires on a delta that was
+    rejected before materialization, so its new test file cannot
+    stand in the pre-delta tree (feedback-smoke diagnosis
+    2026-12-20: requiring it made the candidate structurally ""
+    in exactly the shape the probe exists for, 5/5 events). No
+    candidate is invented beyond the delta's own writes: a write
+    whose dotted form IS the unresolved target is not an
+    alternative, and a write whose parent directory does not stand
+    in the tree yields "".
     """
     if not repo_root:
         return None
@@ -1324,12 +1333,19 @@ def command_repair_grounding_rejection(
     candidate_path = ""
     for node in new_nodes:
         for target in write_targets_for_node(node):
-            if not _is_test_path_j(target) or not target.endswith(".py"):
+            normalized = target.replace("\\", "/").removeprefix("./")
+            if not _is_test_path_j(normalized) or not normalized.endswith(
+                ".py"
+            ):
                 continue
-            dotted = target[:-3].replace("/", ".")
-            if _unittest_target_resolves(dotted, root):
+            dotted = normalized[:-3].replace("/", ".")
+            if dotted == unresolved[2]:
+                continue
+            if _unittest_target_resolves(dotted, root) or (
+                root / normalized
+            ).parent.is_dir():
                 candidate_target = dotted
-                candidate_path = target
+                candidate_path = normalized
                 break
         if candidate_target:
             break

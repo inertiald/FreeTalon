@@ -208,6 +208,43 @@ class TestGroundingRejectionProbe(_TreeCase):
         )
 
 
+class TestCandidateFromDeltaWrite(_TreeCase):
+    def test_viii_candidate_when_delta_test_file_not_yet_standing(self):
+        # Feedback-smoke shape (runs 32/33 at 346a73a): the delta
+        # writes tests/test_notes_change_request.py, but the delta
+        # was rejected before materialization, so that file does
+        # NOT stand in the pre-delta tree. The candidate must still
+        # be the delta's own write; the salvage refusal stands.
+        (self.root / TEST_PATH).unlink()
+        nodes = _delta()
+        self.assertIsNone(
+            self.judge.command_repair_delta(
+                _brief(), nodes, repo_root=self.root
+            )
+        )
+        record = self.judge.command_repair_grounding_rejection(
+            _brief(), nodes, repo_root=self.root
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record["unresolved_target"], INVENTED_TARGET)
+        self.assertEqual(record["candidate_target"], CANDIDATE_TARGET)
+        self.assertEqual(record["candidate_path"], TEST_PATH)
+
+    def test_ix_no_candidate_when_delta_write_parent_not_standing(self):
+        # A delta write under a directory that does not stand in
+        # the tree is not carried as a candidate, even though its
+        # dotted form differs from the unresolved target: nothing
+        # is invented beyond a write anchored in the standing tree.
+        nodes = _delta(test_path="other/tests/test_change_request.py")
+        record = self.judge.command_repair_grounding_rejection(
+            _brief(), nodes, repo_root=self.root
+        )
+        self.assertIsNotNone(record)
+        self.assertEqual(record["unresolved_target"], INVENTED_TARGET)
+        self.assertEqual(record["candidate_target"], "")
+        self.assertEqual(record["candidate_path"], "")
+
+
 class TestRebriefRendering(unittest.TestCase):
     def test_v_grounding_feedback_renders_in_replan_prompt(self):
         feedback = (
