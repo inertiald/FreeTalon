@@ -1045,6 +1045,89 @@ def _node_command(node: PlanNode) -> str:
     return " ".join(str(raw).split())
 
 
+_UNITTEST_VALUE_FLAGS = {"-k", "--pattern"}
+
+
+def _unittest_targets(command: str) -> list[str]:
+    """Positional targets of every ``python -m unittest`` invocation in
+    a shell command. A ``discover`` invocation contributes none (it
+    names a start directory and a pattern, not a module target), and
+    non-unittest commands contribute none."""
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        tokens = command.split()
+    targets: list[str] = []
+    i = 0
+    while i < len(tokens):
+        if (
+            tokens[i] == "-m"
+            and i + 1 < len(tokens)
+            and tokens[i + 1] == "unittest"
+        ):
+            j = i + 2
+            segment: list[str] = []
+            while j < len(tokens) and tokens[j] not in {
+                "&&",
+                "||",
+                ";",
+                "|",
+                "&",
+            }:
+                segment.append(tokens[j])
+                j += 1
+            if not segment or segment[0] != "discover":
+                k = 0
+                while k < len(segment):
+                    tok = segment[k]
+                    if tok.startswith("-"):
+                        k += 2 if tok in _UNITTEST_VALUE_FLAGS else 1
+                        continue
+                    targets.append(tok)
+                    k += 1
+            i = j
+        else:
+            i += 1
+    return targets
+
+
+def _unittest_target_resolves(target: str, root: Path) -> bool:
+    """Whether a unittest target resolves against the standing tree.
+
+    A dotted target resolves when walking it component by component
+    through the tree lands on a module file or a package directory;
+    components after a module file are a class / test-method tail and
+    must be shaped like one (``Module.Class[.test_method]``). A path
+    target (``*.py`` or containing ``/``) resolves when the file
+    exists. Anything not shaped like a module path or a path is not
+    this check's business and resolves.
+    """
+    if target.endswith(".py") or "/" in target:
+        candidate = Path(target)
+        if candidate.is_absolute():
+            return candidate.exists()
+        return (root / candidate).exists()
+    parts = target.split(".")
+    if any(not part.isidentifier() for part in parts):
+        return True
+    current = root
+    for idx, part in enumerate(parts):
+        if (current / f"{part}.py").is_file():
+            rest = parts[idx + 1:]
+            if not rest:
+                return True
+            return (
+                len(rest) <= 2
+                and (rest[0][:1].isupper() or rest[0].startswith("Test"))
+                and (len(rest) == 1 or rest[1].startswith("test"))
+            )
+        if (current / part).is_dir():
+            current = current / part
+            continue
+        return False
+    return True
+
+
 def command_repair_delta_nodes(
     brief: dict[str, Any],
     new_nodes: list[PlanNode],
@@ -1070,11 +1153,22 @@ def command_repair_delta_nodes(
     alone -- the no-op impl writes and the un-noted test writes are
     dropped, not materialized -- plus a record of the reduction.
     Any other shape returns None and the #163 rejection stands
-    exactly as before.
+    exactly as before. The record carries the #163 rejection text it
+    salvaged from (salvaged_from_rejection): before 2026-12-19 a
+    successful salvage erased its own trigger from the record.
+
+    Grounding (2026-12-19): a kept command whose unittest module
+    target does not resolve to an existing file/module in the tree
+    also returns None -- the model's invented module paths
+    (freetalon.notes.test_notes, freetalon.notes.tests) were the
+    exact failure the smoke batch measured downstream.
     """
     if not repo_root:
         return None
-    if _delta_materialized_implements_error(new_nodes, repo_root) is None:
+    materialized_error = _delta_materialized_implements_error(
+        new_nodes, repo_root
+    )
+    if materialized_error is None:
         return None
     declared, materialized = _materialized_delta_paths(new_nodes, repo_root)
     noop_impl = sorted(
@@ -1122,6 +1216,24 @@ def command_repair_delta_nodes(
             )
     if not kept:
         return None
+    # Command grounding (2026-12-19, command-repair smoke diagnosis):
+    # the salvage faithfully carried the model's changed command, and
+    # in 3 of 4 firings that command named a unittest module that does
+    # not exist in the tree (freetalon.notes.test_notes /
+    # freetalon.notes.tests, while the generated tests sat at
+    # tests/test_*.py) -- every repaired command re-failed
+    # ModuleNotFound / "Ran 0 tests". Ground before acceptance: a kept
+    # command whose unittest target does not resolve against the
+    # standing tree rejects the salvage (None), so the original #163
+    # rejection stands exactly as before. Non-unittest commands and
+    # discover invocations are untouched. Rejection was chosen over
+    # substituting a tree-resolved path: it is deterministic and
+    # never guesses which test file the model meant.
+    root = Path(str(repo_root))
+    for node in kept:
+        for target in _unittest_targets(_node_command(node)):
+            if not _unittest_target_resolves(target, root):
+                return None
     kept_ids = {node.id for node in kept}
     stripped: list[PlanNode] = []
     for node in kept:
@@ -1130,6 +1242,7 @@ def command_repair_delta_nodes(
         stripped.append(clone)
     record = {
         "kind": "command_repair_delta",
+        "salvaged_from_rejection": materialized_error,
         "dropped_impl_paths": noop_impl,
         "dropped_node_ids": sorted(
             node.id for node in new_nodes if node.id not in kept_ids

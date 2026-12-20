@@ -265,5 +265,97 @@ class TestCumulativeSuiteGateCounter(unittest.TestCase):
             )
 
 
+class TestCommandGrounding(_TreeCase):
+    """Grounding slice (2026-12-19, command-repair smoke diagnosis):
+    3 of 4 salvage firings carried a command naming a unittest module
+    that does not exist in the tree (freetalon.notes.test_notes,
+    freetalon.notes.tests) while the real tests sat at
+    tests/test_*.py; every repaired command re-failed
+    ModuleNotFoundError / "Ran 0 tests". A kept command whose
+    unittest target does not resolve against the tree rejects the
+    salvage, and the original #163 rejection stands."""
+
+    def test_v_invented_module_on_repaired_node_rejected(self):
+        nodes = _delta(
+            command="./.venv/bin/python -m unittest freetalon.notes.test_notes"
+        )
+        error = self.judge.validate_delta_plan(
+            _brief(), nodes, repo_root=self.root
+        )
+        self.assertIsNotNone(error)
+        self.assertIn("materialized_test_only_delta", error)
+        self.assertIsNone(
+            self.judge.command_repair_delta(
+                _brief(), nodes, repo_root=self.root
+            )
+        )
+
+    def test_vi_invented_module_on_new_node_rejected(self):
+        nodes = _delta()
+        nodes.append(
+            _command_node(
+                "node-6",
+                "cd /some/worktree && ./.venv/bin/python "
+                "-m unittest freetalon.notes.tests",
+            )
+        )
+        self.assertIsNone(
+            self.judge.command_repair_delta(
+                _brief(), nodes, repo_root=self.root
+            )
+        )
+
+    def test_vii_real_module_passes_and_stamps_rejection(self):
+        command = (
+            "./.venv/bin/python -m unittest "
+            "tests.test_notes_change_request -v"
+        )
+        nodes = _delta(command=command)
+        salvage = self.judge.command_repair_delta(
+            _brief(), nodes, repo_root=self.root
+        )
+        self.assertIsNotNone(salvage)
+        stripped, record = salvage
+        self.assertEqual([n.id for n in stripped], ["node-5"])
+        self.assertEqual(stripped[0].inputs["command"], command)
+        self.assertIn(
+            "materialized_test_only_delta",
+            record["salvaged_from_rejection"],
+        )
+        self.assertIsNone(
+            self.judge.validate_delta_plan(
+                _brief(), stripped, repo_root=self.root
+            )
+        )
+
+    def test_viii_real_module_with_class_target_passes(self):
+        nodes = _delta(
+            command=(
+                "./.venv/bin/python -m unittest "
+                "tests.test_notes_change_request.T"
+            )
+        )
+        salvage = self.judge.command_repair_delta(
+            _brief(), nodes, repo_root=self.root
+        )
+        self.assertIsNotNone(salvage)
+
+    def test_ix_non_unittest_command_untouched(self):
+        # Run27 firing 2's shape: a kept cat command. Grounding does
+        # not inspect non-unittest commands at all -- the named files
+        # do not exist in this tree and the salvage still proceeds.
+        command = (
+            "cat freetalon/notes/CHANGE_REQUEST.md "
+            "freetalon/notes/CONTRACT.md"
+        )
+        nodes = _delta(command=command)
+        salvage = self.judge.command_repair_delta(
+            _brief(), nodes, repo_root=self.root
+        )
+        self.assertIsNotNone(salvage)
+        stripped, _record = salvage
+        self.assertEqual(stripped[0].inputs["command"], command)
+
+
 if __name__ == "__main__":
     unittest.main()
