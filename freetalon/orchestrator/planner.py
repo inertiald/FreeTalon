@@ -2050,6 +2050,21 @@ def parse_planner_response(
         suite_relocations = suite_relocations + (
             _relocate_full_suite_commands(nodes)
         )
+    if replan_skeleton:
+        # Deterministic suite relocation at replan emission time
+        # (2026-12-20, combined-smoke diagnosis runs 46/47): the
+        # replan path never opts into the full-plan relocation
+        # above (its clause_mode is "delta"), and its skeleton
+        # carries no depends_on, so a pure full-suite node was
+        # emitted only to be rejected by suite_placement in 25/27
+        # rejected attempts. The replan transform converts the
+        # shape here, before validation (see
+        # _relocate_replan_suite_commands); its records ride the
+        # same suite_relocations channel. A parse that is not a
+        # replan skeleton is byte-unchanged.
+        suite_relocations = suite_relocations + (
+            _relocate_replan_suite_commands(nodes)
+        )
     # Deterministic missing-directory redirect (2026-12-16,
     # QUEUE #177, planner observation loop first slice): on the
     # full-plan path (the caller opts in -- the same gate as the
@@ -10829,6 +10844,147 @@ def _relocate_full_suite_commands(
                 "from_command": command,
                 "suite": suite,
                 "remaining_command": remaining,
+            }
+        )
+    return relocations
+
+
+def _plan_targeted_test_command(
+    nodes: list[PlanNode], exclude_id: str, position: int
+) -> str | None:
+    """The plan's own targeted test command, nearest to ``position``.
+
+    A targeted test command is a bash/shell_exec node's own command
+    that runs tests but does NOT run the full suite (the executor's
+    _command_runs_full_suite is the one definition): a scoped
+    unittest module run or a scoped pytest target, in the plan's
+    own words. The replan suite rewrite below may only reuse a
+    command the plan itself already carries -- it invents no
+    module name, because an invented unittest target is exactly
+    the grounding failure the command-repair builds measured.
+    """
+    candidates: list[tuple[int, str]] = []
+    for index, other in enumerate(nodes):
+        if other.id == exclude_id:
+            continue
+        if (other.assigned_claw or "") not in ("bash", "shell_exec"):
+            continue
+        inputs = other.inputs
+        if not isinstance(inputs, dict):
+            continue
+        command = inputs.get("command") or inputs.get("cmd")
+        if not isinstance(command, str) or not command.strip():
+            continue
+        if _command_runs_full_suite(command):
+            continue
+        if "unittest" not in command and "pytest" not in command:
+            continue
+        candidates.append((index, command))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (abs(item[0] - position), item[0]))
+    return candidates[0][1]
+
+
+def _relocate_replan_suite_commands(
+    nodes: list[PlanNode],
+) -> list[dict[str, Any]]:
+    """Deterministic suite relocation at replan emission time.
+
+    Combined-smoke diagnosis (2026-12-20, runs 46/47 at 2e9582b):
+    suite_placement sat in 25/27 rejected replan attempts and was
+    the terminal/downstream cause of most branch deaths. The
+    replan skeleton carries no depends_on at all, so a pure
+    full-suite node is never the gate _is_gate_node requires, and
+    the existing transforms cannot reach it: _relocate_full_suite_
+    commands is full-plan opt-in only and needs a non-suite
+    remainder, and _complete_suite_gate_depends_on judges only a
+    sole-rejection delta. This transform runs at EMISSION time in
+    the planner's replan path (parse_planner_response with
+    replan_skeleton=True), before the validators judge the
+    attempt, and converts the shape instead of emitting it to be
+    rejected:
+
+    - A pure full-suite command on the plan's FINAL node is moved
+      to the single final gate position: its depends_on becomes
+      every write node in the plan (plan order, existing entries
+      kept first) -- the exact ancestry _is_gate_node tests. The
+      command itself is preserved verbatim.
+    - A pure full-suite command on a NON-final node is rewritten
+      in place to the targeted module test command for the module
+      the plan itself targets -- the plan's own nearest targeted
+      test command (see _plan_targeted_test_command), preserving
+      this node's own leading ``cd <dir> &&`` prefix when the
+      targeted command carries none. When the plan carries no
+      targeted test command, no module can be named honestly and
+      the node keeps today's rejection, byte-unchanged.
+
+    Every other shape stands unchanged: a gate node, a justified
+    suite command, a non-suite command, and a compound command
+    (the existing _relocate_full_suite_commands family, not this
+    seam). The system never writes a suite_justification. Every
+    relocation is returned as a record -- recorded, never silent.
+    """
+    relocations: list[dict[str, Any]] = []
+    write_ids = [
+        node.id for node in nodes if _node_written_paths(node)
+    ]
+    last_index = len(nodes) - 1
+    for position, node in enumerate(nodes):
+        if (node.assigned_claw or "") not in ("bash", "shell_exec"):
+            continue
+        inputs = node.inputs
+        if not isinstance(inputs, dict):
+            continue
+        command_key = "command" if inputs.get("command") else "cmd"
+        command = inputs.get(command_key)
+        if not isinstance(command, str) or not _command_runs_full_suite(
+            command
+        ):
+            continue
+        justification = inputs.get("suite_justification")
+        if isinstance(justification, str) and justification.strip():
+            continue
+        if _is_gate_node(node, nodes):
+            continue
+        if not _is_pure_full_suite_command(command):
+            continue
+        if position == last_index:
+            completed = list(node.depends_on or [])
+            for write_id in write_ids:
+                if write_id != node.id and write_id not in completed:
+                    completed.append(write_id)
+            if not completed or completed == list(node.depends_on or []):
+                continue
+            node.depends_on = completed
+            relocations.append(
+                {
+                    "node": node.id,
+                    "from_command": command,
+                    "relocated_to": "final_gate",
+                    "depends_on": list(completed),
+                }
+            )
+            continue
+        targeted = _plan_targeted_test_command(nodes, node.id, position)
+        if targeted is None:
+            continue
+        rewritten = targeted
+        cd_match = re.match(
+            r"\s*(cd\s+(?:'[^']+'|\"[^\"]+\"|\S+)\s*&&\s*)",
+            command,
+        )
+        if cd_match and not targeted.lstrip().startswith("cd "):
+            rewritten = cd_match.group(1) + targeted
+        if rewritten == command:
+            continue
+        inputs[command_key] = rewritten
+        relocations.append(
+            {
+                "node": node.id,
+                "from_command": command,
+                "relocated_to": "targeted_test",
+                "targeted_command": rewritten,
             }
         )
     return relocations
