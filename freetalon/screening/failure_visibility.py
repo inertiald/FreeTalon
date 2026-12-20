@@ -240,3 +240,107 @@ def label_flag_for_record(
     ):
         return LABEL_FLAG_MISLABELLED
     return None
+
+
+# ── Deterministic completion gate (meeting decision 2026-12-20) ──
+#
+# Until now the only completion label a run record carried was the
+# plan's own PlanStatus, with the discordance against the external
+# score merely flagged (label_flag_for_record, fix C). Consumers
+# still had to read PlanStatus as the verdict, so a fused label
+# could stand as a completion: run 31 at 346a73a was labelled
+# COMPLETED on a 16/17 external score with one errored test, its
+# goal verdict PASS -- the label and the criteria agreed with each
+# other and both disagreed with the suite.
+#
+# completion_gate is the verdict seam, separated from PlanStatus:
+# a run is COMPLETED only when BOTH independent evidence channels
+# stand green --
+#
+# (a) the real suite result: an external score exists, ran at
+#     least one test, reports passed == total, and carries no
+#     failed or errored tests; and
+# (b) criteria agreement: the criteria verdict (goal verdict /
+#     clause accounting, as judged outside the plan's own status)
+#     is exactly PASS.
+#
+# The plan's self-reported status is EXCLUDED as evidence: it is
+# accepted only so callers can hand over a whole record, and it is
+# never read. The same suite + criteria inputs produce the same
+# verdict whatever label the plan gave itself. Missing evidence
+# is not agreement: no score, or no criteria verdict, is
+# NOT_COMPLETED with the gap named in the reasons.
+
+COMPLETION_COMPLETED = "COMPLETED"
+COMPLETION_NOT_COMPLETED = "NOT_COMPLETED"
+
+
+def _suite_green(score: Optional[dict[str, Any]]) -> tuple[bool, list[str]]:
+    if not isinstance(score, dict) or not score:
+        return False, ["no external suite result recorded"]
+    reasons: list[str] = []
+    failed = list(score.get("failed_tests") or ())
+    errored = list(score.get("error_tests") or ())
+    total = score.get("total")
+    passed = score.get("passed")
+    if failed:
+        reasons.append(f"suite reports {len(failed)} failed test(s)")
+    if errored:
+        reasons.append(f"suite reports {len(errored)} errored test(s)")
+    if not isinstance(total, int) or isinstance(total, bool) or total <= 0:
+        reasons.append("suite result has no positive test total")
+    elif not isinstance(passed, int) or isinstance(passed, bool):
+        reasons.append("suite result has no passed count")
+    elif passed != total:
+        reasons.append(f"suite passed {passed}/{total}, not full")
+    return not reasons, reasons
+
+
+def completion_gate(
+    score: Optional[dict[str, Any]] = None,
+    *,
+    criteria_verdict: Optional[str] = None,
+    plan_status: Any = None,
+) -> dict[str, Any]:
+    """The deterministic completion verdict for one run.
+
+    ``plan_status`` is accepted for record-shaped call sites and
+    deliberately never read: the plan's self-reported COMPLETED is
+    not evidence. Returns a dict with ``verdict`` (COMPLETED only
+    when the suite is fully green AND the criteria verdict is
+    PASS), the two channel booleans, and the reasons completion
+    was withheld (empty when COMPLETED).
+    """
+    del plan_status  # excluded as evidence, by construction
+    suite_ok, reasons = _suite_green(score)
+    criteria = str(criteria_verdict or "").strip().upper()
+    criteria_ok = criteria == "PASS"
+    if not criteria:
+        reasons.append("no criteria verdict recorded")
+    elif not criteria_ok:
+        reasons.append(f"criteria verdict is {criteria}, not PASS")
+    verdict = (
+        COMPLETION_COMPLETED if (suite_ok and criteria_ok)
+        else COMPLETION_NOT_COMPLETED
+    )
+    return {
+        "verdict": verdict,
+        "suite_ok": suite_ok,
+        "criteria_ok": criteria_ok,
+        "reasons": reasons,
+    }
+
+
+def completion_verdict_for_record(record: dict[str, Any]) -> dict[str, Any]:
+    """Apply :func:`completion_gate` to one exam run record.
+
+    Reads the record's external ``score`` and its preserved
+    ``criteria_verdict`` / ``goal_verdict`` (whichever the record
+    carries; absence is named, never filled from plan_status).
+    """
+    criteria = record.get("criteria_verdict") or record.get("goal_verdict")
+    return completion_gate(
+        record.get("score"),
+        criteria_verdict=criteria,
+        plan_status=record.get("plan_status"),
+    )
