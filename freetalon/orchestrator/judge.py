@@ -1038,6 +1038,107 @@ def _suspect_path_match(target: str, suspect: str) -> bool:
     )
 
 
+def _node_command(node: PlanNode) -> str:
+    """A node's shell command input, whitespace-normalized ('' if none)."""
+    inputs = node.inputs or {}
+    raw = inputs.get("command") or inputs.get("cmd") or ""
+    return " ".join(str(raw).split())
+
+
+def command_repair_delta_nodes(
+    brief: dict[str, Any],
+    new_nodes: list[PlanNode],
+    repo_root: str | Path | None,
+) -> tuple[list[PlanNode], dict[str, Any]] | None:
+    """Command-repair salvage for a #163 materialized rejection.
+
+    Diagnosis 2026-12-19 (cdprefix smoke, runs 22/24): the v1 fills
+    had already written correct implementation files, and the
+    failures that triggered re-planning were command/module-path
+    failures on command nodes (ModuleNotFoundError, "Ran 0 tests").
+    The re-plan re-emitted the impl files byte-identical to the
+    standing tree plus a test file, so #163 correctly rejected the
+    delta as materialized-test-only -- and the actual repair, a
+    changed command on the failing command node, died with it.
+
+    This salvage applies only to that exact shape: the delta IS
+    rejected by the materialized limb (which by construction means
+    every declared non-test write is a byte-identical no-op and the
+    only materialized writes are test files), AND the delta carries
+    a changed command for a failing command node from the brief.
+    It returns the delta reduced to the changed command node(s)
+    alone -- the no-op impl writes and the un-noted test writes are
+    dropped, not materialized -- plus a record of the reduction.
+    Any other shape returns None and the #163 rejection stands
+    exactly as before.
+    """
+    if not repo_root:
+        return None
+    if _delta_materialized_implements_error(new_nodes, repo_root) is None:
+        return None
+    declared, materialized = _materialized_delta_paths(new_nodes, repo_root)
+    noop_impl = sorted(
+        path
+        for path in declared
+        if not _is_test_path_j(path) and path not in materialized
+    )
+    if not noop_impl:
+        return None
+    failing: list[tuple[str, str]] = []
+    for entry in brief.get("failed_nodes") or []:
+        if not isinstance(entry, dict):
+            continue
+        inputs = entry.get("inputs") or {}
+        raw = inputs.get("command") or inputs.get("cmd") or ""
+        command = " ".join(str(raw).split())
+        if command:
+            failing.append((str(entry.get("id") or ""), command))
+    if not failing:
+        return None
+    failing_commands = {command for _fid, command in failing}
+    kept: list[PlanNode] = []
+    changed: list[dict[str, str]] = []
+    for node in new_nodes:
+        command = _node_command(node)
+        if not command or write_targets_for_node(node):
+            continue
+        matched = [
+            (fid, fcmd)
+            for fid, fcmd in failing
+            if fid and (node.id == fid or node.responds_to == fid)
+        ]
+        if matched:
+            old = matched[0][1]
+            if command == old:
+                continue
+            kept.append(node)
+            changed.append(
+                {"node": node.id, "from": old, "to": command}
+            )
+        elif command not in failing_commands:
+            kept.append(node)
+            changed.append(
+                {"node": node.id, "from": "", "to": command}
+            )
+    if not kept:
+        return None
+    kept_ids = {node.id for node in kept}
+    stripped: list[PlanNode] = []
+    for node in kept:
+        clone = node.model_copy(deep=True)
+        clone.depends_on = [d for d in clone.depends_on if d in kept_ids]
+        stripped.append(clone)
+    record = {
+        "kind": "command_repair_delta",
+        "dropped_impl_paths": noop_impl,
+        "dropped_node_ids": sorted(
+            node.id for node in new_nodes if node.id not in kept_ids
+        ),
+        "command_changes": changed,
+    }
+    return stripped, record
+
+
 def _delta_suspect_binding_error(
     brief: dict[str, Any], new_nodes: list[PlanNode]
 ) -> str | None:
@@ -2734,6 +2835,19 @@ class Judge:
             if not exists:
                 missing.append(target)
         return missing
+
+    def command_repair_delta(
+        self,
+        brief: dict[str, Any],
+        new_nodes: list[PlanNode],
+        repo_root: str | Path | None = None,
+    ) -> tuple[list[PlanNode], dict[str, Any]] | None:
+        """The command-repair salvage for a #163 rejection (see
+        command_repair_delta_nodes). The loop calls this only after
+        validate_delta_plan has rejected with
+        materialized_test_only_delta and the localized-recovery flag
+        is on; a non-None result is re-validated before acceptance."""
+        return command_repair_delta_nodes(brief, new_nodes, repo_root)
 
     def validate_delta_plan(
         self,

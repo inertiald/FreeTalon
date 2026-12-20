@@ -24460,6 +24460,16 @@ def _replan_from_brief(
             replan_emission["no_change_nodes"] = replan_no_change_ids
         brief["plan_emission"] = replan_emission
     brief["rejected_approaches"] = metadata.get("rejected_approaches", seed or [])
+    if metadata.get("suite_gate_completions"):
+        # Command-repair build (2026-12-19): the suite-gate
+        # completion counter rides back on the same write-back
+        # channel, so the loop can accumulate it into run_state
+        # cumulatively -- stamped only on surviving plan versions,
+        # a re-plan call whose delta later dies at loop level would
+        # otherwise leave no counter record at all.
+        brief["suite_gate_completions"] = dict(
+            metadata["suite_gate_completions"]
+        )
     if clauses:
         # Campaign build #7: the accepted delta's declared
         # coverage, written back on the rejected_approaches

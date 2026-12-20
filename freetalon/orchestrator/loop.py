@@ -85,7 +85,10 @@ from .models import (
     TaskIntent,
 )
 from .stagnation import run_stagnation_scope
-from .localized_recovery import LocalizedRecoveryBlockedError
+from .localized_recovery import (
+    LocalizedRecoveryBlockedError,
+    localized_recovery_enabled,
+)
 from .planner import (
     build_execution_plan,
     drain_pending_planner_attempts,
@@ -816,6 +819,16 @@ class LoopRunner:
         # finish — see _persist_run_state.
         branch_records: dict[str, dict[str, Any]] = {}
         branch_causes: dict[str, dict[str, str]] = {}
+        # Command-repair build (2026-12-19): cumulative
+        # suite_gate_completions for run_state -- the planner stamps
+        # the counter per call on surviving plan versions only, so
+        # replan firings (5 of 8 in the cdprefix smoke) were
+        # counter-invisible. The loop accumulates: the initial plan's
+        # stamp counted once per (version, counts), and each re-plan
+        # call's brief write-back counted at production time, before
+        # validation, so a rejected re-plan's firings still count.
+        suite_gate_cumulative: dict[str, int] = {"fired": 0, "not_fired": 0}
+        suite_gate_counted_plan_versions: set[tuple[int, int, int]] = set()
         park_first_seen: dict[tuple[str, str, int], str] = {}
         # BACKLOG #167 (per-branch decide): the version provenance
         # map (which branch each plan version was produced to
@@ -875,6 +888,24 @@ class LoopRunner:
                     "settle_branches": not paused_at_gate,
                 },
             )
+            _sgc_plan = (plan.metadata or {}).get("suite_gate_completions")
+            if isinstance(_sgc_plan, dict):
+                _sgc_key = (
+                    version,
+                    int(_sgc_plan.get("fired") or 0),
+                    int(_sgc_plan.get("not_fired") or 0),
+                )
+                if (
+                    _sgc_key not in suite_gate_counted_plan_versions
+                    and (_sgc_key[1] or _sgc_key[2])
+                ):
+                    suite_gate_counted_plan_versions.add(_sgc_key)
+                    suite_gate_cumulative["fired"] += _sgc_key[1]
+                    suite_gate_cumulative["not_fired"] += _sgc_key[2]
+            if suite_gate_cumulative["fired"] or suite_gate_cumulative["not_fired"]:
+                _bc = dict(kwargs.get("branch_context") or {})
+                _bc["suite_gate_completions"] = dict(suite_gate_cumulative)
+                kwargs["branch_context"] = _bc
             self._persist_run_state(
                 run_id,
                 judge=judge,
@@ -1134,6 +1165,7 @@ class LoopRunner:
             # annotations applied to this delta, if any;
             # stamped into the new version's metadata below.
             declaration_self_repairs: list[dict[str, Any]] | None = None
+            command_repair_record: dict[str, Any] | None = None
             declines_logged = 0
             # Campaign build #3: the bypass itself is now a
             # recorded fact, not an empty list's silence. Every
@@ -1238,6 +1270,16 @@ class LoopRunner:
                     }
                     _persist_state()
                     return "closed", (_fc, _replan_escalation)
+            _sgc_brief = brief.get("suite_gate_completions")
+            if isinstance(_sgc_brief, dict) and (
+                _sgc_brief.get("fired") or _sgc_brief.get("not_fired")
+            ):
+                suite_gate_cumulative["fired"] += int(
+                    _sgc_brief.get("fired") or 0
+                )
+                suite_gate_cumulative["not_fired"] += int(
+                    _sgc_brief.get("not_fired") or 0
+                )
             rejection = judge.validate_delta_plan(
                 brief,
                 new_nodes,
@@ -1293,6 +1335,55 @@ class LoopRunner:
                             nodes=[
                                 record["node"]
                                 for record in _annotations
+                            ],
+                        )
+            if (
+                rejection is not None
+                and "materialized_test_only_delta" in rejection
+                and localized_recovery_enabled()
+                and getattr(judge, "command_repair_delta", None) is not None
+            ):
+                # Command-repair delta (2026-12-19, cdprefix-smoke
+                # diagnosis): the #163 rejection stands for the
+                # delta as emitted, but when every declared impl
+                # write is a byte-identical no-op and the delta
+                # carries a changed command for a failing command
+                # node, the delta proceeds on the command change
+                # alone -- the no-op impl writes (and the un-noted
+                # test writes) are dropped, not materialized. The
+                # reduced delta is re-validated in full; anything
+                # else keeps the original rejection untouched.
+                _salvage = judge.command_repair_delta(
+                    brief,
+                    new_nodes,
+                    repo_root=(entry_plan.metadata or {}).get("repo_root"),
+                )
+                if _salvage is not None:
+                    _stripped, _record = _salvage
+                    _retry_rejection = judge.validate_delta_plan(
+                        brief,
+                        _stripped,
+                        known_failure_records=(
+                            self._memory_store.executed_approach_records(
+                                goal_key, domain
+                            )
+                        ),
+                        repo_root=(entry_plan.metadata or {}).get(
+                            "repo_root"
+                        ),
+                    )
+                    if _retry_rejection is None:
+                        new_nodes = _stripped
+                        rejection = None
+                        command_repair_record = _record
+                        self._log(
+                            "loop.replan.command_repair_delta",
+                            run_id=run_id,
+                            plan_id=plan.plan_id,
+                            version=version,
+                            dropped_impl_paths=_record["dropped_impl_paths"],
+                            command_nodes=[
+                                c["node"] for c in _record["command_changes"]
                             ],
                         )
             if rejection is not None and replan_source == "replan_from_brief":
@@ -1399,6 +1490,8 @@ class LoopRunner:
                 metadata["repair_declines"] = [
                     dict(record) for record in repair_declines
                 ]
+            if command_repair_record:
+                metadata["command_repair_delta"] = dict(command_repair_record)
             if declaration_self_repairs:
                 # BACKLOG #164 (A-4): the system's declaration
                 # annotations ride the new version's metadata,
@@ -2929,6 +3022,30 @@ class LoopRunner:
             )
         if isinstance(_delta_recovery, dict):
             state["delta_recovery"] = _delta_recovery
+        # Command-repair build (2026-12-19): the cumulative
+        # suite_gate_completions counter (see the loop accumulators):
+        # the branch context's accumulated value wins; a direct
+        # caller's plan stamp (or planning_failure stamp) is the
+        # fallback, mirroring delta_recovery above. Absent when no
+        # firing was ever counted, so a run with no suite-gate
+        # activity keeps exactly its previous state shape.
+        _sgc_state = (branch_context or {}).get("suite_gate_completions")
+        if not isinstance(_sgc_state, dict):
+            _sgc_state = (plan.metadata or {}).get("suite_gate_completions")
+        if not isinstance(_sgc_state, dict):
+            _pf_sgc = (plan.metadata or {}).get("planning_failure")
+            _sgc_state = (
+                _pf_sgc.get("suite_gate_completions")
+                if isinstance(_pf_sgc, dict)
+                else None
+            )
+        if isinstance(_sgc_state, dict) and (
+            _sgc_state.get("fired") or _sgc_state.get("not_fired")
+        ):
+            state["suite_gate_completions"] = {
+                "fired": int(_sgc_state.get("fired") or 0),
+                "not_fired": int(_sgc_state.get("not_fired") or 0),
+            }
         self._run_store.write_run_state(run_id, state)
 
     def _finish_run(
