@@ -4963,6 +4963,26 @@ def clause_system_facts(
     nodes. Verify-side fields always come from THIS version. A
     version that declares any implementation node stamps every
     clause from its own declarations, exactly as before.
+
+    Landed-facts persistence (delta-legality smoke diagnosis,
+    2026-12-21, run 64 at d7381b9): the verify-only rule above is
+    per-version, but the evidence drop also happens per-clause in
+    an implement-bearing version. Run 64's v001 landed C04
+    (implement_passed=true, implement_nodes=[node-2]); the accepted
+    v2 delta re-declared implements for C01-C03 only, so the v002
+    facts reset C04 to false/[] with NO C04 implement failure in
+    between, and every later re-plan inherited the dropped state —
+    clause_coverage demanded a C04 declaration while #155 (on those
+    facts, correctly) refused it, oscillating the run to FAILED.
+    The carry is therefore per-clause: a clause THIS version does
+    not re-declare (no implement nodes of its own) carries its
+    previous implement_nodes / implement_passed forward, in any
+    version shape. A clause this version DOES re-declare stamps
+    from its own declarations exactly as before — so an implement
+    node for the clause that actually FAILs revokes the landed
+    evidence (its own stamp is nodes/[failed] + passed=false, and
+    no carry fires), and a clause that never landed (no previous
+    nodes) stays false/[] and keeps every guard at full strength.
     """
     from .models import PlanStatus
 
@@ -4984,10 +5004,6 @@ def clause_system_facts(
         for record in probe_results
         if isinstance(record, dict) and not record.get("ok") and record.get("clause_id")
     }
-    verify_only_version = not any(
-        list((coverage.get(str(clause["id"])) or {}).get("implement") or [])
-        for clause in clauses
-    )
     facts: dict[str, dict[str, Any]] = {}
     for clause in clauses:
         clause_id = str(clause["id"])
@@ -4997,7 +5013,14 @@ def clause_system_facts(
         implement_passed = bool(implement) and all(
             _passed(n) for n in implement
         )
-        if verify_only_version and previous_facts:
+        if not implement and previous_facts:
+            # Per-clause carry: this version does not re-declare the
+            # clause, so it carries no evidence against it — neither
+            # a wholly verify-only version (clearance-v2) nor an
+            # implement-bearing version that simply omits the clause
+            # (run 64) may reset landed evidence. A re-declaring
+            # version never reaches here for that clause: its own
+            # stamp stands, FAIL included.
             previous = previous_facts.get(clause_id) or {}
             previous_nodes = list(previous.get("implement_nodes") or [])
             if previous_nodes:

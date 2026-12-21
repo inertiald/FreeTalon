@@ -141,7 +141,7 @@ class TestPureFunctionCarryForward(unittest.TestCase):
         self.assertEqual(facts[C01]["implement_nodes"], ["node-2"])
         self.assertFalse(facts[C01]["implement_passed"])
 
-    def test_version_with_implement_nodes_never_carries(self):
+    def test_redeclared_clause_stamps_own_facts_no_carry(self):
         previous = clause_system_facts(CLAUSES, _run56_v1_nodes(), [])
         nodes = [
             _node("node-9", {"implements": [C01]},
@@ -151,12 +151,20 @@ class TestPureFunctionCarryForward(unittest.TestCase):
         facts = clause_system_facts(
             CLAUSES, nodes, [], previous_facts=previous
         )
+        # The redeclared clause stamps from its own declarations:
+        # its FAILED implement node revokes the landed evidence, no
+        # carry fires for it.
         self.assertEqual(facts[C01]["implement_nodes"], ["node-9"])
         self.assertFalse(facts[C01]["implement_passed"])
-        # Clauses this version does not implement stay reset: the
-        # carry only fires for a wholly verify-only version.
-        self.assertEqual(facts[C02]["implement_nodes"], [])
-        self.assertFalse(facts[C02]["implement_passed"])
+        # Clauses this version does not re-declare carry forward
+        # (landed-facts persistence, 2026-12-21, run 64): the old
+        # per-version rule reset them to []/false here, which is
+        # the evidence drop this slice removes. Full named-shape
+        # coverage lives in test_clause_facts_landed_persistence.
+        self.assertEqual(facts[C02]["implement_nodes"], ["node-2", "node-3"])
+        self.assertTrue(facts[C02]["implement_passed"])
+        self.assertEqual(facts[C04]["implement_nodes"], ["node-3"])
+        self.assertTrue(facts[C04]["implement_passed"])
 
 
 class TestJudgeCarryForward(unittest.TestCase):

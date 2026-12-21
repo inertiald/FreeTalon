@@ -1914,6 +1914,11 @@ class Judge:
         # carries these forward instead of resetting them to
         # false/[] (run 56 v004 shape). Updated only from versions
         # that declare implementation nodes for the clause.
+        # Landed-facts persistence (2026-12-21, run 64): the carry
+        # is per-clause — a version that re-declares other clauses
+        # but not this one likewise carries this clause's history
+        # forward; only a version whose own implement node for the
+        # clause stamps new facts (a FAIL revokes the landing).
         self._clause_implement_history: dict[str, dict[str, Any]] = {}
 
     # ── Bookkeeping ──────────────────────────────────────────────────────
