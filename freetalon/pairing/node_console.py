@@ -1322,6 +1322,14 @@ def _hardware_inventory(root=None):
     }
 
 
+# When the last fleet check-in (report) actually LANDED. Every report
+# path funnels through report_update_state, so this is stamped there.
+# The ambient screensaver reads it: a node that stops checking in
+# should LOOK stopped, in graded stages (see _checkin_stage) — never
+# binary alive/dead. 0.0 means no check-in has landed yet.
+_LAST_CHECKIN = {"ok_at": 0.0}
+
+
 def report_update_state(result=None, bundle_version=None):
     """Tell the control side who this node is and where its updates
     stand. Best effort and silent on failure — the next poll retries,
@@ -1364,6 +1372,8 @@ def report_update_state(result=None, bundle_version=None):
         # (GOSSIP.md, "Key material"); the body is otherwise the
         # node's public view, which the console does not consume.
         _note_gossip_material(body.get("gossip"))
+    if status == 200:
+        _LAST_CHECKIN["ok_at"] = time.time()
     return status == 200
 
 
@@ -2355,6 +2365,14 @@ class _Saver:
         self.drifters = []
         self.pending_proc = None
         self.last_proc = 0.0
+        self.params = None      # last probed hardware parameters
+        self.spec = None        # the portrait spec (see _shape_spec)
+        self._params_at = 0.0
+        self._cells_key = None
+        self._cells = {}
+        self.stage = 0          # check-in degradation stage (0..3)
+        self.checkin_anchor = 0.0
+        self._created = self.prev_t
 
     def _init_colours(self):
         curses = self.curses
@@ -2456,6 +2474,23 @@ class _Saver:
             self.last_proc = now
             names = _top_processes(6)
             self.pending_proc = secrets.choice(names) if names else None
+        # The portrait and the check-in stage, on the sample cadence:
+        # hardware is re-probed at most once a minute (it changes at
+        # maintenance stops, not between samples) and the portrait is
+        # rebuilt only when the parameters actually change; the stage
+        # is a pure function of the last landed fleet check-in.
+        if self.spec is None or now - self._params_at >= 60.0:
+            self._params_at = now
+            params = _shape_params()
+            if params != self.params:
+                self.params = params
+                self.spec = _shape_spec(params)
+                self._cells_key = None
+        self.checkin_anchor = _LAST_CHECKIN["ok_at"] or max(
+            _LAST_UPDATE_POLL["at"], self._created)
+        self.stage = _checkin_stage(now, _LAST_CHECKIN["ok_at"],
+                                    self.checkin_anchor,
+                                    _update_interval_seconds())
 
     def _groups(self, rows_avail):
         if not self.cpu_pct:
@@ -2495,6 +2530,8 @@ class _Saver:
         temp = _temp_c()
         field = 1 if temp is None or temp < 55 else (2 if temp < 75 else 3)
         period = max(2, int(60 / (1 + (self.glow_w or 0))))
+        if self.stage >= 3:
+            period *= 4  # dark: the glow slows to a held breath
         pulse = curses.A_BOLD if (self.frame % period) * 2 < period else 0
         # v2: only the footer line is reserved. Every layer spans the
         # whole field and the draw order is the overlap order — rain
@@ -2502,6 +2539,9 @@ class _Saver:
         # front — so where streams cross, the later glyph wins the cell.
         field_rows = max(1, height - 1)
         mem = _mem_pct()
+        # As check-ins are missed the whole field thins with the
+        # portrait: the weather itself wilts, not just the emblem.
+        field_factor = (1.0, 1.0, 0.6, 0.35)[self.stage]
 
         # Memory rain — fuller memory, more rain. Falls the full field.
         if mem is not None and secrets.randbelow(100) < mem:
@@ -2515,6 +2555,22 @@ class _Saver:
                 self._put(int(y), int(x), glyph,
                           self._attr(5, curses.A_DIM))
         self.rain = new_rain
+
+        # The portrait — this node, drawn by formula from its own
+        # hardware (see _shape_spec), centred in the field, wilting
+        # in stages as fleet check-ins are missed (see
+        # _checkin_stage). The cell map is rebuilt only when spec,
+        # stage or size changes; a frame just blits it.
+        if self.spec is not None:
+            cells_key = (tuple(sorted(self.spec.items())), self.stage,
+                         field_rows, width)
+            if cells_key != self._cells_key:
+                self._cells_key = cells_key
+                self._cells = _portrait_cells(self.spec, self.stage,
+                                              field_rows, width)
+            for (x, y), (glyph, layer) in self._cells.items():
+                self._put(y, x, glyph,
+                          self._portrait_attr(layer, field, pulse))
 
         # CPU streams — one group per core (grouped when cores outnumber
         # rows), spread over the whole field instead of packed at the
@@ -2531,7 +2587,8 @@ class _Saver:
                 x += speed
                 if x < width - 1:
                     moved.append([x, glyph])
-            if secrets.randbelow(100) < 15 + int(70 * load):
+            if secrets.randbelow(100) < int(
+                    (15 + 70 * load) * field_factor):
                 gi = min(len(_STREAM_GLYPHS) - 1,
                          int(load * len(_STREAM_GLYPHS)) + secrets.randbelow(2))
                 moved.append([0.0, _STREAM_GLYPHS[gi]])
@@ -2579,6 +2636,38 @@ class _Saver:
             self._legend(height, width, mem, temp)
         win.refresh()
 
+    def _portrait_attr(self, layer, field, pulse):
+        curses = self.curses
+        if self.stage >= 3:
+            return self._attr(5, curses.A_DIM)  # dark: a grey-blue husk
+        if layer == 5:      # crown points burn bright
+            attr = self._attr(2, curses.A_BOLD)
+        elif layer == 4:    # satellites
+            attr = self._attr(4)
+        elif layer == 0:    # spores sit faint inside the body
+            attr = self._attr(5, curses.A_DIM)
+        else:               # arms, rings and rim take the field colour
+            attr = self._attr(field, pulse if layer >= 3 else 0)
+        if self.stage == 1:
+            attr |= curses.A_DIM
+        elif self.stage == 2 and layer in (1, 2, 3):
+            attr = self._attr(2, curses.A_DIM)  # the amber wilt
+        return attr
+
+    def _shape_summary(self):
+        if self.spec is None:
+            return ""
+        s = self.spec
+        return "%d arms, %d rings, crown x%d" % (
+            s["arms"], s["rings"], s["crown"])
+
+    def _checkin_summary(self):
+        if not self.checkin_anchor:
+            return _CHECKIN_STAGES[self.stage].upper()
+        age = max(0, int(time.time() - self.checkin_anchor))
+        return "%s, last report %dm%02ds ago" % (
+            _CHECKIN_STAGES[self.stage].upper(), age // 60, age % 60)
+
     def _legend(self, height, width, mem, temp):
         cpu = None
         if self.cpu_pct:
@@ -2602,6 +2691,13 @@ class _Saver:
             "POWER the glow beats faster as the watts rise            PWR %s"
             % pwr,
             "PROC  faint names drifting are the busiest programs",
+            "SHAPE the centred portrait is THIS node, by formula: arms",
+            "      = cores, rings = RAM doublings, twigs = NICs, spur =",
+            "      link speed, satellites = disks, crown = GPUs  %s"
+            % self._shape_summary(),
+            "CHECK the portrait wilts as fleet check-ins are missed:",
+            "      fresh, stale, degraded, dark                 %s"
+            % self._checkin_summary(),
             "[L] hide key — any other key = back to the menu",
         ]
         top = max(0, (height - len(lines)) // 2)
@@ -2611,9 +2707,342 @@ class _Saver:
                       self._attr(4, extra))
 
 
+# --------------------------------------------------------------------------
+# The portrait: this node's hardware drawn by formula (Pat, 2026-12-21).
+#
+# "The shape is cool — but I can tell it's not truly programmatic and
+# system defined — like the different models have similar shapes to
+# like models... similar network architectures look similar because."
+#
+# So the portrait is a pure function of the machine. Every structural
+# feature is one measured parameter, mapped by a closed form:
+#
+#   arms      one hyphal arm per CPU core (past 24 cores the count
+#             folds and the arms lengthen instead)
+#   rings     one spore ring per doubling of RAM (log2)
+#   twigs     one branchlet per network interface
+#   spur      arm-tip spur length from the fastest link's speed tier
+#   body      the fruiting body's radius grows with sqrt(total disk)
+#   satellite one orbiting spore body per extra disk
+#   crown     one bright crown point per GPU
+#   spores    phyllotaxis fill inside the body (golden angle)
+#
+# Same parameters in -> same portrait out, on every node, forever; and
+# because each feature is a monotone map of one parameter, machines
+# that are alike get portraits that are alike BY CONSTRUCTION — the
+# way similar network architectures look similar because their
+# structure is similar. Nothing is keyed to the node's name.
+#
+# The math is deliberately cheap: a handful of sqrt/log evaluations
+# per parameter set, a bounded point list per portrait, rasterised
+# once per (spec, stage, size) and blitted per frame. No simulation.
+#
+# Missed check-ins wilt the portrait in stages (see _checkin_stage):
+# fresh -> stale -> degraded -> dark. Never binary alive/dead.
+# --------------------------------------------------------------------------
+
+_SPEED_TIERS_MBPS = (0, 10, 100, 1000, 2500, 10000, 25000, 40000, 100000)
+_GOLDEN_ANGLE = 2.399963229728653  # pi * (3 - sqrt(5)), phyllotaxis
+_CHECKIN_STAGES = ("fresh", "stale", "degraded", "dark")
+
+
+def _shape_params():
+    """This node's measured hardware, as the portrait's parameters.
+
+    Every value comes from the same probes the fleet report uses
+    (per-core jiffies, meminfo, the PCI inventory, sysfs net/block),
+    so the portrait and the fleet view can never disagree about what
+    the machine IS. A few dozen small file reads; the saver re-probes
+    at most once a minute and rebuilds the portrait only when the
+    tuple changes."""
+    cores = len(_cpu_times()) or (os.cpu_count() or 1)
+    ram_gib = 0.0
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemTotal:"):
+                    ram_gib = int(line.split()[1]) / 1048576.0
+                    break
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        gpu_count = len(_hardware_inventory().get("gpus") or [])
+    except Exception:
+        gpu_count = 0
+    nic_count = 0
+    nic_speed = 0
+    try:
+        for name in sorted(os.listdir("/sys/class/net")):
+            if name == "lo":
+                continue
+            nic_count += 1
+            try:
+                with open("/sys/class/net/%s/speed" % name) as fh:
+                    speed = int(fh.read().strip())
+                if speed > nic_speed:
+                    nic_speed = speed
+            except (OSError, ValueError):
+                pass
+    except OSError:
+        pass
+    disk_count = 0
+    disk_gib = 0.0
+    try:
+        for name in sorted(os.listdir("/sys/block")):
+            if name.startswith(("loop", "ram", "dm-")):
+                continue
+            try:
+                with open("/sys/block/%s/size" % name) as fh:
+                    sectors = int(fh.read().strip())
+            except (OSError, ValueError):
+                continue
+            if sectors <= 0:
+                continue
+            disk_count += 1
+            disk_gib += sectors * 512 / (1024.0 ** 3)
+    except OSError:
+        pass
+    if disk_count == 0:
+        try:
+            use = shutil.disk_usage("/")
+            disk_count = 1
+            disk_gib = use.total / (1024.0 ** 3)
+        except OSError:
+            disk_count = 1
+            disk_gib = 0.0
+    return {
+        "cores": int(cores),
+        "ram_gib": round(ram_gib * 4) / 4.0,
+        "gpu_count": int(gpu_count),
+        "nic_count": int(nic_count),
+        "nic_speed_mbps": int(nic_speed),
+        "disk_count": int(disk_count),
+        "disk_gib": int(round(disk_gib)),
+    }
+
+
+def _shape_spec(params):
+    """The portrait as pure arithmetic on the parameters.
+
+    Closed forms only — see the section header for the map. The spec
+    is a small dict of counts and lengths; _portrait_points turns it
+    into geometry and _portrait_cells rasterises it."""
+    cores = max(1, int(params.get("cores") or 1))
+    ram = max(0.25, float(params.get("ram_gib") or 0.25))
+    gpus = max(0, int(params.get("gpu_count") or 0))
+    nics = max(0, int(params.get("nic_count") or 0))
+    speed = max(0, int(params.get("nic_speed_mbps") or 0))
+    disks = max(1, int(params.get("disk_count") or 1))
+    disk_gib = max(0, int(params.get("disk_gib") or 0))
+    tier = 0
+    for i, floor_mbps in enumerate(_SPEED_TIERS_MBPS):
+        if speed >= floor_mbps:
+            tier = i
+    arm_len = 5.0
+    if cores > 24:
+        arm_len += 1.5 * math.log2(cores / 24.0)
+    return {
+        "arms": min(cores, 24),
+        "arm_len": arm_len,
+        "rings": max(1, min(7, 1 + int(math.floor(math.log2(ram))))),
+        "ring_step": 1.6,
+        "branches": min(nics, 6),
+        "spur": 0.8 * tier,
+        "body_r": max(1.5, min(6.0, 1.0 + math.sqrt(disk_gib) / 6.0)),
+        "satellites": disks - 1,
+        "crown": gpus,
+    }
+
+
+def _shape_distance(a, b):
+    """Distance between two portrait specs, in feature units: one
+    point per arm/ring/twig/satellite/crown point of difference, spur
+    and arm length at face value, body radius at half weight (it is a
+    sqrt scale). Parameter-near machines score near; that is the
+    similarity the portrait promises, made measurable."""
+    return (
+        abs(a["arms"] - b["arms"])
+        + abs(a["rings"] - b["rings"])
+        + abs(a["branches"] - b["branches"])
+        + abs(a["satellites"] - b["satellites"])
+        + abs(a["crown"] - b["crown"])
+        + abs(a["spur"] - b["spur"])
+        + abs(a["arm_len"] - b["arm_len"])
+        + 0.5 * abs(a["body_r"] - b["body_r"])
+    )
+
+
+def _portrait_points(spec):
+    """The portrait's geometry: a list of (x, y, glyph, layer, tag)
+    in screen coordinates (y down, origin at the portrait's centre).
+    Layers draw over lower layers in the same cell. Pure function of
+    the spec; the counts are bounded by the spec's own caps, so the
+    list stays under ~1200 points for any real machine."""
+    pts = []
+    body_r = spec["body_r"]
+    # Spores: phyllotaxis fill inside the body — r grows as sqrt(k)
+    # so the density is uniform, theta steps by the golden angle so
+    # no two spokes align. The oldest trick in the plant kingdom.
+    n_spores = int(6 * body_r)
+    for k in range(n_spores):
+        r = body_r * math.sqrt((k + 0.5) / float(n_spores))
+        theta = k * _GOLDEN_ANGLE
+        pts.append((r * math.cos(theta), r * math.sin(theta),
+                    ".", 0, ("spore", k)))
+    # Spore rings: one per doubling of RAM.
+    for i in range(1, spec["rings"] + 1):
+        r = body_r + i * spec["ring_step"]
+        n = max(12, int(2 * math.pi * r / 0.9))
+        for j in range(n):
+            theta = j * 2 * math.pi / n + i * 0.13
+            pts.append((r * math.cos(theta), r * math.sin(theta),
+                        ":", 1, ("ring", i)))
+    # Hyphal arms: one per core, evenly spaced.
+    arms = spec["arms"]
+    reach = body_r + spec["arm_len"]
+    for k in range(arms):
+        theta = k * 2 * math.pi / arms
+        dx, dy = math.cos(theta), math.sin(theta)
+        steps = int((reach - body_r * 0.35) / 0.75)
+        for s in range(steps + 1):
+            r = body_r * 0.35 + s * 0.75
+            tip = s == steps
+            pts.append((r * dx, r * dy, "#" if tip else "*",
+                        2, ("arm", k)))
+        # Spur: the arm reaches past its tip by the link-speed tier.
+        spur_steps = int(spec["spur"] / 0.75)
+        for s in range(1, spur_steps + 1):
+            r = reach + s * 0.75
+            pts.append((r * dx, r * dy, "+", 2, ("arm", k)))
+        # Branchlets: one fork per network interface, alternating
+        # sides as they climb the arm.
+        for b in range(spec["branches"]):
+            base_r = body_r + spec["arm_len"] * (0.3 + 0.18 * b)
+            side = 1 if (b + k) % 2 == 0 else -1
+            bt = theta + side * 0.55
+            for s in range(1, 3):
+                r = base_r + s * 0.55
+                pts.append((r * math.cos(bt), r * math.sin(bt),
+                            "'", 2, ("branch", k)))
+    # The body's rim.
+    n = max(10, int(2 * math.pi * body_r / 0.7))
+    for j in range(n):
+        theta = j * 2 * math.pi / n
+        pts.append((body_r * math.cos(theta), body_r * math.sin(theta),
+                    "o", 3, ("rim",)))
+    # Satellites: one spore body per extra disk, on golden-angle
+    # bearings at the orbit just outside the outermost ring.
+    orbit = body_r + spec["rings"] * spec["ring_step"] + 2.0
+    for s in range(spec["satellites"]):
+        theta = s * _GOLDEN_ANGLE + 0.7
+        cx, cy = orbit * math.cos(theta), orbit * math.sin(theta)
+        for j in range(8):
+            a = j * math.pi / 4
+            pts.append((cx + 1.05 * math.cos(a), cy + 1.05 * math.sin(a),
+                        "o", 4, ("sat", s)))
+        pts.append((cx, cy, "*", 4, ("sat", s)))
+    # Crown: one bright point per GPU, spread over the top arc.
+    for g in range(spec["crown"]):
+        frac = (g + 1) / float(spec["crown"] + 1)
+        theta = -math.pi + frac * math.pi
+        r = body_r + 1.3
+        pts.append((r * math.cos(theta), r * math.sin(theta),
+                    "@", 5, ("crown", g)))
+    return pts
+
+
+def _stage_keeps(tag, r, stage, body_r):
+    """Whether a portrait point survives at a degradation stage.
+    Stage 1 (stale) keeps everything — the wilt there is light and
+    posture. Stage 2 (degraded) sheds spores and crown and fractures:
+    every third arm is dropped, deterministically, by arm index.
+    Stage 3 (dark) is the husk: the body's rim and nothing else."""
+    if stage <= 1:
+        return True
+    kind = tag[0]
+    if kind == "spore":
+        return False
+    if stage == 2:
+        if kind == "crown":
+            return False
+        if kind == "arm" and tag[1] % 3 == 2:
+            return False
+        return True
+    return kind == "rim" and r <= body_r + 1.0
+
+
+def _portrait_cells(spec, stage, rows, cols):
+    """Rasterise the portrait to {(x, y): (glyph, layer)} for a
+    rows x cols field, centred. Character cells are about twice as
+    tall as wide, so x is drawn at double scale to keep the portrait
+    round. Stage >= 2 also droops: points outside the body sink,
+    further the further out they reach — a wilt, in one line of
+    arithmetic. Pure function of (spec, stage, rows, cols); the saver
+    caches it and blits the dict per frame."""
+    raw = _portrait_points(spec)
+    if not raw:
+        return {}
+    # The fit is a property of the machine, not of the stage: the
+    # bounds come from the WHOLE portrait, so a wilting stage sheds
+    # substance inside the same frame — it never rescales the frame.
+    maxx = max(0.5, max(abs(p[0]) for p in raw))
+    maxy = max(0.5, max(abs(p[1]) for p in raw))
+    pts = []
+    body_r = spec["body_r"]
+    for x, y, glyph, layer, tag in raw:
+        r = math.hypot(x, y)
+        if not _stage_keeps(tag, r, stage, body_r):
+            continue
+        if stage >= 2:
+            sink = (stage - 1) * 0.30 * max(0.0, r - body_r)
+            y += sink if y >= 0 else sink * 0.35
+        if stage == 1:
+            x, y = x * 0.94, y * 0.94
+        pts.append((x, y, glyph, layer))
+    if not pts:
+        return {}
+    scale = min((rows - 1) / (2.0 * maxy), (cols - 4) / (4.0 * maxx))
+    scale = max(0.02, scale)
+    cx, cy = cols // 2, rows // 2
+    cells = {}
+    for x, y, glyph, layer in pts:
+        cell = (cx + int(round(2 * scale * x)), cy + int(round(scale * y)))
+        if 0 <= cell[0] < cols and 0 <= cell[1] < rows:
+            if cell not in cells or cells[cell][1] <= layer:
+                cells[cell] = (glyph, layer)
+    return cells
+
+
+def _checkin_stage(now, ok_at, ref_at, interval_s):
+    """Degradation stage for a recurring check-in: 0 fresh, 1 stale,
+    2 degraded, 3 dark. `ok_at` is when a check-in last LANDED;
+    `ref_at` anchors the count when none ever has (the last attempt,
+    or this saver's start — a node inside its first cadence is fresh,
+    not dark). Each full cadence elapsed past the anchor without a
+    landed check-in is one miss; the stage is a step function of the
+    miss count, so it can only ever worsen one honest step at a time
+    and recovers the moment a check-in lands. The same function
+    serves any check-in cadence the console knows — fleet reports
+    today (the update poll interval); anything with a period and a
+    last-landed time can be staged by it."""
+    interval = max(30.0, float(interval_s))
+    anchor = ok_at if ok_at > 0 else ref_at
+    if anchor <= 0:
+        return 0
+    missed = int(max(0.0, now - anchor) // interval)
+    if missed <= 0:
+        return 0
+    if missed == 1:
+        return 1
+    if missed <= 3:
+        return 2
+    return 3
+
 def screensaver(win):
     """Run the ambient display until a key is pressed: [L] toggles the
-    legend overlay; any other key returns to the menu. ~5 fps."""
+    legend overlay; any other key returns to the menu. ~5 fps.
+    Entry is intentional — [5] in the menu — or by leaving the menu
+    idle; both land here."""
     import curses
     saver = _Saver(win)
     show_key = False
@@ -2750,6 +3179,7 @@ def _main_lines():
         "[2] Pairing code / check if I have joined",
         "[3] Node mode (compute / desktop)",
         "[4] Fleet peers (what this node can hear)",
+        "[5] Screensaver (the ambient display)",
         "[R] Refresh this screen        [Q] Close console",
     ]
     return lines
@@ -2994,6 +3424,8 @@ def curses_main(win):
                 mode_screen(ui)
             elif key == "4":
                 peers_screen(ui)
+            elif key == "5":
+                screensaver(win)  # intentional entry; idle entry stays
             elif key.lower() == "q":
                 # On a real node the service restarts the console immediately;
                 # leaving is harmless and never reaches a shell.
@@ -3026,7 +3458,8 @@ def plain_main():
         else:
             lines += ["Status    : WAITING TO JOIN",
                       "PAIRING CODE: %s" % state["code"]]
-        lines += ["", "[1] Guided help  [2] Pairing  [3] Mode  [4] Peers  [Q] Close"]
+        lines += ["", "[1] Guided help  [2] Pairing  [3] Mode  "
+                      "[4] Peers  [5] Screensaver  [Q] Close"]
         show(lines)
         choice = input("> ").strip().lower()
         if choice == "q":
@@ -3077,6 +3510,11 @@ def plain_main():
                               "Tell the control screen if this keeps "
                               "happening: PAIR-NET")
                     input("Press Enter to go back.")
+        elif choice == "5":
+            print("The screensaver is the ambient display on the full")
+            print("console screen: it opens from [5] there, or on its")
+            print("own whenever the menu sits idle for a minute.")
+            input("Press Enter to go back.")
         elif choice == "3":
             print("Current mode: %s" % mode_flag())
             target = input("Type compute or desktop to switch, blank to keep: ").strip().lower()
