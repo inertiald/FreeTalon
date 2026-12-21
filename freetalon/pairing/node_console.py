@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.13"
+CONSOLE_VERSION = "3.21"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -318,9 +318,19 @@ def _disk():
 
 
 def _disk_pct():
+    """Percent of the root filesystem in use, df-style: the used
+    share of (used + available), so root-reserved blocks are not
+    counted as free space the way shutil.disk_usage's total/free
+    split counts them (that understated every node by ~1 point).
+    "/" is the node's only data mount -- the Ubuntu LVM root spans
+    the disk on every fleet node (verified live 2026-12-21)."""
     try:
-        use = shutil.disk_usage("/")
-        return round(100.0 * use.used / use.total, 1)
+        st = os.statvfs("/")
+        used = st.f_blocks - st.f_bfree
+        denom = used + st.f_bavail
+        if denom <= 0:
+            return None
+        return round(100.0 * used / denom, 1)
     except OSError:
         return None
 
@@ -339,16 +349,56 @@ def _memory():
         return "unknown"
 
 
-def _temp():
+# Thermal zones in the order the sampler should trust them. The
+# sorted-glob first zone on the fleet hardware is acpitz, a platform
+# zone that sits at 27.8 C regardless of load; taking it first made
+# nearly every node report a constant 28.0 while its CPU package
+# zone read 34-44 C (verified live 2026-12-21). CPU package sensors
+# win; any other real zone beats acpitz; acpitz alone is no sensor
+# at all, so downstream renders a gap, never a canned constant.
+_TEMP_PREFERRED_TYPES = (
+    "x86_pkg_temp", "coretemp", "cpu_thermal", "k10temp", "zenpower",
+)
+
+
+def _thermal_readings():
+    """[(zone_type, milli_c)] for every thermal zone that answers."""
+    out = []
     for path in sorted(glob.glob("/sys/class/thermal/thermal_zone*/temp")):
         try:
             with open(path) as fh:
                 milli = int(fh.read().strip())
-            if milli > 0:
-                return "%.0f C" % (milli / 1000.0)
+            ztype = ""
+            try:
+                with open(os.path.join(os.path.dirname(path), "type")) as fh:
+                    ztype = fh.read().strip()
+            except OSError:
+                pass
         except (OSError, ValueError):
             continue
-    return "no sensor"
+        if milli > 0:
+            out.append((ztype, milli))
+    return out
+
+
+def _pick_temp_milli(readings=None):
+    if readings is None:
+        readings = _thermal_readings()
+    for wanted in _TEMP_PREFERRED_TYPES:
+        for ztype, milli in readings:
+            if ztype == wanted:
+                return milli
+    for ztype, milli in readings:
+        if ztype != "acpitz":
+            return milli
+    return None
+
+
+def _temp():
+    milli = _pick_temp_milli()
+    if milli is None:
+        return "no sensor"
+    return "%.0f C" % (milli / 1000.0)
 
 
 def _ipv4(iface):
@@ -2046,20 +2096,35 @@ def _cpu_times():
 
 
 def _net_bytes():
-    """(rx, tx) byte totals across real interfaces, from /proc/net/dev."""
+    """(rx, tx) byte totals across real interfaces, from /proc/net/dev.
+
+    The parse must skip the two header lines (they carry no colon)
+    and shrug off any single malformed line. The pre-3.21 code let
+    the first header line raise IndexError inside one big try, which
+    aborted the whole loop and returned (0, 0) on every call -- so
+    every node's net_bps sampled as exactly 0.0 while its interfaces
+    were carrying traffic (verified live 2026-12-21)."""
     rx = tx = 0
     try:
         with open("/proc/net/dev") as fh:
-            for line in fh:
-                name, _, rest = line.partition(":")
-                name = name.strip()
-                if not name or name == "lo":
-                    continue
-                nums = rest.split()
-                rx += int(nums[0])
-                tx += int(nums[8])
-    except (OSError, ValueError, IndexError):
-        pass
+            lines = fh.readlines()
+    except OSError:
+        return rx, tx
+    for line in lines:
+        if ":" not in line:
+            continue  # /proc/net/dev header lines carry no colon
+        name, _, rest = line.partition(":")
+        name = name.strip()
+        if not name or name == "lo":
+            continue
+        nums = rest.split()
+        if len(nums) < 9:
+            continue
+        try:
+            rx += int(nums[0])
+            tx += int(nums[8])
+        except ValueError:
+            continue
     return rx, tx
 
 
@@ -2072,11 +2137,10 @@ def _mem_pct():
 
 
 def _temp_c():
-    text = _temp()
-    try:
-        return float(text.split()[0])
-    except (ValueError, IndexError):
+    milli = _pick_temp_milli()
+    if milli is None:
         return None
+    return float("%.0f" % (milli / 1000.0))
 
 
 def _power_w():

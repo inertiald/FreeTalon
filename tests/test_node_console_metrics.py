@@ -11,7 +11,9 @@ payload carrying the sample.
 
 from __future__ import annotations
 
+import collections
 import importlib.util
+import io
 import os
 import tempfile
 import time
@@ -57,7 +59,7 @@ class NodeConsoleMetricsTests(unittest.TestCase):
         self.console = _load_console(tmp)
 
     def test_console_version_is_3_4(self) -> None:
-        self.assertEqual(self.console.CONSOLE_VERSION, "3.13")
+        self.assertEqual(self.console.CONSOLE_VERSION, "3.21")
 
     def test_metrics_sample_shape(self) -> None:
         sample = self.console._metrics_sample()
@@ -109,7 +111,7 @@ class NodeConsoleMetricsTests(unittest.TestCase):
         self.assertTrue(captured["url"].endswith("/fleet/report"))
         payload = captured["payload"]
         self.assertEqual(payload["machine_id"], MACHINE)
-        self.assertEqual(payload["console_version"], "3.13")
+        self.assertEqual(payload["console_version"], "3.21")
         self.assertEqual(set(payload["metrics"]), METRIC_KEYS)
         # Every report also carries the hardware inventory (BACKLOG
         # #120); on any Linux host the shape holds even when the
@@ -118,6 +120,98 @@ class NodeConsoleMetricsTests(unittest.TestCase):
         for gpu in payload["hardware"]["gpus"]:
             self.assertIn(gpu, payload["hardware"]["pci"])
             self.assertTrue(gpu["class"].startswith("0x03"))
+
+    # -- sampler truth (2026-12-21): the dashboard fields must be
+    # measurements, not artifacts of the parser. --
+
+    NET_DEV_FIXTURE = (
+        "Inter-|   Receive                                                |  Transmit\n"
+        " face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n"
+        "    lo: 1000    10    0    0    0     0          0         0     1000      10    0    0    0     0       0          0\n"
+        "  eth0: 5000    50    0    0    0     0          0         0     3000      30    0    0    0     0       0          0\n"
+        "  eth1: 2000    20    0    0    0     0          0         0      500       5    0    0    0     0       0          0\n"
+    )
+
+    @staticmethod
+    def _fake_open(mapping):
+        real_open = open
+
+        def fake(path, *args, **kwargs):
+            if path in mapping:
+                return io.StringIO(mapping[path])
+            return real_open(path, *args, **kwargs)
+
+        return fake
+
+    def test_net_bytes_skips_headers_and_loopback(self) -> None:
+        # Regression: the header lines carry no colon; the old parse
+        # raised IndexError on the first one and returned (0, 0).
+        with mock.patch(
+            "builtins.open",
+            self._fake_open({"/proc/net/dev": self.NET_DEV_FIXTURE}),
+        ):
+            self.assertEqual(self.console._net_bytes(), (7000, 3500))
+
+    def test_net_bps_rate_from_fixture_counters(self) -> None:
+        console = self.console
+        with mock.patch(
+            "builtins.open",
+            self._fake_open({"/proc/net/dev": self.NET_DEV_FIXTURE}),
+        ):
+            console._LAST_NET_SAMPLE.update(
+                {"at": time.monotonic() - 10.0, "rx": 6000, "tx": 3000}
+            )
+            rate = console._net_bps()
+        self.assertIsInstance(rate, float)
+        self.assertAlmostEqual(rate, 150.0, places=5)  # (1000+500)/10s
+
+    def _thermal_fixture(self, zones):
+        paths, mapping = [], {}
+        for name, (ztype, milli) in zones.items():
+            base = "/sys/class/thermal/%s" % name
+            paths.append(base + "/temp")
+            mapping[base + "/temp"] = milli
+            mapping[base + "/type"] = ztype
+        return paths, mapping
+
+    def test_temp_prefers_cpu_package_over_acpitz(self) -> None:
+        paths, mapping = self._thermal_fixture({
+            "thermal_zone0": ("acpitz", "27800"),
+            "thermal_zone1": ("x86_pkg_temp", "41000"),
+        })
+        with mock.patch.object(self.console.glob, "glob", lambda pat: paths), \
+                mock.patch("builtins.open", self._fake_open(mapping)):
+            self.assertEqual(self.console._temp_c(), 41.0)
+            self.assertEqual(self.console._temp(), "41 C")
+
+    def test_temp_acpitz_only_is_no_sensor(self) -> None:
+        # acpitz sits at 27.8 C regardless of load on the fleet
+        # hardware; alone it is not a measurement. None -> gap.
+        paths, mapping = self._thermal_fixture({
+            "thermal_zone0": ("acpitz", "27800"),
+        })
+        with mock.patch.object(self.console.glob, "glob", lambda pat: paths), \
+                mock.patch("builtins.open", self._fake_open(mapping)):
+            self.assertIsNone(self.console._temp_c())
+            self.assertEqual(self.console._temp(), "no sensor")
+
+    def test_temp_uses_other_real_zone_when_no_preferred(self) -> None:
+        paths, mapping = self._thermal_fixture({
+            "thermal_zone0": ("acpitz", "27800"),
+            "thermal_zone1": ("pch_cannonlake", "43000"),
+        })
+        with mock.patch.object(self.console.glob, "glob", lambda pat: paths), \
+                mock.patch("builtins.open", self._fake_open(mapping)):
+            self.assertEqual(self.console._temp_c(), 43.0)
+
+    def test_disk_pct_df_semantics(self) -> None:
+        fake = collections.namedtuple(
+            "statvfs_result", "f_blocks f_bfree f_bavail f_frsize"
+        )(1000, 100, 800, 4096)
+        with mock.patch.object(self.console.os, "statvfs", lambda path: fake):
+            # used = 1000-100 = 900; 900/(900+800) = 52.9 (df-style),
+            # where shutil's used/total would have said 90.0.
+            self.assertEqual(self.console._disk_pct(), 52.9)
 
 
 def _write_pci_device(root: Path, address: str, vendor: str,
