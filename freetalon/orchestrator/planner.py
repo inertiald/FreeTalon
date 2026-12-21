@@ -31,6 +31,7 @@ from .contract_clauses import (
     clauses_for_specs,
     clauses_from_metadata,
     delta_clause_coverage,
+    landed_clause_ids,
     format_clauses_block,
     format_replan_clauses_block,
     blanket_405_dispatch_gaps,
@@ -4929,6 +4930,7 @@ def _apply_implements_annotations(
 
 def _delta_declared_implements_errors(
     nodes: list[PlanNode],
+    clause_facts: Any = None,
 ) -> list[str]:
     """Reject a delta whose implements declarations write no implementation.
 
@@ -4959,10 +4961,23 @@ def _delta_declared_implements_errors(
     note (run-1 v004) is rejected.
     """
     declaring: list[PlanNode] = []
+    landed_clauses = landed_clause_ids(clause_facts)
     for node in nodes:
         implements, _verifies, declaration_error = node_clause_declaration(node)
         if declaration_error is None and implements:
             if getattr(node, "differs_by", ""):
+                continue
+            if landed_clauses and set(implements) <= landed_clauses:
+                # Delta legality (2026-12-21): every clause this
+                # node declares already landed and PASSed in an
+                # earlier version (clause_system_facts), so the
+                # node is satisfied / verify-only -- it does not
+                # owe a fresh implementation write. This is the
+                # planner-side mirror of the judge's #155 limb;
+                # without it the run-60 shape (test-only writes
+                # for landed clauses) oscillates between the two
+                # gates into the policy switch and the run-scoped
+                # ledger block.
                 continue
             declaring.append(node)
     if not declaring:
@@ -10277,7 +10292,7 @@ def _collect_plan_error_records(
             records.extend(test_write_records)
             declared_records = _error_records(
                 "declared_implements_no_impl_write",
-                _delta_declared_implements_errors(nodes),
+                _delta_declared_implements_errors(nodes, clause_facts),
             )
             records.extend(declared_records)
             suspect_binding_records = _error_records(

@@ -37,6 +37,7 @@ from .contract_clauses import (
     WAIVERS_METADATA_KEY,
     clause_system_facts,
     clauses_from_metadata,
+    landed_clause_ids,
     node_clause_declaration,
     uncovered_clauses,
 )
@@ -818,6 +819,7 @@ def _delta_test_write_no_sibling_error(
 
 def _delta_declared_implements_error(
     new_nodes: list[PlanNode],
+    landed_clauses: set[str] | None = None,
 ) -> str | None:
     """BACKLOG #155: declared-vs-actual backstop at the delta gate.
 
@@ -839,6 +841,13 @@ def _delta_declared_implements_error(
         implements, _verifies, declaration_error = node_clause_declaration(node)
         if declaration_error is None and implements:
             if getattr(node, "differs_by", ""):
+                continue
+            if landed_clauses and set(implements) <= landed_clauses:
+                # Delta legality (2026-12-21): every clause this
+                # node declares already landed and PASSed in an
+                # earlier version (clause_system_facts), so the
+                # node is satisfied / verify-only -- it does not
+                # owe a fresh implementation write.
                 continue
             declaring.append(node)
     if not declaring:
@@ -965,7 +974,9 @@ def _materialized_delta_paths(
 
 
 def _delta_materialized_implements_error(
-    new_nodes: list[PlanNode], repo_root: str | Path | None
+    new_nodes: list[PlanNode],
+    repo_root: str | Path | None,
+    landed_clauses: set[str] | None = None,
 ) -> str | None:
     """BACKLOG #163 (B1): a delta whose MATERIALIZED diff is
     test-only must meet the declared test-only bar.
@@ -986,6 +997,22 @@ def _delta_materialized_implements_error(
     """
     if not repo_root:
         return None
+    if landed_clauses:
+        # Delta legality (2026-12-21, runs 58/59 at bb8925c): when
+        # every clause the delta declares as implemented already
+        # landed and PASSed in an earlier version, the byte-
+        # identical implementation writes (content_equals_existing)
+        # are satisfied, and the materialized test-only diff is a
+        # verify-only delta -- legal, not a #163 violation. A delta
+        # declaring any clause that never landed keeps the full
+        # #163 bar below, unchanged.
+        declared_impl: set[str] = set()
+        for node in new_nodes:
+            imp, _ver, decl_err = node_clause_declaration(node)
+            if decl_err is None:
+                declared_impl.update(imp)
+        if declared_impl and declared_impl <= landed_clauses:
+            return None
     declared, materialized = _materialized_delta_paths(new_nodes, repo_root)
     if not materialized:
         return None
@@ -3226,11 +3253,16 @@ class Judge:
         no_sibling_error = _delta_test_write_no_sibling_error(new_nodes)
         if no_sibling_error is not None:
             return no_sibling_error
-        declared_error = _delta_declared_implements_error(new_nodes)
+        landed_clauses = landed_clause_ids(
+            brief.get("clause_system_facts")
+        )
+        declared_error = _delta_declared_implements_error(
+            new_nodes, landed_clauses
+        )
         if declared_error is not None:
             return declared_error
         materialized_error = _delta_materialized_implements_error(
-            new_nodes, repo_root
+            new_nodes, repo_root, landed_clauses
         )
         if materialized_error is not None:
             return materialized_error

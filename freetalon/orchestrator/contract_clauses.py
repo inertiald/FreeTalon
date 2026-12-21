@@ -5011,3 +5011,30 @@ def clause_system_facts(
             "probe_failed": clause_id in probe_failed,
         }
     return facts
+
+
+def landed_clause_ids(facts: Any) -> set[str]:
+    """Clause ids whose implementation already landed and PASSed.
+
+    The delta-legality seam (mislabel-sample diagnosis 2026-12-21,
+    runs 58/59/60 at bb8925c): the evidence standard for "already
+    landed" is a clause_system_facts entry with implement_passed
+    true AND a non-empty implement_nodes list -- the system-stamped
+    record that named implementation nodes ran and passed in an
+    earlier version of this run. implement_passed alone, with no
+    nodes behind it, is not evidence and does not land a clause.
+    Anything else (no facts, a malformed entry, a failed or absent
+    implementation) leaves the clause unlanded, and the #155/#163
+    guards judge it exactly as before.
+    """
+    landed: set[str] = set()
+    if not isinstance(facts, dict):
+        return landed
+    for clause_id, fact in facts.items():
+        if not isinstance(fact, dict):
+            continue
+        if fact.get("implement_passed") and list(
+            fact.get("implement_nodes") or []
+        ):
+            landed.add(str(clause_id))
+    return landed
