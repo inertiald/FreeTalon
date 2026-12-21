@@ -23935,6 +23935,22 @@ def _replan_required_clause_split(
     clauses stay verify-only; loader + implement_passed=false
     still anchors, as do real named failing tests.
 
+    Clause-coverage clearance (2026-12-20, suite-reloc smoke
+    diagnosis): the #143 facts pass only settles a clause whose
+    failed verifier is shared with a sibling. A clause whose
+    facts show implement_passed=true and probe_failed=false but
+    whose verifier never failed -- open only as unverified, the
+    C04 shape in the a6bd6a0 smoke (runs 50/51, node-5) -- met
+    none of the earlier passes, stayed must-implement, and drew
+    clause_coverage rejections until its policy switch blocked
+    the branch. (Its facts carry no failed verifier either: a
+    solo failed verifier owns the failure, #144.) Such a clause
+    is verify-only for the re-plan
+    under the same clearance condition the oscillation guard
+    uses. The pass runs before the Fix A pull-back and the #151
+    timeout door, so exercised clauses and both anchors still
+    bind, and it never clears the #147 facts anchor.
+
     BACKLOG #151: Fix A's anchor keys on failing tests, and a
     version that fails by TIMEOUT attributes none — run 1 of
     the #149 verification at 34121c8 timed out on its
@@ -24100,6 +24116,35 @@ def _replan_required_clause_split(
         for cid in candidates:
             if cid not in anchored:
                 verify_only.append(cid)
+    # Clause-coverage clearance (2026-12-20; see docstring):
+    # a clause the judge-stamped facts clear -- implementation
+    # PASSed (implement_passed=true), no probe failure
+    # (probe_failed=false), and no failed verifier in its facts
+    # (a SOLO failed verifier owns the failure of its clause
+    # and stays must-implement, per the #144 guard; a shared
+    # failed verifier is the #143 pass above) -- is
+    # verify-only for this re-plan
+    # whether or not an earlier pass settled it. Mirrors the
+    # oscillation guard clearance condition exactly. Runs
+    # before the Fix A pull-back and the #151 timeout door
+    # below, so a clause the failing tests exercise, or that
+    # either anchor pulls back, stays must-implement; the #147
+    # facts anchor (facts_anchored) is never cleared.
+    if facts:
+        for clause_id in required:
+            if (
+                clause_id in verify_only
+                or clause_id in probe_ids
+                or clause_id in facts_anchored
+            ):
+                continue
+            fact = _fact(clause_id)
+            if (
+                fact.get("implement_passed")
+                and not fact.get("probe_failed")
+                and not fact.get("failed_verify_nodes")
+            ):
+                verify_only.append(clause_id)
     # BACKLOG #149 Fix A: anchor on failing tests, not clause
     # state. Task C at 470f8fa: in all 4 runs every re-plan brief
     # clause was state "unverified" (monolithic verifiers cannot
