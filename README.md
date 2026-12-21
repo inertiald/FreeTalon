@@ -2,6 +2,33 @@
 
 A local openclaw hive, security hardened and hardware optimized.
 
+## Install (front door)
+
+The one-command desktop install — checks your environment, fetches
+and pins the release, and brings up the dashboard:
+
+```bash
+# Linux / macOS
+curl -fsSL https://raw.githubusercontent.com/inertiald/FreeTalon/main/install.sh | sh
+```
+
+```powershell
+# Windows — Win+R, then paste (installs into WSL2's Ubuntu):
+powershell -c "irm https://raw.githubusercontent.com/inertiald/FreeTalon/main/install.ps1 | iex"
+```
+
+Then open the dashboard at http://127.0.0.1:7860. Its **Mobile
+Module** card shows a QR code — "QR for mobile app (ONLY WORKS ON
+LOCAL NETWORK/WIFI)" — that pairs a phone on the same WiFi with
+your instance (start the module server it names:
+`python3 -m freetalon.installpath`). No app store, no account.
+
+Installing FreeTalon *as* a machine's OS instead — whole disk or a
+partition, from prepared media or over the network — and the trust
+design behind the QR bootstrap are specified in
+`docs/install-pathway-design.md`. The manual, hash-pinned flow
+below remains fully supported.
+
 ## Obtaining the release
 
 FreeTalon is distributed as source from its public Git repository. There is
