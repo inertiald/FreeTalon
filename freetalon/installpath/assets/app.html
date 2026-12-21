@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FreeTalon</title>
+<link rel="manifest" href="/mobile/manifest.webmanifest">
+<link rel="icon" href="/mobile/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/mobile/icon.svg">
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem 1.25rem; line-height: 1.45; }
+  main { max-width: 34rem; margin: 0 auto; }
+  .card { border: 1px solid #ccc; border-radius: 0.8rem; padding: 1rem 1.25rem; }
+  .note { color: #555; }
+  .bad { color: #b00020; }
+</style>
+</head>
+<body>
+<main>
+  <h1>FreeTalon</h1>
+  <div class="card">
+    <p><strong>Instance:</strong> <span id="instance">…</span></p>
+    <p><strong>Status:</strong> <span id="status">checking…</span></p>
+    <p><strong>Module version:</strong> <span id="version">…</span></p>
+    <p class="note" id="detail"></p>
+  </div>
+  <p class="note">This module lives on your local network and updates
+  itself from your FreeTalon computer. To keep it on your home screen:
+  use your browser's “Add to Home Screen”.</p>
+</main>
+<script src="/mobile/app.js"></script>
+</body>
+</html>

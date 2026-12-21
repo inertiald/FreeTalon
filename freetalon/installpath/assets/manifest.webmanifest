@@ -1,0 +1,1 @@
+{"background_color":"#ffffff","description":"Your FreeTalon instance, on your local network.","display":"standalone","icons":[{"purpose":"any","sizes":"any","src":"/mobile/icon.svg","type":"image/svg+xml"}],"name":"FreeTalon","scope":"/mobile/","short_name":"FreeTalon","start_url":"/mobile/app","theme_color":"#0b5fff"}
