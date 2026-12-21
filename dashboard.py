@@ -1101,6 +1101,56 @@ def index() -> None:
 
             ui.timer(2.0, _render_gates)
 
+            # ============================================================= #
+            # MOBILE MODULE — QR bootstrap (install pathway, slice 1)      #
+            # ============================================================= #
+            # The QR is a one-time bootstrap capability, not a credential:
+            # it is minted fresh on every view of this (localhost-only)
+            # page, lives 600 s, and burns on claim. The phone-facing
+            # module server is a separate LAN process
+            # (python3 -m freetalon.installpath); this dashboard never
+            # leaves 127.0.0.1. Design: docs/install-pathway-design.md.
+            with ui.row().classes("w-full px-4 py-2 items-center gap-2"):
+                ui.icon("smartphone").style("color:#38bdf8;font-size:1.3rem;")
+                ui.label("Mobile Module").classes("text-lg font-semibold").style(
+                    "color:#38bdf8;"
+                )
+            with ui.column().classes("w-full px-4 gap-2"):
+                ui.label(
+                    "QR for mobile app (ONLY WORKS ON LOCAL NETWORK/WIFI)"
+                ).classes("text-xs font-semibold").style("color:#f1f5f9;")
+                try:
+                    from freetalon.installpath.qr import encode_matrix, render_svg
+                    from freetalon.installpath.server import (
+                        DEFAULT_PORT as _MOBILE_PORT,
+                    )
+                    from freetalon.installpath.server import bootstrap_url, lan_ip
+                    from freetalon.installpath.tokens import (
+                        MobileTokenStore,
+                        default_store_path,
+                    )
+
+                    _mobile_token = MobileTokenStore(default_store_path()).mint()
+                    _mobile_url = bootstrap_url(lan_ip(), _MOBILE_PORT, _mobile_token)
+                    ui.html(
+                        render_svg(encode_matrix(_mobile_url), module=4, border=4)
+                    ).style("background:#ffffff;padding:0.5rem;border-radius:0.5rem;")
+                    ui.label(_mobile_url).classes("text-xs font-mono break-all").style(
+                        "color:#94a3b8;"
+                    )
+                    ui.label(
+                        "Scan with a phone on the same WiFi. The code works "
+                        "once and expires in 10 minutes. Module server: "
+                        "python3 -m freetalon.installpath"
+                    ).classes("text-xs").style("color:#64748b;")
+                except Exception as _mobile_exc:  # never break the page
+                    logging.getLogger(__name__).warning(
+                        "mobile QR card unavailable: %s", _mobile_exc
+                    )
+                    ui.label("Mobile QR unavailable — see logs.").classes(
+                        "text-xs italic"
+                    ).style("color:#ef4444;")
+
     # ====================================================================== #
     # FLOATING UPLOAD PANEL                                                  #
     # ====================================================================== #
