@@ -4930,6 +4930,7 @@ def clause_system_facts(
     clauses: list[dict[str, Any]],
     nodes: list["PlanNode"],
     probe_results: list[dict[str, Any]],
+    previous_facts: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """System-derived per-clause coverage facts (#143 Bundle 2).
 
@@ -4947,6 +4948,21 @@ def clause_system_facts(
     verifying node ids (ALL declared verifiers, not an in-scope
     subset), which verifiers FAILED, whether every implementation
     node passed, and whether a probe failed the clause.
+
+    Carry-forward (clearance-v2 smoke diagnosis, 2026-12-20, run 56
+    v004 shape): when this version contains NO implementation nodes
+    at all — a verify-only version — its own declarations carry no
+    implementation evidence, so resetting every clause to
+    implement_passed=false / implement_nodes=[] erases a passing
+    implementation from an earlier generation and makes clearance
+    eligibility (sole-remaining + implement_passed=true) empty by
+    construction. In that case, and only in that case, each clause's
+    implement_nodes / implement_passed are carried forward from
+    ``previous_facts`` (the most recent facts that had them, as
+    maintained by the caller) when the previous fact has implement
+    nodes. Verify-side fields always come from THIS version. A
+    version that declares any implementation node stamps every
+    clause from its own declarations, exactly as before.
     """
     from .models import PlanStatus
 
@@ -4968,18 +4984,30 @@ def clause_system_facts(
         for record in probe_results
         if isinstance(record, dict) and not record.get("ok") and record.get("clause_id")
     }
+    verify_only_version = not any(
+        list((coverage.get(str(clause["id"])) or {}).get("implement") or [])
+        for clause in clauses
+    )
     facts: dict[str, dict[str, Any]] = {}
     for clause in clauses:
         clause_id = str(clause["id"])
         entry = coverage.get(clause_id) or {"implement": [], "verify": []}
         implement = list(entry["implement"])
         verify = list(entry["verify"])
+        implement_passed = bool(implement) and all(
+            _passed(n) for n in implement
+        )
+        if verify_only_version and previous_facts:
+            previous = previous_facts.get(clause_id) or {}
+            previous_nodes = list(previous.get("implement_nodes") or [])
+            if previous_nodes:
+                implement = previous_nodes
+                implement_passed = bool(previous.get("implement_passed"))
         facts[clause_id] = {
             "implement_nodes": implement,
             "verify_nodes": verify,
             "failed_verify_nodes": [n for n in verify if _failed(n)],
-            "implement_passed": bool(implement)
-            and all(_passed(n) for n in implement),
+            "implement_passed": implement_passed,
             "probe_failed": clause_id in probe_failed,
         }
     return facts

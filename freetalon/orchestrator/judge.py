@@ -1879,6 +1879,15 @@ class Judge:
         self._check_history: dict[str, dict[int, bool]] = {}
         self._check_labels: dict[str, str] = {}
         self._check_details: dict[str, str] = {}
+        # Clause implement-facts history (clearance-v2 smoke
+        # diagnosis, 2026-12-20): per clause, the implement_nodes /
+        # implement_passed from the most recent briefed version that
+        # declared implementation nodes for that clause. A verify-only
+        # version carries no implementation evidence, so _clause_fields
+        # carries these forward instead of resetting them to
+        # false/[] (run 56 v004 shape). Updated only from versions
+        # that declare implementation nodes for the clause.
+        self._clause_implement_history: dict[str, dict[str, Any]] = {}
 
     # ── Bookkeeping ──────────────────────────────────────────────────────
 
@@ -1996,6 +2005,15 @@ class Judge:
             },
             "check_labels": dict(self._check_labels),
             "check_details": dict(self._check_details),
+            "clause_implement_history": {
+                clause_id: {
+                    "implement_nodes": list(fact.get("implement_nodes") or []),
+                    "implement_passed": bool(fact.get("implement_passed")),
+                }
+                for clause_id, fact in sorted(
+                    self._clause_implement_history.items()
+                )
+            },
         }
 
     @classmethod
@@ -2118,6 +2136,18 @@ class Judge:
         judge._check_details = {
             str(key): str(value)
             for key, value in (snapshot.get("check_details") or {}).items()
+        }
+        judge._clause_implement_history = {
+            str(clause_id): {
+                "implement_nodes": [
+                    str(node) for node in fact.get("implement_nodes") or []
+                ],
+                "implement_passed": bool(fact.get("implement_passed")),
+            }
+            for clause_id, fact in (
+                snapshot.get("clause_implement_history") or {}
+            ).items()
+            if isinstance(fact, dict)
         }
         return judge
 
@@ -2726,6 +2756,28 @@ class Judge:
         probe_results = (plan.metadata or {}).get(PROBE_RESULTS_METADATA_KEY)
         probe_list = probe_results if isinstance(probe_results, list) else []
         waivers_raw = (plan.metadata or {}).get(WAIVERS_METADATA_KEY)
+        # BACKLOG #143 Bundle 2 (diagnosis #142, item C): the
+        # re-plan split's system-side classification input,
+        # computed here from this plan version's own clause
+        # declarations and node outcomes — the planner must not
+        # have to trust brief-entry fields or reasons spellings
+        # to tell a collateral verify-only clause from a clause
+        # that genuinely needs implementing. Carry-forward
+        # (clearance-v2 diagnosis, 2026-12-20): a verify-only
+        # version inherits implement facts from the most recent
+        # version that had them (see clause_system_facts).
+        facts = clause_system_facts(
+            clauses,
+            plan.nodes,
+            probe_list,
+            previous_facts=self._clause_implement_history or None,
+        )
+        for clause_id, fact in facts.items():
+            if fact.get("implement_nodes"):
+                self._clause_implement_history[clause_id] = {
+                    "implement_nodes": list(fact["implement_nodes"]),
+                    "implement_passed": bool(fact.get("implement_passed")),
+                }
         return {
             "uncovered_clauses": uncovered_clauses(
                 clauses,
@@ -2733,16 +2785,7 @@ class Judge:
                 probe_list,
                 waivers_raw if isinstance(waivers_raw, dict) else None,
             ),
-            # BACKLOG #143 Bundle 2 (diagnosis #142, item C): the
-            # re-plan split's system-side classification input,
-            # computed here from this plan version's own clause
-            # declarations and node outcomes — the planner must not
-            # have to trust brief-entry fields or reasons spellings
-            # to tell a collateral verify-only clause from a clause
-            # that genuinely needs implementing.
-            "clause_system_facts": clause_system_facts(
-                clauses, plan.nodes, probe_list
-            ),
+            "clause_system_facts": facts,
         }
 
     def _anchoring_fields(
