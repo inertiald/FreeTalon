@@ -50,6 +50,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -501,6 +502,49 @@ class FleetStore:
                 for mid in sorted(self._state["nodes"])
             ]
         return {"nodes": nodes, "published": self.published_versions()}
+
+    # -- gossip key material -------------------------------------------
+
+    def gossip_material(self) -> dict[str, Any]:
+        """The fleet gossip group key, issued to nodes in the report
+        response (GOSSIP.md, "Key material"). Generated once and
+        persisted at ``gossip-key.json`` in the fleet directory,
+        mode 0600 — unlike the fleet state file (0640, whitelisted
+        reports, no secrets by design), this file is a live secret
+        and is stored like one. Rotation is an operator act: replace
+        the file with a fresh key at epoch + 1; nodes converge within
+        one report cycle and verifiers accept the previous epoch
+        during the overlap (GOSSIP.md)."""
+        with self._lock:
+            cached = getattr(self, "_gossip_cache", None)
+            if cached is not None:
+                return dict(cached)
+            path = self._root / "gossip-key.json"
+            data: Any = None
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = None
+            if not (isinstance(data, dict)
+                    and isinstance(data.get("key"), str)
+                    and data["key"]
+                    and isinstance(data.get("epoch"), int)):
+                data = {"epoch": 1, "key": secrets.token_hex(32)}
+                self._root.mkdir(parents=True, exist_ok=True)
+                tmp = path.with_name(path.name + ".tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                os.fchmod(fd, 0o600)
+                try:
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(json.dumps(data, sort_keys=True))
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                os.replace(tmp, path)
+            self._gossip_cache = {"epoch": data["epoch"], "key": data["key"]}
+            return dict(self._gossip_cache)
 
 
 # ----------------------------------------------------------------------

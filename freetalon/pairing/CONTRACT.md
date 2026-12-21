@@ -200,7 +200,7 @@ bundle files directly; there is no HTTP publish route.
 | route                          | role     | success | errors |
 |--------------------------------|----------|---------|--------|
 | `GET /fleet/updates/<machine-id>` | node  | `200` → the published bundle record (`manifest`, `manifest_canonical`, `signature`, `files`) | `404` no bundle published for that node |
-| `POST /fleet/report`           | node     | `200` `{"ok": true, "node": <public view>}` | `400` invalid machine-id |
+| `POST /fleet/report`           | node     | `200` `{"ok": true, "node": <public view>, "gossip": {"epoch": n, "key": "<hex>"}}` | `400` invalid machine-id |
 | `GET /fleet`                   | operator | `200` `{"nodes": [public views], "published": {machine-id: version}}` | `401` unauthorized |
 | `GET /fleet/help`              | node     | `200` `{"flows": [{"slug", "title", "url"}]}` -- the off-node guided-help index | -- |
 | `GET /fleet/help/<slug>`       | node     | `200` one off-node flow (`slug`, `title`, `start`, `steps`, `outcomes` with `code`/`text`) | `404` no such slug |
@@ -218,6 +218,17 @@ and the dashboard share one identity table. Reports are the
 node's own account of its console/bundle versions and last apply
 outcome — informational, on a sealed segment, following the same
 unauthenticated node posture as `register`.
+
+Fleet gossip (GOSSIP.md): the report response also carries the
+gossip group key under `gossip` — key distribution rides this
+channel and inherits its posture, as GOSSIP.md states openly. The
+key itself is issued by `FleetStore.gossip_material`, persisted at
+`gossip-key.json` in the fleet directory at mode `0600` (a live
+secret, unlike the 0640 report state), and is never logged and
+never part of any public view. Gossip proper — the peer packets,
+the peer table, and its stage vocabulary — is specified in
+`GOSSIP.md` and is health/display only: nothing in this contract
+may be read as making it an authority for any control decision.
 
 Hardware inventory (backlog #120): consoles 3.7+ also carry a
 "hardware" object on every report -- the node's PCI enumeration

@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.21"
+CONSOLE_VERSION = "3.22"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -1357,8 +1357,13 @@ def report_update_state(result=None, bundle_version=None):
         "metrics": metrics,
         "hardware": hardware,
     }
-    status, _body = _http_json("%s/fleet/report" % UPDATE_BASE.rstrip("/"),
-                                payload=payload)
+    status, body = _http_json("%s/fleet/report" % UPDATE_BASE.rstrip("/"),
+                              payload=payload)
+    if isinstance(body, dict):
+        # Gossip key distribution rides the report response
+        # (GOSSIP.md, "Key material"); the body is otherwise the
+        # node's public view, which the console does not consume.
+        _note_gossip_material(body.get("gossip"))
     return status == 200
 
 
@@ -1632,6 +1637,115 @@ def updater_thread():
         except Exception:
             pass
         time.sleep(_update_interval_seconds())
+
+
+# --------------------------------------------------------------------------
+# Fleet gossip (GOSSIP.md): this node trades tiny signed state packets
+# with its peers every few seconds and keeps a peer table of what it
+# has heard, so the covey's health does not depend on the central
+# check-in — and this console can show the fleet as known from HERE
+# while the control side is dark.
+#
+# The engine lives in the sibling gossip module (freetalon/pairing/
+# gossip.py in the repo, shipped beside this file on the node). It is
+# loaded lazily and tolerantly: a node whose bundle predates gossip
+# simply runs without it — never an error, never a traceback in the
+# UI. BOUNDARY: the peer table is health/display hearsay only;
+# nothing may feed it to a control decision. See GOSSIP.md.
+# --------------------------------------------------------------------------
+
+_GOSSIP_TABLE = None
+
+
+def _load_gossip_module():
+    try:
+        from freetalon.pairing import gossip
+        return gossip
+    except Exception:
+        pass
+    try:
+        import gossip
+        return gossip
+    except Exception:
+        return None
+
+
+def _note_gossip_material(material):
+    """Persist gossip key material from a fleet report response
+    (GOSSIP.md, "Key material") into the update state. The previous
+    epoch is kept alongside: verifiers accept it during a rotation,
+    so a key change never partitions the mesh."""
+    if not isinstance(material, dict):
+        return
+    key = material.get("key")
+    epoch = material.get("epoch")
+    if not isinstance(key, str) or not key or not isinstance(epoch, int):
+        return
+    try:
+        state = _load_update_state()
+        current = state.get("gossip") or {}
+        if current.get("key") == key and current.get("epoch") == epoch:
+            return
+        if current.get("key") and current.get("epoch") != epoch:
+            state["gossip_prev"] = current
+        state["gossip"] = {"key": key, "epoch": epoch}
+        _save_update_state(state)
+    except Exception:
+        pass
+
+
+def _gossip_keyring():
+    """epoch -> key bytes, from the update state. The gossip service
+    re-reads this per packet, so material learned (or rotated)
+    mid-run takes effect without a console restart."""
+    ring = {}
+    try:
+        state = _load_update_state()
+    except Exception:
+        return ring
+    for slot in ("gossip", "gossip_prev"):
+        entry = state.get(slot) or {}
+        key = entry.get("key")
+        epoch = entry.get("epoch")
+        if isinstance(key, str) and isinstance(epoch, int):
+            try:
+                ring[int(epoch)] = bytes.fromhex(key)
+            except ValueError:
+                pass
+    return ring
+
+
+def gossip_thread():
+    """Background peer gossip, alongside the updater and the beacon.
+    Weather rules: never raises, never touches the screen. A node
+    with no key material yet stays mute and deaf until its next
+    report brings the key — there is no unauthenticated mode."""
+    global _GOSSIP_TABLE
+    mod = _load_gossip_module()
+    if mod is None:
+        return
+    try:
+        path = os.path.join(UPDATE_DIR, "gossip-peers.json")
+        table = mod.PeerTable.load(path, _machine_id()) or \
+            mod.PeerTable(_machine_id())
+        _GOSSIP_TABLE = table
+        server_host = UPDATE_BASE.split("://", 1)[-1].split(":")[0] \
+            .split("/")[0] or "10.50.0.1"
+        service = mod.GossipService(
+            table=table,
+            keyring_fn=_gossip_keyring,
+            self_id=_machine_id(),
+            hostname_fn=node_name,
+            metrics_fn=_metrics_sample,
+            version_fn=lambda: CONSOLE_VERSION,
+            port=int(os.environ.get("FREETALON_GOSSIP_PORT",
+                                    str(mod.DEFAULT_PORT))),
+            server_host=server_host,
+            persist_path=path,
+        )
+        service.run()
+    except Exception:
+        return
 
 
 
@@ -2635,6 +2749,7 @@ def _main_lines():
         "[1] Guided help (something looks wrong)",
         "[2] Pairing code / check if I have joined",
         "[3] Node mode (compute / desktop)",
+        "[4] Fleet peers (what this node can hear)",
         "[R] Refresh this screen        [Q] Close console",
     ]
     return lines
@@ -2642,6 +2757,80 @@ def _main_lines():
 
 def main_screen(ui):
     return ui.screen(_main_lines(), "Choose a number")
+
+
+def _peer_lines():
+    """The fleet as known from HERE — the gossip peer table, rendered.
+
+    BOUNDARY (GOSSIP.md): this is word of mouth between nodes, for
+    the person standing at this screen. It is not the control side's
+    view, it is not checked with the control side, and it must never
+    drive a decision beyond what a person reads here. Ages are time
+    since THIS node last heard — honest ages, from local clocks."""
+    lines = [
+        "FLEET PEERS - AS HEARD FROM THIS NODE",
+        "=" * 44,
+        "",
+        "Nodes trade tiny signed state packets every",
+        "few seconds. This screen is that word of mouth,",
+        "heard by THIS node. The control side is not",
+        "involved - this keeps working while it is down,",
+        "which is how you can see why you are in the lab.",
+        "",
+    ]
+    table = _GOSSIP_TABLE
+    if table is None:
+        mod = _load_gossip_module()
+        if mod is not None:
+            table = mod.PeerTable.load(
+                os.path.join(UPDATE_DIR, "gossip-peers.json"),
+                _machine_id())
+    if table is None:
+        lines += ["Gossip is not running on this node.", ""]
+        return lines
+    view = table.view()
+    if not view:
+        lines += [
+            "No peer word yet.", "",
+            "Either this node has not been issued its gossip",
+            "key yet (it arrives with the next check-in), or",
+            "no peer is in earshot just now.", "",
+        ]
+        return lines
+    for entry in view:
+        name = entry.get("hostname") or entry.get("id_prefix") or "?"
+        stage = (entry.get("stage") or "?").upper()
+        age = entry.get("best_age_s")
+        age_txt = "no word" if age is None else "%ds ago" % int(age)
+        lines.append("%-18s %-12s %s" % (name[:18], stage, age_txt))
+        metrics = entry.get("metrics") or {}
+        bits = []
+        if metrics.get("cpu_load") is not None:
+            bits.append("cpu %s" % metrics["cpu_load"])
+        if metrics.get("ram_pct") is not None:
+            bits.append("ram %s%%" % metrics["ram_pct"])
+        if metrics.get("disk_pct") is not None:
+            bits.append("disk %s%%" % metrics["disk_pct"])
+        if metrics.get("net_bps") is not None:
+            bits.append("net %s B/s" % metrics["net_bps"])
+        if metrics.get("temp_c") is not None:
+            bits.append("%s C" % metrics["temp_c"])
+        if bits:
+            lines.append("  " + "  ".join(bits))
+        if entry.get("stage") == "partitioned":
+            lines.append("  alive elsewhere - heard via peers,")
+            lines.append("  but unreachable from this node")
+        elif entry.get("second_hand"):
+            lines.append("  never heard directly from here")
+    lines.append("")
+    return lines
+
+
+def peers_screen(ui):
+    while True:
+        key = ui.screen(_peer_lines(), "[R] Refresh  [B] Back")
+        if key.lower() in ("b", "q"):
+            return
 
 
 def pairing_screen(ui):
@@ -2803,6 +2992,8 @@ def curses_main(win):
                 pairing_screen(ui)
             elif key == "3":
                 mode_screen(ui)
+            elif key == "4":
+                peers_screen(ui)
             elif key.lower() == "q":
                 # On a real node the service restarts the console immediately;
                 # leaving is harmless and never reaches a shell.
@@ -2835,7 +3026,7 @@ def plain_main():
         else:
             lines += ["Status    : WAITING TO JOIN",
                       "PAIRING CODE: %s" % state["code"]]
-        lines += ["", "[1] Guided help  [2] Pairing  [3] Mode  [Q] Close"]
+        lines += ["", "[1] Guided help  [2] Pairing  [3] Mode  [4] Peers  [Q] Close"]
         show(lines)
         choice = input("> ").strip().lower()
         if choice == "q":
@@ -2892,6 +3083,10 @@ def plain_main():
             if target in ("compute", "desktop"):
                 set_mode_flag(target)
                 print("Mode set to %s." % target)
+        elif choice == "4":
+            for line in _peer_lines():
+                print(line)
+            input("Press Enter to go back.")
 
 
 def main():
@@ -2927,6 +3122,10 @@ def main():
         threading.Thread(target=updater_thread, daemon=True).start()
     if os.environ.get("FREETALON_BEACON", "1") != "0":
         threading.Thread(target=beacon_thread, daemon=True).start()
+    # Peer gossip runs alongside: it never touches the screen and
+    # never raises into it (GOSSIP.md).
+    if os.environ.get("FREETALON_GOSSIP", "1") != "0":
+        threading.Thread(target=gossip_thread, daemon=True).start()
     # Kiosk rule (DESIGN.md §5): Ctrl+C on this screen is weather, not an
     # error. Ignore SIGINT outright, and belt-and-brace any stray
     # KeyboardInterrupt, so the console never prints a traceback.

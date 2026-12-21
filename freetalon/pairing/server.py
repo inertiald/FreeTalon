@@ -590,7 +590,11 @@ class _PairingHandler(BaseHTTPRequestHandler):
         except FleetInvalidBundle as exc:
             self._send_json(400, {"error": str(exc)})
             return
-        self._send_json(200, {"ok": True, "node": view})
+        # The response also carries the gossip group key (GOSSIP.md):
+        # key distribution rides this channel, inheriting its
+        # sealed-segment node posture. The key is never logged.
+        self._send_json(200, {"ok": True, "node": view,
+                              "gossip": store.gossip_material()})
 
     # -- off-node guided help (backlog #100) ---------------------------
     # The blank-screen / won't-turn-on flows cannot live on the node
