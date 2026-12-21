@@ -23951,6 +23951,36 @@ def _replan_required_clause_split(
     timeout door, so exercised clauses and both anchors still
     bind, and it never clears the #147 facts anchor.
 
+    Clause-coverage clearance v2 (2026-12-20, clausecov smoke
+    diagnosis): the live C04 shape at 1b89202 never met the
+    clearance above -- its facts always carry NON-empty
+    failed_verify_nodes (shared verify nodes that failed for
+    sibling reasons), and in the blocked runs C04 was itself
+    the #147 facts anchor (entry state "failed"; in run 54 no
+    earlier pass even anchored it, since none of its failed
+    verifiers is shared), so the eligibility set was empty in
+    10/10 live briefs and the clearance converted nothing.
+    One narrow exception: a clause that is the SOLE remaining
+    must-implement clause, whose facts show implement_passed=
+    true and probe_failed=false, and at least one of whose
+    verifiers is shared with another required clause that was
+    settled independently (its entry state is not "failed" --
+    it is verify-only on its own, not through this anchor
+    group), is verify-only for the re-plan. (In the live
+    briefs the sharing verifier is node-5, failed for C01-C03
+    and C04 alike in run 53, and node-4, a passing verifier
+    shared by all four clauses in run 54, whose C04 failed
+    verifiers node-1/node-6 verify no other clause.) The #147
+    anchor's purpose is preventing an all-verify-only split
+    with no anchor; here the anchor itself is the already-green
+    clause and the re-plan's verify-only node re-verifies it.
+    The exception does NOT engage when every clause sharing
+    the anchor's failed verifiers is itself in "failed" state
+    (the #147 run-4 shape: one shared verifier failed the
+    whole group, so the anchor still owns a real obligation),
+    and a clause whose verifiers are exclusively its own
+    (no shared verifier at all) never clears (#144).
+
     BACKLOG #151: Fix A's anchor keys on failing tests, and a
     version that fails by TIMEOUT attributes none — run 1 of
     the #149 verification at 34121c8 timed out on its
@@ -24145,6 +24175,56 @@ def _replan_required_clause_split(
                 and not fact.get("failed_verify_nodes")
             ):
                 verify_only.append(clause_id)
+        # Clause-coverage clearance v2 (2026-12-20; see
+        # docstring): the sole-remaining must-implement clause
+        # whose implementation is already green and which shares
+        # at least one verifier (a failed one, where one is
+        # shared) with an independently settled
+        # (non-"failed"-state) required clause clears to
+        # verify-only. This covers both live sub-shapes: run
+        # 53's C04, the #147 facts anchor itself (a failed
+        # verifier, node-5, shared with the settled siblings),
+        # and run 54's C04, which no earlier pass anchored --
+        # none of its failed verifiers is shared, but its
+        # passing verifier node-4 is shared with every settled
+        # sibling. Any clause that is not sole-remaining stays
+        # must-implement, and a clause whose verifiers are
+        # exclusively its own (no shared verifier at all) never
+        # clears (#144 solo guard).
+        _remaining = [c for c in required if c not in verify_only]
+        if len(_remaining) == 1 and _remaining[0] not in probe_ids:
+            _anchor_id = _remaining[0]
+            _anchor_fact = _fact(_anchor_id)
+            _anchor_failed = {
+                str(n)
+                for n in _anchor_fact.get("failed_verify_nodes") or []
+            }
+            _anchor_verifiers = _anchor_failed | {
+                str(n)
+                for n in _anchor_fact.get("verify_nodes") or []
+            }
+            _independently_shared = any(
+                node
+                in {
+                    str(n)
+                    for n in _fact(other).get("verify_nodes") or []
+                }
+                | {
+                    str(n)
+                    for n in _fact(other).get("failed_verify_nodes")
+                    or []
+                }
+                and (entries.get(other) or {}).get("state") != "failed"
+                for other in required
+                if other != _anchor_id
+                for node in _anchor_verifiers
+            )
+            if (
+                _anchor_fact.get("implement_passed")
+                and not _anchor_fact.get("probe_failed")
+                and _independently_shared
+            ):
+                verify_only.append(_anchor_id)
     # BACKLOG #149 Fix A: anchor on failing tests, not clause
     # state. Task C at 470f8fa: in all 4 runs every re-plan brief
     # clause was state "unverified" (monolithic verifiers cannot

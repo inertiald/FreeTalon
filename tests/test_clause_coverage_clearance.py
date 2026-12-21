@@ -34,6 +34,57 @@ from freetalon.orchestrator.models import PlanNode
 C04 = "C04-4-what-does-not-change"
 CLAUSES = [{"id": C04, "heading": "what does not change"}]
 
+C01 = "C01-1-tags-on-notes"
+C02 = "C02-2-filtered-listing"
+C03 = "C03-3-bulk-create"
+LIVE_CLAUSES = [
+    {"id": C01, "heading": "tags on notes"},
+    {"id": C02, "heading": "filtered listing"},
+    {"id": C03, "heading": "bulk create"},
+    {"id": C04, "heading": "what does not change"},
+]
+
+
+def _live_brief(c04_failed, c04_verify):
+    """The live Task B v001 brief shape (runs 53/54 at 1b89202):
+    C01-C03 open only as unverified (shared verifier node-5
+    failed), C04 the #147 facts anchor -- entry state "failed",
+    implement_passed=true, probe_failed=false, failed verifiers
+    non-empty. Run 53: C04 failed [node-1, node-5, node-6];
+    run 54: C04 failed [node-1, node-6]."""
+    facts = {}
+    for cid in (C01, C02, C03):
+        facts[cid] = {
+            "implement_passed": True,
+            "probe_failed": False,
+            "failed_verify_nodes": ["node-5"],
+            "verify_nodes": ["node-4", "node-5"],
+        }
+    facts[C04] = {
+        "implement_passed": True,
+        "probe_failed": False,
+        "failed_verify_nodes": list(c04_failed),
+        "verify_nodes": list(c04_verify),
+    }
+    uncovered = [
+        {
+            "id": cid,
+            "reasons": ["verification node has not passed"],
+            "state": "unverified",
+            "verify_nodes": ["node-4", "node-5"],
+        }
+        for cid in (C01, C02, C03)
+    ]
+    uncovered.append(
+        {
+            "id": C04,
+            "reasons": ["every verification node failed"],
+            "state": "failed",
+            "verify_nodes": list(c04_verify),
+        }
+    )
+    return {"uncovered_clauses": uncovered, "clause_system_facts": facts}
+
 
 def _brief(*, implement_passed=True, probe_failed=False, **extra):
     """The runs-50/51 node-5 brief shape: C04 open only as
@@ -128,6 +179,50 @@ class TestClauseCoverageClearance(unittest.TestCase):
         )
         self.assertEqual(must, [C04])
         self.assertEqual(verify_only, [])
+
+
+class TestClauseCoverageClearanceV2LiveShape(unittest.TestCase):
+    def test_live_53_anchored_c04_clears_to_verify_only(self):
+        # Run 53 shape: C04 is the facts anchor (state "failed")
+        # and the sole remaining must-implement clause; node-5
+        # is a failed verifier shared with the independently
+        # settled C01-C03. The v2 exception clears it.
+        brief = _live_brief(
+            ["node-1", "node-5", "node-6"],
+            ["node-1", "node-4", "node-5", "node-6"],
+        )
+        must, verify_only = planner_module._replan_required_clause_split(
+            brief, LIVE_CLAUSES
+        )
+        self.assertEqual(must, [])
+        self.assertIn(C04, verify_only)
+        self.assertEqual(sorted(verify_only), [C01, C02, C03, C04])
+
+    def test_live_54_anchored_c04_clears_to_verify_only(self):
+        # Run 54 shape: C04 failed verifiers [node-1, node-6]
+        # verify no other clause, but node-4 is a verifier
+        # shared with the independently settled C01-C03.
+        brief = _live_brief(
+            ["node-1", "node-6"], ["node-1", "node-4", "node-6"]
+        )
+        must, verify_only = planner_module._replan_required_clause_split(
+            brief, LIVE_CLAUSES
+        )
+        self.assertEqual(must, [])
+        self.assertIn(C04, verify_only)
+
+    def test_solo_verifier_guard_stays_must_implement(self):
+        # Negative (#144): C04's failed verifier node-6 is
+        # exclusively its own -- C04 shares no verifier at all
+        # with any other required clause -- so it must NOT
+        # clear, even as the sole remaining must-implement
+        # clause with implement_passed=true / probe_failed=false.
+        brief = _live_brief(["node-6"], ["node-6", "node-7"])
+        must, verify_only = planner_module._replan_required_clause_split(
+            brief, LIVE_CLAUSES
+        )
+        self.assertEqual(must, [C04])
+        self.assertNotIn(C04, verify_only)
 
 
 if __name__ == "__main__":
