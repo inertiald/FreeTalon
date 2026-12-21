@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FreeTalon — mobile setup</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 2rem 1.25rem; line-height: 1.45; }
+  main { max-width: 34rem; margin: 0 auto; }
+  button { font-size: 1.1rem; padding: 0.8rem 1.4rem; border-radius: 0.6rem;
+           border: 0; background: #0b5fff; color: #fff; width: 100%; }
+  .note { color: #555; }
+  #state-invalid, #state-entry, #state-done { display: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>QR for mobile app (ONLY WORKS ON LOCAL NETWORK/WIFI)</h1>
+
+  <section id="state-valid">
+    <p>This phone is on the same local network as your FreeTalon
+    computer, and this setup link is fresh and unused. Tap below to
+    pair this device with <strong>__INSTANCE_NAME__</strong>. The link
+    works once and expires in minutes — pairing is what makes it
+    worthless to anyone who photographed the QR code afterwards.</p>
+    <button id="claim" type="button">Pair this device</button>
+    <p class="note" id="claim-error"></p>
+  </section>
+
+  <section id="state-invalid">
+    <p><strong>This setup link is no longer valid.</strong> It was
+    either already used or has expired. Open the dashboard on your
+    computer and scan the QR code it is showing now — it mints a
+    fresh link every time it is displayed.</p>
+  </section>
+
+  <section id="state-entry">
+    <p><strong>Start on your computer.</strong> Install FreeTalon
+    there first; its dashboard shows the QR code that sets up this
+    phone. This page cannot pair a device on its own.</p>
+  </section>
+
+  <section id="state-done">
+    <p><strong>Paired.</strong> Opening your FreeTalon module…</p>
+  </section>
+</main>
+<script>
+  var state = "__BOOTSTRAP_STATE__";
+  var token = "__BOOTSTRAP_TOKEN__";
+  document.getElementById("state-valid").style.display =
+    state === "valid" ? "block" : "none";
+  document.getElementById("state-invalid").style.display =
+    state === "invalid" ? "block" : "none";
+  document.getElementById("state-entry").style.display =
+    state === "entry" ? "block" : "none";
+  document.getElementById("claim").addEventListener("click", function () {
+    fetch("/mobile/claim", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({token: token})
+    }).then(function (resp) {
+      if (resp.ok) {
+        document.getElementById("state-valid").style.display = "none";
+        document.getElementById("state-done").style.display = "block";
+        window.location.assign("/mobile/app");
+      } else {
+        document.getElementById("claim-error").textContent =
+          "Pairing failed — the link may have just expired. " +
+          "Reopen the dashboard on your computer and scan again.";
+      }
+    }).catch(function () {
+      document.getElementById("claim-error").textContent =
+        "Could not reach your FreeTalon computer. " +
+        "Check this phone is on the same WiFi network.";
+    });
+  });
+</script>
+</body>
+</html>
