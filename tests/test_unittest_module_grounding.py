@@ -161,6 +161,27 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class TestNoOwnTestWriteNotJudged(UnittestModuleGroundingCase):
+    def test_plan_without_test_write_not_judged(self):
+        # Gate evidence at 394b865: fictional-project fixtures
+        # (tests.test_alpha / tests.test_example) write only
+        # implementation files; their unittest targets belong to
+        # a pre-existing tree the validator does not see whole.
+        nodes = [
+            _node(
+                "step_1",
+                "scaffold",
+                {"file_path": "alpha.py", "content": "X = 1\n"},
+            ),
+            _node(
+                "step_2",
+                "bash",
+                {"command": "python3 -m unittest tests.test_alpha"},
+            ),
+        ]
+        self.assertEqual(self.errors_for(nodes), [])
+
+
 class TestDeltaModeExempt(UnittestModuleGroundingCase):
     def test_delta_fragment_not_judged(self):
         # Gate finding at 0ad4748: a delta fragment's test module
