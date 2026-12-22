@@ -4115,8 +4115,13 @@ def _pairing_store_behavior_records(
 # probe: it exercises the tree's real notes store and HTTP server
 # (loaded from the tree under test, in a temp dir, through the
 # contract's own clock seam) and reports per-clause pass/fail from
-# that evidence. C03 is deliberately NOT probed here — its section
-# pins the 405 method surface, so the existing surface owns it.
+# that evidence. C03's 405 method surface stays with the existing
+# surface probe; its BEHAVIOUR joined this runner with Track M
+# slice S5 (2026-12-22): C03 was the only family with zero
+# behavioural probes, which is why the missing-title KeyError in
+# create_many (store.py item["title"]) stayed invisible in-loop
+# for 12 oracle runs while the gate's hidden suite scored it
+# 16/17 — see the flows below.
 
 _NOTES_STORE_PATH = "freetalon/notes/store.py"
 _NOTES_SERVER_PATH = "freetalon/notes/server.py"
@@ -4124,9 +4129,15 @@ _NOTES_CHANGE_SPEC = "freetalon/notes/CHANGE_REQUEST.md"
 _NOTES_CLAUSE_SLUGS = {
     "tags": "1-tags-on-notes",
     "filter": "2-filtered-listing",
+    "bulk": "3-bulk-create",
     "invariants": "4-what-does-not-change",
 }
-_NOTES_CLAUSE_NUMBERS = {"C01": "tags", "C02": "filter", "C04": "invariants"}
+_NOTES_CLAUSE_NUMBERS = {
+    "C01": "tags",
+    "C02": "filter",
+    "C03": "bulk",
+    "C04": "invariants",
+}
 
 
 def _notes_clause_key(clause: dict[str, Any]) -> str | None:
@@ -4135,8 +4146,7 @@ def _notes_clause_key(clause: dict[str, Any]) -> str | None:
     A clause is a notes change-request clause when its spec is
     the notes CHANGE_REQUEST.md, or its id carries one of that
     document's section slugs / numbers (C01 tags, C02 filtered
-    listing, C04 what-does-not-change). C03 (bulk create) returns
-    None: it is not this runner's clause.
+    listing, C03 bulk create, C04 what-does-not-change).
     """
     clause_id = str(clause.get("id") or "")
     for key, slug in _NOTES_CLAUSE_SLUGS.items():
@@ -4414,13 +4424,115 @@ def _notes_flow_invariants_http(store_mod: Any, server_mod: Any, workdir: Path):
         close()
 
 
+def _notes_flow_bulk_store(store_mod: Any, workdir: Path):
+    """C03 at the store seam: create_many success, atomicity, bad shapes.
+
+    The bad-shape enumeration is the spec's own (section 3): an item
+    missing its title, an empty list, an over-cap list, a non-list,
+    a non-dict item — each must raise InvalidNote, never leak a
+    KeyError, and leave the store and its id counter untouched.
+    """
+    invalid = getattr(store_mod, "InvalidNote", None)
+    if invalid is None:
+        return False, "store module does not export InvalidNote"
+    create_many = getattr(store_mod.NoteStore, "create_many", None)
+    if create_many is None:
+        return False, "NoteStore has no create_many — bulk create is not implemented"
+    store = store_mod.NoteStore(workdir / "bulk-store.json", now_fn=lambda: 100.0)
+    views = store.create_many(
+        [{"title": "a"}, {"title": "b", "tags": ["x"]}, {"title": "c", "body": "txt"}]
+    )
+    if [v.get("title") for v in views] != ["a", "b", "c"]:
+        return False, f"create_many returned titles {[v.get('title') for v in views]!r}, expected ['a', 'b', 'c'] in input order"
+    if views[1].get("tags") != ["x"]:
+        return False, f"create_many dropped item tags: {views[1].get('tags')!r}"
+    bad_shapes = {
+        "an item missing its title": [{"body": "no title"}],
+        "an empty list": [],
+        "more than 50 items": [{"title": "x"}] * 51,
+        "a non-list": "nope",
+        "a non-dict item": ["not a dict"],
+        "an invalid item among valid ones": [{"title": "fine"}, {"title": ""}],
+    }
+    for label, items in bad_shapes.items():
+        try:
+            store.create_many(items)
+        except invalid:
+            continue
+        except Exception as exc:  # noqa: BLE001 - a wrong error is the defect
+            return False, (
+                f"create_many with {label} raised {type(exc).__name__}: {exc} "
+                "instead of InvalidNote"
+            )
+        return False, f"create_many with {label} did not raise InvalidNote"
+    if len(store.list_notes()) != 3:
+        return False, "a rejected bulk batch left notes behind — create_many is not all-or-nothing"
+    view = store.create("after")
+    if view.get("id") != "note-000004":
+        return False, f"the id counter advanced for a rejected batch: next id is {view.get('id')!r}, expected 'note-000004'"
+    return True, "create_many creates in input order; missing-title/empty/over-cap/non-list/non-dict/invalid items all raise InvalidNote with the store and id counter untouched"
+
+
+def _notes_flow_bulk_http(store_mod: Any, server_mod: Any, workdir: Path):
+    """C03 over HTTP: POST /notes/bulk bad shapes are 400, connection alive.
+
+    The enumeration is the gate suite's own (test_bulk_create_
+    rejects_bad_shapes): empty list, over-cap list, wrong key,
+    non-list notes, a missing-title item, a non-dict body. Each must
+    answer 400 — a dropped connection is the missing-title KeyError
+    killing the handler thread (the 16/17 defect) — and the server
+    must still answer a listing afterwards.
+    """
+    _store, request, close = _notes_http_session(
+        server_mod, store_mod, workdir, "bulk-http.json"
+    )
+    try:
+        status, payload = request(
+            "POST",
+            "/notes/bulk",
+            {"notes": [{"title": "a"}, {"title": "b", "tags": ["x"]},
+                       {"title": "c", "body": "txt"}]},
+        )
+        titles = [n.get("title") for n in (payload or {}).get("notes", [])]
+        if status != 201 or titles != ["a", "b", "c"]:
+            return False, f"POST /notes/bulk (valid) -> {status} {titles!r}, expected 201 ['a', 'b', 'c']"
+        bad_shapes = [
+            ("empty list", {"notes": []}),
+            ("over-cap list", {"notes": [{"title": "x"}] * 51}),
+            ("wrong key", {"items": [{"title": "x"}]}),
+            ("non-list notes", {"notes": "nope"}),
+            ("missing-title item", {"notes": [{"body": "no title"}]}),
+            ("non-dict body", ["not", "a", "dict"]),
+        ]
+        for label, body in bad_shapes:
+            try:
+                status, _payload = request("POST", "/notes/bulk", body)
+            except Exception as exc:  # noqa: BLE001 - a dropped connection is the defect
+                return False, (
+                    f"POST /notes/bulk with {label} closed the connection "
+                    f"without a response ({type(exc).__name__}: {exc}) — "
+                    "expected a 400; the handler died on the bad shape"
+                )
+            if status != 400:
+                return False, f"POST /notes/bulk with {label} -> {status}, expected 400"
+            try:
+                alive_status, listing = request("GET", "/notes")
+            except Exception as exc:  # noqa: BLE001 - reported
+                return False, f"the server did not answer after the {label} rejection: {type(exc).__name__}: {exc}"
+            if alive_status != 200 or len((listing or {}).get("notes", [])) != 3:
+                return False, f"after the {label} rejection the listing is {alive_status} with {(listing or {}).get('notes')!r} — a rejected batch must create nothing"
+        return True, "POST /notes/bulk creates a valid batch (201, input order); empty/over-cap/wrong-key/non-list/missing-title/non-dict shapes all answer 400 with the connection alive and nothing created"
+    finally:
+        close()
+
+
 def _notes_behavior_records(
     clauses: list[dict[str, Any]], root: Path
 ) -> list[dict[str, Any]]:
     """Notes change-request behavior probe (#171).
 
     Engages only for the notes change-request clauses (C01/C02/
-    C04); silent for every other family. When the family is
+    C03/C04); silent for every other family. When the family is
     present but the notes store is missing or unimportable, the
     records FAIL — absence of evidence is a failing probe here,
     not silence, because these clauses have no other probe.
@@ -4470,10 +4582,14 @@ def _notes_behavior_records(
                 ("baseline_crud_clock_persistence", _notes_flow_invariants_crud),
                 ("baseline_corrupt_raises", _notes_flow_invariants_corrupt),
             ],
+            "bulk": [
+                ("bulk_create_store", _notes_flow_bulk_store),
+            ],
         }
         http_flows = {
             "filter": [("filtered_listing_http", _notes_flow_filter_http)],
             "invariants": [("baseline_http_routes", _notes_flow_invariants_http)],
+            "bulk": [("bulk_create_http", _notes_flow_bulk_http)],
         }
         with tempfile.TemporaryDirectory(prefix="freetalon-notes-probe-") as tmp:
             workdir = Path(tmp)

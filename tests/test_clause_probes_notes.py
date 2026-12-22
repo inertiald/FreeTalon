@@ -1,4 +1,4 @@
-"""Clause probes C01/C02/C04 (#171): notes change-request probes.
+"""Clause probes C01/C02/C04 (#171) + C03 (Track M S5, 2026-12-22).
 
 Before #171, run_contract_probes returned zero records for the
 notes change-request clauses C01 (tags), C02 (filtered listing)
@@ -253,21 +253,29 @@ class NotesProbeCase(unittest.TestCase):
 
 
 class TestClauseProbesFire(NotesProbeCase):
-    def test_probes_fire_for_c01_c02_c04_not_c03(self):
+    def test_probes_fire_for_all_four_clauses(self):
         by = _by_clause(self.run_probes(GOOD_STORE, GOOD_SERVER))
         self.assertEqual(set(by), {
             "C01-1-tags-on-notes", "C02-2-filtered-listing",
-            "C04-4-what-does-not-change"})
+            "C03-3-bulk-create", "C04-4-what-does-not-change"})
         self.assertTrue(all(r["probe"] == "notes_behavior"
                             for rs in by.values() for r in rs))
+        # S5 (2026-12-22): C03 has behavioural flows now — and on
+        # this tree they FAIL, because the fixture implements no
+        # create_many and no /notes/bulk route: missing evidence
+        # is a failing probe, not silence.
+        c03 = by["C03-3-bulk-create"]
+        self.assertEqual({r["flow"] for r in c03},
+                         {"bulk_create_store", "bulk_create_http"})
+        self.assertTrue(all(not r["ok"] for r in c03), c03)
 
     def test_clause_has_probes_recognises_notes_clauses(self):
         from freetalon.orchestrator.contract_clauses import _notes_clause_key
         for clause in CLAUSES:
-            # C03 also has probes — via its pinned 405 method
-            # surface, not via the notes runner.
             self.assertTrue(_clause_has_probes(clause), clause["id"])
-        self.assertIsNone(_notes_clause_key(CLAUSES[2]))
+        # C03 is the notes runner's clause since S5 (2026-12-22);
+        # its 405 method surface remains a separate probe.
+        self.assertEqual(_notes_clause_key(CLAUSES[2]), "bulk")
 
     def test_unrelated_family_gets_no_notes_records(self):
         tmp = tempfile.TemporaryDirectory()
