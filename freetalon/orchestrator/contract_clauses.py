@@ -4824,6 +4824,23 @@ def clause_states(
             for nid in verify_ids
             if not _node_runs_full_suite(by_id.get(nid))
         ]
+        # QUEUE M (2026-12-22): the in-scope EXECUTING verifiers --
+        # the probe-green branch's blocking set. Run 99's C06 had
+        # exactly one verifies-node, the full-suite gate, which
+        # timed out; counting it in the blocking set capped C06 at
+        # unverified on out-of-scope evidence, contradicting the
+        # build #27 rule above. A clause whose in-scope executing
+        # verifiers have not passed is still blocked exactly as
+        # before; a full-suite pass likewise does not excuse an
+        # in-scope verifier that has not passed.
+        in_scope_executing_verify_ids = [
+            nid
+            for nid in in_scope_verify_ids
+            if _node_executes_verification(by_id.get(nid))
+        ]
+        any_in_scope_executing_passed = any(
+            node_passed(nid) for nid in in_scope_executing_verify_ids
+        )
         all_verify_failed = bool(in_scope_verify_ids) and all(
             node_failed(nid) for nid in in_scope_verify_ids
         )
@@ -4925,7 +4942,12 @@ def clause_states(
             # (the C05 shape, #171 rule 3). Failed-executing veto
             # (A2), shared-partial (#147) and full-suite
             # out-of-scope (build #27) are computed above, unchanged.
-            if executing_verify_ids and not any_verify_passed:
+            # QUEUE M (2026-12-22): the blocking set is the IN-SCOPE
+            # executing verifiers only -- a full-suite node is
+            # out-of-scope evidence for this clause (build #27), so
+            # its failure/timeout cannot block probe verification
+            # and its pass cannot excuse an in-scope verifier.
+            if in_scope_executing_verify_ids and not any_in_scope_executing_passed:
                 reasons.append("verification node has not passed")
                 state = "unverified"
             else:
