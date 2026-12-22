@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.22"
+CONSOLE_VERSION = "3.23"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -2173,25 +2173,89 @@ FLOWS = {
 
 
 
+
 # --------------------------------------------------------------------------
-# Ambient screensaver (Pat, 2026-11-26): the node's LIVE telemetry as
-# drifting ASCII. Abstract across the room, honest up close — every
-# stream is driven by a real sampler below, and [L] overlays the legend
-# WITH the same numbers in plain text for anyone who would rather not
-# read the weather. Any other key returns to the menu.
+# Ambient screensaver: THE CREATURE FLEET VIEW (Pat, 2026-12-21).
+#
+# The third word on what this screen is, and the first two are part
+# of the record. v1/v2 (the myco field) drew this node's telemetry
+# as weather. The formula portrait (earlier today) drew this node
+# alone, by closed-form arithmetic, and Pat rejected it on sight:
+# "No. It didn't work for me." His correction, verbatim substance:
+#
+#   creatures drawn FOR WHAT THEY ARE — "red small turtle, red
+#   small cat, red small dog; they are drawn for what they are;
+#   their shape is derived" — kind, size and colour each derived
+#   from a real property, and the drawing DEPICTS the creature;
+#   the old view "was headed in the right direction — but I kept
+#   saying membrane and 3D"; "I don't like not seeing the fleet";
+#   labels, with "metrics or hit points etc on the node labels";
+#   "I miss seeing the dac connection"; "a much more rapid metric
+#   cadence"; "to see the gossip results in the screensaver".
+#
+# So this screen is the FLEET, drawn as creatures on a membrane:
+#
+#   THE MAP. A star, because the fleet is one. The hub (the
+#   switch, with the fleet relay on seeker7, exactly as the
+#   topology doc names it) sits at the centre; every node is a
+#   creature on a ring around it, placed by _map_order — the
+#   topology-derived order the myco map used (direct-link
+#   components first, then fleet-address order), so the same
+#   topology draws the same map on every node's screen. The
+#   viewer is one creature of the ten, marked as itself — the
+#   map's centre is the hub, never the viewer.
+#
+#   THE CREATURES. _creature_spec derives each node's creature
+#   from measured properties: KIND from what the node is (a
+#   discrete GPU makes a dragon; a direct fabric link makes a
+#   turtle, the armoured carrier; big memory a bear; the Tiger
+#   Lake class a cat; the NUC9 class a dog; the small nodes
+#   mice), SIZE from RAM, COLOUR from its fastest link, and
+#   adornments from facts (a crown for a GPU, a saddle bar for a
+#   fabric link, pack dots for extra disks). Same properties in,
+#   same creature out, on every node, forever.
+#
+#   LABELS + HIT POINTS. Under each creature: its name and
+#   gossip stage, an HP bar and number (_creature_hp: real
+#   signals only — stage, temperature, load, memory, disk; an
+#   unknown signal deducts nothing), and one metrics line whose
+#   age is printed when it is not fresh. Ages are honest or
+#   absent, never dressed up.
+#
+#   THE LINKS. One spoke per node, hub to creature, dotted at
+#   rest and solid when the node is gossip-fresh. The direct
+#   fabric links — today the two 100G DACs, hub<->9c2c and
+#   hub<->9c00 — draw THICK in the link hue over the spoke,
+#   tagged "100G" at the midpoint, with pulses riding them.
+#   A node<->node direct link, if the topology ever grows one,
+#   draws as a chord between the two creatures the same way.
+#
+#   GOSSIP, VISIBLE. Peer stages are GOSSIP.md's words (fresh /
+#   stale / partitioned / silent), taken from the peer table's
+#   own view — displays name the stages, never re-derive them.
+#   A peer heard only second-hand is drawn small and dim with
+#   "via <reporter>" on its label: partition looks different
+#   from silence here, which is the distinction the central
+#   view cannot make. BOUNDARY (GOSSIP.md): the peer table is
+#   hearsay for displays; nothing on this screen feeds a
+#   control decision.
+#
+#   THE MEMBRANE. Two mote layers (deep blue far, teal near)
+#   drift on slow phases at different rates — parallax — and
+#   every creature stands on a soft shadow. Depth by layering
+#   and shade; nothing strobes, nothing inverts.
+#
+#   CADENCE. The frame runs ~5 fps; the local sampler ticks
+#   every 0.5 s; the gossip view is re-read every ~1 s (peers
+#   move at gossip's 5 s cadence and their ages tick from
+#   stored timestamps); the /fleet doc is re-fetched every
+#   20 s in a background thread. [L] overlays the same truth
+#   in plain words, including this fleet's own creature table.
+#   Any other key returns to the menu.
 # --------------------------------------------------------------------------
 
 import math
 
-_STREAM_GLYPHS = ".:-=+*#%@"
-
-# The screensaver's network memory, in seconds. An idle fleet node's
-# traffic is a few KB per 300 s poll, so an instantaneous rate reads
-# 0 B/s ~99% of the time; the sampler also keeps a trailing window of
-# the same byte counters (and the update poller's last run) so real
-# traffic stays visible for a window after it happens.
-_NET_WINDOW = 12.0
-_POLL_FLOOR_BPS = 512.0
 
 
 def _saver_idle_seconds():
@@ -2300,30 +2364,6 @@ def _power_w():
     return total if seen else None
 
 
-def _top_processes(n=6):
-    """Names of the busiest processes right now, by cumulative CPU time."""
-    procs = []
-    try:
-        for pid in os.listdir("/proc"):
-            if not pid.isdigit():
-                continue
-            try:
-                with open("/proc/%s/stat" % pid, "rb") as fh:
-                    raw = fh.read()
-                lpar = raw.find(b"(")
-                rpar = raw.rfind(b")")
-                name = raw[lpar + 1:rpar].decode("utf-8", "replace")
-                fields = raw[rpar + 2:].split()
-                ticks = int(fields[11]) + int(fields[12])  # utime + stime
-                procs.append((ticks, name))
-            except (OSError, ValueError, IndexError):
-                continue
-    except OSError:
-        pass
-    procs.sort(reverse=True)
-    return [name for _, name in procs[:n]]
-
-
 def _fmt_rate(bytes_per_s):
     if bytes_per_s < 1024:
         return "%.0f B/s" % bytes_per_s
@@ -2332,429 +2372,14 @@ def _fmt_rate(bytes_per_s):
     return "%.1f MB/s" % (bytes_per_s / float(1024 ** 2))
 
 
-class _Saver:
-    """The screensaver's particle field. One particle system per sampler:
-    per-core CPU streams flowing right (density + speed = load), network
-    currents woven through the whole field as opposing lanes, slow
-    memory rain, and the busiest process names drifting through as
-    faint glyphs. No layer owns a band — the streams interleave and
-    cross (v2, Pat 2026-11-26). Thermal picks the field colour; power
-    quickens the glow's pulse."""
-
-    def __init__(self, win):
-        import curses
-        self.win = win
-        self.curses = curses
-        self.colours = self._init_colours()
-        self.prev_cpu = _cpu_times()
-        self.prev_net = _net_bytes()
-        self.prev_energy = _power_w()
-        self.prev_t = time.time()
-        self.cpu_pct = []
-        self.rx_rate = 0.0
-        self.tx_rate = 0.0
-        self.power = None
-        self.net_hist = []     # (t, rx, tx) samples inside _NET_WINDOW
-        self.glow_w = None     # what drives the glow pulse (see sample)
-        self.power_est = False  # True when glow_w is a CPU estimate
-        self.frame = 0
-        self.cpu_rows = []
-        self.rx_lanes = {}
-        self.tx_lanes = {}
-        self.rain = []
-        self.drifters = []
-        self.pending_proc = None
-        self.last_proc = 0.0
-        self.params = None      # last probed hardware parameters
-        self.spec = None        # the portrait spec (see _shape_spec)
-        self._params_at = 0.0
-        self._cells_key = None
-        self._cells = {}
-        self.stage = 0          # check-in degradation stage (0..3)
-        self.checkin_anchor = 0.0
-        self._created = self.prev_t
-
-    def _init_colours(self):
-        curses = self.curses
-        pairs = {}
-        if not curses.has_colors():
-            return pairs
-        try:
-            curses.start_color()
-            try:
-                curses.use_default_colors()
-                bg = -1
-            except Exception:
-                bg = curses.COLOR_BLACK
-            for num, fg in ((1, curses.COLOR_GREEN), (2, curses.COLOR_YELLOW),
-                            (3, curses.COLOR_RED), (4, curses.COLOR_CYAN),
-                            (5, curses.COLOR_BLUE), (6, curses.COLOR_MAGENTA)):
-                curses.init_pair(num, fg, bg)
-                pairs[num] = curses.color_pair(num)
-        except Exception:
-            return {}
-        return pairs
-
-    def _attr(self, num, extra=0):
-        return self.colours.get(num, 0) | extra
-
-    def _put(self, y, x, text, attr=0):
-        height, width = self.win.getmaxyx()
-        if y < 0 or y >= height or x >= width or not text:
-            return
-        x = max(0, x)
-        try:
-            self.win.addnstr(y, x, text, max(1, width - x - 1), attr)
-        except Exception:
-            pass
-
-    def sample(self):
-        now = time.time()
-        dt = max(0.05, now - self.prev_t)
-        cpu = _cpu_times()
-        pct = []
-        for (t1, i1), (t0, i0) in zip(cpu, self.prev_cpu):
-            total = t1 - t0
-            if total > 0:
-                pct.append(max(0.0, min(1.0, 1.0 - (i1 - i0) / float(total))))
-        if pct:
-            self.cpu_pct = pct
-        self.prev_cpu = cpu
-        rx, tx = _net_bytes()
-        inst_rx = max(0.0, (rx - self.prev_net[0]) / dt)
-        inst_tx = max(0.0, (tx - self.prev_net[1]) / dt)
-        self.prev_net = (rx, tx)
-        # Trailing window over the same counters: the currents show the
-        # stronger of the instantaneous rate and the window average, so
-        # a poll burst stays visible for a window instead of blinking
-        # past between samples on an otherwise silent node.
-        self.net_hist.append((now, rx, tx))
-        while (len(self.net_hist) > 1
-                and now - self.net_hist[0][0] > _NET_WINDOW):
-            self.net_hist.pop(0)
-        win_rx = win_tx = 0.0
-        if len(self.net_hist) > 1:
-            t0, rx0, tx0 = self.net_hist[0]
-            span = max(0.05, now - t0)
-            win_rx = max(0.0, (rx - rx0) / span)
-            win_tx = max(0.0, (tx - tx0) / span)
-        self.rx_rate = max(inst_rx, win_rx)
-        self.tx_rate = max(inst_tx, win_tx)
-        # A fleet poll inside the window is real traffic even when its
-        # bytes dilute under the spawn threshold on their own.
-        if now - _LAST_UPDATE_POLL["at"] < _NET_WINDOW:
-            self.rx_rate = max(self.rx_rate, _POLL_FLOOR_BPS)
-            self.tx_rate = max(self.tx_rate, _POLL_FLOOR_BPS)
-        energy = _power_w()
-        watts = None
-        if energy is not None and self.prev_energy is not None:
-            diff = energy - self.prev_energy
-            if diff >= 0:
-                cand = diff / dt / 1e6
-                if 0 <= cand < 10000:
-                    watts = cand
-            # diff < 0: the counter wrapped at max_energy_range_uj —
-            # no honest reading this sample; the new baseline stands.
-        self.power = watts
-        self.prev_energy = energy
-        # The glow beats with the node's work. RAPL watts drive it when
-        # they are real and positive; where RAPL is absent, stuck at a
-        # constant (diff 0 on a running node), or rejected, fall back
-        # to a CPU-derived estimate so the pulse still tracks load
-        # instead of freezing at its slowest cadence.
-        load = (sum(self.cpu_pct) / len(self.cpu_pct)) if self.cpu_pct else 0.0
-        if watts is not None and watts > 0:
-            self.glow_w = watts
-            self.power_est = False
-        else:
-            self.glow_w = 4.0 + 26.0 * load
-            self.power_est = True
-        self.prev_t = now
-        if now - self.last_proc > 3.0:
-            self.last_proc = now
-            names = _top_processes(6)
-            self.pending_proc = secrets.choice(names) if names else None
-        # The portrait and the check-in stage, on the sample cadence:
-        # hardware is re-probed at most once a minute (it changes at
-        # maintenance stops, not between samples) and the portrait is
-        # rebuilt only when the parameters actually change; the stage
-        # is a pure function of the last landed fleet check-in.
-        if self.spec is None or now - self._params_at >= 60.0:
-            self._params_at = now
-            params = _shape_params()
-            if params != self.params:
-                self.params = params
-                self.spec = _shape_spec(params)
-                self._cells_key = None
-        self.checkin_anchor = _LAST_CHECKIN["ok_at"] or max(
-            _LAST_UPDATE_POLL["at"], self._created)
-        self.stage = _checkin_stage(now, _LAST_CHECKIN["ok_at"],
-                                    self.checkin_anchor,
-                                    _update_interval_seconds())
-
-    def _groups(self, rows_avail):
-        if not self.cpu_pct:
-            return []
-        if len(self.cpu_pct) <= rows_avail:
-            return list(self.cpu_pct)
-        groups = []
-        per = len(self.cpu_pct) / float(rows_avail)
-        for i in range(rows_avail):
-            chunk = self.cpu_pct[int(i * per):int((i + 1) * per)] or [0.0]
-            groups.append(sum(chunk) / len(chunk))
-        return groups
-
-    def _flow(self, parts, y, width, rate, direction):
-        """One network current: particles drift with the flow; the spawn
-        rate grows (log-ish) with the measured byte rate."""
-        prob = 0
-        if rate > 0:
-            prob = min(90, int(18 * math.log10(1 + rate / 512.0)) + 8)
-        moved = []
-        for x, glyph in parts:
-            x += direction * 1.2
-            if 0 <= x < width - 1:
-                moved.append([x, glyph])
-        if secrets.randbelow(100) < prob:
-            moved.append([0.0 if direction > 0 else float(width - 2), "~"])
-        for x, glyph in moved:
-            self._put(y, int(x), glyph, self._attr(4))
-        return moved
-
-    def draw(self, show_key):
-        curses = self.curses
-        win = self.win
-        win.erase()
-        height, width = win.getmaxyx()
-        self.frame += 1
-        temp = _temp_c()
-        field = 1 if temp is None or temp < 55 else (2 if temp < 75 else 3)
-        period = max(2, int(60 / (1 + (self.glow_w or 0))))
-        if self.stage >= 3:
-            period *= 4  # dark: the glow slows to a held breath
-        pulse = curses.A_BOLD if (self.frame % period) * 2 < period else 0
-        # v2: only the footer line is reserved. Every layer spans the
-        # whole field and the draw order is the overlap order — rain
-        # behind, then CPU streams, then the network lanes, drifters in
-        # front — so where streams cross, the later glyph wins the cell.
-        field_rows = max(1, height - 1)
-        mem = _mem_pct()
-        # As check-ins are missed the whole field thins with the
-        # portrait: the weather itself wilts, not just the emblem.
-        field_factor = (1.0, 1.0, 0.6, 0.35)[self.stage]
-
-        # Memory rain — fuller memory, more rain. Falls the full field.
-        if mem is not None and secrets.randbelow(100) < mem:
-            self.rain.append([float(secrets.randbelow(max(1, width - 1))),
-                              0.0, "|"])
-        new_rain = []
-        for x, y, glyph in self.rain:
-            y += 0.35
-            if y < height - 1:
-                new_rain.append([x, y, glyph])
-                self._put(int(y), int(x), glyph,
-                          self._attr(5, curses.A_DIM))
-        self.rain = new_rain
-
-        # The portrait — this node, drawn by formula from its own
-        # hardware (see _shape_spec), centred in the field, wilting
-        # in stages as fleet check-ins are missed (see
-        # _checkin_stage). The cell map is rebuilt only when spec,
-        # stage or size changes; a frame just blits it.
-        if self.spec is not None:
-            cells_key = (tuple(sorted(self.spec.items())), self.stage,
-                         field_rows, width)
-            if cells_key != self._cells_key:
-                self._cells_key = cells_key
-                self._cells = _portrait_cells(self.spec, self.stage,
-                                              field_rows, width)
-            for (x, y), (glyph, layer) in self._cells.items():
-                self._put(y, x, glyph,
-                          self._portrait_attr(layer, field, pulse))
-
-        # CPU streams — one group per core (grouped when cores outnumber
-        # rows), spread over the whole field instead of packed at the
-        # top: particle storage stays per-group, only the drawn row is
-        # distributed.
-        groups = self._groups(field_rows)
-        while len(self.cpu_rows) < len(groups):
-            self.cpu_rows.append([])
-        for idx, load in enumerate(groups):
-            parts = self.cpu_rows[idx]
-            speed = 0.4 + 2.2 * load
-            moved = []
-            for x, glyph in parts:
-                x += speed
-                if x < width - 1:
-                    moved.append([x, glyph])
-            if secrets.randbelow(100) < int(
-                    (15 + 70 * load) * field_factor):
-                gi = min(len(_STREAM_GLYPHS) - 1,
-                         int(load * len(_STREAM_GLYPHS)) + secrets.randbelow(2))
-                moved.append([0.0, _STREAM_GLYPHS[gi]])
-            self.cpu_rows[idx] = moved
-            row = (idx * field_rows) // max(1, len(groups))
-            for x, glyph in moved:
-                self._put(row, int(x), glyph, self._attr(field, pulse))
-
-        # Network currents — lanes woven through the field, opposing.
-        # The spawn rate is divided across the lanes so total density
-        # stays comparable to the old two bottom currents.
-        rx_rows = [int(field_rows * f) for f in (0.16, 0.40, 0.64, 0.88)]
-        tx_rows = [int(field_rows * f) for f in (0.28, 0.52, 0.76)]
-        for row in rx_rows:
-            parts = self.rx_lanes.get(row, [])
-            self.rx_lanes[row] = self._flow(
-                parts, row, width, self.rx_rate / len(rx_rows), +1)
-            self._put(row, 0, ">", self._attr(4, curses.A_DIM))
-        for row in tx_rows:
-            parts = self.tx_lanes.get(row, [])
-            self.tx_lanes[row] = self._flow(
-                parts, row, width, self.tx_rate / len(tx_rows), -1)
-            self._put(row, width - 2, "<", self._attr(4, curses.A_DIM))
-
-        # Process drifters — the busiest names, faint, slow, spawning
-        # anywhere in the field and drawn last (front).
-        if self.pending_proc and len(self.drifters) < 3:
-            self.drifters.append([float(-len(self.pending_proc)),
-                                  float(secrets.randbelow(max(1, height - 1))),
-                                  self.pending_proc])
-            self.pending_proc = None
-        new_drift = []
-        for x, y, text in self.drifters:
-            x += 0.3
-            if x < width:
-                new_drift.append([x, y, text])
-                for j, ch in enumerate(text):
-                    self._put(int(y), int(x) + j, ch,
-                              self._attr(6, curses.A_DIM))
-        self.drifters = new_drift
-
-        self._put(height - 1, 2, "L = key, any other key = menu",
-                  self._attr(4, curses.A_DIM))
-        if show_key:
-            self._legend(height, width, mem, temp)
-        win.refresh()
-
-    def _portrait_attr(self, layer, field, pulse):
-        curses = self.curses
-        if self.stage >= 3:
-            return self._attr(5, curses.A_DIM)  # dark: a grey-blue husk
-        if layer == 5:      # crown points burn bright
-            attr = self._attr(2, curses.A_BOLD)
-        elif layer == 4:    # satellites
-            attr = self._attr(4)
-        elif layer == 0:    # spores sit faint inside the body
-            attr = self._attr(5, curses.A_DIM)
-        else:               # arms, rings and rim take the field colour
-            attr = self._attr(field, pulse if layer >= 3 else 0)
-        if self.stage == 1:
-            attr |= curses.A_DIM
-        elif self.stage == 2 and layer in (1, 2, 3):
-            attr = self._attr(2, curses.A_DIM)  # the amber wilt
-        return attr
-
-    def _shape_summary(self):
-        if self.spec is None:
-            return ""
-        s = self.spec
-        return "%d arms, %d rings, crown x%d" % (
-            s["arms"], s["rings"], s["crown"])
-
-    def _checkin_summary(self):
-        if not self.checkin_anchor:
-            return _CHECKIN_STAGES[self.stage].upper()
-        age = max(0, int(time.time() - self.checkin_anchor))
-        return "%s, last report %dm%02ds ago" % (
-            _CHECKIN_STAGES[self.stage].upper(), age // 60, age % 60)
-
-    def _legend(self, height, width, mem, temp):
-        cpu = None
-        if self.cpu_pct:
-            cpu = int(round(100 * sum(self.cpu_pct) / len(self.cpu_pct)))
-        if self.power_est and self.glow_w is not None:
-            pwr = "~%.0f W (cpu)" % self.glow_w
-        elif self.power is not None:
-            pwr = "%.0f W" % self.power
-        else:
-            pwr = "n/a"
-        lines = [
-            "KEY — what the stream means",
-            "CPU   streams flowing right: denser + faster = busier    CPU %s"
-            % ("--" if cpu is None else "%d%%" % cpu),
-            "MEM   slow blue rain: more rain = fuller memory          MEM %s"
-            % ("--" if mem is None else "%d%%" % mem),
-            "NET   cyan currents: > flowing in, < flowing out         IN %s  OUT %s"
-            % (_fmt_rate(self.rx_rate), _fmt_rate(self.tx_rate)),
-            "TEMP  field colour: green cool, amber warm, red hot      TEMP %s"
-            % ("no sensor" if temp is None else "%.0f C" % temp),
-            "POWER the glow beats faster as the watts rise            PWR %s"
-            % pwr,
-            "PROC  faint names drifting are the busiest programs",
-            "SHAPE the centred portrait is THIS node, by formula: arms",
-            "      = cores, rings = RAM doublings, twigs = NICs, spur =",
-            "      link speed, satellites = disks, crown = GPUs  %s"
-            % self._shape_summary(),
-            "CHECK the portrait wilts as fleet check-ins are missed:",
-            "      fresh, stale, degraded, dark                 %s"
-            % self._checkin_summary(),
-            "[L] hide key — any other key = back to the menu",
-        ]
-        top = max(0, (height - len(lines)) // 2)
-        for i, line in enumerate(lines):
-            extra = self.curses.A_BOLD if i == 0 else 0
-            self._put(top + i, 2, line[:max(10, width - 4)],
-                      self._attr(4, extra))
-
-
-# --------------------------------------------------------------------------
-# The portrait: this node's hardware drawn by formula (Pat, 2026-12-21).
-#
-# "The shape is cool — but I can tell it's not truly programmatic and
-# system defined — like the different models have similar shapes to
-# like models... similar network architectures look similar because."
-#
-# So the portrait is a pure function of the machine. Every structural
-# feature is one measured parameter, mapped by a closed form:
-#
-#   arms      one hyphal arm per CPU core (past 24 cores the count
-#             folds and the arms lengthen instead)
-#   rings     one spore ring per doubling of RAM (log2)
-#   twigs     one branchlet per network interface
-#   spur      arm-tip spur length from the fastest link's speed tier
-#   body      the fruiting body's radius grows with sqrt(total disk)
-#   satellite one orbiting spore body per extra disk
-#   crown     one bright crown point per GPU
-#   spores    phyllotaxis fill inside the body (golden angle)
-#
-# Same parameters in -> same portrait out, on every node, forever; and
-# because each feature is a monotone map of one parameter, machines
-# that are alike get portraits that are alike BY CONSTRUCTION — the
-# way similar network architectures look similar because their
-# structure is similar. Nothing is keyed to the node's name.
-#
-# The math is deliberately cheap: a handful of sqrt/log evaluations
-# per parameter set, a bounded point list per portrait, rasterised
-# once per (spec, stage, size) and blitted per frame. No simulation.
-#
-# Missed check-ins wilt the portrait in stages (see _checkin_stage):
-# fresh -> stale -> degraded -> dark. Never binary alive/dead.
-# --------------------------------------------------------------------------
-
-_SPEED_TIERS_MBPS = (0, 10, 100, 1000, 2500, 10000, 25000, 40000, 100000)
-_GOLDEN_ANGLE = 2.399963229728653  # pi * (3 - sqrt(5)), phyllotaxis
-_CHECKIN_STAGES = ("fresh", "stale", "degraded", "dark")
-
-
 def _shape_params():
-    """This node's measured hardware, as the portrait's parameters.
+    """This node's measured hardware, as a property dict.
 
     Every value comes from the same probes the fleet report uses
     (per-core jiffies, meminfo, the PCI inventory, sysfs net/block),
-    so the portrait and the fleet view can never disagree about what
-    the machine IS. A few dozen small file reads; the saver re-probes
-    at most once a minute and rebuilds the portrait only when the
-    tuple changes."""
+    so the creature derivation and the fleet view can never disagree
+    about what the machine IS. A few dozen small file reads; callers
+    re-probe at most once a minute."""
     cores = len(_cpu_times()) or (os.cpu_count() or 1)
     ram_gib = 0.0
     try:
@@ -2821,196 +2446,20 @@ def _shape_params():
     }
 
 
-def _shape_spec(params):
-    """The portrait as pure arithmetic on the parameters.
-
-    Closed forms only — see the section header for the map. The spec
-    is a small dict of counts and lengths; _portrait_points turns it
-    into geometry and _portrait_cells rasterises it."""
-    cores = max(1, int(params.get("cores") or 1))
-    ram = max(0.25, float(params.get("ram_gib") or 0.25))
-    gpus = max(0, int(params.get("gpu_count") or 0))
-    nics = max(0, int(params.get("nic_count") or 0))
-    speed = max(0, int(params.get("nic_speed_mbps") or 0))
-    disks = max(1, int(params.get("disk_count") or 1))
-    disk_gib = max(0, int(params.get("disk_gib") or 0))
-    tier = 0
-    for i, floor_mbps in enumerate(_SPEED_TIERS_MBPS):
-        if speed >= floor_mbps:
-            tier = i
-    arm_len = 5.0
-    if cores > 24:
-        arm_len += 1.5 * math.log2(cores / 24.0)
-    return {
-        "arms": min(cores, 24),
-        "arm_len": arm_len,
-        "rings": max(1, min(7, 1 + int(math.floor(math.log2(ram))))),
-        "ring_step": 1.6,
-        "branches": min(nics, 6),
-        "spur": 0.8 * tier,
-        "body_r": max(1.5, min(6.0, 1.0 + math.sqrt(disk_gib) / 6.0)),
-        "satellites": disks - 1,
-        "crown": gpus,
-    }
+def _discrete_gpu_count():
+    """GPUs that are not the chipset's own display block: a display
+    device whose vendor is not Intel's. Every fleet NUC carries an
+    Intel iGPU; the node with a real card (today 9c42's AMD) is the
+    one the creature derivation calls GPU-bearing."""
+    try:
+        gpus = _hardware_inventory().get("gpus") or []
+    except Exception:
+        return 0
+    return sum(1 for g in gpus
+               if str(g.get("vendor") or "").lower() != "0x8086")
 
 
-def _shape_distance(a, b):
-    """Distance between two portrait specs, in feature units: one
-    point per arm/ring/twig/satellite/crown point of difference, spur
-    and arm length at face value, body radius at half weight (it is a
-    sqrt scale). Parameter-near machines score near; that is the
-    similarity the portrait promises, made measurable."""
-    return (
-        abs(a["arms"] - b["arms"])
-        + abs(a["rings"] - b["rings"])
-        + abs(a["branches"] - b["branches"])
-        + abs(a["satellites"] - b["satellites"])
-        + abs(a["crown"] - b["crown"])
-        + abs(a["spur"] - b["spur"])
-        + abs(a["arm_len"] - b["arm_len"])
-        + 0.5 * abs(a["body_r"] - b["body_r"])
-    )
-
-
-def _portrait_points(spec):
-    """The portrait's geometry: a list of (x, y, glyph, layer, tag)
-    in screen coordinates (y down, origin at the portrait's centre).
-    Layers draw over lower layers in the same cell. Pure function of
-    the spec; the counts are bounded by the spec's own caps, so the
-    list stays under ~1200 points for any real machine."""
-    pts = []
-    body_r = spec["body_r"]
-    # Spores: phyllotaxis fill inside the body — r grows as sqrt(k)
-    # so the density is uniform, theta steps by the golden angle so
-    # no two spokes align. The oldest trick in the plant kingdom.
-    n_spores = int(6 * body_r)
-    for k in range(n_spores):
-        r = body_r * math.sqrt((k + 0.5) / float(n_spores))
-        theta = k * _GOLDEN_ANGLE
-        pts.append((r * math.cos(theta), r * math.sin(theta),
-                    ".", 0, ("spore", k)))
-    # Spore rings: one per doubling of RAM.
-    for i in range(1, spec["rings"] + 1):
-        r = body_r + i * spec["ring_step"]
-        n = max(12, int(2 * math.pi * r / 0.9))
-        for j in range(n):
-            theta = j * 2 * math.pi / n + i * 0.13
-            pts.append((r * math.cos(theta), r * math.sin(theta),
-                        ":", 1, ("ring", i)))
-    # Hyphal arms: one per core, evenly spaced.
-    arms = spec["arms"]
-    reach = body_r + spec["arm_len"]
-    for k in range(arms):
-        theta = k * 2 * math.pi / arms
-        dx, dy = math.cos(theta), math.sin(theta)
-        steps = int((reach - body_r * 0.35) / 0.75)
-        for s in range(steps + 1):
-            r = body_r * 0.35 + s * 0.75
-            tip = s == steps
-            pts.append((r * dx, r * dy, "#" if tip else "*",
-                        2, ("arm", k)))
-        # Spur: the arm reaches past its tip by the link-speed tier.
-        spur_steps = int(spec["spur"] / 0.75)
-        for s in range(1, spur_steps + 1):
-            r = reach + s * 0.75
-            pts.append((r * dx, r * dy, "+", 2, ("arm", k)))
-        # Branchlets: one fork per network interface, alternating
-        # sides as they climb the arm.
-        for b in range(spec["branches"]):
-            base_r = body_r + spec["arm_len"] * (0.3 + 0.18 * b)
-            side = 1 if (b + k) % 2 == 0 else -1
-            bt = theta + side * 0.55
-            for s in range(1, 3):
-                r = base_r + s * 0.55
-                pts.append((r * math.cos(bt), r * math.sin(bt),
-                            "'", 2, ("branch", k)))
-    # The body's rim.
-    n = max(10, int(2 * math.pi * body_r / 0.7))
-    for j in range(n):
-        theta = j * 2 * math.pi / n
-        pts.append((body_r * math.cos(theta), body_r * math.sin(theta),
-                    "o", 3, ("rim",)))
-    # Satellites: one spore body per extra disk, on golden-angle
-    # bearings at the orbit just outside the outermost ring.
-    orbit = body_r + spec["rings"] * spec["ring_step"] + 2.0
-    for s in range(spec["satellites"]):
-        theta = s * _GOLDEN_ANGLE + 0.7
-        cx, cy = orbit * math.cos(theta), orbit * math.sin(theta)
-        for j in range(8):
-            a = j * math.pi / 4
-            pts.append((cx + 1.05 * math.cos(a), cy + 1.05 * math.sin(a),
-                        "o", 4, ("sat", s)))
-        pts.append((cx, cy, "*", 4, ("sat", s)))
-    # Crown: one bright point per GPU, spread over the top arc.
-    for g in range(spec["crown"]):
-        frac = (g + 1) / float(spec["crown"] + 1)
-        theta = -math.pi + frac * math.pi
-        r = body_r + 1.3
-        pts.append((r * math.cos(theta), r * math.sin(theta),
-                    "@", 5, ("crown", g)))
-    return pts
-
-
-def _stage_keeps(tag, r, stage, body_r):
-    """Whether a portrait point survives at a degradation stage.
-    Stage 1 (stale) keeps everything — the wilt there is light and
-    posture. Stage 2 (degraded) sheds spores and crown and fractures:
-    every third arm is dropped, deterministically, by arm index.
-    Stage 3 (dark) is the husk: the body's rim and nothing else."""
-    if stage <= 1:
-        return True
-    kind = tag[0]
-    if kind == "spore":
-        return False
-    if stage == 2:
-        if kind == "crown":
-            return False
-        if kind == "arm" and tag[1] % 3 == 2:
-            return False
-        return True
-    return kind == "rim" and r <= body_r + 1.0
-
-
-def _portrait_cells(spec, stage, rows, cols):
-    """Rasterise the portrait to {(x, y): (glyph, layer)} for a
-    rows x cols field, centred. Character cells are about twice as
-    tall as wide, so x is drawn at double scale to keep the portrait
-    round. Stage >= 2 also droops: points outside the body sink,
-    further the further out they reach — a wilt, in one line of
-    arithmetic. Pure function of (spec, stage, rows, cols); the saver
-    caches it and blits the dict per frame."""
-    raw = _portrait_points(spec)
-    if not raw:
-        return {}
-    # The fit is a property of the machine, not of the stage: the
-    # bounds come from the WHOLE portrait, so a wilting stage sheds
-    # substance inside the same frame — it never rescales the frame.
-    maxx = max(0.5, max(abs(p[0]) for p in raw))
-    maxy = max(0.5, max(abs(p[1]) for p in raw))
-    pts = []
-    body_r = spec["body_r"]
-    for x, y, glyph, layer, tag in raw:
-        r = math.hypot(x, y)
-        if not _stage_keeps(tag, r, stage, body_r):
-            continue
-        if stage >= 2:
-            sink = (stage - 1) * 0.30 * max(0.0, r - body_r)
-            y += sink if y >= 0 else sink * 0.35
-        if stage == 1:
-            x, y = x * 0.94, y * 0.94
-        pts.append((x, y, glyph, layer))
-    if not pts:
-        return {}
-    scale = min((rows - 1) / (2.0 * maxy), (cols - 4) / (4.0 * maxx))
-    scale = max(0.02, scale)
-    cx, cy = cols // 2, rows // 2
-    cells = {}
-    for x, y, glyph, layer in pts:
-        cell = (cx + int(round(2 * scale * x)), cy + int(round(scale * y)))
-        if 0 <= cell[0] < cols and 0 <= cell[1] < rows:
-            if cell not in cells or cells[cell][1] <= layer:
-                cells[cell] = (glyph, layer)
-    return cells
+_CHECKIN_STAGES = ("fresh", "stale", "degraded", "dark")
 
 
 def _checkin_stage(now, ok_at, ref_at, interval_s):
@@ -3038,23 +2487,914 @@ def _checkin_stage(now, ok_at, ref_at, interval_s):
         return 2
     return 3
 
+
+# --------------------------------------------------------------------------
+# The /fleet doc: roster, telemetry and topology from the fleet job
+# server — the same channel the myco map read. The token is the job
+# channel's own, read from the node user's file (the console runs
+# privileged). No token, no doc: the board runs on gossip + self
+# and the footer says so.
+# --------------------------------------------------------------------------
+
+def _fleet_endpoint():
+    """(url, token) for the fleet job server's /fleet read, or
+    (None, None) when no token is readable."""
+    url = os.environ.get("FREETALON_SAVER_FLEET_URL", "").strip() \
+        or "http://10.50.0.1:8801"
+    path = os.environ.get("FREETALON_SAVER_TOKEN_FILE", "").strip() \
+        or "/home/node/.fleet-jobs-token"
+    try:
+        with open(path) as fh:
+            return url, fh.read().strip()
+    except OSError:
+        return None, None
+
+
+def _fleet_fetch(url, token, node):
+    """GET /fleet from the job server; parsed JSON or None."""
+    req = urllib.request.Request(url.rstrip("/") + "/fleet")
+    req.add_header("X-Jobs-Token", token)
+    req.add_header("X-Jobs-Node", node)
+    try:
+        with urllib.request.urlopen(req, timeout=2) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def _short_name(name):
+    return name[len("freetalon-"):] if name.startswith("freetalon-") \
+        else name
+
+
+def _ip_key(ip):
+    """Sort key for a fleet address: the numeric octets, so .53
+    precedes .111 precedes .187. Unparseable sorts last."""
+    try:
+        return tuple(int(p) for p in ip.split("."))
+    except (ValueError, AttributeError):
+        return (999, 999, 999, 999)
+
+
+def _map_order(nodes, links):
+    """Ring order for the star's spokes, derived from the topology
+    itself — a pure function of (nodes, links):
+
+    - nodes joined by a direct link form one component and are
+      walked neighbour-first, so linked nodes always land in
+      ADJACENT ring slots and their chord draws short;
+    - components carrying a direct link come first (they are the
+      map's structure), then the star-only nodes;
+    - inside each group, order is the node's fleet address
+      ascending — the lease the hub actually assigned it, the most
+      factual ordering the census offers.
+
+    nodes: {name: ip}; links: [{a, b, ...}] from the topology doc.
+    The same topology yields the same order whatever order the
+    inputs arrive in; a join, a leave or a new link re-derives it.
+    """
+    names = set(nodes)
+    adj = {n: set() for n in names}
+    for link in links:
+        a, b = link.get("a"), link.get("b")
+        if a in names and b in names:
+            adj[a].add(b)
+            adj[b].add(a)
+
+    def by_addr(n):
+        return (_ip_key(nodes[n]), n)
+
+    seen = set()
+    comps = []
+    for start in sorted(names, key=by_addr):
+        if start in seen:
+            continue
+        comp = []
+        queue = [start]
+        seen.add(start)
+        while queue:
+            cur = queue.pop(0)
+            comp.append(cur)
+            for nb in sorted(adj[cur], key=by_addr):
+                if nb not in seen:
+                    seen.add(nb)
+                    queue.append(nb)
+        comps.append(comp)
+    comps.sort(key=lambda c: (0 if any(adj[n] for n in c) else 1,
+                              min(_ip_key(nodes[n]) for n in c)))
+    return [n for comp in comps for n in comp]
+
+
+def _link_tag(link):
+    """The short factual tag drawn at a link's midpoint: its
+    negotiated rate class, from the topology probe."""
+    mbps = link.get("mbps")
+    if mbps and mbps >= 1000:
+        return "%dG" % (mbps // 1000)
+    if mbps:
+        return "%dM" % mbps
+    return link.get("kind") or "link"
+
+
+# --------------------------------------------------------------------------
+# The derivation: measured properties -> creature.
+#
+# KIND says what the node IS (first match wins), SIZE says how much
+# machine (RAM), COLOUR says how fast it talks (fastest link). The
+# adornments are facts worn visibly: crown = a discrete GPU,
+# saddle = a direct fabric link, pack = more than one disk.
+# --------------------------------------------------------------------------
+
+_CREATURE_KINDS = ("dragon", "turtle", "bear", "cat", "dog", "mouse")
+
+
+def _creature_spec(props):
+    """A node's creature, as a pure function of its properties.
+
+    props: cores, ram_gib, discrete_gpu, fastest_link_mbps,
+    dac_linked, disk_count. Same props in -> same spec out, on
+    every node, forever — the property the tests pin, and the
+    promise the legend makes."""
+    cores = max(1, int(props.get("cores") or 1))
+    ram = max(0.0, float(props.get("ram_gib") or 0.0))
+    gpu = bool(props.get("discrete_gpu"))
+    dac = bool(props.get("dac_linked"))
+    speed = max(0, int(props.get("fastest_link_mbps") or 0))
+    disks = max(1, int(props.get("disk_count") or 1))
+    if gpu:
+        kind = "dragon"
+    elif dac:
+        kind = "turtle"
+    elif ram >= 48.0:
+        kind = "bear"
+    elif cores >= 16:
+        kind = "cat"
+    elif cores >= 12:
+        kind = "dog"
+    else:
+        kind = "mouse"
+    if ram >= 48.0:
+        size = "large"
+    elif ram >= 24.0:
+        size = "medium"
+    else:
+        size = "small"
+    if speed >= 25000:
+        hue = "gold"
+    elif speed >= 10000:
+        hue = "cyan"
+    elif speed >= 1000:
+        hue = "green"
+    else:
+        hue = "steel"
+    return {
+        "kind": kind,
+        "size": size,
+        "hue": hue,
+        "crown": gpu,
+        "saddle": dac,
+        "pack": disks > 1,
+    }
+
+
+# The sprites: side-view creatures on a 13-cell canvas, drawn from
+# block and shade glyphs with the light from above — a lit top
+# edge, mass in the middle shades, a shaded base. Each template
+# carries exactly one BELLY row: size small drops it, medium keeps
+# it, large doubles it, so size is the creature's height in the
+# body, the way the word works in "red small turtle".
+_SPRITE_W = 13
+_SPRITES = {
+    "turtle": (
+        "   \u2584\u2593\u2593\u2593\u2593\u2584    ",
+        " \u2584\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2584  ",
+        " \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593  ",
+        "  \u2593 o   o \u2593  ",
+        "  \u2592\u2592\u2592\u2592\u2592\u2592\u2592\u2592   ",
+        "   \u2580  \u2580  \u2580   ",
+    ),
+    "cat": (
+        " \u2584\u2588       \u2588\u2584 ",
+        "  \u2588\u2593\u2593\u2593\u2593\u2593\u2593\u2588   ",
+        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
+        "  \u2593 o   o \u2593  ",
+        "  \u2592\u2592 \u2584\u2584 \u2592\u2592   ",
+        "   \u2580 \u2580 \u2580 \u2580   ",
+    ),
+    "dog": (
+        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
+        " \u2588\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2588  ",
+        " \u2588\u2593 o   o \u2593\u2588 ",
+        " \u2588\u2592\u2592  \u2584\u2584  \u2592\u2588 ",
+        "  \u2592\u2592\u2592\u2592\u2592\u2592\u2592\u2592   ",
+        "   \u2580  \u2580  \u2580   ",
+    ),
+    "bear": (
+        " \u2584\u2584       \u2584\u2584 ",
+        "  \u2588\u2593\u2593\u2593\u2593\u2593\u2593\u2588   ",
+        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
+        "  \u2593 o   o \u2593  ",
+        "  \u2592\u2592 \u2584\u2584\u2584 \u2592\u2592  ",
+        "   \u2580\u2580 \u2580 \u2580\u2580   ",
+    ),
+    "mouse": (
+        " \u2584\u2588\u2588\u2584   \u2584\u2588\u2588\u2584 ",
+        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
+        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
+        "  \u2593 o   o \u2593~ ",
+        "  \u2592\u2592  \u2584  \u2592\u2592  ",
+        "   \u2580  \u2580  \u2580   ",
+    ),
+    "dragon": (
+        " \u2584         \u2584 ",
+        " \u2588\u2593\u2584\u2593\u2593\u2593\u2593\u2584\u2593\u2588  ",
+        "\u2585\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2585 ",
+        " \u2593 @    @ \u2593  ",
+        " \u2592\u2592 \u2580  \u2580 \u2592\u2592  ",
+        "  \u2580  \u2580  \u2580    ",
+    ),
+}
+_SPRITE_BELLY = {
+    "turtle": 2, "cat": 2, "dog": 1, "bear": 2, "mouse": 2,
+    "dragon": 2,
+}
+
+
+def _sprite_rows(spec):
+    """The creature's glyph rows at its size: the kind's template
+    with the belly row dropped (small), kept (medium) or doubled
+    (large). Crown and saddle are the caller's to add — they are
+    adornments, not body."""
+    rows = list(_SPRITES[spec["kind"]])
+    belly = _SPRITE_BELLY[spec["kind"]]
+    if spec["size"] == "small":
+        del rows[belly]
+    elif spec["size"] == "large":
+        rows.insert(belly, rows[belly])
+    return rows
+
+
+# --------------------------------------------------------------------------
+# Hit points: a health number from real signals only. An unknown
+# signal deducts nothing — ignorance is not damage; the stage term
+# already prices not hearing from a node.
+# --------------------------------------------------------------------------
+
+_STAGE_HP_COST = {
+    "fresh": 0, "stale": 15, "partitioned": 35, "silent": 70,
+    "degraded": 35, "dark": 70,
+}
+
+
+def _creature_hp(stage, temp_c, load_ratio, ram_pct, disk_pct):
+    hp = 100 - _STAGE_HP_COST.get(stage, 15)
+    if temp_c is not None:
+        t = float(temp_c)
+        if t > 85.0:
+            hp -= 40
+        elif t > 75.0:
+            hp -= 15 + 2 * int(t - 75.0)
+        elif t > 60.0:
+            hp -= int(t - 60.0)
+    if load_ratio is not None and load_ratio > 1.0:
+        hp -= min(20, int(10.0 * (load_ratio - 1.0)))
+    if ram_pct is not None and ram_pct > 90:
+        hp -= 10
+    if disk_pct is not None and disk_pct > 90:
+        hp -= 10
+    return max(0, min(100, hp))
+
+
+def _hp_bar(hp, cells=10):
+    filled = int(round(cells * max(0, min(100, hp)) / 100.0))
+    return "█" * filled + "░" * (cells - filled)
+
+
+# --------------------------------------------------------------------------
+# The board: roster + gossip + self, merged into creature entries.
+# A pure function of its inputs (the tests drive it with fixtures);
+# the saver class below owns the live inputs.
+#
+# Entry: {name, short, is_self, stage, age_s, via, metrics, props,
+#         spec, hp}
+# metrics: {cpu_load, ram_pct, disk_pct, net_bps, temp_c} or None.
+# --------------------------------------------------------------------------
+
+def _board_entries(now, doc, view, self_snap):
+    """Merge the three sources into the board's entries + links.
+
+    doc:  the /fleet doc (or None) — census, telemetry, links, hub.
+    view: the gossip peer table's view() (or []).
+    self_snap: {name, props, metrics, stage} for this node, built by
+    the saver's local sampler; stage is a _CHECKIN_STAGES word."""
+    doc = doc or {}
+    census = doc.get("nodes") or {}
+    telem = doc.get("telemetry") or {}
+    links = [l for l in (doc.get("links") or [])
+             if isinstance(l, dict)]
+    hub = (doc.get("hub") or {}).get("name") or "seeker7"
+    doc_age = max(0.0, now - float(doc.get("_fetched_at") or now)) \
+        if doc else None
+
+    dac_mbps = {}
+    for link in links:
+        for end in (link.get("a"), link.get("b")):
+            if end and end != hub:
+                dac_mbps[end] = max(dac_mbps.get(end, 0),
+                                    int(link.get("mbps") or 0))
+
+    entries = {}
+    order_names = {}
+
+    def props_for(name, is_self=False):
+        info = census.get(name) or {}
+        tel = telem.get(name) or {}
+        if is_self:
+            p = self_snap.get("props") or {}
+            return {
+                "cores": p.get("cores") or info.get("cores") or 1,
+                "ram_gib": p.get("ram_gib")
+                or ((info.get("ram_mib") or 0) / 1024.0),
+                "discrete_gpu": bool(p.get("discrete_gpu")),
+                "fastest_link_mbps": p.get("nic_speed_mbps")
+                or (1000 if info else 0),
+                "dac_linked": name in dac_mbps,
+                "disk_count": p.get("disk_count") or 1,
+            }
+        return {
+            "cores": info.get("cores") or 1,
+            "ram_gib": (info.get("ram_mib") or 0) / 1024.0,
+            "discrete_gpu": tel.get("gpu_pct") is not None,
+            "fastest_link_mbps": dac_mbps.get(name)
+            or (1000 if info else 0),
+            "dac_linked": name in dac_mbps,
+            "disk_count": 1,
+        }
+
+    def add(name, stage, age_s, metrics, via=None, is_self=False):
+        props = props_for(name, is_self)
+        spec = _creature_spec(props)
+        m = metrics or {}
+        cores = props.get("cores") or 1
+        load = m.get("cpu_load")
+        ratio = (float(load) / float(cores)) \
+            if load is not None and cores else None
+        hp = _creature_hp(stage, m.get("temp_c"), ratio,
+                          m.get("ram_pct"), m.get("disk_pct"))
+        entries[name] = {
+            "name": name, "short": _short_name(name),
+            "is_self": is_self, "stage": stage, "age_s": age_s,
+            "via": via, "metrics": metrics if metrics else None,
+            "props": props, "spec": spec, "hp": hp,
+        }
+        info = census.get(name) or {}
+        if info.get("ip"):
+            order_names[name] = info["ip"]
+
+    # Self first — the board always carries the viewer.
+    add(self_snap["name"], self_snap.get("stage") or "fresh",
+        0.0, self_snap.get("metrics"), is_self=True)
+
+    # Gossip: the live word. Direct peers carry metrics; a peer
+    # heard only second-hand is existence + age, never state.
+    by_id = {}
+    for e in view or []:
+        if e.get("machine_id") and e.get("hostname"):
+            by_id[e["machine_id"]] = e["hostname"]
+    for e in view or []:
+        name = e.get("hostname")
+        if not name:
+            via_name = None
+            for rid in e.get("via") or []:
+                if rid in by_id:
+                    via_name = _short_name(by_id[rid])
+                    break
+            label = "?%s" % (e.get("id_prefix") or "?")[:5]
+            entries[label] = {
+                "name": label, "short": label, "is_self": False,
+                "stage": e.get("stage") or "silent",
+                "age_s": e.get("best_age_s"), "via": via_name,
+                "metrics": None,
+                "props": {"cores": 1, "ram_gib": 0.0,
+                          "discrete_gpu": False,
+                          "fastest_link_mbps": 0,
+                          "dac_linked": False, "disk_count": 1},
+                "spec": _creature_spec({"cores": 1}),
+                "hp": _creature_hp(e.get("stage") or "silent",
+                                   None, None, None, None),
+            }
+            continue
+        if name == self_snap["name"] or name in entries:
+            continue
+        add(name, e.get("stage") or "silent", e.get("best_age_s"),
+            e.get("metrics"))
+
+    # Census nodes nobody has heard of: drawn silent, "no word".
+    for name in census:
+        if name not in entries and name != self_snap["name"]:
+            add(name, "silent", None, None)
+
+    # Ring order: the topology's own walk, hub included so the
+    # fabric component leads; the hub itself is the centre and
+    # leaves the ring.
+    order_src = dict(order_names)
+    hub_ip = (doc.get("hub") or {}).get("ip")
+    if hub_ip:
+        order_src[hub] = hub_ip
+    for name in entries:
+        order_src.setdefault(name, "")
+    ordered = [n for n in _map_order(order_src, links) if n != hub]
+    for name in entries:  # anything the walk missed keeps a place
+        if name not in ordered:
+            ordered.append(name)
+    return {
+        "entries": [entries[n] for n in ordered],
+        "links": links, "hub": hub, "doc_age": doc_age,
+    }
+
+
+# --------------------------------------------------------------------------
+# Rendering: the board as a grid of (glyph, style) cells. Pure —
+# the curses layer below only translates styles to attributes, so
+# tests and captures render the identical picture.
+# --------------------------------------------------------------------------
+
+def _hash01(n):
+    """Deterministic 0..1 hash of an integer (for mote seeds)."""
+    x = math.sin(n * 12.9898) * 43758.5453
+    return x - math.floor(x)
+
+
+def _ring_positions(n, rows, cols):
+    """Anchor points for n creatures on a rounded-rectangle ring
+    around the hub, evenly spaced by perimeter arc length,
+    starting at top-centre and walking clockwise. A racetrack,
+    not an ellipse: the perimeter gives every creature the same
+    elbow room, so a sprite plus its three label lines never has
+    to fight a neighbour the way ellipse sides crowd. The same
+    (n, rows, cols) always yields the same ring."""
+    x0, y0 = 15, 6
+    x1, y1 = max(x0 + 8, cols - 16), max(y0 + 8, rows - 7)
+    per = []
+    for x in range(x0, x1 + 1):
+        per.append((x, y0))
+    for y in range(y0 + 1, y1 + 1):
+        per.append((x1, y))
+    for x in range(x1 - 1, x0 - 1, -1):
+        per.append((x, y1))
+    for y in range(y1 - 1, y0, -1):
+        per.append((x0, y))
+    if not per:
+        return [(cols // 2, rows // 2)] * n
+    start = min(range(len(per)),
+                key=lambda i: (abs(per[i][0] - cols // 2)
+                               + 4 * abs(per[i][1] - y0)))
+    pts = []
+    for k in range(n):
+        idx = (start + int(k * len(per) / float(max(1, n)))) % len(per)
+        pts.append(per[idx])
+    return pts
+
+
+def _render_board(board, rows, cols, t):
+    """Draw the board into a rows x cols grid of (glyph, style).
+
+    t is seconds since the saver opened (the animation clock).
+    Styles are palette keys; _CreatureView maps them to curses."""
+    grid = [[(" ", "bg")] * cols for _ in range(rows)]
+    prio = [[-1.0] * cols for _ in range(rows)]
+
+    def stamp(y, x, ch, style, w):
+        if 0 <= y < rows and 0 <= x < cols and w > prio[y][x]:
+            prio[y][x] = w
+            grid[y][x] = (ch, style)
+
+    cx, cy = cols // 2, (rows - 1) // 2
+
+    # The membrane: two mote layers adrift on slow phases, far
+    # deep and dim, near brighter — parallax depth, no strobe.
+    for layer, count, glyph, style, speed in (
+            (0, 46, "░", "membrane_far", 0.35),
+            (1, 22, "▒", "membrane_near", 0.8)):
+        for i in range(count):
+            seed = layer * 1000 + i
+            x = int((_hash01(seed) * cols + t * speed
+                     * (0.5 + _hash01(seed + 7))) % cols)
+            y = int((_hash01(seed + 31) * rows
+                     + math.sin(t * 0.23 + seed) * 1.2) % rows)
+            stamp(y, x, glyph, style, 0.5)
+    # The hub's soft glow: a breathing ring of shade.
+    glow_r = 0.5 + 0.5 * math.sin(t * 0.8)
+    for k in range(28):
+        a = k * 2 * math.pi / 28.0
+        gx = int(cx + math.cos(a) * 11)
+        gy = int(cy + math.sin(a) * 5)
+        stamp(gy, gx, "░" if glow_r < 0.7 else "▒",
+              "membrane_near", 0.6)
+
+    entries = board["entries"]
+    hub = board["hub"]
+    anchors = {}
+    for e, pos in zip(entries, _ring_positions(len(entries),
+                                               rows, cols)):
+        anchors[e["name"]] = pos
+
+    def line(x0, y0, x1, y1, glyph, style, w, u0=0.0, u1=1.0):
+        dist = max(1.0, math.hypot(x1 - x0, y1 - y0))
+        steps = int(dist)
+        for s in range(steps + 1):
+            u = s / float(steps)
+            if u < u0 or u > u1:
+                continue
+            stamp(int(y0 + (y1 - y0) * u), int(x0 + (x1 - x0) * u),
+                  glyph, style, w)
+
+    # Spokes: one per creature, dotted at rest, solid when fresh,
+    # trimmed at both ends so they touch neither the hub disc nor
+    # the creature.
+    for e in entries:
+        ax, ay = anchors[e["name"]]
+        fresh = e["stage"] == "fresh"
+        line(cx, cy, ax, ay, "-" if fresh else ":",
+             "spoke_fresh" if fresh else "spoke", 1.2,
+             u0=0.10, u1=0.88)
+
+    # Direct links: thick, in the link hue, tagged at the
+    # midpoint, pulses riding. Hub links ride the spoke; a
+    # node<->node link chords between the two creatures.
+    for link in board["links"]:
+        a_name, b_name = link.get("a"), link.get("b")
+        pa = (cx, cy) if a_name == hub else anchors.get(a_name)
+        pb = (cx, cy) if b_name == hub else anchors.get(b_name)
+        if pa is None or pb is None:
+            continue
+        line(pa[0], pa[1], pb[0], pb[1], "═", "chord", 2.6)
+        line(pa[0], pa[1] + 1, pb[0], pb[1] + 1, "═", "chord", 2.4)
+        tag = _link_tag(link)
+        tx = int((pa[0] + pb[0]) / 2 - len(tag) / 2.0)
+        ty = int((pa[1] + pb[1]) / 2)
+        for j, ch in enumerate(tag):
+            stamp(ty, tx + j, ch, "chord", 8.6)
+        dist = max(1.0, math.hypot(pb[0] - pa[0], pb[1] - pa[1]))
+        for k in range(3):
+            u = (t * 0.22 + k / 3.0) % 1.0
+            stamp(int(pa[1] + (pb[1] - pa[1]) * u),
+                  int(pa[0] + (pb[0] - pa[0]) * u),
+                  "O", "chord", 4.6)
+
+    # Creatures, then their labels (labels outrank everything
+    # but the hub, so a name is never lost in the weather).
+    for e in entries:
+        ax, ay = anchors[e["name"]]
+        spec = e["spec"]
+        bright = {"fresh": "bold", "stale": "norm",
+                  "partitioned": "norm", "degraded": "norm",
+                  "silent": "dim", "dark": "dim"}.get(
+                      e["stage"], "norm")
+        body = "body:%s:%s" % (spec["hue"], bright)
+        rows_sprite = _sprite_rows(spec)
+        top = ay - len(rows_sprite) // 2
+        if spec["crown"]:
+            for j, ch in enumerate("*   *   *"):
+                if ch != " ":
+                    stamp(top - 1, ax - 4 + j, ch, "crown", 5.5)
+        # The shadow first: a soft ellipse the creature stands on.
+        shadow_y = top + len(rows_sprite)
+        for dx in range(-5, 6):
+            stamp(shadow_y, ax + dx, "░", "shadow", 0.8)
+        for r, row in enumerate(rows_sprite):
+            for j, ch in enumerate(row):
+                if ch != " ":
+                    stamp(top + r, ax - _SPRITE_W // 2 + j, ch,
+                          body, 5.0)
+                else:
+                    # The sprite's own ground: a blank at body
+                    # weight, so no spoke or chord ever crosses a
+                    # creature's face — the sprite is a solid tile
+                    # standing on the membrane.
+                    stamp(top + r, ax - _SPRITE_W // 2 + j, " ",
+                          body, 4.9)
+        label_y = shadow_y + 1
+        if spec["saddle"]:
+            for dx in range(-4, 5):
+                stamp(shadow_y, ax + dx, "═", "chord", 5.0)
+        name_line = "%s · %s" % (
+            e["short"] + (" *" if e["is_self"] else ""),
+            e["stage"].upper())
+        stamp_text(grid, prio, label_y, ax, name_line,
+                   "label_self" if e["is_self"] else "label", 8.0)
+        hp_style = "hp_hi" if e["hp"] >= 70 else (
+            "hp_mid" if e["hp"] >= 40 else "hp_lo")
+        hp_line = "HP %s %d" % (_hp_bar(e["hp"]), e["hp"])
+        stamp_text(grid, prio, label_y + 1, ax, hp_line, hp_style,
+                   8.0)
+        m = e["metrics"]
+        if m:
+            bits = []
+            if m.get("cpu_load") is not None:
+                bits.append("cpu %s" % m["cpu_load"])
+            if m.get("ram_pct") is not None:
+                bits.append("ram %s%%" % m["ram_pct"])
+            if m.get("temp_c") is not None:
+                bits.append("%sC" % m["temp_c"])
+            line_txt = " · ".join(bits)
+            if e["age_s"] is not None and e["age_s"] > 20:
+                line_txt += " · %ds" % int(e["age_s"])
+        elif e["via"]:
+            line_txt = "heard via %s" % e["via"]
+        elif e["is_self"]:
+            line_txt = ""
+        else:
+            line_txt = "no word"
+        if line_txt:
+            stamp_text(grid, prio, label_y + 2, ax, line_txt,
+                       "label_dim", 8.0)
+
+    # The hub: a raised disc at the centre of the star.
+    hub_rows = ("╔═══════╗", "║ SWITCH ║", "╚═══════╝")
+    for r, row in enumerate(hub_rows):
+        for j, ch in enumerate(row):
+            stamp(cy - 1 + r, cx - 4 + j, ch, "hub", 9.0)
+    stamp_text(grid, prio, cy + 2, cx, hub, "hub_dim", 9.0)
+    return grid
+
+
+def stamp_text(grid, prio, y, cx, text, style, w):
+    """Centre `text` on column cx at row y, at stamp weight w."""
+    rows = len(grid)
+    cols = len(grid[0]) if rows else 0
+    x0 = int(cx - len(text) / 2.0)
+    for j, ch in enumerate(text):
+        x = x0 + j
+        if 0 <= y < rows and 0 <= x < cols and w > prio[y][x]:
+            prio[y][x] = w
+            grid[y][x] = (ch, style)
+
+
+# --------------------------------------------------------------------------
+# The live view: samplers + gossip + the /fleet doc, on the
+# cadences the header promises. Weather rules: nothing here raises
+# into the UI; a failed source degrades the board honestly (older
+# ages, a footer note), never a traceback.
+# --------------------------------------------------------------------------
+
+class _CreatureView:
+    def __init__(self, win):
+        import curses
+        self.win = win
+        self.curses = curses
+        self.colours = self._init_colours()
+        self.t0 = time.time()
+        self.frame = 0
+        self.prev_cpu = _cpu_times()
+        self.prev_t = time.time()
+        self.cpu_pct = []
+        self.params = None
+        self._params_at = 0.0
+        self.board = {"entries": [], "links": [], "hub": "seeker7",
+                      "doc_age": None}
+        self._board_at = 0.0
+        self.doc = None
+        self._doc_stop = False
+        self._doc_thread = None
+        self.checkin_anchor = self.t0
+
+    # -- palette ---------------------------------------------------
+
+    def _init_colours(self):
+        curses = self.curses
+        pairs = {}
+        if not curses.has_colors():
+            return pairs
+        try:
+            curses.start_color()
+            try:
+                curses.use_default_colors()
+                bg = -1
+            except Exception:
+                bg = curses.COLOR_BLACK
+            base = {
+                1: curses.COLOR_BLUE, 2: curses.COLOR_CYAN,
+                3: curses.COLOR_GREEN, 4: curses.COLOR_YELLOW,
+                5: curses.COLOR_RED, 6: curses.COLOR_MAGENTA,
+                7: curses.COLOR_WHITE, 8: curses.COLOR_CYAN,
+                9: curses.COLOR_YELLOW, 10: curses.COLOR_GREEN,
+                11: curses.COLOR_RED, 12: curses.COLOR_MAGENTA,
+            }
+            if curses.COLORS >= 256:
+                base.update({
+                    1: 24, 2: 31, 3: 46, 4: 220, 5: 196, 6: 141,
+                    7: 147, 8: 51, 9: 208, 10: 82, 11: 160, 12: 164,
+                    13: 68, 14: 238,
+                })
+            for num, fg in base.items():
+                try:
+                    curses.init_pair(num, fg, bg)
+                    pairs[num] = curses.color_pair(num)
+                except Exception:
+                    continue
+        except Exception:
+            return {}
+        return pairs
+
+    def _attr(self, style):
+        curses = self.curses
+        table = {
+            "bg": (0, 0), "membrane_far": (1, curses.A_DIM),
+            "membrane_near": (2, curses.A_DIM), "shadow": (14, 0),
+            "spoke": (2, curses.A_DIM), "spoke_fresh": (2, 0),
+            "chord": (9, curses.A_BOLD), "crown": (4, curses.A_BOLD),
+            "hub": (6, curses.A_BOLD), "hub_dim": (6, curses.A_DIM),
+            "label": (7, 0), "label_self": (7, curses.A_BOLD),
+            "label_dim": (7, curses.A_DIM),
+            "hp_hi": (10, 0), "hp_mid": (4, 0), "hp_lo": (11, 0),
+        }
+        if style.startswith("body:"):
+            _, hue, bright = style.split(":")
+            num = {"gold": 4, "cyan": 8, "green": 3,
+                   "steel": 13}.get(hue, 7)
+            extra = {"bold": curses.A_BOLD, "dim": curses.A_DIM,
+                     "norm": 0}.get(bright, 0)
+            return self.colours.get(num, 0) | extra
+        num, extra = table.get(style, (7, 0))
+        return self.colours.get(num, 0) | extra
+
+    def _put(self, y, x, text, attr=0):
+        height, width = self.win.getmaxyx()
+        if y < 0 or y >= height or x >= width or not text:
+            return
+        x = max(0, x)
+        try:
+            self.win.addnstr(y, x, text, max(1, width - x - 1), attr)
+        except Exception:
+            pass
+
+    # -- inputs ------------------------------------------------------
+
+    def _doc_loop(self):
+        url, token = _fleet_endpoint()
+        if not url:
+            return
+        while not self._doc_stop:
+            doc = _fleet_fetch(url, token, node_name())
+            if doc is not None:
+                doc["_fetched_at"] = time.time()
+                self.doc = doc
+            for _ in range(40):
+                if self._doc_stop:
+                    return
+                time.sleep(0.5)
+
+    def start(self):
+        self._doc_thread = threading.Thread(target=self._doc_loop,
+                                            daemon=True)
+        self._doc_thread.start()
+
+    def stop(self):
+        self._doc_stop = True
+
+    def _self_snapshot(self, now):
+        if self.params is None or now - self._params_at >= 60.0:
+            self._params_at = now
+            self.params = _shape_params()
+        p = self.params
+        props = {
+            "cores": p["cores"], "ram_gib": p["ram_gib"],
+            "discrete_gpu": _discrete_gpu_count() > 0,
+            "nic_speed_mbps": p["nic_speed_mbps"],
+            "disk_count": p["disk_count"],
+        }
+        self.checkin_anchor = _LAST_CHECKIN["ok_at"] or max(
+            _LAST_UPDATE_POLL["at"], self.t0)
+        stage = _CHECKIN_STAGES[_checkin_stage(
+            now, _LAST_CHECKIN["ok_at"], self.checkin_anchor,
+            _update_interval_seconds())]
+        load = _load1()
+        metrics = {
+            "cpu_load": None if load is None else round(load, 2),
+            "ram_pct": _mem_pct(), "disk_pct": _disk_pct(),
+            "net_bps": None, "temp_c": _temp_c(),
+        }
+        return {"name": node_name(), "props": props,
+                "metrics": metrics, "stage": stage}
+
+    def sample(self):
+        now = time.time()
+        cpu = _cpu_times()
+        pct = []
+        for (t1, i1), (t0, i0) in zip(cpu, self.prev_cpu):
+            total = t1 - t0
+            if total > 0:
+                pct.append(max(0.0, min(1.0,
+                                        1.0 - (i1 - i0) / float(total))))
+        if pct:
+            self.cpu_pct = pct
+        self.prev_cpu = cpu
+        self.prev_t = now
+
+    def refresh_board(self):
+        now = time.time()
+        view = []
+        table = _GOSSIP_TABLE
+        if table is not None:
+            try:
+                view = table.view()
+            except Exception:
+                view = []
+        self.board = _board_entries(now, self.doc, view,
+                                    self._self_snapshot(now))
+        self._board_at = now
+
+    # -- outputs -----------------------------------------------------
+
+    def draw(self, show_key):
+        win = self.win
+        win.erase()
+        height, width = win.getmaxyx()
+        self.frame += 1
+        t = time.time() - self.t0
+        grid = _render_board(self.board, max(1, height - 1), width, t)
+        for y, row in enumerate(grid):
+            x = 0
+            while x < width:
+                ch, style = row[x]
+                attr = self._attr(style)
+                x2 = x + 1
+                while x2 < width and row[x2][0] != " " \
+                        and self._attr(row[x2][1]) == attr:
+                    x2 += 1
+                text = "".join(c for c, _ in row[x:x2])
+                if text.strip():
+                    self._put(y, x, text, attr)
+                x = x2
+        doc_age = self.board.get("doc_age")
+        gossip_n = sum(1 for e in self.board["entries"]
+                       if not e["is_self"])
+        if self.doc is None:
+            src = "gossip only (no relay doc)"
+        else:
+            src = "gossip + relay doc %ds old" % int(doc_age or 0)
+        footer = "L = key, any other key = menu  ·  %s  ·  %d nodes" \
+            % (src, len(self.board["entries"]))
+        self._put(height - 1, 2, footer,
+                  self._attr("label_dim"))
+        if show_key:
+            self._legend(height, width)
+        win.refresh()
+
+    def _legend(self, height, width, ):
+        lines = ["KEY — what the creatures mean", ""]
+        lines.append("Every creature is one fleet node, drawn for")
+        lines.append("what it is: KIND = what the node is, SIZE =")
+        lines.append("its RAM, COLOUR = its fastest link.")
+        lines.append("")
+        for e in self.board["entries"]:
+            s = e["spec"]
+            lines.append("  %-6s %-7s %-6s %-6s HP %d%s" % (
+                e["short"], s["kind"], s["size"], s["hue"],
+                e["hp"], "  <- this node" if e["is_self"] else ""))
+        lines += [
+            "",
+            "HP  hit points from real signals: gossip stage,",
+            "    temperature, load, memory, disk. Unknown = no",
+            "    deduction. A bar in the red is a sick node.",
+            "STAGE  fresh / stale / partitioned / silent — the",
+            "    gossip words, as heard from THIS node.",
+            "LINKS  thin spoke = the switch path; the thick gold",
+            "    line is a direct fabric link (DAC), tagged with",
+            "    its rate, pulses riding it.",
+            "",
+            "[L] hide key — any other key = back to the menu",
+        ]
+        top = max(0, (height - len(lines)) // 2)
+        for i, line in enumerate(lines):
+            extra = self.curses.A_BOLD if i == 0 else 0
+            self._put(top + i, 2, line[:max(10, width - 4)],
+                      self._attr("label") | extra)
+
+
 def screensaver(win):
-    """Run the ambient display until a key is pressed: [L] toggles the
-    legend overlay; any other key returns to the menu. ~5 fps.
-    Entry is intentional — [5] in the menu — or by leaving the menu
-    idle; both land here."""
+    """Run the creature fleet view until a key is pressed: [L]
+    toggles the legend overlay; any other key returns to the menu.
+    ~5 fps. Entry is intentional — [5] in the menu — or by leaving
+    the menu idle; both land here."""
     import curses
-    saver = _Saver(win)
+    view = _CreatureView(win)
+    view.start()
     show_key = False
     last_sample = 0.0
+    last_board = 0.0
     win.nodelay(True)
     try:
         while True:
             now = time.time()
             if now - last_sample >= 0.5:
-                saver.sample()
+                view.sample()
                 last_sample = now
-            saver.draw(show_key)
+            if now - last_board >= 1.0:
+                view.refresh_board()
+                last_board = now
+            view.draw(show_key)
             try:
                 key = win.getkey()
             except curses.error:
@@ -3070,6 +3410,7 @@ def screensaver(win):
                     return
             time.sleep(0.2)
     finally:
+        view.stop()
         win.nodelay(False)
         win.timeout(-1)
 
