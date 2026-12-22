@@ -785,7 +785,7 @@ class Executor:
                         duration_s=duration_s,
                         status="timeout",
                     )
-                    measurement = self._measure_and_record(target, envelope)
+                    measurement = await self._measure_and_record_async(target, envelope)
                     self._record_failure(
                         plan_id,
                         node.id,
@@ -868,7 +868,7 @@ class Executor:
                     duration_s=duration_s,
                     status=handler_status,
                 )
-                measurement = self._measure_and_record(target, envelope)
+                measurement = await self._measure_and_record_async(target, envelope)
                 plan = self._load_or_raise(plan_id)
                 target = _find_node(plan, node.id)
                 if target is not None:
@@ -906,7 +906,7 @@ class Executor:
                     status="failed",
                     error={"kind": type(exc).__name__, "message": str(exc)},
                 )
-                measurement = self._measure_and_record(target, envelope)
+                measurement = await self._measure_and_record_async(target, envelope)
                 self._record_failure(plan_id, node.id, str(exc), measurement)
 
     def _handle_missing_capability(
@@ -1029,6 +1029,28 @@ class Executor:
         if not changed:
             return node
         return node.model_copy(update={"criteria": criteria})
+
+    async def _measure_and_record_async(
+        self, node: PlanNode, envelope: dict[str, Any]
+    ) -> dict[str, Any]:
+        """_measure_and_record, off the event loop (Track M slice S4).
+
+        Criterion evaluation is synchronous and can burn minutes —
+        a tests_pass criterion runs the suite as a subprocess
+        (measure.py). Called inline from _execute_node, that burn
+        stalls the executor's event loop: sibling nodes' handler
+        deadlines (asyncio.wait_for) cannot fire while the loop is
+        blocked, so a sibling whose handler actually finished in
+        ~0.1s gets recorded as a 120s timeout with its partial
+        output attached (Track L's diagnosis, residual fingerprint
+        1 — runs 84/86 node-4) and the run's branches convert to
+        re-plans on a measurement-path artifact. Running the whole
+        measure-and-record in a worker thread keeps the loop free;
+        the method's shared-state writes are per-node run-store
+        files and the audit log, and the plan itself is reloaded
+        and saved by the caller after this returns.
+        """
+        return await asyncio.to_thread(self._measure_and_record, node, envelope)
 
     def _measure_and_record(
         self, node: PlanNode, envelope: dict[str, Any]
