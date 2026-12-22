@@ -375,7 +375,21 @@ def _eval_tests_pass(
 ) -> dict[str, Any]:
     raw_suite = criterion.get("suite", "")
     suite = _resolve(str(raw_suite), workdir)
-    timeout_s = float(criterion.get("timeout_s", 120))
+    # Track M slice S2 (2026-12-22): the criterion path gets the
+    # same floor the executor already applies to suite COMMAND
+    # nodes (_SUITE_NODE_TIMEOUT_S = 900 in executor.py — imported
+    # at call time; the executor imports this module). Track L's
+    # diagnosis: every oracle v1 plan carried a tests_pass criterion
+    # with no timeout_s, so the criterion ran the ~13-minute suite
+    # under the 120s default and manufactured a "test suite timed
+    # out after 120.0s" failure in every run — a budget the suite
+    # cannot fit by construction, recorded as a test verdict. An
+    # explicit timeout_s ABOVE the floor is honoured as declared.
+    from .executor import _SUITE_NODE_TIMEOUT_S
+
+    timeout_s = max(
+        float(criterion.get("timeout_s", 120)), _SUITE_NODE_TIMEOUT_S
+    )
     if not suite.exists():
         return _result(
             criterion,
