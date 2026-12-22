@@ -10757,6 +10757,18 @@ def _unittest_module_errors(
     root, or the first segment of a plan write target); anything
     else is outside this tree and is not judged. Discovery runs name
     no module and are skipped.
+
+    Scope (fleet gate at 394b865, three false positives): the
+    validator judges only plans that write their own test file
+    (a declared target named test_*.py / *_test.py). That is the
+    measured shape — every oracle plan wrote its test file and
+    then verified against an invented module instead of it. A
+    plan that writes no test file is verifying against the
+    project's pre-existing tree, which the validator's tree
+    presentation does not always contain whole (fictional-project
+    fixtures: tests.test_alpha / tests.test_example plans writing
+    only implementation files); judging those manufactures
+    rejections of sound plans.
     """
     root = index.root if index is not None else resolve_repo_root(repo_root)
     if root is None:
@@ -10770,6 +10782,12 @@ def _unittest_module_errors(
     for path in extra_written or ():
         if isinstance(path, str) and path:
             declared.add(_declared_rel_path(path, root_path))
+    writes_own_tests = any(
+        name.startswith("test_") or name.endswith("_test.py")
+        for name in (path.rsplit("/", 1)[-1] for path in declared)
+    )
+    if not writes_own_tests:
+        return []
     top_segments = {path.split("/")[0] for path in declared if "/" in path}
     test_modules = sorted(
         dotted
