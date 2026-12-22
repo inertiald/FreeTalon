@@ -159,3 +159,22 @@ class TestCriterionCommandsJudged(UnittestModuleGroundingCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDeltaModeExempt(UnittestModuleGroundingCase):
+    def test_delta_fragment_not_judged(self):
+        # Gate finding at 0ad4748: a delta fragment's test module
+        # may have been written by an earlier plan version — it is
+        # in neither the fragment nor the bare repo, and module
+        # existence is a whole-plan property. Delta parses carry
+        # their own verify-command machinery, so the collector
+        # emits no unittest_module record in delta mode.
+        nodes = [
+            _node("node-4", "bash", {"command": RUN_84_86_COMMANDS[0]}),
+        ]
+        records, _cheap = _collect_plan_error_records(
+            nodes, self.root, clause_mode="delta"
+        )
+        self.assertEqual(
+            [r for r in records if r.code == "unittest_module"], []
+        )

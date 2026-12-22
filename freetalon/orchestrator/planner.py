@@ -10130,12 +10130,22 @@ def _collect_plan_error_records(
     records.extend(
         _error_records("missing_target", _missing_target_errors(nodes))
     )
-    records.extend(
-        _error_records(
-            "unittest_module",
-            _unittest_module_errors(nodes, repo_root, index, extra_written),
+    # Track M S1 scope (gate finding at 0ad4748): module existence
+    # is a whole-plan property — it is judged on full plans, whose
+    # declared writes plus the worktree are the whole universe the
+    # command will run against. A delta fragment's test module may
+    # have been written by an earlier plan version (it sits in the
+    # run worktree, in neither the fragment nor the bare repo), and
+    # delta verify commands carry their own machinery
+    # (_delta_verify_command_error_items) — so delta parses are
+    # exempt here.
+    if clause_mode != "delta":
+        records.extend(
+            _error_records(
+                "unittest_module",
+                _unittest_module_errors(nodes, repo_root, index, extra_written),
+            )
         )
-    )
     suite_criterion_records = _error_records(
         "suite_criterion_command",
         _suite_criterion_command_errors(nodes),
