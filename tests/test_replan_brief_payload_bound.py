@@ -25,6 +25,8 @@ from freetalon.orchestrator.judge import (
     _REPLAN_FAILED_NODES_MAX_CHARS,
     _REPLAN_MEMORY_MAX_CHARS,
     Judge,
+    _bound_failed_entries,
+    _serialized_chars,
 )
 from freetalon.orchestrator.models import (
     ExecutionPlan,
@@ -352,6 +354,79 @@ class TestDistinctSignaturesPrioritized(unittest.TestCase):
         self.assertLessEqual(
             len(json.dumps(entries)), _REPLAN_FAILED_NODES_MAX_CHARS
         )
+
+
+
+def _entry_exact_size(index: int, size: int) -> dict:
+    """One failed entry whose serialized size is exactly ``size``.
+
+    Distinct same-length diagnostics per entry, so the bound keeps
+    every signature in full and no de-duplication changes a size.
+    """
+    entry = {
+        "id": f"node-{index:03d}",
+        "objective": "objective",
+        "hypothesis": "hypothesis",
+        "assigned_claw": "bash",
+        "inputs": {},
+        "measurement": {"node_id": f"node-{index:03d}", "verdict": "FAIL"},
+        "error": "failed criterion: exit_code 1 != 0",
+        "diagnostics": f"sig-{index:03d}-",
+    }
+    pad = size - _serialized_chars(entry)
+    assert pad >= 0
+    entry["diagnostics"] += "x" * pad
+    assert _serialized_chars(entry) == size
+    return entry
+
+
+class TestCommaAccountingAtTheBoundary(unittest.TestCase):
+    """Run76 v003 shape: the greedy total must count commas.
+
+    Run76 v003 (diagnosis 2026-12-21): 49 failed entries bound to
+    32 kept serialized at 36,007 chars -- 7 over the 36,000 cap --
+    because the greedy total started at 2 and never counted the
+    per-entry comma separators. This shape engineers the same
+    arithmetic deterministically: 33 entries of exactly 1,090
+    serialized chars fit the cap only if commas are free
+    (2 + 33*1090 = 35,972 <= 36,000, but the true serialized size
+    adds 32 commas -> 36,004 > 36,000).
+    """
+
+    def test_run76_shape_never_exceeds_the_cap(self):
+        cap = _REPLAN_FAILED_NODES_MAX_CHARS
+        entry_size = 1090
+        kept_without_commas = (cap - 2) // entry_size
+        self.assertEqual(kept_without_commas, 33)
+        self.assertLessEqual(2 + 33 * entry_size, cap)
+        self.assertGreater(2 + 33 * entry_size + 32, cap)
+        entries = [_entry_exact_size(i, entry_size) for i in range(1, 50)]
+        self.assertGreater(_serialized_chars(entries), cap)
+        result, stamp = _bound_failed_entries(entries)
+        self.assertIsNotNone(stamp)
+        self.assertLessEqual(_serialized_chars(result), cap)
+        self.assertEqual(
+            len(result) + len(stamp["omitted_node_ids"]), len(entries)
+        )
+        self.assertEqual(
+            stamp["full_entries"] + stamp["summarized_entries"], len(result)
+        )
+
+    def test_bound_holds_across_entry_sizes(self):
+        cap = _REPLAN_FAILED_NODES_MAX_CHARS
+        for entry_size in (300, 511, 1090, 2000, 4321):
+            entries = [
+                _entry_exact_size(i, entry_size) for i in range(1, 50)
+            ]
+            if _serialized_chars(entries) <= cap:
+                continue
+            result, stamp = _bound_failed_entries(entries)
+            self.assertIsNotNone(stamp)
+            self.assertLessEqual(
+                _serialized_chars(result),
+                cap,
+                f"entry_size={entry_size}",
+            )
 
 
 if __name__ == "__main__":

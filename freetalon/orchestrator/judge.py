@@ -1750,19 +1750,28 @@ def _bound_failed_entries(
     is_full = [False] * len(prepared)
     is_summary = [False] * len(prepared)
     omitted: list[str] = []
-    total = 2  # JSON list brackets/commas slack
+    total = 2  # JSON list brackets
+    kept_count = 0
     summary_count = 0
     for i in priority:
-        if total + full_sizes[i] <= _REPLAN_FAILED_NODES_MAX_CHARS:
+        # Every kept entry after the first also carries one comma
+        # separator in the serialized list; count it in the greedy
+        # total or the result can exceed the cap by up to
+        # (kept_entries - 1) chars (run76 v003: 36,007 vs 36,000).
+        separator = 1 if kept_count else 0
+        if total + separator + full_sizes[i] <= _REPLAN_FAILED_NODES_MAX_CHARS:
             is_full[i] = True
-            total += full_sizes[i]
+            total += separator + full_sizes[i]
+            kept_count += 1
         elif (
             summary_count < _REPLAN_SUMMARY_MAX_ENTRIES
-            and total + summary_sizes[i] <= _REPLAN_FAILED_NODES_MAX_CHARS
+            and total + separator + summary_sizes[i]
+            <= _REPLAN_FAILED_NODES_MAX_CHARS
         ):
             is_summary[i] = True
             summary_count += 1
-            total += summary_sizes[i]
+            total += separator + summary_sizes[i]
+            kept_count += 1
         else:
             omitted.append(str(prepared[i].get("id", "")))
     result = [
