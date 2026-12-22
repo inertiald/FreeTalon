@@ -10130,6 +10130,12 @@ def _collect_plan_error_records(
     records.extend(
         _error_records("missing_target", _missing_target_errors(nodes))
     )
+    records.extend(
+        _error_records(
+            "unittest_module",
+            _unittest_module_errors(nodes, repo_root, index, extra_written),
+        )
+    )
     suite_criterion_records = _error_records(
         "suite_criterion_command",
         _suite_criterion_command_errors(nodes),
@@ -10621,6 +10627,208 @@ def _is_gate_node(node: PlanNode, nodes: list[PlanNode]) -> bool:
         node.id not in _transitive_ancestors(other, by_id)
         for other in writes
     )
+
+
+_UNITTEST_VALUE_FLAGS = frozenset({"-k"})
+
+
+def _unittest_module_args(command: str) -> list[str]:
+    """Explicit module arguments of every ``-m unittest`` run in a command.
+
+    Segments split on shell separators; a discovery run (``discover``
+    as the first argument) names no module and contributes nothing.
+    Positional collection stops at the first flag token; ``-k``
+    consumes its value. Returns the dotted arguments in order.
+    """
+    found: list[str] = []
+    for segment in re.split(r"&&|\|\||;", command):
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            continue
+        for pos, token in enumerate(tokens):
+            if token != "unittest" or pos == 0 or tokens[pos - 1] != "-m":
+                continue
+            rest = tokens[pos + 1 :]
+            if rest and rest[0] == "discover":
+                break
+            skip_next = False
+            for tok in rest:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok in _UNITTEST_VALUE_FLAGS:
+                    skip_next = True
+                    continue
+                if tok.startswith("-"):
+                    break
+                found.append(tok)
+            break
+    return found
+
+
+def _declared_rel_path(target: str, root: Path) -> str:
+    """A plan write target as a root-relative POSIX path."""
+    text = target.replace("\\", "/")
+    if text.startswith("./"):
+        text = text[2:]
+    path = Path(text)
+    if path.is_absolute():
+        try:
+            path = path.resolve().relative_to(root.resolve())
+        except (OSError, ValueError):
+            return text
+    return path.as_posix()
+
+
+def _module_resolves(module: str, root: Path, declared: set[str]) -> bool:
+    """True when a dotted unittest module argument names a real module.
+
+    The walk mirrors import semantics over the tree at ``root`` plus
+    the plan's declared file writes: each intermediate segment must
+    be a directory (namespace packages need no ``__init__.py``), and
+    the path must end at a ``.py`` file or a package directory. A
+    prefix landing on a ``.py`` module file resolves the remaining
+    segments as an attribute path (unittest accepts
+    ``pkg.mod.Class.test_method`` spellings).
+    """
+    parts = module.split(".")
+    if any(not part or part in (".", "..") for part in parts):
+        return False
+    for depth in range(1, len(parts) + 1):
+        prefix = parts[:depth]
+        rel_file = "/".join(prefix) + ".py"
+        if rel_file in declared or (root / rel_file).is_file():
+            return True
+        if (root / "/".join(prefix)).is_dir():
+            if depth == len(parts):
+                return True
+            continue
+        return False
+    return False
+
+
+def _dotted_module_for_path(rel_path: str) -> str | None:
+    """The dotted module a declared .py path is run as, or None."""
+    if not rel_path.endswith(".py"):
+        return None
+    dotted = rel_path[: -len(".py")].replace("/", ".")
+    if dotted.endswith(".__init__"):
+        dotted = dotted[: -len(".__init__")]
+    return dotted or None
+
+
+def _unittest_module_errors(
+    nodes: list[PlanNode],
+    repo_root: str | Path | None,
+    index: Any | None = None,
+    extra_written: Collection[str] | None = None,
+) -> list[str]:
+    """Reject unittest module arguments that name no module in the tree.
+
+    Track L diagnosis (2026-12-22), Head 1 mechanism 1: across the
+    12 localization-oracle runs, every v1 plan's test-run node invoked
+    ``python -m unittest freetalon.notes.<something>`` — 41/41
+    explicit module arguments invented; the planner's own test files
+    sat at ``tests/test_*.py`` and no plan ever named one. Each such
+    command can only fail with ModuleNotFoundError, and because the
+    node is the plan's executing verifier, its failure vetoes every
+    clause it verifies (the #162 shared veto) — the criteria leg
+    never passed in any of the 12 runs. The executor already grounds
+    the interpreter token of these commands (_resolve_grounded_
+    interpreter); the module argument beside it was never grounded.
+
+    This validator resolves every explicit ``-m unittest <module>``
+    argument — in bash/shell_exec node commands and in criterion
+    commands — against the worktree filesystem and the plan's own
+    declared file writes, and rejects the ones that name nothing.
+    A module is judged only when its top-level segment belongs to
+    the tree under validation (a directory or module file at the
+    root, or the first segment of a plan write target); anything
+    else is outside this tree and is not judged. Discovery runs name
+    no module and are skipped.
+    """
+    root = index.root if index is not None else resolve_repo_root(repo_root)
+    if root is None:
+        return []
+    root_path = Path(root)
+    declared: set[str] = set()
+    for node in nodes:
+        target = _node_write_target(node)
+        if target:
+            declared.add(_declared_rel_path(target, root_path))
+    for path in extra_written or ():
+        if isinstance(path, str) and path:
+            declared.add(_declared_rel_path(path, root_path))
+    top_segments = {path.split("/")[0] for path in declared if "/" in path}
+    test_modules = sorted(
+        dotted
+        for dotted in (
+            _dotted_module_for_path(path)
+            for path in declared
+            if path.rsplit("/", 1)[-1].startswith("test_")
+        )
+        if dotted
+    )
+    if len(test_modules) == 1:
+        steering = (
+            "the plan's own test file is run as \"python -m unittest "
+            + test_modules[0]
+            + "\""
+        )
+    elif test_modules:
+        steering = (
+            "the plan's own test files are run as "
+            + ", ".join(
+                '\"python -m unittest ' + name + '\"' for name in test_modules
+            )
+        )
+    else:
+        steering = (
+            'name a module that exists in the tree (for example '
+            '\"python -m unittest tests.test_<module>\" for a test '
+            "file the plan writes under tests/)"
+        )
+    errors: list[str] = []
+    for node in nodes:
+        commands: list[str] = []
+        if (node.assigned_claw or "") in ("bash", "shell_exec"):
+            inputs = node.inputs or {}
+            command = inputs.get("command") or inputs.get("cmd")
+            if isinstance(command, str):
+                commands.append(command)
+        for criterion in node.criteria or []:
+            if isinstance(criterion, dict):
+                crit_command = criterion.get("command")
+                if isinstance(crit_command, str):
+                    commands.append(crit_command)
+        for command in commands:
+            for module in _unittest_module_args(command):
+                top = module.split(".")[0]
+                if (
+                    top not in top_segments
+                    and not (root_path / top).is_dir()
+                    and not (root_path / (top + ".py")).is_file()
+                ):
+                    continue
+                if _module_resolves(module, root_path, declared):
+                    continue
+                errors.append(
+                    "Planner node '"
+                    + node.id
+                    + "' runs \"python -m unittest "
+                    + module
+                    + '\" — no module \"'
+                    + module
+                    + '\" exists in the tree or among the files this '
+                    "plan writes, so the command can only fail with "
+                    "ModuleNotFoundError; as the plan's executing "
+                    "verifier its failure vetoes every clause it "
+                    "verifies. Fix the module argument: "
+                    + steering
+                    + "."
+                )
+    return errors
 
 
 def _suite_placement_errors(
