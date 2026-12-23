@@ -10130,22 +10130,26 @@ def _collect_plan_error_records(
     records.extend(
         _error_records("missing_target", _missing_target_errors(nodes))
     )
-    # Track M S1 scope (gate finding at 0ad4748): module existence
-    # is a whole-plan property — it is judged on full plans, whose
-    # declared writes plus the worktree are the whole universe the
-    # command will run against. A delta fragment's test module may
-    # have been written by an earlier plan version (it sits in the
-    # run worktree, in neither the fragment nor the bare repo), and
-    # delta verify commands carry their own machinery
-    # (_delta_verify_command_error_items) — so delta parses are
-    # exempt here.
-    if clause_mode != "delta":
-        records.extend(
-            _error_records(
-                "unittest_module",
-                _unittest_module_errors(nodes, repo_root, index, extra_written),
-            )
+    # Track M S1 scope (gate finding at 0ad4748) judged full plans
+    # only: a delta fragment's test module may have been written by
+    # an earlier plan version. QUEUE M2 (2026-12-22, run 100): that
+    # exemption is exactly how run 100's re-plans escaped — their
+    # invented modules and discovery directories were resolved
+    # against nothing at all. The validator now runs in delta mode
+    # too: it resolves against the worktree tree at validation (the
+    # run worktree, which is where an earlier version's test file
+    # actually sits) plus the fragment's declared writes, so a
+    # module an earlier version genuinely wrote still resolves,
+    # and only targets that exist nowhere are rejected. The
+    # fictional-fixture exemption (non-package test root, no test
+    # write in the plan) is carried inside _unittest_module_errors
+    # itself, so it applies in both modes.
+    records.extend(
+        _error_records(
+            "unittest_module",
+            _unittest_module_errors(nodes, repo_root, index, extra_written),
         )
+    )
     suite_criterion_records = _error_records(
         "suite_criterion_command",
         _suite_criterion_command_errors(nodes),
@@ -10641,16 +10645,18 @@ def _is_gate_node(node: PlanNode, nodes: list[PlanNode]) -> bool:
 
 _UNITTEST_VALUE_FLAGS = frozenset({"-k"})
 
+_DISCOVER_VALUE_FLAGS = frozenset(
+    {"-s", "--start-directory", "-t", "--top-level-directory", "-p", "--pattern"}
+)
 
-def _unittest_module_args(command: str) -> list[str]:
-    """Explicit module arguments of every ``-m unittest`` run in a command.
 
-    Segments split on shell separators; a discovery run (``discover``
-    as the first argument) names no module and contributes nothing.
-    Positional collection stops at the first flag token; ``-k``
-    consumes its value. Returns the dotted arguments in order.
+def _unittest_invocations(command: str) -> list[list[str]]:
+    """Token lists following every ``-m unittest`` in a command.
+
+    Segments split on shell separators; each invocation's tokens
+    run to the end of its segment.
     """
-    found: list[str] = []
+    invocations: list[list[str]] = []
     for segment in re.split(r"&&|\|\||;", command):
         try:
             tokens = shlex.split(segment)
@@ -10659,21 +10665,98 @@ def _unittest_module_args(command: str) -> list[str]:
         for pos, token in enumerate(tokens):
             if token != "unittest" or pos == 0 or tokens[pos - 1] != "-m":
                 continue
-            rest = tokens[pos + 1 :]
-            if rest and rest[0] == "discover":
-                break
-            skip_next = False
-            for tok in rest:
-                if skip_next:
-                    skip_next = False
-                    continue
-                if tok in _UNITTEST_VALUE_FLAGS:
-                    skip_next = True
-                    continue
-                if tok.startswith("-"):
-                    break
-                found.append(tok)
+            invocations.append(tokens[pos + 1 :])
             break
+    return invocations
+
+
+def _unittest_module_args(command: str) -> list[str]:
+    """Explicit module arguments of every ``-m unittest`` run in a command.
+
+    A discovery run (``discover`` as the first argument) names no
+    module and contributes nothing here (its start directory is
+    grounded separately, by _unittest_discover_dirs). Flags may
+    precede or follow the module arguments — run 100's v1 plan ran
+    ``-m unittest -v tests.test_notes_change_request``, and the
+    original parser stopped at the first flag token and never saw
+    the module at all (QUEUE M2, 2026-12-22). Valueless flags are
+    skipped; ``-k`` consumes its value. A path-style argument
+    (``tests/test_x.py``) is returned in dotted form so the same
+    resolution judges it.
+    """
+    found: list[str] = []
+    for rest in _unittest_invocations(command):
+        if rest and rest[0] == "discover":
+            continue
+        skip_next = False
+        for tok in rest:
+            if skip_next:
+                skip_next = False
+                continue
+            if tok in _UNITTEST_VALUE_FLAGS:
+                skip_next = True
+                continue
+            if tok.startswith("-"):
+                continue
+            if "/" in tok:
+                # A path-style argument: a relative .py path is
+                # judged in dotted form; an absolute path names a
+                # file outside this tree's presentation (the
+                # retry18 fixtures point at another checkout) and
+                # is not judged.
+                if tok.startswith("/") or not tok.endswith(".py"):
+                    continue
+                tok = tok.removeprefix("./").removesuffix(".py").replace("/", ".")
+            found.append(tok)
+    return found
+
+
+def _unittest_discover_dirs(command: str) -> list[str]:
+    """Start directories of every ``-m unittest discover`` run in a command.
+
+    Run 100's re-plans ran ``discover -s freetalon/notes/tests`` —
+    a directory that does not exist; discovery against it can only
+    fail (ImportError: start directory is not importable), and S1
+    as landed grounded no discovery argument at all (QUEUE M2,
+    2026-12-22). The start directory comes from ``-s`` /
+    ``--start-directory`` (either spelling) or the first positional
+    argument; ``-t`` / ``--top-level-directory`` names a directory
+    by the same rule and is returned alongside. A run with no
+    explicit directory discovers from the worktree root itself and
+    contributes nothing.
+    """
+    found: list[str] = []
+    for rest in _unittest_invocations(command):
+        if not rest or rest[0] != "discover":
+            continue
+        args = rest[1:]
+        positional_seen = False
+        pos = 0
+        while pos < len(args):
+            tok = args[pos]
+            name, eq, inline = tok.partition("=")
+            if eq and name in _DISCOVER_VALUE_FLAGS:
+                if name in ("-s", "--start-directory", "-t", "--top-level-directory"):
+                    found.append(inline)
+                pos += 1
+                continue
+            if tok in _DISCOVER_VALUE_FLAGS:
+                if pos + 1 < len(args) and tok in (
+                    "-s",
+                    "--start-directory",
+                    "-t",
+                    "--top-level-directory",
+                ):
+                    found.append(args[pos + 1])
+                pos += 2
+                continue
+            if tok.startswith("-"):
+                pos += 1
+                continue
+            if not positional_seen:
+                positional_seen = True
+                found.append(tok)
+            pos += 1
     return found
 
 
@@ -10755,20 +10838,37 @@ def _unittest_module_errors(
     A module is judged only when its top-level segment belongs to
     the tree under validation (a directory or module file at the
     root, or the first segment of a plan write target); anything
-    else is outside this tree and is not judged. Discovery runs name
-    no module and are skipped.
+    else is outside this tree and is not judged.
 
-    Scope (fleet gate at 394b865, three false positives): the
-    validator judges only plans that write their own test file
-    (a declared target named test_*.py / *_test.py). That is the
-    measured shape — every oracle plan wrote its test file and
-    then verified against an invented module instead of it. A
-    plan that writes no test file is verifying against the
-    project's pre-existing tree, which the validator's tree
-    presentation does not always contain whole (fictional-project
-    fixtures: tests.test_alpha / tests.test_example plans writing
-    only implementation files); judging those manufactures
-    rejections of sound plans.
+    Scope (fleet gate at 394b865, three false positives): as
+    landed, the validator judged only plans that write their own
+    test file (a declared target named test_*.py / *_test.py),
+    because a plan that writes no test file may be verifying
+    against a pre-existing tree the validator does not see whole
+    (fictional-project fixtures: tests.test_alpha /
+    tests.test_example plans writing only implementation files).
+
+    QUEUE M2 widening (2026-12-22, priced smoke run 100 at
+    5eb92dd): run 100's plans escaped that scope three ways — the
+    module argument sat behind a ``-v`` flag, the invented targets
+    were discovery start directories (``discover -s
+    freetalon/notes/tests``, never grounded), and the later
+    versions were re-plan fragments whose test file had been
+    written by an earlier version, not by the fragment itself.
+    The widened rule therefore judges a target whenever the plan
+    writes its own test file (the original measured shape) OR the
+    target's top-level segment is a package of the tree under
+    validation (a directory carrying ``__init__.py``, on disk or
+    among the plan's declared writes) — package targets are
+    resolved against the worktree tree regardless of who writes
+    the test file. The fictional-fixture exemption survives for
+    targets under a test root (``tests`` / ``test``, package or
+    not) in a plan that writes no test file: a test root is where
+    harness-injected and fixture tests live partly outside the
+    presented tree. Discovery
+    start directories are judged by the same rule, against the
+    worktree directories plus the directories the plan's declared
+    writes imply.
     """
     root = index.root if index is not None else resolve_repo_root(repo_root)
     if root is None:
@@ -10786,8 +10886,28 @@ def _unittest_module_errors(
         name.startswith("test_") or name.endswith("_test.py")
         for name in (path.rsplit("/", 1)[-1] for path in declared)
     )
-    if not writes_own_tests:
-        return []
+    # Package tops whose targets are judged regardless of who
+    # writes the test file. The conventional test roots are
+    # excluded even when they carry __init__.py: a test root is
+    # where harness-injected and fixture tests live partly
+    # outside the presented tree (the held-out gate's own tests
+    # land under tests/), so a tests.* target in a plan that
+    # writes no test file keeps the 394b865 exemption.
+    package_tops = {
+        path.split("/")[0] for path in declared if path.endswith("/__init__.py")
+    }
+    if root_path.is_dir():
+        package_tops |= {
+            entry.name
+            for entry in root_path.iterdir()
+            if entry.is_dir() and (entry / "__init__.py").is_file()
+        }
+    package_tops -= {"tests", "test"}
+    declared_dirs = {
+        "/".join(path.split("/")[:depth])
+        for path in declared
+        for depth in range(1, len(path.split("/")))
+    }
     top_segments = {path.split("/")[0] for path in declared if "/" in path}
     test_modules = sorted(
         dotted
@@ -10839,6 +10959,8 @@ def _unittest_module_errors(
                     and not (root_path / (top + ".py")).is_file()
                 ):
                     continue
+                if not writes_own_tests and top not in package_tops:
+                    continue
                 if _module_resolves(module, root_path, declared):
                     continue
                 errors.append(
@@ -10855,6 +10977,42 @@ def _unittest_module_errors(
                     "verifies. Fix the module argument: "
                     + steering
                     + "."
+                )
+            for start_dir in _unittest_discover_dirs(command):
+                rel_dir = _declared_rel_path(start_dir, root_path)
+                if rel_dir in ("", "."):
+                    continue
+                if start_dir.startswith("/") and rel_dir == start_dir:
+                    # An absolute directory outside the worktree is
+                    # outside this tree and is not judged.
+                    continue
+                top = rel_dir.split("/")[0]
+                if (
+                    top not in top_segments
+                    and not (root_path / top).is_dir()
+                    and not (root_path / (top + ".py")).is_file()
+                ):
+                    continue
+                if not writes_own_tests and top not in package_tops:
+                    continue
+                if rel_dir in declared_dirs or (root_path / rel_dir).is_dir():
+                    continue
+                errors.append(
+                    "Planner node '"
+                    + node.id
+                    + "' runs \"python -m unittest discover -s "
+                    + start_dir
+                    + '\" — no directory \"'
+                    + start_dir
+                    + '\" exists in the tree or among the directories '
+                    "this plan's writes imply, so the command can "
+                    "only fail with ImportError (start directory is "
+                    "not importable); as the plan's executing "
+                    "verifier its failure vetoes every clause it "
+                    "verifies. Fix the discovery start directory: "
+                    "name a directory that exists in the tree (for "
+                    "example \"python -m unittest discover -s tests\" "
+                    "for test files the plan writes under tests/)."
                 )
     return errors
 
