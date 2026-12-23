@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.23"
+CONSOLE_VERSION = "3.24"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -1725,12 +1725,43 @@ def _gossip_keyring():
     return ring
 
 
+_GOSSIP_SERVICE = None
+
+
+def _gossip_health():
+    """This node's own gossip state, for its own screen: a node
+    that cannot speak must LOOK mute (2026-12-22, QUEUE N D2 —
+    77fa's service sat bound-but-silent for hours after a power
+    cycle and no surface anywhere showed it)."""
+    svc = _GOSSIP_SERVICE
+    if svc is None:
+        return {"ok": False, "note": "gossip off"}
+    try:
+        st = svc.stats()
+    except Exception:
+        return {"ok": False, "note": "gossip unknown"}
+    if st.get("mute"):
+        return {"ok": False, "note": "gossip mute: %s" % st["mute"]}
+    age = st.get("last_send_age_s")
+    if age is None or age > 30.0:
+        return {"ok": False, "note": "gossip not sending"}
+    if st.get("last_error"):
+        return {"ok": False, "note": "gossip send failing"}
+    return {"ok": True, "note": "gossip ok - %d sent" % st["sent_ok"]}
+
+
 def gossip_thread():
     """Background peer gossip, alongside the updater and the beacon.
     Weather rules: never raises, never touches the screen. A node
     with no key material yet stays mute and deaf until its next
-    report brings the key — there is no unauthenticated mode."""
-    global _GOSSIP_TABLE
+    report brings the key — there is no unauthenticated mode.
+
+    SUPERVISED (2026-12-22, QUEUE N D2): service.run() returning —
+    a bind failure at boot, a dead socket — used to end gossip for
+    the whole process lifetime, silently. The loop below brings
+    the service back after a backoff, forever; the peer table
+    object survives restarts, so the covey is not forgotten."""
+    global _GOSSIP_TABLE, _GOSSIP_SERVICE
     mod = _load_gossip_module()
     if mod is None:
         return
@@ -1741,19 +1772,25 @@ def gossip_thread():
         _GOSSIP_TABLE = table
         server_host = UPDATE_BASE.split("://", 1)[-1].split(":")[0] \
             .split("/")[0] or "10.50.0.1"
-        service = mod.GossipService(
-            table=table,
-            keyring_fn=_gossip_keyring,
-            self_id=_machine_id(),
-            hostname_fn=node_name,
-            metrics_fn=_metrics_sample,
-            version_fn=lambda: CONSOLE_VERSION,
-            port=int(os.environ.get("FREETALON_GOSSIP_PORT",
-                                    str(mod.DEFAULT_PORT))),
-            server_host=server_host,
-            persist_path=path,
-        )
-        service.run()
+        while True:
+            service = mod.GossipService(
+                table=table,
+                keyring_fn=_gossip_keyring,
+                self_id=_machine_id(),
+                hostname_fn=node_name,
+                metrics_fn=_metrics_sample,
+                version_fn=lambda: CONSOLE_VERSION,
+                port=int(os.environ.get("FREETALON_GOSSIP_PORT",
+                                        str(mod.DEFAULT_PORT))),
+                server_host=server_host,
+                persist_path=path,
+            )
+            _GOSSIP_SERVICE = service
+            try:
+                service.run()
+            except Exception:
+                pass
+            time.sleep(30.0)
     except Exception:
         return
 
@@ -2175,83 +2212,105 @@ FLOWS = {
 
 
 # --------------------------------------------------------------------------
-# Ambient screensaver: THE CREATURE FLEET VIEW (Pat, 2026-12-21).
+# Ambient screensaver: THE DERIVED FLEET VIEW (Pat, 2026-12-22).
 #
-# The third word on what this screen is, and the first two are part
+# The fourth word on what this screen is; the first three are part
 # of the record. v1/v2 (the myco field) drew this node's telemetry
-# as weather. The formula portrait (earlier today) drew this node
-# alone, by closed-form arithmetic, and Pat rejected it on sight:
-# "No. It didn't work for me." His correction, verbatim substance:
+# as weather. The formula portrait drew this node alone by
+# closed-form arithmetic; Pat rejected it on sight. The creature
+# view (3.23) drew the fleet as literal animals — and Pat's
+# correction, verbatim substance, is the spec for THIS build:
 #
-#   creatures drawn FOR WHAT THEY ARE — "red small turtle, red
-#   small cat, red small dog; they are drawn for what they are;
-#   their shape is derived" — kind, size and colour each derived
-#   from a real property, and the drawing DEPICTS the creature;
-#   the old view "was headed in the right direction — but I kept
-#   saying membrane and 3D"; "I don't like not seeing the fleet";
-#   labels, with "metrics or hit points etc on the node labels";
-#   "I miss seeing the dac connection"; "a much more rapid metric
-#   cadence"; "to see the gossip results in the screensaver".
+#   "The animals were not literal — just a way to show that three
+#   animals made three shapes because of what they were — just
+#   like three machines should make their vectors on the screen.
+#   Organic, membrane, fractal, nearly live, true, derived."
+#   "Two versions back was closer to what I want, but you are
+#   making ground."
 #
-# So this screen is the FLEET, drawn as creatures on a membrane:
+# So this screen is the FLEET, drawn as derived forms on a
+# membrane:
 #
 #   THE MAP. A star, because the fleet is one. The hub (the
-#   switch, with the fleet relay on seeker7, exactly as the
-#   topology doc names it) sits at the centre; every node is a
-#   creature on a ring around it, placed by _map_order — the
-#   topology-derived order the myco map used (direct-link
-#   components first, then fleet-address order), so the same
-#   topology draws the same map on every node's screen. The
-#   viewer is one creature of the ten, marked as itself — the
-#   map's centre is the hub, never the viewer.
+#   switch, with the fleet relay on seeker7) sits at the centre;
+#   every node is a form on a ring around it, placed by
+#   _map_order — the topology-derived order, so the same topology
+#   draws the same map on every node's screen. The viewer is one
+#   form of the fleet, standing on a plinth as itself (below).
 #
-#   THE CREATURES. _creature_spec derives each node's creature
-#   from measured properties: KIND from what the node is (a
-#   discrete GPU makes a dragon; a direct fabric link makes a
-#   turtle, the armoured carrier; big memory a bear; the Tiger
-#   Lake class a cat; the NUC9 class a dog; the small nodes
-#   mice), SIZE from RAM, COLOUR from its fastest link, and
-#   adornments from facts (a crown for a GPU, a saddle bar for a
-#   fabric link, pack dots for extra disks). Same properties in,
-#   same creature out, on every node, forever.
+#   THE FORMS. _form_spec grows each node's outline from its
+#   measured properties and its identity seed: a radial function
+#   whose harmonics are hashed from what the node IS — scale from
+#   RAM, lobe richness from cores, a crystalline facet fan for a
+#   discrete GPU, a thickened basal band for a fabric link, an
+#   echo outline for a second disk, hue from the fastest link.
+#   No animal glyphs. Same properties in, same form out, on every
+#   node, forever. The outline BREATHES with the node's measured
+#   load, and each gossip word actually received from a peer
+#   fires one pulse ring on that peer's form — motion keyed to
+#   arrivals, never to a redraw timer. Nearly live, and true.
 #
-#   LABELS + HIT POINTS. Under each creature: its name and
-#   gossip stage, an HP bar and number (_creature_hp: real
-#   signals only — stage, temperature, load, memory, disk; an
-#   unknown signal deducts nothing), and one metrics line whose
-#   age is printed when it is not fresh. Ages are honest or
-#   absent, never dressed up.
+#   AGE, LEGIBLE. Colour is a continuous function of word age:
+#   full hue while fresh, warming through amber (20-90 s) and
+#   ember (90-300 s), full steady RED when silent — and a silent
+#   form collapses to a hollow husk, so death reads across the
+#   room within a stage change (Pat's plug test, 2026-12-22: the
+#   old screen "went stale eventually, but that is all"). The
+#   stage WORDS and thresholds stay GOSSIP.md's exactly; only the
+#   display stopped waiting for them. Nothing flashes, nothing
+#   inverts — Pat's eyes rule.
 #
-#   THE LINKS. One spoke per node, hub to creature, dotted at
-#   rest and solid when the node is gossip-fresh. The direct
-#   fabric links — today the two 100G DACs, hub<->9c2c and
-#   hub<->9c00 — draw THICK in the link hue over the spoke,
-#   tagged "100G" at the midpoint, with pulses riding them.
-#   A node<->node direct link, if the topology ever grows one,
-#   draws as a chord between the two creatures the same way.
+#   THE SELF-MARKER. The home form stands on a double-ring
+#   plinth, its label leads "THIS NODE", and the footer names the
+#   viewer ("you are <name>"). The pre-creature view's literal
+#   "you are here" was, in Pat's words, "obviously useful"; this
+#   is its graceful form, restored as a first-class element.
 #
-#   GOSSIP, VISIBLE. Peer stages are GOSSIP.md's words (fresh /
-#   stale / partitioned / silent), taken from the peer table's
-#   own view — displays name the stages, never re-derive them.
-#   A peer heard only second-hand is drawn small and dim with
-#   "via <reporter>" on its label: partition looks different
-#   from silence here, which is the distinction the central
-#   view cannot make. BOUNDARY (GOSSIP.md): the peer table is
-#   hearsay for displays; nothing on this screen feeds a
-#   control decision.
+#   TRUE, OR A GAP. Forms carry their props' provenance. A node
+#   known from census (or self) draws solid; a node known only
+#   from gossip draws a HOLLOW silhouette — outline only, no
+#   asserted hardware facts. When the relay doc dies or ages past
+#   trust, doc-fed forms decay to silhouettes and its links fade:
+#   the board shows the gap, never paints defaults as facts
+#   (2026-12-22: with the jobs server down, the creature view
+#   drew ten identical minimum creatures and called it a fleet).
+#
+#   LABELS + HIT POINTS. Under each form: its name and gossip
+#   stage, an HP bar and number (_creature_hp: real signals only;
+#   an unknown signal deducts nothing), and one metrics line
+#   whose age is printed when it is not fresh. A peer heard only
+#   second-hand is labelled "heard via <reporter>". Ages are
+#   honest or absent, never dressed up.
+#
+#   THE LINKS. One spoke per form, hub to ring, dotted at rest
+#   and solid when the node is gossip-fresh. Direct fabric links
+#   from a TRUSTED relay doc draw THICK in the link hue over the
+#   spoke, tagged with their rate at the midpoint, pulses riding.
+#   BOUNDARY (GOSSIP.md): the peer table is hearsay for displays;
+#   nothing on this screen feeds a control decision.
 #
 #   THE MEMBRANE. Two mote layers (deep blue far, teal near)
 #   drift on slow phases at different rates — parallax — and
-#   every creature stands on a soft shadow. Depth by layering
-#   and shade; nothing strobes, nothing inverts.
+#   every form stands on a soft shadow. Depth by layering and
+#   shade; nothing strobes, nothing inverts.
 #
-#   CADENCE. The frame runs ~5 fps; the local sampler ticks
-#   every 0.5 s; the gossip view is re-read every ~1 s (peers
-#   move at gossip's 5 s cadence and their ages tick from
-#   stored timestamps); the /fleet doc is re-fetched every
-#   20 s in a background thread. [L] overlays the same truth
-#   in plain words, including this fleet's own creature table.
-#   Any other key returns to the menu.
+#   CADENCE. The frame runs ~5 fps; the local sampler ticks every
+#   0.5 s; the gossip view is re-read every ~1 s (peers move at
+#   gossip's 5 s cadence and their ages tick from stored
+#   timestamps); the /fleet doc is re-fetched every 20 s in a
+#   background thread. [L] overlays the same truth in plain
+#   words, including this fleet's own form table. Any other key
+#   returns to the menu.
+#
+#   THE DEFECTS THIS BUILD CLOSES (QUEUE N, 2026-12-22, all
+#   reproduced live before they were fixed): D1 — the peer
+#   table's view minted a digest-only doppelganger of the viewer
+#   ("?69c7c - PARTITIONED" on 9c2c's own screen), fixed in
+#   gossip.py; D2 — a gossip service could sit bound-but-silent
+#   forever with no surface showing it (77fa after a power
+#   cycle), fixed with service health counters, broadcast-target
+#   re-derivation and a supervised gossip thread; D3 — above,
+#   the truthfulness rule.
 # --------------------------------------------------------------------------
 
 import math
@@ -2597,42 +2656,50 @@ def _link_tag(link):
 
 
 # --------------------------------------------------------------------------
-# The derivation: measured properties -> creature.
+# The derivation: measured properties -> form.
 #
-# KIND says what the node IS (first match wins), SIZE says how much
-# machine (RAM), COLOUR says how fast it talks (fastest link). The
-# adornments are facts worn visibly: crown = a discrete GPU,
-# saddle = a direct fabric link, pack = more than one disk.
+# SCALE says how much machine (RAM), LOBES say how articulated
+# the outline is (cores), HUE says how fast it talks (fastest
+# link). The facts worn structurally: FACET = a discrete GPU's
+# crystalline spokes, BAND = a fabric link's thickened base,
+# ECHO = a second disk's inner outline. The harmonics themselves
+# are hashed from the node's identity seed, so three machines
+# make three shapes because of what they are — Pat's sentence,
+# implemented literally.
 # --------------------------------------------------------------------------
 
-_CREATURE_KINDS = ("dragon", "turtle", "bear", "cat", "dog", "mouse")
+def _seed_floats(seed, count):
+    """Deterministic floats in [0, 1) from a seed string: SHA-256
+    digest bytes. Identical on every node and every run — never
+    Python's hash(), which is salted per process and would give
+    the same node a different shape on every screen."""
+    digest = hashlib.sha256(
+        ("form:" + str(seed)).encode("utf-8")).digest()
+    return [digest[i] / 255.0 for i in range(min(count, 32))]
 
 
-def _creature_spec(props):
-    """A node's creature, as a pure function of its properties.
+def _form_spec(props, seed):
+    """A node's derived form, as a pure function of its properties
+    and its identity seed (machine-id when known, else hostname).
 
     props: cores, ram_gib, discrete_gpu, fastest_link_mbps,
-    dac_linked, disk_count. Same props in -> same spec out, on
-    every node, forever — the property the tests pin, and the
-    promise the legend makes."""
+    dac_linked, disk_count — the property dict the creature
+    derivation used to eat. Same props + seed in -> same form out,
+    on every node, forever."""
     cores = max(1, int(props.get("cores") or 1))
     ram = max(0.0, float(props.get("ram_gib") or 0.0))
     gpu = bool(props.get("discrete_gpu"))
     dac = bool(props.get("dac_linked"))
     speed = max(0, int(props.get("fastest_link_mbps") or 0))
     disks = max(1, int(props.get("disk_count") or 1))
-    if gpu:
-        kind = "dragon"
-    elif dac:
-        kind = "turtle"
-    elif ram >= 48.0:
-        kind = "bear"
-    elif cores >= 16:
-        kind = "cat"
-    elif cores >= 12:
-        kind = "dog"
-    else:
-        kind = "mouse"
+    f = _seed_floats(seed, 8)
+    ks = (2, 3, 5) if cores >= 16 else ((2, 3) if cores >= 8
+                                        else (2,))
+    harmonics = []
+    for i, k in enumerate(ks):
+        harmonics.append((k, 0.05 + 0.13 * f[2 * i],
+                          6.283185307179586 * f[2 * i + 1]))
+    radius = 3.1 + min(3.1, ram / 20.0)
     if ram >= 48.0:
         size = "large"
     elif ram >= 24.0:
@@ -2648,90 +2715,100 @@ def _creature_spec(props):
     else:
         hue = "steel"
     return {
-        "kind": kind,
-        "size": size,
-        "hue": hue,
-        "crown": gpu,
-        "saddle": dac,
-        "pack": disks > 1,
+        "seed": str(seed), "harmonics": harmonics,
+        "radius": radius, "size": size, "hue": hue,
+        "facet": gpu, "band": dac, "echo": disks > 1,
     }
 
 
-# The sprites: side-view creatures on a 13-cell canvas, drawn from
-# block and shade glyphs with the light from above — a lit top
-# edge, mass in the middle shades, a shaded base. Each template
-# carries exactly one BELLY row: size small drops it, medium keeps
-# it, large doubles it, so size is the creature's height in the
-# body, the way the word works in "red small turtle".
-_SPRITE_W = 13
-_SPRITES = {
-    "turtle": (
-        "   \u2584\u2593\u2593\u2593\u2593\u2584    ",
-        " \u2584\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2584  ",
-        " \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593  ",
-        "  \u2593 o   o \u2593  ",
-        "  \u2592\u2592\u2592\u2592\u2592\u2592\u2592\u2592   ",
-        "   \u2580  \u2580  \u2580   ",
-    ),
-    "cat": (
-        " \u2584\u2588       \u2588\u2584 ",
-        "  \u2588\u2593\u2593\u2593\u2593\u2593\u2593\u2588   ",
-        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
-        "  \u2593 o   o \u2593  ",
-        "  \u2592\u2592 \u2584\u2584 \u2592\u2592   ",
-        "   \u2580 \u2580 \u2580 \u2580   ",
-    ),
-    "dog": (
-        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
-        " \u2588\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2588  ",
-        " \u2588\u2593 o   o \u2593\u2588 ",
-        " \u2588\u2592\u2592  \u2584\u2584  \u2592\u2588 ",
-        "  \u2592\u2592\u2592\u2592\u2592\u2592\u2592\u2592   ",
-        "   \u2580  \u2580  \u2580   ",
-    ),
-    "bear": (
-        " \u2584\u2584       \u2584\u2584 ",
-        "  \u2588\u2593\u2593\u2593\u2593\u2593\u2593\u2588   ",
-        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
-        "  \u2593 o   o \u2593  ",
-        "  \u2592\u2592 \u2584\u2584\u2584 \u2592\u2592  ",
-        "   \u2580\u2580 \u2580 \u2580\u2580   ",
-    ),
-    "mouse": (
-        " \u2584\u2588\u2588\u2584   \u2584\u2588\u2588\u2584 ",
-        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
-        "  \u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593   ",
-        "  \u2593 o   o \u2593~ ",
-        "  \u2592\u2592  \u2584  \u2592\u2592  ",
-        "   \u2580  \u2580  \u2580   ",
-    ),
-    "dragon": (
-        " \u2584         \u2584 ",
-        " \u2588\u2593\u2584\u2593\u2593\u2593\u2593\u2584\u2593\u2588  ",
-        "\u2585\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2593\u2585 ",
-        " \u2593 @    @ \u2593  ",
-        " \u2592\u2592 \u2580  \u2580 \u2592\u2592  ",
-        "  \u2580  \u2580  \u2580    ",
-    ),
-}
-_SPRITE_BELLY = {
-    "turtle": 2, "cat": 2, "dog": 1, "bear": 2, "mouse": 2,
-    "dragon": 2,
-}
+def _form_outline(spec, breath=1.0):
+    """The form's outline as ordered (x, y) cells around its
+    centre: r(theta) = radius * (1 + sum a_k cos(k*theta + p_k)),
+    sampled finely and rasterised onto the character grid (y
+    squashed by the cell aspect). breath scales the outline —
+    the renderer's load term, never part of the spec."""
+    radius = spec["radius"] * breath
+    pts = []
+    seen = set()
+    for i in range(96):
+        th = 2 * math.pi * i / 96.0
+        w = 1.0
+        for k, amp, phase in spec["harmonics"]:
+            w += amp * math.cos(k * th + phase)
+        r = radius * w
+        cell = (int(round(r * math.cos(th))),
+                int(round(r * math.sin(th) * 0.52)))
+        if cell not in seen:
+            seen.add(cell)
+            pts.append(cell)
+    return pts
 
 
-def _sprite_rows(spec):
-    """The creature's glyph rows at its size: the kind's template
-    with the belly row dropped (small), kept (medium) or doubled
-    (large). Crown and saddle are the caller's to add — they are
-    adornments, not body."""
-    rows = list(_SPRITES[spec["kind"]])
-    belly = _SPRITE_BELLY[spec["kind"]]
-    if spec["size"] == "small":
-        del rows[belly]
-    elif spec["size"] == "large":
-        rows.insert(belly, rows[belly])
-    return rows
+def _form_cells(spec, breath=1.0):
+    """The form rasterised: {(x, y): class} with class in
+    rim / fill / tex / band / facet. Pure — the renderer assigns
+    glyphs and styles, so tests and captures draw the identical
+    picture. Texture is a function of place (two sine octaves,
+    thresholded): the same blotches on every screen."""
+    outline = _form_outline(spec, breath)
+    rim = set(outline)
+    cells = {}
+    rows = {}
+    for (x, y) in rim:
+        rows.setdefault(y, []).append(x)
+    for y, xs in rows.items():
+        for x in range(min(xs), max(xs) + 1):
+            if (x, y) in rim:
+                cells[(x, y)] = "rim"
+            else:
+                v = (math.sin(x * 1.7 + y * 0.6)
+                     + math.sin(y * 2.3 - x * 0.4))
+                cells[(x, y)] = "tex" if v > 0.9 else "fill"
+    if spec["band"]:
+        ymax = max(y for _, y in rim)
+        for (x, y) in list(cells):
+            if y == ymax:
+                cells[(x, y)] = "band"
+    if spec["echo"]:
+        inner_spec = dict(spec, radius=spec["radius"] * 0.62)
+        for cell in _form_outline(inner_spec, breath):
+            if cell not in cells:
+                cells[cell] = "tex"
+    if spec["facet"]:
+        for i in range(0, len(outline), 16):
+            x1, y1 = outline[i]
+            steps = max(abs(x1), abs(y1), 1)
+            for s in range(1, steps):
+                cell = (int(round(x1 * s / float(steps))),
+                        int(round(y1 * s / float(steps))))
+                if cells.get(cell) == "fill":
+                    cells[cell] = "facet"
+    return cells
+
+
+# How long a relay doc stays trusted for derivation. The doc is
+# re-fetched every 20 s; past this age its census and links are
+# treated as absent and the board decays to gossip provenance —
+# the gap shown, never defaults painted as facts (QUEUE N D3).
+_DOC_TRUST_S = 120.0
+
+
+def _age_tone(hue, age_s, stage):
+    """Colour as a continuous function of word age (QUEUE N
+    legibility): the hue while the word is fresh, warming through
+    amber (20-90 s) and ember (90-300 s) as it ages, full red when
+    silent. GOSSIP.md's stage thresholds do not move; the display
+    no longer waits for them — a pulled plug starts turning
+    within seconds. Steady colours only."""
+    if stage == "silent" or (age_s is not None and age_s > 300.0):
+        return "dead"
+    if age_s is None:
+        return hue
+    if age_s > 90.0:
+        return "ember"
+    if age_s > 20.0:
+        return "amber"
+    return hue
 
 
 # --------------------------------------------------------------------------
@@ -2771,13 +2848,18 @@ def _hp_bar(hp, cells=10):
 
 
 # --------------------------------------------------------------------------
-# The board: roster + gossip + self, merged into creature entries.
+# The board: roster + gossip + self, merged into form entries.
 # A pure function of its inputs (the tests drive it with fixtures);
 # the saver class below owns the live inputs.
 #
 # Entry: {name, short, is_self, stage, age_s, via, metrics, props,
-#         spec, hp}
+#         form, solid, pulse_age_s, gossip, hp}
 # metrics: {cpu_load, ram_pct, disk_pct, net_bps, temp_c} or None.
+# solid: the entry's props are FACTS (census, or self-measured).
+# A gossip-only entry is a silhouette: its form asserts nothing
+# about hardware it cannot know. pulse_age_s: for a directly-heard
+# peer, the age of its latest word — the renderer fires a pulse
+# ring off it, so motion is keyed to arrivals.
 # --------------------------------------------------------------------------
 
 def _board_entries(now, doc, view, self_snap):
@@ -2785,16 +2867,25 @@ def _board_entries(now, doc, view, self_snap):
 
     doc:  the /fleet doc (or None) — census, telemetry, links, hub.
     view: the gossip peer table's view() (or []).
-    self_snap: {name, props, metrics, stage} for this node, built by
-    the saver's local sampler; stage is a _CHECKIN_STAGES word."""
+    self_snap: {name, machine_id, props, metrics, stage, gossip}
+    for this node, built by the saver's local sampler; stage is a
+    _CHECKIN_STAGES word.
+
+    A doc older than _DOC_TRUST_S is treated as absent for
+    derivation (QUEUE N D3): its census stops asserting props and
+    its links stop drawing, and the board decays to what gossip
+    alone can honestly say."""
     doc = doc or {}
-    census = doc.get("nodes") or {}
-    telem = doc.get("telemetry") or {}
-    links = [l for l in (doc.get("links") or [])
-             if isinstance(l, dict)]
     hub = (doc.get("hub") or {}).get("name") or "seeker7"
     doc_age = max(0.0, now - float(doc.get("_fetched_at") or now)) \
         if doc else None
+    doc_live = bool(doc) and doc_age is not None \
+        and doc_age <= _DOC_TRUST_S
+    census = (doc.get("nodes") or {}) if doc_live else {}
+    telem = (doc.get("telemetry") or {}) if doc_live else {}
+    links = [l for l in ((doc.get("links") or []) if doc_live
+                         else [])
+             if isinstance(l, dict)]
 
     dac_mbps = {}
     for link in links:
@@ -2831,9 +2922,10 @@ def _board_entries(now, doc, view, self_snap):
             "disk_count": 1,
         }
 
-    def add(name, stage, age_s, metrics, via=None, is_self=False):
+    def add(name, stage, age_s, metrics, via=None, is_self=False,
+            seed=None, solid=False, pulse_age_s=None):
         props = props_for(name, is_self)
-        spec = _creature_spec(props)
+        form = _form_spec(props, seed or name)
         m = metrics or {}
         cores = props.get("cores") or 1
         load = m.get("cpu_load")
@@ -2845,15 +2937,20 @@ def _board_entries(now, doc, view, self_snap):
             "name": name, "short": _short_name(name),
             "is_self": is_self, "stage": stage, "age_s": age_s,
             "via": via, "metrics": metrics if metrics else None,
-            "props": props, "spec": spec, "hp": hp,
+            "props": props, "form": form, "solid": solid,
+            "pulse_age_s": pulse_age_s,
+            "gossip": self_snap.get("gossip") if is_self else None,
+            "hp": hp,
         }
         info = census.get(name) or {}
         if info.get("ip"):
             order_names[name] = info["ip"]
 
-    # Self first — the board always carries the viewer.
+    # Self first — the board always carries the viewer, solid by
+    # its own measurement, marked as itself.
     add(self_snap["name"], self_snap.get("stage") or "fresh",
-        0.0, self_snap.get("metrics"), is_self=True)
+        0.0, self_snap.get("metrics"), is_self=True,
+        seed=self_snap.get("machine_id"), solid=True)
 
     # Gossip: the live word. Direct peers carry metrics; a peer
     # heard only second-hand is existence + age, never state.
@@ -2879,7 +2976,10 @@ def _board_entries(now, doc, view, self_snap):
                           "discrete_gpu": False,
                           "fastest_link_mbps": 0,
                           "dac_linked": False, "disk_count": 1},
-                "spec": _creature_spec({"cores": 1}),
+                "form": _form_spec({"cores": 1},
+                                   e.get("id_prefix") or label),
+                "solid": False, "pulse_age_s": None,
+                "gossip": None,
                 "hp": _creature_hp(e.get("stage") or "silent",
                                    None, None, None, None),
             }
@@ -2887,12 +2987,17 @@ def _board_entries(now, doc, view, self_snap):
         if name == self_snap["name"] or name in entries:
             continue
         add(name, e.get("stage") or "silent", e.get("best_age_s"),
-            e.get("metrics"))
+            e.get("metrics"), seed=e.get("machine_id"),
+            solid=name in census,
+            pulse_age_s=None if e.get("second_hand")
+            else e.get("direct_age_s"))
 
-    # Census nodes nobody has heard of: drawn silent, "no word".
+    # Census nodes nobody has heard of: drawn silent, "no word" —
+    # solid, because the census facts are facts; the husk comes
+    # from the stage, not from doubt about the hardware.
     for name in census:
         if name not in entries and name != self_snap["name"]:
-            add(name, "silent", None, None)
+            add(name, "silent", None, None, solid=True)
 
     # Ring order: the topology's own walk, hub included so the
     # fabric component leads; the hub itself is the centre and
@@ -2910,6 +3015,7 @@ def _board_entries(now, doc, view, self_snap):
     return {
         "entries": [entries[n] for n in ordered],
         "links": links, "hub": hub, "doc_age": doc_age,
+        "doc_live": doc_live,
     }
 
 
@@ -2956,11 +3062,15 @@ def _ring_positions(n, rows, cols):
     return pts
 
 
+_FORM_GLYPHS = {"rim": "▓", "fill": "░", "tex": "▒",
+                "band": "═", "facet": "·"}
+
+
 def _render_board(board, rows, cols, t):
     """Draw the board into a rows x cols grid of (glyph, style).
 
     t is seconds since the saver opened (the animation clock).
-    Styles are palette keys; _CreatureView maps them to curses."""
+    Styles are palette keys; _DerivedView maps them to curses."""
     grid = [[(" ", "bg")] * cols for _ in range(rows)]
     prio = [[-1.0] * cols for _ in range(rows)]
 
@@ -3009,9 +3119,9 @@ def _render_board(board, rows, cols, t):
             stamp(int(y0 + (y1 - y0) * u), int(x0 + (x1 - x0) * u),
                   glyph, style, w)
 
-    # Spokes: one per creature, dotted at rest, solid when fresh,
+    # Spokes: one per form, dotted at rest, solid when fresh,
     # trimmed at both ends so they touch neither the hub disc nor
-    # the creature.
+    # the form.
     for e in entries:
         ax, ay = anchors[e["name"]]
         fresh = e["stage"] == "fresh"
@@ -3021,7 +3131,8 @@ def _render_board(board, rows, cols, t):
 
     # Direct links: thick, in the link hue, tagged at the
     # midpoint, pulses riding. Hub links ride the spoke; a
-    # node<->node link chords between the two creatures.
+    # node<->node link chords between the two forms. (The board
+    # only carries links from a trusted doc — see _board_entries.)
     for link in board["links"]:
         a_name, b_name = link.get("a"), link.get("b")
         pa = (cx, cy) if a_name == hub else anchors.get(a_name)
@@ -3042,45 +3153,66 @@ def _render_board(board, rows, cols, t):
                   int(pa[0] + (pb[0] - pa[0]) * u),
                   "O", "chord", 4.6)
 
-    # Creatures, then their labels (labels outrank everything
-    # but the hub, so a name is never lost in the weather).
+    # Forms, then their labels (labels outrank everything but the
+    # hub, so a name is never lost in the weather).
     for e in entries:
         ax, ay = anchors[e["name"]]
-        spec = e["spec"]
-        bright = {"fresh": "bold", "stale": "norm",
-                  "partitioned": "norm", "degraded": "norm",
-                  "silent": "dim", "dark": "dim"}.get(
-                      e["stage"], "norm")
-        body = "body:%s:%s" % (spec["hue"], bright)
-        rows_sprite = _sprite_rows(spec)
-        top = ay - len(rows_sprite) // 2
-        if spec["crown"]:
-            for j, ch in enumerate("*   *   *"):
-                if ch != " ":
-                    stamp(top - 1, ax - 4 + j, ch, "crown", 5.5)
-        # The shadow first: a soft ellipse the creature stands on.
-        shadow_y = top + len(rows_sprite)
+        spec = e["form"]
+        tone = _age_tone(spec["hue"], e["age_s"], e["stage"])
+        husk = e["stage"] == "silent"
+        solid = e["solid"] and not husk
+        # Breathing: the outline swells with the node's measured
+        # load ratio — activity in the shape, not in a needle.
+        m = e["metrics"] or {}
+        load = m.get("cpu_load")
+        cores = (e["props"] or {}).get("cores") or 1
+        ratio = (float(load) / float(cores)) if load is not None \
+            else 0.0
+        breath = 1.0 + 0.05 * math.sin(
+            t * (0.6 + 0.8 * min(ratio, 1.5))) * (0.4 + 0.6 * min(
+                ratio, 1.0))
+        if husk:
+            breath *= 0.82  # the collapsed husk of a silent node
+        cells = _form_cells(spec, breath)
+        max_y = max((y for _, y in cells), default=3)
+        # The shadow first: a soft ellipse the form stands on.
+        shadow_y = ay + max_y + 1
         for dx in range(-5, 6):
             stamp(shadow_y, ax + dx, "░", "shadow", 0.8)
-        for r, row in enumerate(rows_sprite):
-            for j, ch in enumerate(row):
-                if ch != " ":
-                    stamp(top + r, ax - _SPRITE_W // 2 + j, ch,
-                          body, 5.0)
-                else:
-                    # The sprite's own ground: a blank at body
-                    # weight, so no spoke or chord ever crosses a
-                    # creature's face — the sprite is a solid tile
-                    # standing on the membrane.
-                    stamp(top + r, ax - _SPRITE_W // 2 + j, " ",
-                          body, 4.9)
-        label_y = shadow_y + 1
-        if spec["saddle"]:
-            for dx in range(-4, 5):
-                stamp(shadow_y, ax + dx, "═", "chord", 5.0)
-        name_line = "%s · %s" % (
-            e["short"] + (" *" if e["is_self"] else ""),
-            e["stage"].upper())
+        if e["is_self"]:
+            # The plinth: a steady double ring of equals under the
+            # home form — the graceful "you are here".
+            for dx in range(-7, 8):
+                stamp(shadow_y, ax + dx, "═", "plinth", 5.2)
+                stamp(shadow_y + 1, ax + dx, "═", "plinth", 5.2)
+        # Arrival pulse: a ring expanding off the form while the
+        # peer's latest word is still young. Keyed to the word's
+        # own age, so a quiet peer's form is still and a chatty
+        # peer's form rings at gossip's cadence — arrivals, not
+        # a redraw timer.
+        pulse = e.get("pulse_age_s")
+        if pulse is not None and pulse < 2.5 and not husk:
+            pr = 1.5 + pulse * 3.4
+            for k in range(36):
+                a = k * 2 * math.pi / 36.0
+                stamp(int(ay + math.sin(a) * pr * 0.52),
+                      int(ax + math.cos(a) * pr),
+                      "·", "pulse:%s" % tone, 3.0)
+        body_style = "form:%s" % tone if solid else \
+            "formdim:%s" % tone
+        for (x, y), cls in cells.items():
+            if not solid and cls not in ("rim", "band"):
+                continue  # silhouette/husk: the outline only
+            glyph = _FORM_GLYPHS[cls]
+            style = "chord" if cls == "band" else body_style
+            stamp(ay + y, ax + x, glyph, style, 5.0)
+        label_y = shadow_y + (2 if e["is_self"] else 1)
+        if e["is_self"]:
+            name_line = "THIS NODE · %s · %s" % (
+                e["short"], e["stage"].upper())
+        else:
+            name_line = "%s · %s" % (e["short"],
+                                     e["stage"].upper())
         stamp_text(grid, prio, label_y, ax, name_line,
                    "label_self" if e["is_self"] else "label", 8.0)
         hp_style = "hp_hi" if e["hp"] >= 70 else (
@@ -3088,7 +3220,7 @@ def _render_board(board, rows, cols, t):
         hp_line = "HP %s %d" % (_hp_bar(e["hp"]), e["hp"])
         stamp_text(grid, prio, label_y + 1, ax, hp_line, hp_style,
                    8.0)
-        m = e["metrics"]
+        line_style = "label_dim"
         if m:
             bits = []
             if m.get("cpu_load") is not None:
@@ -3102,13 +3234,21 @@ def _render_board(board, rows, cols, t):
                 line_txt += " · %ds" % int(e["age_s"])
         elif e["via"]:
             line_txt = "heard via %s" % e["via"]
+        elif e["is_self"] and e.get("gossip") \
+                and not e["gossip"]["ok"]:
+            # Our own gossip trouble is said out loud, on our own
+            # screen, in the warning colour (QUEUE N D2).
+            line_txt = e["gossip"]["note"]
+            line_style = "hp_lo"
+        elif not e["solid"]:
+            line_txt = "silhouette - no census"
         elif e["is_self"]:
             line_txt = ""
         else:
             line_txt = "no word"
         if line_txt:
             stamp_text(grid, prio, label_y + 2, ax, line_txt,
-                       "label_dim", 8.0)
+                       line_style, 8.0)
 
     # The hub: a raised disc at the centre of the star.
     hub_rows = ("╔═══════╗", "║ SWITCH ║", "╚═══════╝")
@@ -3135,10 +3275,10 @@ def stamp_text(grid, prio, y, cx, text, style, w):
 # The live view: samplers + gossip + the /fleet doc, on the
 # cadences the header promises. Weather rules: nothing here raises
 # into the UI; a failed source degrades the board honestly (older
-# ages, a footer note), never a traceback.
+# ages, silhouettes, a footer note), never a traceback.
 # --------------------------------------------------------------------------
 
-class _CreatureView:
+class _DerivedView:
     def __init__(self, win):
         import curses
         self.win = win
@@ -3152,7 +3292,7 @@ class _CreatureView:
         self.params = None
         self._params_at = 0.0
         self.board = {"entries": [], "links": [], "hub": "seeker7",
-                      "doc_age": None}
+                      "doc_age": None, "doc_live": False}
         self._board_at = 0.0
         self.doc = None
         self._doc_stop = False
@@ -3203,18 +3343,21 @@ class _CreatureView:
             "bg": (0, 0), "membrane_far": (1, curses.A_DIM),
             "membrane_near": (2, curses.A_DIM), "shadow": (14, 0),
             "spoke": (2, curses.A_DIM), "spoke_fresh": (2, 0),
-            "chord": (9, curses.A_BOLD), "crown": (4, curses.A_BOLD),
+            "chord": (9, curses.A_BOLD), "plinth": (8, curses.A_BOLD),
             "hub": (6, curses.A_BOLD), "hub_dim": (6, curses.A_DIM),
             "label": (7, 0), "label_self": (7, curses.A_BOLD),
             "label_dim": (7, curses.A_DIM),
             "hp_hi": (10, 0), "hp_mid": (4, 0), "hp_lo": (11, 0),
         }
-        if style.startswith("body:"):
-            _, hue, bright = style.split(":")
-            num = {"gold": 4, "cyan": 8, "green": 3,
-                   "steel": 13}.get(hue, 7)
-            extra = {"bold": curses.A_BOLD, "dim": curses.A_DIM,
-                     "norm": 0}.get(bright, 0)
+        if style.startswith(("form:", "formdim:", "pulse:")):
+            kind, tone = style.split(":", 1)
+            num = {"gold": 4, "cyan": 8, "green": 3, "steel": 13,
+                   "amber": 9, "ember": 11, "dead": 5}.get(tone, 7)
+            extra = 0
+            if kind == "formdim" or kind == "pulse":
+                extra = curses.A_DIM
+            elif tone in ("gold", "dead"):
+                extra = curses.A_BOLD
             return self.colours.get(num, 0) | extra
         num, extra = table.get(style, (7, 0))
         return self.colours.get(num, 0) | extra
@@ -3275,8 +3418,9 @@ class _CreatureView:
             "ram_pct": _mem_pct(), "disk_pct": _disk_pct(),
             "net_bps": None, "temp_c": _temp_c(),
         }
-        return {"name": node_name(), "props": props,
-                "metrics": metrics, "stage": stage}
+        return {"name": node_name(), "machine_id": _machine_id(),
+                "props": props, "metrics": metrics, "stage": stage,
+                "gossip": _gossip_health()}
 
     def sample(self):
         now = time.time()
@@ -3328,41 +3472,59 @@ class _CreatureView:
                     self._put(y, x, text, attr)
                 x = x2
         doc_age = self.board.get("doc_age")
-        gossip_n = sum(1 for e in self.board["entries"]
-                       if not e["is_self"])
         if self.doc is None:
             src = "gossip only (no relay doc)"
+        elif not self.board.get("doc_live"):
+            src = "gossip + relay doc STALE %ds (forms decayed)" \
+                % int(doc_age or 0)
         else:
             src = "gossip + relay doc %ds old" % int(doc_age or 0)
+        self_name = next(
+            (e["short"] for e in self.board["entries"]
+             if e["is_self"]), "?")
         footer = "L = key, any other key = menu  ·  %s  ·  %d nodes" \
-            % (src, len(self.board["entries"]))
+            "  ·  you are %s" \
+            % (src, len(self.board["entries"]), self_name)
         self._put(height - 1, 2, footer,
                   self._attr("label_dim"))
         if show_key:
             self._legend(height, width)
         win.refresh()
 
-    def _legend(self, height, width, ):
-        lines = ["KEY — what the creatures mean", ""]
-        lines.append("Every creature is one fleet node, drawn for")
-        lines.append("what it is: KIND = what the node is, SIZE =")
-        lines.append("its RAM, COLOUR = its fastest link.")
+    def _legend(self, height, width):
+        lines = ["KEY — what the forms mean", ""]
+        lines.append("Every form is one fleet node, GROWN from what")
+        lines.append("it is: SCALE = its RAM, LOBES = its cores,")
+        lines.append("HUE = its fastest link, FACETS = a discrete")
+        lines.append("GPU, thick BASE = a fabric link, echo ring =")
+        lines.append("a second disk. Same machine, same shape, on")
+        lines.append("every screen. The form breathes with the")
+        lines.append("node's load; a pulse ring is a gossip word")
+        lines.append("actually received from that node.")
         lines.append("")
         for e in self.board["entries"]:
-            s = e["spec"]
-            lines.append("  %-6s %-7s %-6s %-6s HP %d%s" % (
-                e["short"], s["kind"], s["size"], s["hue"],
-                e["hp"], "  <- this node" if e["is_self"] else ""))
+            f = e["form"]
+            lines.append("  %-6s %-7s %-6s %-6s HP %d%s%s" % (
+                e["short"], f["size"], f["hue"],
+                "solid" if e["solid"] else "silh.",
+                e["hp"], "  <- THIS NODE" if e["is_self"] else "",
+                "  (facets)" if f["facet"] else ""))
         lines += [
             "",
             "HP  hit points from real signals: gossip stage,",
             "    temperature, load, memory, disk. Unknown = no",
             "    deduction. A bar in the red is a sick node.",
+            "COLOUR  the word's age, graded: full hue while",
+            "    fresh, amber past 20 s, ember past 90 s, RED",
+            "    when silent — a dead node is a red husk.",
             "STAGE  fresh / stale / partitioned / silent — the",
             "    gossip words, as heard from THIS node.",
+            "SILH.  silhouette: known only by gossip — the",
+            "    outline is drawn, no hardware is claimed.",
             "LINKS  thin spoke = the switch path; the thick gold",
             "    line is a direct fabric link (DAC), tagged with",
-            "    its rate, pulses riding it.",
+            "    its rate, pulses riding it. Links draw only",
+            "    from a relay doc fresh enough to trust.",
             "",
             "[L] hide key — any other key = back to the menu",
         ]
@@ -3374,12 +3536,12 @@ class _CreatureView:
 
 
 def screensaver(win):
-    """Run the creature fleet view until a key is pressed: [L]
+    """Run the derived fleet view until a key is pressed: [L]
     toggles the legend overlay; any other key returns to the menu.
     ~5 fps. Entry is intentional — [5] in the menu — or by leaving
     the menu idle; both land here."""
     import curses
-    view = _CreatureView(win)
+    view = _DerivedView(win)
     view.start()
     show_key = False
     last_sample = 0.0

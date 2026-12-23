@@ -142,6 +142,13 @@ that is a known, separate defect), and an age derived from a foreign
 clock is a lie with extra steps. `ts` is carried for display and for
 nothing else.
 
+The view never lists the viewer itself. `record` refuses self
+packets, so self is never a direct peer — but every peer's digest
+names self, and the digest-only branch of `view()` originally
+minted a doppelganger of the viewer from it (a "?<own-prefix>"
+entry, usually `partitioned`). Seen live 2026-12-22 (QUEUE N D1);
+`view()` now skips the self prefix when expanding digests.
+
 The table persists to `gossip-peers.json` in the node's update
 directory, atomically, mode `0600`, on a slow cadence and at
 shutdown. After a restart, ages resume from the persisted wall-clock

@@ -38,6 +38,7 @@ PACKET_TYPE_STATE = "s"
 
 DEFAULT_PORT = 47847
 MAX_PACKET_BYTES = 512
+_TARGET_MAX_AGE_S = 60.0  # broadcast-target cache lifetime (QUEUE N D2)
 MAX_DATAGRAM_BYTES = MAX_PACKET_BYTES  # over the bound: not gossip, dropped
 DEFAULT_INTERVAL_S = 5.0
 JITTER_FRACTION = 0.4
@@ -319,8 +320,18 @@ class PeerTable:
             mid: now - peer["heard_mono"] for mid, peer in peers.items()
         }
         known = set(peers)
+        self_prefix = self.self_id[:_DIGEST_KEY_LEN]
         for peer in peers.values():
             for prefix in peer["digest"]:
+                if prefix == self_prefix:
+                    # Our own echo in a peer's digest. record()
+                    # refuses self packets, so we are never a direct
+                    # peer — without this guard the digest-only
+                    # branch below mints a doppelganger of the
+                    # VIEWER ("?69c7c - PARTITIONED" on 9c2c's own
+                    # screen, 2026-12-22, QUEUE N D1). We are not a
+                    # peer of ourselves; skip it.
+                    continue
                 for mid in list(known):
                     if mid.startswith(prefix):
                         break
@@ -499,6 +510,31 @@ class GossipService:
         self._stop = threading.Event()
         self._seq = 0
         self._target: tuple[str, int] | None = None
+        self._target_at = 0.0
+        # Health (QUEUE N D2): a service that cannot send must not
+        # be able to fail invisibly — 77fa sat bound-but-silent for
+        # hours with no counter, no error, no surface. stats()
+        # exposes these; the console reads them for its own screen.
+        self._sent_ok = 0
+        self._sent_fail = 0
+        self._last_error: str | None = None
+        self._mute_reason: str | None = None
+        self._last_send_ok_mono: float | None = None
+
+    def stats(self) -> dict[str, Any]:
+        """Send-path health: counters, the standing mute reason
+        (e.g. "no-key"), the last send error, and the age of the
+        last successful send. Display/diagnostic use only."""
+        age = None
+        if self._last_send_ok_mono is not None:
+            age = max(0.0, self._mono_fn() - self._last_send_ok_mono)
+        return {
+            "sent_ok": self._sent_ok,
+            "sent_fail": self._sent_fail,
+            "last_error": self._last_error,
+            "mute": self._mute_reason,
+            "last_send_age_s": age,
+        }
 
     def stop(self) -> None:
         self._stop.set()
@@ -511,7 +547,14 @@ class GossipService:
         with the control side on it, so either reaches the covey."""
         if self._target_fn is not None:
             return self._target_fn()
-        if self._target is None:
+        # Re-derive at most every _TARGET_MAX_AGE_S, and after any
+        # send failure (which clears the cache in _send_once). The
+        # original code cached the first derivation for the process
+        # lifetime: a service started before DHCP landed could bind
+        # the probe to the wrong subnet and broadcast into the void
+        # forever (QUEUE N D2).
+        if self._target is None or \
+                self._mono_fn() - self._target_at > _TARGET_MAX_AGE_S:
             host = "255.255.255.255"
             probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
@@ -523,12 +566,17 @@ class GossipService:
             finally:
                 probe.close()
             self._target = (host, self._port)
+            self._target_at = self._mono_fn()
         return self._target
 
     def _send_once(self, sock: socket.socket) -> bool:
         keyring = self._keyring_fn() or {}
         if not keyring:
-            return False  # no key material: gossip-mute (GOSSIP.md)
+            # No key material: gossip-mute (GOSSIP.md) — by design,
+            # but NAMED in the health counters, never silent.
+            self._mute_reason = "no-key"
+            self._sent_fail += 1
+            return False
         epoch = max(keyring)
         try:
             metrics = self._metrics_fn()
@@ -548,8 +596,15 @@ class GossipService:
         )
         try:
             sock.sendto(packet_to_bytes(packet), self._broadcast_target())
-        except OSError:
+        except OSError as exc:
+            self._sent_fail += 1
+            self._last_error = "send: %s" % exc
+            self._target = None  # re-derive on the next attempt
             return False
+        self._sent_ok += 1
+        self._mute_reason = None
+        self._last_error = None
+        self._last_send_ok_mono = self._mono_fn()
         return True
 
     def run(self) -> None:
@@ -587,8 +642,9 @@ class GossipService:
                 if now >= next_send:
                     try:
                         self._send_once(sock)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        self._sent_fail += 1
+                        self._last_error = "build: %s" % exc
                     spread = self._interval_s * JITTER_FRACTION
                     next_send = now + max(
                         0.2, self._interval_s + self._rng.uniform(-spread, spread)

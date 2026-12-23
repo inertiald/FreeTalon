@@ -330,5 +330,130 @@ class ConsoleReadPathTests(unittest.TestCase):
             self.assertIn("FRESH", text)
 
 
+class PhantomSelfTests(unittest.TestCase):
+    """2026-12-22 (QUEUE N, D1): the view must never mint a
+    digest-only doppelganger of the VIEWER. record() refuses self
+    packets, so self is never a direct peer — but every peer's
+    digest names self, and the digest-only branch used to add it
+    back as a phantom "?<prefix>" entry, usually PARTITIONED.
+    Proven live: 9c2c's own screen drew "?69c7c - PARTITIONED,
+    heard via cdb1" beside the real "9c2c *" self entry, and the
+    footer counted 11 nodes for a 10-node fleet."""
+
+    def test_view_never_emits_self_from_a_peers_digest(self) -> None:
+        clock = FakeClock()
+        table = make_table(clock)  # self is NODE_A
+        pkt = state_packet(NODE_B, clock, digest={NODE_A[:8]: 5})
+        self.assertTrue(table.record(pkt, RING1))
+        entries = table.view()
+        self.assertNotIn(NODE_A, [e["machine_id"] for e in entries])
+        self.assertNotIn(NODE_A[:8], [e["id_prefix"] for e in entries])
+        self.assertIn(NODE_B, [e["machine_id"] for e in entries])
+
+    def test_digest_only_stranger_still_appears(self) -> None:
+        # The guard is for SELF only: a digest-only stranger is
+        # legitimate hearsay and keeps its entry.
+        clock = FakeClock()
+        table = make_table(clock)
+        pkt = state_packet(NODE_B, clock, digest={NODE_C[:8]: 30})
+        self.assertTrue(table.record(pkt, RING1))
+        prefixes = [e["id_prefix"] for e in table.view()]
+        self.assertIn(NODE_C[:8], prefixes)
+
+
+class _FakeProbe:
+    def __init__(self, src: str) -> None:
+        self._src = src
+
+    def connect(self, _addr) -> None:
+        pass
+
+    def getsockname(self):
+        return (self._src, 0)
+
+    def close(self) -> None:
+        pass
+
+
+def _service(clock, keyring_fn):
+    return gossip.GossipService(
+        table=make_table(clock), keyring_fn=keyring_fn,
+        self_id=NODE_A, hostname_fn=lambda: "freetalon-x",
+        metrics_fn=lambda: None, version_fn=lambda: "t",
+        now_fn=clock.now, mono_fn=clock.tick)
+
+
+class ServiceHealthTests(unittest.TestCase):
+    """2026-12-22 (QUEUE N, D2): a gossip service must not be able
+    to fail invisibly. 77fa sat bound-but-silent for hours after a
+    power cycle — no packet, no error, no surface. The service now
+    keeps health counters and a mute reason, and its broadcast
+    target is re-derived instead of cached for the process
+    lifetime (a boot-time probe can bind the wrong subnet's .255
+    before DHCP lands, and the old code kept it forever)."""
+
+    def test_mute_without_key_material_is_named(self) -> None:
+        clock = FakeClock()
+        svc = _service(clock, lambda: {})
+
+        class Sock:
+            def sendto(self, _data, _addr):
+                raise AssertionError("must not send without a key")
+
+        self.assertFalse(svc._send_once(Sock()))
+        stats = svc.stats()
+        self.assertEqual(stats["mute"], "no-key")
+        self.assertEqual(stats["sent_ok"], 0)
+        self.assertEqual(stats["sent_fail"], 1)
+
+    def test_send_failure_is_recorded_and_target_invalidated(self) -> None:
+        clock = FakeClock()
+        svc = _service(clock, lambda: dict(RING1))
+        svc._target = ("10.50.0.255", gossip.DEFAULT_PORT)
+
+        class Sock:
+            def sendto(self, _data, _addr):
+                raise OSError("network unreachable")
+
+        self.assertFalse(svc._send_once(Sock()))
+        stats = svc.stats()
+        self.assertEqual(stats["sent_ok"], 0)
+        self.assertEqual(stats["sent_fail"], 1)
+        self.assertIn("unreachable", stats["last_error"])
+        self.assertIsNone(svc._target)
+
+    def test_successful_send_clears_health(self) -> None:
+        clock = FakeClock()
+        svc = _service(clock, lambda: dict(RING1))
+        sent = []
+
+        class Sock:
+            def sendto(self, data, addr):
+                sent.append((data, addr))
+
+        self.assertTrue(svc._send_once(Sock()))
+        stats = svc.stats()
+        self.assertEqual(stats["sent_ok"], 1)
+        self.assertIsNone(stats["mute"])
+        self.assertIsNone(stats["last_error"])
+        self.assertEqual(stats["last_send_age_s"], 0.0)
+        self.assertEqual(len(sent), 1)
+
+    def test_broadcast_target_is_rederived_not_cached_forever(self) -> None:
+        clock = FakeClock()
+        svc = _service(clock, lambda: dict(RING1))
+        src = ["10.50.0.99"]
+        with mock.patch.object(
+                gossip.socket, "socket",
+                lambda *a, **k: _FakeProbe(src[0])):
+            self.assertEqual(svc._broadcast_target(),
+                             ("10.50.0.255", gossip.DEFAULT_PORT))
+            src[0] = "10.99.0.7"  # the box moved: new source subnet
+            clock.advance(61.0)
+            self.assertEqual(svc._broadcast_target(),
+                             ("10.99.0.255", gossip.DEFAULT_PORT))
+
+
+
 if __name__ == "__main__":
     unittest.main()
