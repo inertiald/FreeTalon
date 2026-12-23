@@ -10,6 +10,8 @@ placement on fleet nodes through a directory layout that IS the state
     <root>/runs/<run_id>.json          (run manifest)
     <root>/nodes.json                  (census: cores/RAM/metrics)
     <root>/seen.json                   (runner liveness timestamps)
+    <root>/telemetry.json              (live per-node telemetry,
+                                        server-derived, 30s cadence)
 
 A job spec is ``{job_id, run_id, node, argv, env, timeout_s,
 submitted_at}`` plus an optional ``inputs.tar.gz`` beside it in the
@@ -45,6 +47,33 @@ _NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 #: Job states that end a wait. "lost" is declared by the claim-age
 #: rule, never inferred from silence alone while a job is pending.
 TERMINAL_STATES = frozenset({"done", "runner-failed", "lost", "done-noresult"})
+
+
+#: Job classes a placement may declare. "firm" is the historical
+#: default; "spare" jobs run only on donated capacity and yield.
+JOB_CLASSES = frozenset({"firm", "spare"})
+
+
+def spare_yield_due(
+    load_per_core_samples: list[float],
+    ceiling: float,
+    *,
+    consecutive: int = 2,
+) -> bool:
+    """True when a running spare job must yield (QUEUE O slice 1).
+
+    The runner samples local load-per-core once per telemetry
+    interval while a spare job runs; ``consecutive`` samples at or
+    above the job's declared ceiling, back to back, mean the donor
+    node's firm work has arrived and the spare job is killed. One
+    hot sample is a spike, not a yield: a single-sample rule would
+    thrash spare jobs on noise. The node runner implements the same
+    rule inline (it cannot import this package); this function is
+    the contract the tests pin.
+    """
+    if consecutive < 1 or len(load_per_core_samples) < consecutive:
+        return False
+    return all(v >= ceiling for v in load_per_core_samples[-consecutive:])
 
 
 class FleetJobsError(RuntimeError):
@@ -132,6 +161,17 @@ class FleetJobsDispatcher:
         seen = _load_json(self.root / "seen.json", {})
         return seen if isinstance(seen, dict) else {}
 
+    def load_telemetry(self) -> dict[str, dict[str, Any]]:
+        """Live per-node telemetry the server maintains (30s cadence).
+
+        Shape: {node: {load1, cpu_busy_pct, mem_avail_pct, gpu_pct,
+        ts}} with ``ts`` an epoch float. Absent or malformed file
+        reads as {} \u2014 placement then falls back to the census, as
+        before live telemetry existed.
+        """
+        telemetry = _load_json(self.root / "telemetry.json", {})
+        return telemetry if isinstance(telemetry, dict) else {}
+
     def healthy_nodes(self, max_age_s: float = 120.0) -> list[str]:
         """Nodes whose runner polled within ``max_age_s`` seconds."""
         now = time.time()
@@ -151,6 +191,7 @@ class FleetJobsDispatcher:
         env: dict[str, str] | None = None,
         inputs_tar: bytes | Path | str | None = None,
         timeout_s: float = 3600.0,
+        placement: dict[str, Any] | None = None,
     ) -> str:
         """Queue one job for ``node``; return its job_id.
 
@@ -166,6 +207,8 @@ class FleetJobsDispatcher:
         if not argv or not all(isinstance(a, str) and a for a in argv):
             raise FleetJobsError("argv must be a non-empty list of strings")
 
+        if placement is not None:
+            _validate_placement(placement)
         manifest_path = self.runs_dir / f"{run_id}.json"
         manifest = _load_json(
             manifest_path,
@@ -189,6 +232,10 @@ class FleetJobsDispatcher:
             "timeout_s": float(timeout_s),
             "submitted_at": time.time(),
         }
+        if placement is not None:
+            # Optional and additive: a job with no placement writes
+            # exactly the slice-1 spec shape above, byte for byte.
+            spec["placement"] = json.loads(json.dumps(placement))
         _save_json(job_dir / "spec.json", spec)
         if inputs_tar is not None:
             data = (
@@ -319,6 +366,41 @@ class FleetJobsDispatcher:
                     "timed_out": True,
                 }
             time.sleep(poll_s)
+
+
+def _validate_placement(placement: Any) -> None:
+    """Fail an unsatisfiable placement declaration by name, at submit.
+
+    Only the class vocabulary is validated here; node eligibility is
+    placement's job (choose_node), because eligibility depends on
+    live telemetry the submitter may not be the one reading.
+    """
+    if not isinstance(placement, dict):
+        raise FleetJobsError(f"placement must be a dict: {placement!r}")
+    job_class = placement.get("class", "firm")
+    if job_class not in JOB_CLASSES:
+        raise FleetJobsError(
+            f"unknown job class in placement: {job_class!r} "
+            f"(known: {sorted(JOB_CLASSES)})"
+        )
+    if job_class == "spare":
+        spare = placement.get("spare") or {}
+        if not isinstance(spare, dict):
+            raise FleetJobsError(f"placement.spare must be a dict: {spare!r}")
+        ceiling = spare.get("max_load_per_core")
+        if ceiling is not None and not (
+            isinstance(ceiling, (int, float)) and ceiling > 0
+        ):
+            raise FleetJobsError(
+                "placement.spare.max_load_per_core must be a positive "
+                f"number: {ceiling!r}"
+            )
+        yield_mode = spare.get("yield", "kill")
+        if yield_mode != "kill":
+            raise FleetJobsError(
+                f"placement.spare.yield: only 'kill' is supported: "
+                f"{yield_mode!r}"
+            )
 
 
 def build_inputs_tar(files: dict[str, bytes]) -> bytes:

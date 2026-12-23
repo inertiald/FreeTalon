@@ -398,3 +398,157 @@ class RegistrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# --- QUEUE O slice 1: spare-class jobs on live telemetry (2026-12-23) ---
+
+def telemetry_entry(load1, cpu_busy_pct=5.0, mem_avail_pct=80.0,
+                    gpu_pct=None, age_s=0.0):
+    return {"load1": load1, "cpu_busy_pct": cpu_busy_pct,
+            "mem_avail_pct": mem_avail_pct, "gpu_pct": gpu_pct,
+            "ts": time.time() - age_s}
+
+
+class LiveTelemetryPlacementTests(FleetClawTestBase):
+    def test_fresh_telemetry_overrides_stale_census_load(self):
+        # Census says node-busy is loaded (0.9/core) and node-idle is
+        # idle (0.05/core); live telemetry says the opposite. Fresh
+        # telemetry (<=90s) must win for firm placement.
+        telemetry = {"node-busy": telemetry_entry(0.32),
+                     "node-idle": telemetry_entry(7.2)}
+        name, info = choose_node(
+            self.dispatcher.load_census(), ["node-busy", "node-idle"],
+            telemetry=telemetry)
+        self.assertEqual(name, "node-busy")
+        self.assertIn("live", info)
+
+    def test_stale_telemetry_ignored_census_wins(self):
+        telemetry = {"node-busy": telemetry_entry(0.32, age_s=3600),
+                     "node-idle": telemetry_entry(7.2, age_s=3600)}
+        name, _info = choose_node(
+            self.dispatcher.load_census(), ["node-busy", "node-idle"],
+            telemetry=telemetry)
+        self.assertEqual(name, "node-idle")
+
+    def test_dispatcher_loads_telemetry_file(self):
+        payload = {"node-idle": telemetry_entry(0.4)}
+        (self.root / "telemetry.json").write_text(json.dumps(payload))
+        loaded = self.dispatcher.load_telemetry()
+        self.assertEqual(loaded["node-idle"]["load1"], 0.4)
+        # Absent file is an empty dict, never an exception.
+        (self.root / "telemetry.json").unlink()
+        self.assertEqual(self.dispatcher.load_telemetry(), {})
+
+
+class SparePlacementTests(FleetClawTestBase):
+    def setUp(self):
+        super().setUp()
+        # node-pool: census-idle donor; node-hot: census-idle but live-hot.
+        census = self.dispatcher.load_census()
+        census["node-pool"] = census_entry(8, 32768, 0.0,
+                                           node_policy="spare-only")
+        census["node-hot"] = census_entry(8, 32768, 0.0)
+        census["node-none"] = census_entry(8, 32768, 0.0,
+                                            node_policy="none")
+        self.write_census(census)
+        self.write_seen(["node-busy", "node-idle", "node-pool",
+                         "node-hot", "node-none"])
+        self.telemetry = {
+            "node-pool": telemetry_entry(0.8),   # 0.1/core: cool
+            "node-hot": telemetry_entry(7.2),    # 0.9/core: hot
+            "node-none": telemetry_entry(0.0),
+            "node-idle": telemetry_entry(0.4),
+            "node-busy": telemetry_entry(28.8),
+        }
+
+    def test_spare_eligible_on_cool_live_telemetry(self):
+        name, _info = choose_node(
+            self.dispatcher.load_census(),
+            ["node-pool", "node-hot", "node-none"],
+            telemetry=self.telemetry, job_class="spare",
+            spare_max_load_per_core=0.5)
+        self.assertEqual(name, "node-pool")
+
+    def test_spare_ineligible_on_hot_live_telemetry(self):
+        with self.assertRaises(FleetPlacementError) as ctx:
+            choose_node(self.dispatcher.load_census(), ["node-hot"],
+                        telemetry=self.telemetry, job_class="spare",
+                        spare_max_load_per_core=0.5)
+        self.assertIn("spare", str(ctx.exception))
+        self.assertIn("node-hot", str(ctx.exception))
+
+    def test_spare_requires_fresh_telemetry_not_census(self):
+        # node-pool census load is 0.0 but there is no live telemetry:
+        # a spare job must fail by name, never trust the stale census.
+        with self.assertRaises(FleetPlacementError) as ctx:
+            choose_node(self.dispatcher.load_census(), ["node-pool"],
+                        telemetry={}, job_class="spare",
+                        spare_max_load_per_core=0.5)
+        self.assertIn("no fresh telemetry", str(ctx.exception))
+
+    def test_node_policy_none_excluded_for_both_classes(self):
+        for cls in ("firm", "spare"):
+            with self.assertRaises(FleetPlacementError) as ctx:
+                choose_node(self.dispatcher.load_census(), ["node-none"],
+                            telemetry=self.telemetry, job_class=cls,
+                            spare_max_load_per_core=0.5)
+            self.assertIn("node_policy=none", str(ctx.exception))
+
+    def test_spare_only_node_rejects_firm_accepts_spare(self):
+        with self.assertRaises(FleetPlacementError) as ctx:
+            choose_node(self.dispatcher.load_census(), ["node-pool"],
+                        telemetry=self.telemetry, job_class="firm")
+        self.assertIn("spare-only", str(ctx.exception))
+        name, _info = choose_node(
+            self.dispatcher.load_census(), ["node-pool"],
+            telemetry=self.telemetry, job_class="spare",
+            spare_max_load_per_core=0.5)
+        self.assertEqual(name, "node-pool")
+
+    def test_spare_claw_end_to_end_spec_carries_placement(self):
+        (self.root / "telemetry.json").write_text(
+            json.dumps(self.telemetry))
+        record = self.claw.handler({
+            "argv": [sys.executable, "-c", "print(chr(115))"],
+            "job_class": "spare", "spare_max_load_per_core": 0.5,
+            "workdir": str(self.workdir), "timeout_s": 30,
+            "run_id": "spare-e2e",
+        })
+        # SimulatedNode claims by node name in the job id; only
+        # node-busy/node-idle have simulated runners, and node-idle is
+        # spare-eligible (cool telemetry, policy firm). The job must
+        # land there and its spec must carry the placement block.
+        self.assertEqual(record["status"], "completed", record)
+        self.assertEqual(record["fleet"]["node"], "node-idle")
+        self.assertEqual(record["fleet"]["placement"]["class"], "spare")
+        job_id = record["fleet"]["job_id"]
+        spec = json.loads(
+            (self.root / "queue" / "done" / job_id / "spec.json")
+            .read_text())
+        self.assertEqual(spec["placement"]["class"], "spare")
+        self.assertEqual(
+            spec["placement"]["spare"]["max_load_per_core"], 0.5)
+        self.assertEqual(spec["placement"]["spare"]["yield"], "kill")
+
+
+class SpareYieldHelperTests(unittest.TestCase):
+    def test_yield_due_after_two_consecutive_hot_samples(self):
+        from freetalon.orchestrator.fleet_jobs import spare_yield_due
+        self.assertFalse(spare_yield_due([0.9], 0.5))
+        self.assertFalse(spare_yield_due([0.9, 0.1], 0.5))
+        self.assertFalse(spare_yield_due([0.1, 0.9], 0.5))
+        self.assertTrue(spare_yield_due([0.9, 0.9], 0.5))
+        self.assertTrue(spare_yield_due([0.1, 0.9, 0.7], 0.5))
+        self.assertFalse(spare_yield_due([], 0.5))
+
+    def test_submit_rejects_unknown_job_class_by_name(self):
+        with TemporaryDirectory() as tmp:
+            dispatcher = FleetJobsDispatcher(Path(tmp))
+            with self.assertRaises(FleetJobsError):
+                dispatcher.submit("bad-class", "node-x", ["true"],
+                                  placement={"class": "platinum"})
+            with self.assertRaises(FleetJobsError):
+                dispatcher.submit(
+                    "bad-ceiling", "node-x", ["true"],
+                    placement={"class": "spare",
+                               "spare": {"max_load_per_core": 0}})

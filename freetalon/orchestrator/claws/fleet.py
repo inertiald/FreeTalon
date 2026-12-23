@@ -32,6 +32,25 @@ runs only when the executor dispatches the node, so best-effort
 completion (parked branches, SKIPPED dependents) composes with the
 channel without new machinery.
 
+Live telemetry: the dispatcher also publishes ``telemetry.json``
+(server-derived from the runners' 30s counter posts). Placement
+merges it over the census snapshot when it is fresh (<=90s): the
+census metrics are a 2026-12-13 snapshot, so a fresh live ``load1``
+is the honest load signal. Census ``node_policy`` is a donor
+property: ``firm`` (default) takes any job, ``spare-only`` takes
+only spare-class jobs through this claw, ``none`` takes nothing
+through this claw. (The operator CLI's named-node submissions are
+not policy-bound, matching how the suite gate already works.)
+
+Spare class (QUEUE O slice 1): a node may declare
+``job_class: "spare"`` (or ``placement: {"class": "spare", ...}``).
+A spare job is eligible only where FRESH live telemetry shows
+load-per-core below its ceiling (``spare_max_load_per_core``,
+default 0.5) and policy allows it; without fresh telemetry it fails
+placement by name rather than trusting the stale census. The spec
+carries the placement block so the node runner can run its yield
+loop (kill after 2 consecutive hot samples, result ``yielded``).
+
 Submission goes through the dispatcher library
 (:mod:`freetalon.orchestrator.fleet_jobs`, imported — never shelled),
 same spec/manifest/result.json contract as the operator CLI.
@@ -66,6 +85,52 @@ def _load_per_core(info: dict[str, Any]) -> float:
     return float(load) / float(cores)
 
 
+#: Telemetry fresher than this (seconds) overrides census metrics.
+TELEMETRY_MAX_AGE_S = 90.0
+
+#: Default spare ceiling: load-per-core a donor must sit below.
+DEFAULT_SPARE_MAX_LOAD_PER_CORE = 0.5
+
+
+def merge_live_telemetry(
+    census: dict[str, dict[str, Any]],
+    telemetry: dict[str, dict[str, Any]] | None,
+    *,
+    now: float | None = None,
+    max_age_s: float = TELEMETRY_MAX_AGE_S,
+) -> dict[str, dict[str, Any]]:
+    """Census with fresh live telemetry merged over its metrics.
+
+    Returns a new dict; the input census is not mutated. A node's
+    entry gains a ``live`` sub-dict (the telemetry record plus its
+    age) and its ``metrics.cpu_load`` becomes the live ``load1``
+    when the telemetry record is fresh (age <= ``max_age_s``) and
+    carries one. Stale or missing telemetry leaves the census entry
+    exactly as it was \u2014 placement then behaves as it did before
+    live telemetry existed.
+    """
+    if not telemetry:
+        return {name: dict(info) for name, info in census.items()}
+    now = time.time() if now is None else now
+    merged: dict[str, dict[str, Any]] = {}
+    for name, info in census.items():
+        entry = dict(info)
+        record = telemetry.get(name)
+        if isinstance(record, dict):
+            ts = record.get("ts")
+            if isinstance(ts, (int, float)) and now - float(ts) <= max_age_s:
+                live = dict(record)
+                live["age_s"] = round(now - float(ts), 1)
+                entry["live"] = live
+                load1 = record.get("load1")
+                if isinstance(load1, (int, float)):
+                    metrics = dict(entry.get("metrics") or {})
+                    metrics["cpu_load"] = float(load1)
+                    entry["metrics"] = metrics
+        merged[name] = entry
+    return merged
+
+
 def choose_node(
     census: dict[str, dict[str, Any]],
     healthy: list[str],
@@ -73,19 +138,42 @@ def choose_node(
     min_cores: int = 0,
     min_ram_mib: int = 0,
     require_gpu: bool = False,
+    telemetry: dict[str, dict[str, Any]] | None = None,
+    job_class: str = "firm",
+    spare_max_load_per_core: float | None = None,
+    now: float | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Pick the placement node from census facts, never a name.
 
     Eligible = healthy runner + census entry meeting the declared
-    core/RAM floors (+ an advertised GPU when required). Among
-    eligible nodes the lowest live load-per-core wins; ties break
-    toward more cores, then name, so placement is deterministic for
-    a given census snapshot.
+    core/RAM floors (+ an advertised GPU when required) + census
+    ``node_policy`` allowing the job's class. Among eligible nodes
+    the lowest live load-per-core wins; ties break toward more
+    cores, then name, so placement is deterministic for a given
+    snapshot. Load is live telemetry load1 when fresh (see
+    :func:`merge_live_telemetry`), else the census snapshot.
+
+    A ``spare`` job additionally requires fresh live telemetry on
+    the node showing load-per-core strictly below
+    ``spare_max_load_per_core`` (default
+    :data:`DEFAULT_SPARE_MAX_LOAD_PER_CORE`): donated capacity is
+    only claimed on evidence, never on a stale census.
     """
+    if job_class not in ("firm", "spare"):
+        raise FleetPlacementError(
+            f"fleet placement failed: unknown job class {job_class!r} "
+            "(known: 'firm', 'spare')"
+        )
+    ceiling = (
+        DEFAULT_SPARE_MAX_LOAD_PER_CORE
+        if spare_max_load_per_core is None
+        else float(spare_max_load_per_core)
+    )
+    merged = merge_live_telemetry(census, telemetry, now=now)
     eligible: list[tuple[float, int, str, dict[str, Any]]] = []
     rejected: list[str] = []
     for name in healthy:
-        info = census.get(name)
+        info = merged.get(name)
         if info is None:
             rejected.append(f"{name}: healthy but absent from census")
             continue
@@ -100,13 +188,44 @@ def choose_node(
         if require_gpu and not info.get("gpu"):
             rejected.append(f"{name}: no GPU advertised in census")
             continue
+        policy = info.get("node_policy") or "firm"
+        if policy == "none":
+            rejected.append(f"{name}: node_policy=none (donor opted out)")
+            continue
+        if policy == "spare-only" and job_class != "spare":
+            rejected.append(
+                f"{name}: node_policy=spare-only rejects class "
+                f"{job_class!r}")
+            continue
+        if policy not in ("firm", "spare-only"):
+            rejected.append(f"{name}: unknown node_policy {policy!r}")
+            continue
+        if job_class == "spare":
+            live = info.get("live")
+            if not live:
+                rejected.append(
+                    f"{name}: spare requires fresh telemetry; "
+                    "no fresh telemetry for this node")
+                continue
+            load1 = live.get("load1")
+            if not isinstance(load1, (int, float)) or not cores:
+                rejected.append(
+                    f"{name}: spare requires live load1; telemetry "
+                    "carries none")
+                continue
+            live_lpc = float(load1) / float(cores)
+            if live_lpc >= ceiling:
+                rejected.append(
+                    f"{name}: spare ceiling exceeded: live "
+                    f"load-per-core {live_lpc:.3f} >= {ceiling}")
+                continue
         eligible.append((_load_per_core(info), -cores, name, info))
     if not eligible:
         detail = "; ".join(rejected) if rejected else "no healthy runners"
         raise FleetPlacementError(
             "fleet placement failed: no eligible node "
             f"(min_cores={min_cores}, min_ram_mib={min_ram_mib}, "
-            f"require_gpu={require_gpu}): {detail}"
+            f"require_gpu={require_gpu}, class={job_class}): {detail}"
         )
     eligible.sort(key=lambda item: (item[0], item[1], item[2]))
     _load, _neg_cores, name, info = eligible[0]
@@ -116,6 +235,31 @@ def choose_node(
 def _sanitize_run_id(raw: str) -> str:
     cleaned = _NAME.sub("-", raw).strip("-._")
     return cleaned or "fleet-run"
+
+
+
+def _placement_config(config: dict[str, Any]) -> tuple[str, float | None]:
+    """Normalise the spare-class declaration from a node's config.
+
+    Accepts ``job_class`` / ``class`` keys, a nested ``placement``
+    dict (the spec shape), and ``spare_max_load_per_core`` /
+    ``spare: {"max_load_per_core": ...}``. Returns (job_class,
+    ceiling-or-None); None ceiling means the placement default.
+    """
+    placement = config.get("placement") or {}
+    if not isinstance(placement, dict):
+        placement = {}
+    job_class = str(
+        config.get("job_class") or config.get("class")
+        or placement.get("class") or "firm"
+    )
+    spare = config.get("spare") or placement.get("spare") or {}
+    if not isinstance(spare, dict):
+        spare = {}
+    ceiling = config.get("spare_max_load_per_core")
+    if ceiling is None:
+        ceiling = spare.get("max_load_per_core")
+    return job_class, (float(ceiling) if ceiling is not None else None)
 
 
 class FleetClaw:
@@ -139,7 +283,9 @@ class FleetClaw:
         measurement — not an exception path — decides the node."""
         config = dict(inputs.get("fleet") or {})
         for key in ("argv", "env", "input_files", "outputs",
-                    "min_cores", "min_ram_mib", "require_gpu", "run_id"):
+                    "min_cores", "min_ram_mib", "require_gpu", "run_id",
+                    "job_class", "class", "placement", "spare",
+                    "spare_max_load_per_core"):
             if key in inputs and key not in config:
                 config[key] = inputs[key]
         workdir = Path(str(inputs.get("workdir") or "."))
@@ -150,6 +296,7 @@ class FleetClaw:
             str(config.get("run_id") or inputs.get("run_id")
                 or f"fleet-{node_id}-{int(time.time())}")
         )
+        job_class, spare_ceiling = _placement_config(config)
         return self._execute(
             run_id=run_id,
             node_id=node_id,
@@ -160,6 +307,8 @@ class FleetClaw:
             min_cores=int(config.get("min_cores") or 0),
             min_ram_mib=int(config.get("min_ram_mib") or 0),
             require_gpu=bool(config.get("require_gpu")),
+            job_class=job_class,
+            spare_max_load_per_core=spare_ceiling,
             timeout_s=timeout_s,
             workdir=workdir,
             search_dirs=[workdir] + ([Path(str(run_dir))] if run_dir else []),
@@ -183,10 +332,13 @@ class FleetClaw:
         inputs = dict(getattr(node, "inputs", None) or {})
         config = dict(inputs.get("fleet") or {})
         for key in ("argv", "env", "input_files",
-                    "min_cores", "min_ram_mib", "require_gpu"):
+                    "min_cores", "min_ram_mib", "require_gpu",
+                    "job_class", "class", "placement", "spare",
+                    "spare_max_load_per_core"):
             if key in inputs and key not in config:
                 config[key] = inputs[key]
         workdir_path = Path(workdir)
+        job_class, spare_ceiling = _placement_config(config)
         return self._execute(
             run_id=_sanitize_run_id(run_id),
             node_id=str(getattr(node, "id", "node")),
@@ -197,6 +349,8 @@ class FleetClaw:
             min_cores=int(config.get("min_cores") or 0),
             min_ram_mib=int(config.get("min_ram_mib") or 0),
             require_gpu=bool(config.get("require_gpu")),
+            job_class=job_class,
+            spare_max_load_per_core=spare_ceiling,
             timeout_s=float(
                 timeout_s
                 or getattr(node, "timeout_s", None)
@@ -220,7 +374,9 @@ class FleetClaw:
         min_cores: int,
         min_ram_mib: int,
         require_gpu: bool,
-        timeout_s: float,
+        job_class: str = "firm",
+        spare_max_load_per_core: float | None = None,
+        timeout_s: float = 3600.0,
         workdir: Path,
         search_dirs: list[Path],
     ) -> dict[str, Any]:
@@ -240,6 +396,7 @@ class FleetClaw:
 
         census = self._dispatcher.load_census()
         healthy = self._dispatcher.healthy_nodes(self._healthy_max_age_s)
+        telemetry = self._dispatcher.load_telemetry()
         try:
             node_name, info = choose_node(
                 census,
@@ -247,17 +404,40 @@ class FleetClaw:
                 min_cores=min_cores,
                 min_ram_mib=min_ram_mib,
                 require_gpu=require_gpu,
+                telemetry=telemetry,
+                job_class=job_class,
+                spare_max_load_per_core=spare_max_load_per_core,
             )
         except FleetPlacementError as exc:
             lineage["healthy_nodes"] = healthy
             return self._failure(lineage, str(exc))
         lineage["node"] = node_name
+        live = info.get("live") or {}
         lineage["placement"] = {
             "cores": info.get("cores"),
             "ram_mib": info.get("ram_mib"),
             "cpu_load": (info.get("metrics") or {}).get("cpu_load"),
             "healthy_nodes": healthy,
+            "class": job_class,
+            "node_policy": info.get("node_policy") or "firm",
+            "live_load1": live.get("load1"),
+            "live_cpu_busy_pct": live.get("cpu_busy_pct"),
+            "telemetry_age_s": live.get("age_s"),
         }
+        placement_spec = None
+        if job_class == "spare":
+            placement_spec = {
+                "kind": "single",
+                "class": "spare",
+                "spare": {
+                    "max_load_per_core": (
+                        spare_max_load_per_core
+                        if spare_max_load_per_core is not None
+                        else DEFAULT_SPARE_MAX_LOAD_PER_CORE
+                    ),
+                    "yield": "kill",
+                },
+            }
 
         try:
             job_id = self._dispatcher.submit(
@@ -267,6 +447,7 @@ class FleetClaw:
                 env={str(k): str(v) for k, v in env.items()},
                 inputs_tar=build_inputs_tar(files) if files else None,
                 timeout_s=timeout_s,
+                placement=placement_spec,
             )
         except FleetJobsError as exc:
             return self._failure(lineage, str(exc))
@@ -313,6 +494,14 @@ class FleetClaw:
                 lineage, f"fleet runner on {node_name} failed: {detail}"
             )
 
+        if result.get("yielded"):
+            lineage["yielded"] = True
+            return self._failure(
+                lineage,
+                f"fleet spare job {job_id} yielded on {node_name}: "
+                "donor load reached the declared ceiling and the "
+                "runner killed it (result carries yielded=true)",
+            )
         exit_code = result.get("exit_code")
         record: dict[str, Any] = {
             "exit_code": exit_code,
