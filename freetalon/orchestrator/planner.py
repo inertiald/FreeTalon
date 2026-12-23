@@ -11606,6 +11606,255 @@ def _complete_suite_gate_depends_on(
     ]
 
 
+_UNITTEST_MODULE_MESSAGE_RE = re.compile(r'no module "([^"]+)" exists')
+
+
+def _dict_node_plan_view(node: dict[str, Any]) -> PlanNode | None:
+    """A raw node dict as the minimal PlanNode the validators judge.
+
+    The delta caller works on raw node dicts (a rejected candidate
+    never survived parse, so no PlanNodes exist); this adapter
+    builds the view _node_write_target reads -- the same fields
+    _dict_node_written_paths builds for _node_written_paths. A
+    dict too malformed to judge views as None and writes nothing.
+    """
+    if not isinstance(node, dict):
+        return None
+    inputs = node.get("inputs")
+    outputs = node.get("outputs")
+    try:
+        return PlanNode(
+            id=str(node.get("id") or "node"),
+            objective=str(node.get("objective") or "objective"),
+            assigned_claw=str(node.get("assigned_claw") or ""),
+            inputs=inputs if isinstance(inputs, dict) else {},
+            outputs=(
+                [str(item) for item in outputs]
+                if isinstance(outputs, list)
+                else []
+            ),
+        )
+    except Exception:
+        return None
+
+
+def _rewrite_unittest_module_arg(
+    command: str, bad_module: str, replacement: str
+) -> str | None:
+    """A command with one unittest module argument rewritten.
+
+    Only the argument tokens of ``-m unittest`` invocations are
+    eligible, judged exactly as _unittest_module_args judges them
+    (valueless flags skipped, ``-k``'s value skipped, a relative
+    path-style argument judged in dotted form); every token whose
+    judged form is ``bad_module`` is replaced by ``replacement``
+    in dotted form. Segments the rewrite does not touch survive
+    byte-identically, separators included; a touched segment is
+    rebuilt from its tokens. Returns None when no invocation in
+    the command names the bad module -- the caller then leaves
+    the command byte-unchanged.
+    """
+    parts = re.split(r"(&&|\|\||;)", command)
+    segments = parts[0::2]
+    separators = parts[1::2]
+    rewritten_segments: list[str] = []
+    replacements = 0
+    for segment in segments:
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            rewritten_segments.append(segment)
+            continue
+        changed = False
+        for pos, token in enumerate(tokens):
+            if token != "unittest" or pos == 0 or tokens[pos - 1] != "-m":
+                continue
+            rest = tokens[pos + 1 :]
+            if rest and rest[0] == "discover":
+                break
+            skip_next = False
+            for offset, arg in enumerate(rest):
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg in _UNITTEST_VALUE_FLAGS:
+                    skip_next = True
+                    continue
+                if arg.startswith("-"):
+                    continue
+                judged = arg
+                if "/" in arg:
+                    if arg.startswith("/") or not arg.endswith(".py"):
+                        continue
+                    judged = (
+                        arg.removeprefix("./")
+                        .removesuffix(".py")
+                        .replace("/", ".")
+                    )
+                if judged == bad_module:
+                    tokens[pos + 1 + offset] = replacement
+                    replacements += 1
+                    changed = True
+            break
+        rewritten_segments.append(
+            shlex.join(tokens) if changed else segment
+        )
+    if not replacements:
+        return None
+    result = rewritten_segments[0]
+    for index, segment in enumerate(rewritten_segments[1:]):
+        result += separators[index] + segment
+    return result
+
+
+def _complete_unittest_module_delta(
+    nodes: list[dict[str, Any]],
+    error_records: Collection,
+    repo_root: str | Path | None = None,
+    index: Any | None = None,
+    extra_written: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Deterministically complete a sole unittest_module delta.
+
+    Unittest-module delta completion (2026-12-23, run-104
+    diagnosis): at d2ee4ee, Task B run 104's skeleton was rejected
+    3/3 attempts with exactly one error, code unittest_module, on
+    step_5 -- the plan wrote tests/test_change_request.py
+    (step_4) but step_5 ran "./.venv/bin/python -m unittest -v
+    tests.test_notes_change_request", an invented module. The
+    rejection text itself names the grounded replacement ("the
+    plan's own test file is run as \\"python -m unittest
+    tests.test_change_request\\""), yet both delta repairs
+    refilled step_5's command byte-identically and the stall
+    detector -- correctly -- closed the call in 67.3s with zero
+    execution. This completion is the deterministic inverse for
+    exactly that shape, of the same family as
+    _complete_suite_gate_depends_on: when the candidate's SOLE
+    rejection is unittest_module on a bash/shell_exec node's own
+    command, and the plan's declared writes identify exactly one
+    grounded replacement module (the validator's own steering
+    computation: the plan's single declared test_*.py file, in
+    dotted form), rewrite that node's module argument to the
+    replacement instead of leaving the merged delta to re-fail
+    on a field no delta reply was ever going to change.
+
+    Every other shape stands unchanged and returns no records: a
+    multi-error rejection, a non-unittest_module rejection, a
+    rejection whose named module is not among the flagged node's
+    own-command arguments (a criterion command's module, a
+    discovery start directory), zero or multiple grounded
+    replacements among the plan's declared test files, and a
+    command that already names the grounded module. The
+    stagnation limit is NOT raised and the S1 widening is NOT
+    reverted: the detector was right about the stall; this
+    removes the dead repair loop it was detecting. Mutates the
+    flagged dict in place and returns one record per completion,
+    so the transform is recorded, never silent. The caller gates
+    this behind FREETALON_LOCALIZED_RECOVERY_ENABLED (the delta
+    path itself only exists flag-on); flag off, nothing consults
+    it.
+    """
+    records = list(error_records or [])
+    if len(records) != 1:
+        return []
+    record = records[0]
+    if isinstance(record, dict):
+        code = record.get("code")
+        node_id = record.get("node_id")
+        message = record.get("message")
+    else:
+        code = getattr(record, "code", None)
+        node_id = getattr(record, "node_id", None)
+        message = getattr(record, "message", "")
+    if code != "unittest_module":
+        return []
+    if not node_id:
+        node_id = validator_node_id_from_message(str(message or ""))
+    if not node_id:
+        return []
+    target: dict[str, Any] | None = None
+    for node in nodes or []:
+        if isinstance(node, dict) and str(node.get("id")) == str(node_id):
+            target = node
+            break
+    if target is None:
+        return []
+    if (target.get("assigned_claw") or "") not in ("bash", "shell_exec"):
+        return []
+    inputs = target.get("inputs")
+    if not isinstance(inputs, dict):
+        return []
+    command_key = "command" if inputs.get("command") else "cmd"
+    command = inputs.get(command_key)
+    if not isinstance(command, str) or not command.strip():
+        return []
+    root = index.root if index is not None else resolve_repo_root(repo_root)
+    if root is None:
+        return []
+    root_path = Path(root)
+    declared: set[str] = set()
+    for node in nodes or []:
+        view = _dict_node_plan_view(node)
+        if view is None:
+            continue
+        write_target = _node_write_target(view)
+        if write_target:
+            declared.add(_declared_rel_path(write_target, root_path))
+    for path in extra_written or ():
+        if isinstance(path, str) and path:
+            declared.add(_declared_rel_path(path, root_path))
+    # The validator's own steering computation, recomputed from
+    # the candidate's declared writes: the plan's test files in
+    # dotted form. Exactly one is a grounded replacement; zero or
+    # several identify none, and the model repair path stands.
+    test_modules = sorted(
+        dotted
+        for dotted in (
+            _dotted_module_for_path(path)
+            for path in declared
+            if path.rsplit("/", 1)[-1].startswith("test_")
+        )
+        if dotted
+    )
+    if len(test_modules) != 1:
+        return []
+    replacement = test_modules[0]
+    bad_modules = {
+        module
+        for module in _unittest_module_args(command)
+        if not _module_resolves(module, root_path, declared)
+    }
+    # The recorded rejection names the module it judged; when it
+    # does, only that module is this completion's business -- an
+    # unjudged out-of-tree argument that also fails to resolve is
+    # not, and a record whose named module is no longer among the
+    # command's unresolvable arguments is stale for this command.
+    named = _UNITTEST_MODULE_MESSAGE_RE.search(str(message or ""))
+    if named:
+        if named.group(1) not in bad_modules:
+            return []
+        bad_modules = {named.group(1)}
+    if len(bad_modules) != 1:
+        return []
+    bad_module = next(iter(bad_modules))
+    if bad_module == replacement:
+        return []
+    rewritten = _rewrite_unittest_module_arg(
+        command, bad_module, replacement
+    )
+    if rewritten is None or rewritten == command:
+        return []
+    inputs[command_key] = rewritten
+    return [
+        {
+            "node": str(node_id),
+            "from_command": command,
+            "module": bad_module,
+            "replacement": replacement,
+            "command": rewritten,
+        }
+    ]
+
 def _restamp_suite_relocations(
     nodes: list[PlanNode],
     prior_records: Collection[dict[str, Any]],
@@ -18005,6 +18254,11 @@ def _call_llm_with_repair(
     # instead of inferring it outcome-side. Flag off, the delta
     # path never runs and nothing is stamped.
     suite_gate_completion_counts = {"fired": 0, "not_fired": 0}
+    # Unittest-module completion engagement counter (2026-12-23):
+    # the _complete_unittest_module_delta callsite below records
+    # each consultation the same way, stamped beside
+    # suite_gate_completions so a smoke reads both in one place.
+    unittest_module_completion_counts = {"fired": 0, "not_fired": 0}
     if recovery_ledger is not None:
         if _run_budget is not None:
             if _run_budget.delta_accounting is None:
@@ -18218,6 +18472,34 @@ def _call_llm_with_repair(
                         )
                     else:
                         suite_gate_completion_counts["not_fired"] += 1
+                    # Unittest-module delta completion
+                    # (2026-12-23, run-104 diagnosis): when the
+                    # rejection that armed this delta was SOLELY
+                    # unittest_module and the validator identified
+                    # exactly one grounded replacement module,
+                    # rewrite the merged node's module argument
+                    # deterministically (see
+                    # _complete_unittest_module_delta) before
+                    # revalidation -- for this shape the delta
+                    # reply's fillable command field is refilled
+                    # byte-identically, which is what stalled
+                    # run 104. Any other rejection shape leaves
+                    # the merged plan byte-identical.
+                    _unittest_completion_records = (
+                        _complete_unittest_module_delta(
+                            _merged,
+                            _suite_records,
+                            repo_root=repo_root,
+                        )
+                    )
+                    if _unittest_completion_records:
+                        unittest_module_completion_counts[
+                            "fired"
+                        ] += len(_unittest_completion_records)
+                    else:
+                        unittest_module_completion_counts[
+                            "not_fired"
+                        ] += 1
                     response_text = json.dumps(
                         {"nodes": _merged, "metadata": {}}
                     )
@@ -18399,6 +18681,14 @@ def _call_llm_with_repair(
             ):
                 metadata["suite_gate_completions"] = dict(
                     suite_gate_completion_counts
+                )
+            metadata.pop("unittest_module_completions", None)
+            if (
+                unittest_module_completion_counts["fired"]
+                or unittest_module_completion_counts["not_fired"]
+            ):
+                metadata["unittest_module_completions"] = dict(
+                    unittest_module_completion_counts
                 )
             if two_pass_totals["calls"]:
                 metadata["two_pass"] = dict(two_pass_totals)
@@ -25238,6 +25528,15 @@ def _replan_from_brief(
         # otherwise leave no counter record at all.
         brief["suite_gate_completions"] = dict(
             metadata["suite_gate_completions"]
+        )
+    if metadata.get("unittest_module_completions"):
+        # Unittest-module delta completion (2026-12-23): the
+        # counter rides back on the same write-back channel as
+        # suite_gate_completions, for the same reason -- the loop
+        # accumulates it into run_state cumulatively across
+        # re-plan calls.
+        brief["unittest_module_completions"] = dict(
+            metadata["unittest_module_completions"]
         )
     if clauses:
         # Campaign build #7: the accepted delta's declared
