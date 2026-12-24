@@ -15,6 +15,7 @@ from pathlib import Path
 from freetalon.orchestrator.intake import LLMSettings
 from freetalon.orchestrator.tool_loop import (
     REPO_INDEX_MAX_CHARS,
+    SYSTEM_PROMPT,
     TOOL_DEFINITIONS,
     ToolLoopConfig,
     ToolLoopRunner,
@@ -234,6 +235,106 @@ class ToolLoopMechanicsTest(unittest.TestCase):
             or "still no file has been written" in n["note"]
         ]
         self.assertEqual(write_nudge_turns, [8, 12])
+
+    def test_repeat_run_refused_until_write(self):
+        # Run 52 issued one identical grep 39 times (turns 22-60).
+        grep = {"commands": ["grep -rln test_thing tests/ || true"]}
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("run_commands", grep)]},
+            {"content": "", "tool_calls": [_call("run_commands", grep)]},
+            {"content": "", "tool_calls": [_call("run_commands", grep)]},
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/thing.py",
+                "old_text": "x = 1", "new_text": "x = 2"})]},
+            {"content": "", "tool_calls": [_call("run_commands", grep)]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        result = self._runner(turns).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        # Both repeats refused; the post-edit re-run executed.
+        self.assertEqual(s["refusal_count"], 2)
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["repeat_run", "repeat_run"])
+        self.assertEqual(s["edit_file_uses"], 1)
+        # A grep mentioning a test file is not a test execution.
+        self.assertEqual(s["test_executions"], 0)
+        trace = [json.loads(line) for line in
+                 (self.root / "trace.jsonl").read_text().splitlines()]
+        self.assertEqual(
+            [e["kind"] for e in trace if e["event"] == "refusal"],
+            ["repeat_run", "repeat_run"])
+
+    def test_streak_nudge_and_exploration_refusal(self):
+        # Run 50 drifted ~26 turns through sed/grep after its last
+        # write. Streak nudge at 3, exploration refusal at 5 (test
+        # config); test commands still run; an edit re-opens things.
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "tests" / "test_thing.py").write_text(
+            "import unittest\n\nclass T(unittest.TestCase):\n"
+            "    def test_ok(self):\n        self.assertTrue(True)\n")
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+        ] + [
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": [f"echo explore{i}"]})]}
+            for i in range(5)
+        ] + [
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest tests.test_thing"]})]},
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/thing.py",
+                "old_text": "x = 1", "new_text": "x = 2"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["echo explore-again"]})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        result = self._runner(turns, config=ToolLoopConfig(
+            streak_nudge_turns=3, streak_refuse_turns=5,
+            endgame_turn=10_000)).run()
+        s = result.summary
+        notes = " ".join(n["note"] for n in s["nudges_fired"])
+        self.assertIn("turns since your last edit", notes)
+        self.assertIn("freetalon/thing.py", notes)
+        # Turns 2-5 explore (streak 1-4), turn 6 streak 5 refused;
+        # the test run at turn 7 executed; post-edit echo executed.
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["exploration"])
+        self.assertEqual(s["test_executions"], 1)
+        self.assertEqual(s["max_no_write_streak"], 6)
+        self.assertEqual(result.model_terminal, "submit")
+
+    def test_endgame_refusal_and_nudge(self):
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["echo a"]})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["echo b"]})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["echo c"]})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "partial"})]},
+        ]
+        result = self._runner(turns, config=ToolLoopConfig(
+            streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+            endgame_turn=4)).run()
+        s = result.summary
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["exploration"])
+        notes = " ".join(n["note"] for n in s["nudges_fired"])
+        self.assertIn("endgame", notes)
+        self.assertIn("partial checks", notes)
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertIn("grading tests are not in this worktree",
+                      SYSTEM_PROMPT)
 
     def test_turn_budget_terminal(self):
         turns = [

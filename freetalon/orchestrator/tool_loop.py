@@ -91,6 +91,12 @@ Rules:
 - Only run test modules you have confirmed exist (search or ls
   first). If a command reports ModuleNotFound, correct the module
   name from the filesystem instead of retrying the same command.
+  The grading tests are not in this worktree; do not search for
+  them. Verify against the specification by writing and running
+  your own tests.
+- Repeating an identical command without editing a file in between
+  is refused by the machinery, as is prolonged exploration after
+  your first write. The productive cycle is edit, test, edit.
 - Keep commands non-interactive and inside the worktree. No network,
   no package installs, no sudo.
 - Do not restate the specification back. Act.
@@ -216,6 +222,13 @@ class ToolLoopConfig:
     num_ctx: int = NUM_CTX
     num_predict: int = NUM_PREDICT
     read_run_max_bytes: int = READ_RUN_MAX_BYTES
+    # Revision-behavior machinery (rotation 50-53 evidence): after the
+    # first write, a no-write streak first nudges, then refuses
+    # non-test exploration commands; the endgame turn applies the
+    # same refusal regardless of streak. Test commands always run.
+    streak_nudge_turns: int = 8
+    streak_refuse_turns: int = 14
+    endgame_turn: int = 50
 
 
 @dataclass
@@ -253,8 +266,16 @@ _DENY_PATTERNS = [
     re.compile(r">\s*/(etc|usr|var|boot|sys|proc)/"),
 ]
 
+# A test execution is a runner invocation, not any command that
+# mentions a test file: run 52's stamp read 46 "test executions"
+# because its repeated `grep -rln "test_logstream" tests/` matched
+# the old bare test_\w+\.py alternative. Tightened so the stamp and
+# the exploration-refusal gate both mean the same real thing.
 _TEST_COMMAND_RE = re.compile(
-    r"(-m\s+(unittest|pytest)\b|\bpytest\b|unittest\s+discover|run_tests|test_\w+\.py)"
+    r"(-m\s+(unittest|pytest)\b"
+    r"|(^|[;&|]\s*)(pytest|py\.test)\b"
+    r"|unittest\s+discover"
+    r"|\bpython3?\s+(\S*/)?test_\w+\.py\b)"
 )
 _MODULE_ARG_RE = re.compile(r"-m\s+([\w.]+)")
 _UNITTEST_TARGET_RE = re.compile(
@@ -346,6 +367,17 @@ class ToolLoopRunner:
         self._nudged_commands: set[str] = set()
         self._no_write_nudge_stages: set[int] = set()
         self._read_bytes_total = 0
+        # Revision-behavior state (rotation 50-53): run 52 issued one
+        # identical grep 39 times; run 50 drifted ~26 turns paging
+        # unrelated source through run_commands after its last write.
+        # Advisory nudges did not break either shape; refusals do.
+        self._last_write_turn: int | None = None
+        self._last_run_hash: str | None = None
+        self._write_since_run: bool = True
+        self.refusals: list[dict[str, Any]] = []
+        self._streak_nudged_episodes: set[int] = set()
+        self._endgame_nudged: bool = False
+        self._max_no_write_streak: int = 0
         self._activity: list[str] = []
         self._files_read: dict[str, str] = {}
         self._files_written: dict[str, dict[str, Any]] = {}
@@ -723,6 +755,8 @@ class ToolLoopRunner:
         }
         if self.first_write_turn is None:
             self.first_write_turn = self.turn
+        self._last_write_turn = self.turn
+        self._write_since_run = True
 
     def _tool_write(self, args: dict[str, Any]) -> str:
         raw = str(args.get("path", ""))
@@ -803,10 +837,73 @@ class ToolLoopRunner:
         # worktree) are judged invented when the submodule is absent.
         return not (self.worktree / top).is_dir()
 
+    def _no_write_streak(self) -> int | None:
+        """Turns since the last write/edit; None before the first write."""
+        if self._last_write_turn is None:
+            return None
+        streak = self.turn - self._last_write_turn
+        self._max_no_write_streak = max(self._max_no_write_streak, streak)
+        return streak
+
+    def _refuse(self, kind: str, message: str) -> tuple[str, list[int]]:
+        self.refusals.append({"turn": self.turn, "kind": kind})
+        self._trace("refusal", kind=kind)
+        return message, [126]
+
     def _tool_run(self, args: dict[str, Any]) -> tuple[str, list[int]]:
         commands = args.get("commands") or []
         if isinstance(commands, str):
             commands = [commands]
+        commands = [str(c) for c in commands]
+        run_hash = hashlib.sha256(
+            json.dumps(commands).encode()
+        ).hexdigest()
+        # Repetition refusal: an identical run_commands call with no
+        # intervening write/edit cannot produce new information
+        # (run 52: one grep issued 39 times, turns 22-60). Refusal
+        # does not reset the tracker, so further repeats refuse too;
+        # any write/edit re-arms the command.
+        if run_hash == self._last_run_hash and not self._write_since_run:
+            return self._refuse(
+                "repeat_run",
+                "[refused by machinery: identical run_commands call with "
+                "no file edited since it last ran -- nothing on disk "
+                "changed, so the result cannot change. Edit a file "
+                "(edit_file/write_file), run a different check, or call "
+                "submit_and_exit / give_up.]",
+            )
+        # Exploration refusal: after a long no-write streak (run 50:
+        # ~26 turns paging unrelated source via sed/grep after its
+        # last write) or in the endgame, non-test commands are
+        # refused. Test commands always run; the productive cycle
+        # is edit, test, edit.
+        streak = self._no_write_streak()
+        exploration_locked = (
+            streak is not None and streak >= self.config.streak_refuse_turns
+        ) or self.turn >= self.config.endgame_turn
+        if exploration_locked and not any(
+            _TEST_COMMAND_RE.search(c) for c in commands
+        ):
+            written = ", ".join(sorted(self._files_written)) or "(none)"
+            return self._refuse(
+                "exploration",
+                f"[refused by machinery: turn {self.turn} of "
+                f"{self.config.max_turns}, "
+                + (
+                    f"{streak} turns since your last edit. "
+                    if streak is not None
+                    else ""
+                )
+                + "Exploration commands are closed for the rest of "
+                "this streak. Files you have written: "
+                f"{written}. Your next call must be edit_file or "
+                "write_file (fix what the tests or specification "
+                "say is wrong), a test execution, or "
+                "submit_and_exit. Submitting with partial checks "
+                "passing beats exhausting the turn budget.]",
+            )
+        self._last_run_hash = run_hash
+        self._write_since_run = False
         outputs: list[str] = []
         exit_codes: list[int] = []
         env = dict(os.environ)
@@ -887,6 +984,35 @@ class ToolLoopRunner:
                     "if details remain uncertain. Do not read, search, or "
                     "list files again before that write."
                 )
+        # No-write streak nudge (once per streak episode): rotation
+        # 50-53 never converted test output into an edit; name the
+        # written files and the coming refusal while turns remain.
+        streak = self._no_write_streak()
+        if (
+            streak is not None
+            and streak >= self.config.streak_nudge_turns
+            and self._last_write_turn not in self._streak_nudged_episodes
+        ):
+            self._streak_nudged_episodes.add(self._last_write_turn)
+            written = ", ".join(sorted(self._files_written)) or "(none)"
+            notes.append(
+                f"Machinery note: {streak} turns since your last edit "
+                f"(turn {self.turn} of {self.config.max_turns}). Files "
+                f"written: {written}. Convert what you know into an "
+                "edit_file/write_file change now, re-run the tests, or "
+                "submit. At "
+                f"{self.config.streak_refuse_turns} turns without an "
+                "edit, exploration commands will be refused."
+            )
+        if self.turn >= self.config.endgame_turn and not self._endgame_nudged:
+            self._endgame_nudged = True
+            notes.append(
+                f"Machinery note: turn {self.turn} of "
+                f"{self.config.max_turns} -- endgame. Exploration "
+                "commands are refused from here. Edit, run tests, or "
+                "call submit_and_exit; submitting with partial checks "
+                "passing beats exhausting the turn budget."
+            )
         call_hash = hashlib.sha256(
             json.dumps([name, args], sort_keys=True, default=str).encode()
         ).hexdigest()
@@ -1066,6 +1192,11 @@ class ToolLoopRunner:
             "read_bytes_total": self._read_bytes_total,
             "read_budget_bytes": self.config.read_run_max_bytes,
             "nudges_fired": self.nudges_fired,
+            "refusals": self.refusals,
+            "refusal_count": len(self.refusals),
+            "edit_file_uses": self.tool_histogram.get("edit_file", 0),
+            "last_write_turn": self._last_write_turn,
+            "max_no_write_streak": self._max_no_write_streak,
             "files_read": sorted(self._files_read),
             "files_written": self._files_written,
             "wall_seconds": round(time.time() - self._started, 1),
