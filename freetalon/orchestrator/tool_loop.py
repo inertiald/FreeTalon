@@ -1,0 +1,950 @@
+"""Agentic tool-loop harness prototype (QUEUE S, 2026-12-24).
+
+The plan-first harness (planner.py + LoopRunner) asks the model to emit
+a whole plan sight-unseen; its named failure class is invented files
+and test modules -- a model guessing at a filesystem it cannot look
+at. This module is the alternative shape, priced side by side against
+the same exams: the model holds a small fixed tool surface
+(search/read/write/edit/run), reacts to real output turn by turn, and
+signals completion through a terminal tool. Deterministic machinery
+keeps its jobs: tool execution is confined and capped here, and the
+verdict (scorer + judge + gates) stays outside the loop entirely --
+``model_terminal`` records what the model claimed, never what passed.
+
+Context discipline is the centerpiece (clinefix evidence: the loop
+shape works on bms2-s22; context overflow is what killed runs):
+lean system prompt, hard tool-result caps, a pre-send token budgeter
+that never emits a request over the ceiling, and deterministic basic
+compaction (no summarizer model call) preserving goal + a structured
+FILES section + recent turns verbatim.
+
+Additive only: nothing in the plan-first stack is modified or reused
+beyond the intake transport/settings and the repo index.
+"""
+
+from __future__ import annotations
+
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from collections import Counter
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import Any, Callable
+
+from .intake import (
+    LLMSettings,
+    _normalize_base_url,
+    _post_chat_json,
+    _record_transport_metadata,
+    preflight_model_fit,
+)
+from .repo_index import build_repo_index, format_repo_context
+
+# ---------------------------------------------------------------------------
+# Budgets and caps (design section 1.2/1.3 -- all hard, all logged)
+# ---------------------------------------------------------------------------
+
+MAX_TURNS = 60
+WALL_SECONDS = 45 * 60
+NUM_CTX = 24576
+NUM_PREDICT = 4096
+MAX_REQUEST_TOKENS = 20_000  # ceiling vs the 24,576 window
+COMPACT_AT_TOKENS = 16_000
+
+SEARCH_MAX_MATCHES = 50
+SEARCH_MAX_BYTES = 4_096
+READ_FILE_MAX_BYTES = 8_192
+READ_TOTAL_MAX_BYTES = 24_576
+RUN_OUTPUT_MAX_BYTES = 6_144
+RUN_COMMAND_TIMEOUT = 120
+
+TERMINAL_TOOLS = ("submit_and_exit", "give_up")
+
+SYSTEM_PROMPT = """\
+You are a coding agent working inside a git worktree. You have tools:
+search_codebase, read_files, write_file, edit_file, run_commands, and
+the terminal tools submit_and_exit / give_up.
+
+Rules:
+- Look before you write. Read the specification and the existing code
+  with read_files / search_codebase. Never invent a file, module, or
+  API you have not seen; if a read is truncated, read the remaining
+  line ranges before relying on it.
+- Write complete files with write_file; use edit_file for small
+  anchored changes. After writing code, run it: execute the relevant
+  tests with run_commands and react to the real output. A failing
+  test is information -- read it, fix the cause, re-run.
+- Only run test modules you have confirmed exist (search or ls
+  first). If a command reports ModuleNotFound, correct the module
+  name from the filesystem instead of retrying the same command.
+- Keep commands non-interactive and inside the worktree. No network,
+  no package installs, no sudo.
+- Do not restate the specification back. Act.
+- The run is not complete until you call a terminal tool. Call
+  submit_and_exit only after you have run tests that exercise what
+  you built and they pass (or you have honestly reached the limit of
+  what you can fix). Call give_up with a concrete reason if you are
+  stuck. Budget: 60 turns.
+"""
+
+TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_codebase",
+            "description": "Search the worktree for a regex pattern (ripgrep). Returns file:line matches, capped.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string"},
+                    "path": {"type": "string", "description": "Optional subpath inside the worktree."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_files",
+            "description": "Read files inside the worktree. Each file capped at 8KB; pass ranges ([start,end] line pairs, aligned with paths) to read specific line ranges of longer files.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "paths": {"type": "array", "items": {"type": "string"}},
+                    "ranges": {
+                        "type": "array",
+                        "items": {"type": "array", "items": {"type": "integer"}},
+                    },
+                },
+                "required": ["paths"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Write a complete file inside the worktree (creating parent dirs). Python files are compile-checked immediately and the result is returned.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": "Replace an exact old_text occurrence with new_text in a worktree file. On no-match, returns nearest-match context so you can correct your aim.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_commands",
+            "description": "Run shell commands in the worktree (bash, 120s timeout each). Output capped head+tail; exit code always reported.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "commands": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["commands"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "submit_and_exit",
+            "description": "Terminal: claim the goal is complete. The machinery scorer/judge decides the verdict.",
+            "parameters": {
+                "type": "object",
+                "properties": {"summary": {"type": "string"}},
+                "required": ["summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "give_up",
+            "description": "Terminal: honestly report being stuck, with the concrete reason.",
+            "parameters": {
+                "type": "object",
+                "properties": {"reason": {"type": "string"}},
+                "required": ["reason"],
+            },
+        },
+    },
+]
+
+
+@dataclass
+class ToolLoopConfig:
+    max_turns: int = MAX_TURNS
+    wall_seconds: float = WALL_SECONDS
+    max_request_tokens: int = MAX_REQUEST_TOKENS
+    compact_at_tokens: int = COMPACT_AT_TOKENS
+    num_ctx: int = NUM_CTX
+    num_predict: int = NUM_PREDICT
+
+
+@dataclass
+class ToolLoopResult:
+    model_terminal: str  # submit | give_up | budget | wall | error
+    terminal_detail: str
+    turns_used: int
+    summary: dict[str, Any] = field(default_factory=dict)
+
+
+def estimate_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]]) -> int:
+    """Conservative pre-send token estimate for a chat request.
+
+    ~3 chars/token for code-heavy JSON (denser than prose), plus a
+    fixed overhead. The budgeter's job is a hard ceiling, so the
+    estimate errs high: a request it calls 20k is never larger on
+    the wire in any way that matters against a 24,576 window.
+    """
+    blob = json.dumps({"messages": messages, "tools": tools}, default=str)
+    return int(len(blob) / 3.0) + 256
+
+
+# Destructive / egress command denylist for the prototype (design
+# section 2: worktree-confined run_commands; gates.py integration is
+# the product seam, not prototype scope).
+_DENY_PATTERNS = [
+    re.compile(r"\bsudo\b"),
+    re.compile(r"\b(curl|wget|nc|ncat|ssh|scp|sftp|telnet|ftp)\b"),
+    re.compile(r"\b(pip|pip3)\s+install\b"),
+    re.compile(r"\b(apt|apt-get|dnf|yum|pacman|brew)\s+(install|remove|purge)\b"),
+    re.compile(r"\bgit\s+push\b"),
+    re.compile(r"\b(shutdown|reboot|poweroff|halt|mkfs\S*)\b"),
+    re.compile(r"\bdd\b[^|;&]*\bof=/dev/"),
+    re.compile(r"\brm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+|--recursive\s+)(/|~|\.\.|\$HOME)"),
+    re.compile(r">\s*/(etc|usr|var|boot|sys|proc)/"),
+]
+
+_TEST_COMMAND_RE = re.compile(
+    r"(-m\s+(unittest|pytest)\b|\bpytest\b|unittest\s+discover|run_tests|test_\w+\.py)"
+)
+_MODULE_ARG_RE = re.compile(r"-m\s+([\w.]+)")
+_UNITTEST_TARGET_RE = re.compile(
+    r"-m\s+unittest\s+(?!discover\b)((?:[\w.]+\s*)+)"
+)
+
+
+def _command_modules(command: str) -> list[str]:
+    """Dotted modules a command names: ``-m pkg.mod`` plus unittest
+    targets (``-m unittest pkg.test_mod`` -- the invented-module
+    shape that killed plan-first Task C runs)."""
+    modules = [
+        m for m in _MODULE_ARG_RE.findall(command) if m not in ("unittest", "pytest")
+    ]
+    match = _UNITTEST_TARGET_RE.search(command)
+    if match:
+        for token in match.group(1).split():
+            if re.fullmatch(r"[\w.]+", token) and "." in token:
+                modules.append(token)
+    return modules
+
+
+def _cap_head_tail(text: str, cap: int) -> str:
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= cap:
+        return text
+    head = raw[: cap // 2].decode("utf-8", "replace")
+    tail = raw[-(cap // 2) :].decode("utf-8", "replace")
+    return (
+        head
+        + f"\n[... truncated {len(raw) - cap} bytes of output ...]\n"
+        + tail
+    )
+
+
+class ToolLoopRunner:
+    """One tool-loop run against a worktree.
+
+    ``chat_fn`` is the model transport seam: called with
+    (messages, tools, settings) and returns the assistant message
+    dict ({content, tool_calls}). The default transport is Ollama
+    native function calling via the intake client; tests inject a
+    scripted stub (the CPU-only mechanics test).
+    """
+
+    def __init__(
+        self,
+        worktree: str | Path,
+        goal: str,
+        *,
+        settings: LLMSettings | None = None,
+        chat_fn: Callable[..., dict[str, Any]] | None = None,
+        trace_path: str | Path | None = None,
+        audit_logger: Any | None = None,
+        config: ToolLoopConfig | None = None,
+    ) -> None:
+        self.worktree = Path(worktree).resolve()
+        self.goal = goal
+        self.config = config or ToolLoopConfig()
+        base = settings or LLMSettings.from_env()
+        self.settings = replace(
+            base,
+            num_ctx=self.config.num_ctx,
+            num_predict=self.config.num_predict,
+            format_mode="unconstrained",
+        )
+        self.chat_fn = chat_fn or self._ollama_chat
+        self.trace_path = Path(trace_path) if trace_path else None
+        self.audit_logger = audit_logger
+
+        self.messages: list[dict[str, Any]] = []
+        self.turn = 0
+        self._started = 0.0
+        self._preflight_done = False
+
+        # Instrumentation (design section 4.3 -- criteria judged from
+        # these stamps, not narrative).
+        self.tool_histogram: Counter[str] = Counter()
+        self.first_write_turn: int | None = None
+        self.test_executions = 0
+        self.invented_module_events: list[dict[str, Any]] = []
+        self.peak_request_tokens = 0
+        self.request_token_estimates: list[int] = []
+        self.compaction_count = 0
+        self.nudges_fired: list[dict[str, Any]] = []
+        self._call_hash_counts: Counter[str] = Counter()
+        self._nudged_hashes: set[str] = set()
+        self._failed_command_counts: Counter[str] = Counter()
+        self._nudged_commands: set[str] = set()
+        self._no_write_nudged = False
+        self._activity: list[str] = []
+        self._files_read: dict[str, str] = {}
+        self._files_written: dict[str, dict[str, Any]] = {}
+
+    # -- transport -----------------------------------------------------
+
+    def _ollama_chat(self, messages, tools, settings) -> dict[str, Any]:
+        if not self._preflight_done:
+            preflight_model_fit(settings)
+            self._preflight_done = True
+        payload: dict[str, Any] = {
+            "model": settings.model,
+            "stream": False,
+            "messages": messages,
+            "tools": tools,
+            "options": {
+                "temperature": settings.temperature,
+                "num_ctx": settings.num_ctx or NUM_CTX,
+                "num_predict": settings.num_predict or NUM_PREDICT,
+            },
+        }
+        if settings.think is not None:
+            payload["think"] = settings.think
+        response = _post_chat_json(
+            f"{_normalize_base_url(settings.base_url)}/api/chat",
+            payload,
+            timeout_seconds=settings.timeout_seconds,
+        )
+        _record_transport_metadata(response)
+        message = response.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError("Ollama response did not include a message object.")
+        return message
+
+    # -- trace / audit --------------------------------------------------
+
+    def _trace(self, event: str, **fields: Any) -> None:
+        entry = {"ts": time.time(), "turn": self.turn, "event": event, **fields}
+        if self.trace_path is not None:
+            self.trace_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.trace_path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(entry, default=str) + "\n")
+        if self.audit_logger is not None:
+            try:
+                self.audit_logger.log(f"tool_loop.{event}", **fields)
+            except Exception:
+                pass
+
+    # -- context ---------------------------------------------------------
+
+    def _opening_messages(self) -> list[dict[str, Any]]:
+        try:
+            tree = format_repo_context(build_repo_index(self.worktree))
+        except Exception:
+            tree = "(repo index unavailable; use search_codebase / run_commands ls)"
+        tree = tree[:6_000]
+        user = (
+            f"GOAL:\n{self.goal}\n\n"
+            f"Worktree: {self.worktree}\n\n"
+            f"Compact repo index (capped; look at the real files with tools):\n{tree}"
+        )
+        return [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": user},
+        ]
+
+    def _files_section(self) -> str:
+        lines = ["FILES (recorded operations, preserved across compaction):"]
+        for path in sorted(self._files_read):
+            lines.append(f"- read {path}")
+        for path in sorted(self._files_written):
+            info = self._files_written[path]
+            lines.append(
+                f"- wrote {path} sha256={info['sha256'][:12]} "
+                f"compile={info['compile']} bytes={info['bytes']}"
+            )
+        if len(lines) == 1:
+            lines.append("- (none yet)")
+        return "\n".join(lines)
+
+    def _compact(self, hard: bool = False) -> None:
+        """Deterministic basic compaction (design section 1.4).
+
+        Keeps system + goal verbatim, rebuilds the FILES section and
+        an activity summary, and keeps recent turns verbatim. No
+        summarizer model call.
+        """
+        if len(self.messages) <= 4:
+            return
+        keep = 6 if hard else 12
+        head = self.messages[:2]
+        tail = self.messages[-keep:]
+        # Never start the kept tail on an orphan tool result.
+        while tail and tail[0].get("role") == "tool":
+            tail = tail[1:]
+        if hard:
+            tail = [
+                (
+                    {**m, "content": _cap_head_tail(str(m.get("content", "")), 2_000)}
+                    if m.get("role") == "tool"
+                    else m
+                )
+                for m in tail
+            ]
+        activity = "\n".join(self._activity[-40:])
+        summary_msg = {
+            "role": "user",
+            "content": (
+                "[Context compacted by machinery. Goal above is unchanged.]\n"
+                f"{self._files_section()}\n\nACTIVITY SO FAR:\n{activity}"
+            ),
+        }
+        before = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        self.messages = head + [summary_msg] + tail
+        self.compaction_count += 1
+        after = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        self._trace(
+            "compaction", hard=hard, tokens_before=before, tokens_after=after
+        )
+
+    def _budgeted_messages(self) -> int | None:
+        """Compact until the request fits; None = cannot fit, do not send."""
+        est = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        if est > self.config.compact_at_tokens:
+            self._compact()
+            est = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        if est > self.config.max_request_tokens:
+            self._compact(hard=True)
+            est = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        if est > self.config.max_request_tokens:
+            self._trace("request_over_ceiling", estimate=est)
+            return None
+        return est
+
+    # -- path confinement -------------------------------------------------
+
+    def _resolve_inside(self, raw: str) -> Path | None:
+        candidate = Path(raw)
+        if not candidate.is_absolute():
+            candidate = self.worktree / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            return None
+        if resolved == self.worktree or self.worktree in resolved.parents:
+            return resolved
+        return None
+
+    def _rel(self, path: Path) -> str:
+        try:
+            return str(path.relative_to(self.worktree))
+        except ValueError:
+            return str(path)
+
+    # -- tools -------------------------------------------------------------
+
+    def _tool_search(self, args: dict[str, Any]) -> str:
+        pattern = str(args.get("pattern", ""))
+        if not pattern:
+            return "ERROR: pattern is required"
+        sub = str(args.get("path", "") or "")
+        target = self._resolve_inside(sub) if sub else self.worktree
+        if target is None:
+            return f"ERROR: path escapes the worktree: {sub}"
+        rg = shutil.which("rg")
+        if rg:
+            cmd = [
+                rg, "-n", "--no-heading", "-m", "5",
+                "-g", "!.git", "-g", "!.venv", "-g", "!__pycache__",
+                pattern, str(target),
+            ]
+        else:
+            cmd = ["grep", "-rn", "--exclude-dir=.git", "--exclude-dir=.venv",
+                   pattern, str(target)]
+        try:
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, timeout=30,
+                cwd=self.worktree,
+            )
+        except subprocess.TimeoutExpired:
+            return "ERROR: search timed out after 30s"
+        lines = proc.stdout.splitlines()
+        total = len(lines)
+        lines = lines[:SEARCH_MAX_MATCHES]
+        out = "\n".join(
+            line.replace(str(self.worktree) + "/", "") for line in lines
+        )
+        if total > SEARCH_MAX_MATCHES:
+            out += f"\n[... {total - SEARCH_MAX_MATCHES} more matches truncated ...]"
+        if not out:
+            out = f"(no matches for {pattern!r})"
+        return _cap_head_tail(out, SEARCH_MAX_BYTES)
+
+    def _tool_read(self, args: dict[str, Any]) -> str:
+        paths = args.get("paths") or []
+        if isinstance(paths, str):
+            paths = [paths]
+        ranges = args.get("ranges") or []
+        chunks: list[str] = []
+        total = 0
+        for i, raw in enumerate(paths):
+            resolved = self._resolve_inside(str(raw))
+            if resolved is None:
+                chunks.append(f"=== {raw} ===\nERROR: path escapes the worktree")
+                continue
+            rel = self._rel(resolved)
+            if not resolved.is_file():
+                chunks.append(f"=== {rel} ===\nERROR: no such file")
+                continue
+            try:
+                text = resolved.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                chunks.append(f"=== {rel} ===\nERROR: {exc}")
+                continue
+            self._files_read[rel] = "read"
+            all_lines = text.splitlines()
+            rng = ranges[i] if i < len(ranges) else None
+            if rng and len(rng) == 2:
+                start = max(1, int(rng[0]))
+                end = min(len(all_lines), int(rng[1]))
+                shown = all_lines[start - 1 : end]
+                header = f"=== {rel} lines {start}-{end} of {len(all_lines)} ==="
+                body = "\n".join(
+                    f"{start + j}: {line}" for j, line in enumerate(shown)
+                )
+            else:
+                header = f"=== {rel} ({len(all_lines)} lines) ==="
+                body = "\n".join(
+                    f"{j + 1}: {line}" for j, line in enumerate(all_lines)
+                )
+                if len(body.encode()) > READ_FILE_MAX_BYTES:
+                    body = body.encode()[:READ_FILE_MAX_BYTES].decode(
+                        "utf-8", "replace"
+                    )
+                    shown_lines = body.count("\n") + 1
+                    body += (
+                        f"\n[... truncated at {READ_FILE_MAX_BYTES} bytes; "
+                        f"file has {len(all_lines)} lines; read range "
+                        f"{shown_lines + 1}-{len(all_lines)} for the rest ...]"
+                    )
+            chunk = f"{header}\n{body}"
+            total += len(chunk.encode())
+            if total > READ_TOTAL_MAX_BYTES:
+                chunks.append(
+                    f"=== {rel} ===\n[... omitted: read total cap "
+                    f"{READ_TOTAL_MAX_BYTES} bytes reached; read it in a "
+                    "separate call ...]"
+                )
+                break
+            chunks.append(chunk)
+        return "\n\n".join(chunks) if chunks else "ERROR: no paths given"
+
+    def _compile_check(self, path: Path, content: str) -> str:
+        if path.suffix != ".py":
+            return "n/a"
+        try:
+            compile(content, str(path), "exec")
+            return "ok"
+        except SyntaxError as exc:
+            return f"SYNTAX ERROR line {exc.lineno}: {exc.msg}"
+
+    def _record_write(self, resolved: Path, content: str, compile_status: str) -> None:
+        rel = self._rel(resolved)
+        self._files_written[rel] = {
+            "sha256": hashlib.sha256(content.encode()).hexdigest(),
+            "compile": compile_status,
+            "bytes": len(content.encode()),
+        }
+        if self.first_write_turn is None:
+            self.first_write_turn = self.turn
+
+    def _tool_write(self, args: dict[str, Any]) -> str:
+        raw = str(args.get("path", ""))
+        content = args.get("content")
+        if not raw or not isinstance(content, str):
+            return "ERROR: path and string content are required"
+        resolved = self._resolve_inside(raw)
+        if resolved is None:
+            return f"ERROR: path escapes the worktree: {raw}"
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        resolved.write_text(content, encoding="utf-8")
+        status = self._compile_check(resolved, content)
+        self._record_write(resolved, content, status)
+        return (
+            f"wrote {self._rel(resolved)} ({len(content.encode())} bytes); "
+            f"py_compile: {status}"
+        )
+
+    def _tool_edit(self, args: dict[str, Any]) -> str:
+        raw = str(args.get("path", ""))
+        old = args.get("old_text")
+        new = args.get("new_text")
+        if not raw or not isinstance(old, str) or not isinstance(new, str):
+            return "ERROR: path, old_text and new_text are required"
+        resolved = self._resolve_inside(raw)
+        if resolved is None:
+            return f"ERROR: path escapes the worktree: {raw}"
+        if not resolved.is_file():
+            return f"ERROR: no such file: {self._rel(resolved)}"
+        text = resolved.read_text(encoding="utf-8", errors="replace")
+        count = text.count(old)
+        if count == 0:
+            # Fuzz feedback: nearest-match context, not a bare failure.
+            lines = text.splitlines()
+            probe = old.strip().splitlines()[0] if old.strip() else ""
+            best_i, best_ratio = -1, 0.0
+            for i, line in enumerate(lines):
+                ratio = difflib.SequenceMatcher(None, probe, line.strip()).ratio()
+                if ratio > best_ratio:
+                    best_i, best_ratio = i, ratio
+            if best_i >= 0 and best_ratio > 0.4:
+                lo, hi = max(0, best_i - 3), min(len(lines), best_i + 4)
+                context = "\n".join(
+                    f"{j + 1}: {lines[j]}" for j in range(lo, hi)
+                )
+                return (
+                    f"ERROR: old_text not found in {self._rel(resolved)}. "
+                    f"Nearest match (ratio {best_ratio:.2f}) context:\n{context}\n"
+                    "Re-read the file and anchor on exact text."
+                )
+            return (
+                f"ERROR: old_text not found in {self._rel(resolved)} and no "
+                "near match; re-read the file before editing."
+            )
+        if count > 1:
+            return (
+                f"ERROR: old_text occurs {count} times in "
+                f"{self._rel(resolved)}; include more context to anchor uniquely."
+            )
+        updated = text.replace(old, new, 1)
+        resolved.write_text(updated, encoding="utf-8")
+        status = self._compile_check(resolved, updated)
+        self._record_write(resolved, updated, status)
+        return f"edited {self._rel(resolved)}; py_compile: {status}"
+
+    def _module_exists(self, dotted: str) -> bool:
+        top = dotted.split(".")[0]
+        if top in sys.stdlib_module_names:
+            return True
+        parts = dotted.split(".")
+        candidate = self.worktree.joinpath(*parts)
+        if candidate.with_suffix(".py").is_file():
+            return True
+        if (candidate / "__init__.py").is_file():
+            return True
+        # Installed / venv modules are knowable only by trying; only
+        # project-shaped names (a top-level package dir in the
+        # worktree) are judged invented when the submodule is absent.
+        return not (self.worktree / top).is_dir()
+
+    def _tool_run(self, args: dict[str, Any]) -> tuple[str, list[int]]:
+        commands = args.get("commands") or []
+        if isinstance(commands, str):
+            commands = [commands]
+        outputs: list[str] = []
+        exit_codes: list[int] = []
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.worktree) + os.pathsep + env.get("PYTHONPATH", "")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        for command in commands:
+            command = str(command)
+            denied = next(
+                (p.pattern for p in _DENY_PATTERNS if p.search(command)), None
+            )
+            if denied:
+                outputs.append(
+                    f"$ {command}\n[blocked by machinery denylist: {denied}]"
+                )
+                exit_codes.append(126)
+                continue
+            if _TEST_COMMAND_RE.search(command):
+                self.test_executions += 1
+            for dotted in _command_modules(command):
+                if not self._module_exists(dotted):
+                    self.invented_module_events.append(
+                        {"turn": self.turn, "module": dotted, "command": command}
+                    )
+                    self._trace(
+                        "invented_module", module=dotted, command=command
+                    )
+            remaining = self.config.wall_seconds - (time.time() - self._started)
+            timeout = max(5.0, min(RUN_COMMAND_TIMEOUT, remaining))
+            try:
+                proc = subprocess.run(
+                    ["bash", "-lc", command],
+                    cwd=self.worktree,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                )
+                body = (proc.stdout or "") + (proc.stderr or "")
+                code = proc.returncode
+            except subprocess.TimeoutExpired as exc:
+                body = ((exc.stdout or b"").decode("utf-8", "replace")
+                        if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
+                body += f"\n[command timed out after {timeout:.0f}s]"
+                code = 124
+            if "ModuleNotFoundError" in body or "No module named" in body:
+                self._trace("module_not_found_observed", command=command)
+            if code != 0:
+                self._failed_command_counts[command] += 1
+            exit_codes.append(code)
+            outputs.append(f"$ {command}\n[exit {code}]\n{body.rstrip()}")
+        return _cap_head_tail("\n\n".join(outputs), RUN_OUTPUT_MAX_BYTES), exit_codes
+
+    # -- nudges -------------------------------------------------------------
+
+    def _maybe_nudge(self, name: str, args: dict[str, Any], result: str) -> str | None:
+        notes: list[str] = []
+        if (
+            not self._no_write_nudged
+            and self.turn >= 12
+            and self.first_write_turn is None
+        ):
+            self._no_write_nudged = True
+            notes.append(
+                f"Machinery note: turn {self.turn} of {self.config.max_turns} "
+                "and no file has been written yet. Stop exploring and write "
+                "the first module now; you can revise it after running tests."
+            )
+        call_hash = hashlib.sha256(
+            json.dumps([name, args], sort_keys=True, default=str).encode()
+        ).hexdigest()
+        self._call_hash_counts[call_hash] += 1
+        if self._call_hash_counts[call_hash] >= 3 and call_hash not in self._nudged_hashes:
+            self._nudged_hashes.add(call_hash)
+            notes.append(
+                f"Machinery note: the identical {name} call has now been made "
+                f"{self._call_hash_counts[call_hash]} times. Change approach; "
+                "repeating it will not change the result."
+            )
+        if name == "run_commands":
+            for command in args.get("commands") or []:
+                command = str(command)
+                if (
+                    self._failed_command_counts[command] >= 3
+                    and command not in self._nudged_commands
+                ):
+                    self._nudged_commands.add(command)
+                    notes.append(
+                        "Machinery note: this command has failed 3 times "
+                        f"unchanged: {command!r}. Fix the cause (read the "
+                        "error, check the filesystem) before running it again."
+                    )
+        if not notes:
+            return None
+        note = "\n".join(notes)
+        self.nudges_fired.append({"turn": self.turn, "note": note})
+        self._trace("nudge", note=note)
+        return note
+
+    # -- main loop ------------------------------------------------------------
+
+    def run(self) -> ToolLoopResult:
+        self._started = time.time()
+        self.messages = self._opening_messages()
+        self._trace(
+            "run_start",
+            worktree=str(self.worktree),
+            model=self.settings.model,
+            max_turns=self.config.max_turns,
+        )
+        terminal = "budget"
+        detail = f"turn budget {self.config.max_turns} exhausted"
+        consecutive_no_tool = 0
+
+        for turn in range(1, self.config.max_turns + 1):
+            self.turn = turn
+            if time.time() - self._started > self.config.wall_seconds:
+                terminal, detail = "wall", "wall-clock budget exhausted"
+                break
+            estimate = self._budgeted_messages()
+            if estimate is None:
+                terminal = "error"
+                detail = "request could not be compacted under the token ceiling; not sent"
+                break
+            self.request_token_estimates.append(estimate)
+            self.peak_request_tokens = max(self.peak_request_tokens, estimate)
+            try:
+                message = self.chat_fn(self.messages, TOOL_DEFINITIONS, self.settings)
+            except Exception as exc:  # transport failure ends the run, recorded
+                terminal, detail = "error", f"transport error: {exc}"
+                self._trace("transport_error", error=str(exc))
+                break
+            self._trace(
+                "model_turn",
+                request_tokens_estimate=estimate,
+                content_chars=len(str(message.get("content") or "")),
+                tool_calls=[
+                    (c.get("function") or {}).get("name")
+                    for c in (message.get("tool_calls") or [])
+                ],
+            )
+            tool_calls = message.get("tool_calls") or []
+            # Preserve the assistant turn as returned (content + calls).
+            assistant_msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": message.get("content") or "",
+            }
+            if tool_calls:
+                assistant_msg["tool_calls"] = tool_calls
+            self.messages.append(assistant_msg)
+
+            if not tool_calls:
+                consecutive_no_tool += 1
+                if consecutive_no_tool >= 3:
+                    terminal = "error"
+                    detail = "model produced no tool call 3 turns in a row"
+                    break
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Machinery note: no tool was called. Act through "
+                            "the tools; the run ends only via submit_and_exit "
+                            "or give_up."
+                        ),
+                    }
+                )
+                continue
+            consecutive_no_tool = 0
+
+            stop = False
+            for call in tool_calls:
+                fn = call.get("function") or {}
+                name = str(fn.get("name", ""))
+                raw_args = fn.get("arguments") or {}
+                if isinstance(raw_args, str):
+                    try:
+                        args = json.loads(raw_args)
+                    except json.JSONDecodeError:
+                        args = {}
+                else:
+                    args = dict(raw_args)
+                self.tool_histogram[name] += 1
+                exit_codes: list[int] = []
+                if name == "submit_and_exit":
+                    terminal, detail = "submit", str(args.get("summary", ""))
+                    result = "terminal: submit_and_exit recorded; scorer/judge decides the verdict"
+                    stop = True
+                elif name == "give_up":
+                    terminal, detail = "give_up", str(args.get("reason", ""))
+                    result = "terminal: give_up recorded"
+                    stop = True
+                elif name == "search_codebase":
+                    result = self._tool_search(args)
+                elif name == "read_files":
+                    result = self._tool_read(args)
+                elif name == "write_file":
+                    result = self._tool_write(args)
+                elif name == "edit_file":
+                    result = self._tool_edit(args)
+                elif name == "run_commands":
+                    result, exit_codes = self._tool_run(args)
+                else:
+                    result = f"ERROR: unknown tool {name!r}"
+                args_hash = hashlib.sha256(
+                    json.dumps(args, sort_keys=True, default=str).encode()
+                ).hexdigest()
+                self._activity.append(
+                    f"turn {self.turn}: {name} -> {len(result.encode())} bytes"
+                    + (f" exits={exit_codes}" if exit_codes else "")
+                )
+                self._trace(
+                    "tool_call",
+                    tool=name,
+                    args_hash=args_hash,
+                    args_truncated=json.dumps(args, default=str)[:500],
+                    result_bytes=len(result.encode()),
+                    exit_codes=exit_codes,
+                )
+                self.messages.append(
+                    {"role": "tool", "tool_name": name, "content": result}
+                )
+                nudge = self._maybe_nudge(name, args, result)
+                if nudge:
+                    self.messages.append({"role": "user", "content": nudge})
+                if stop:
+                    break
+            if stop:
+                break
+        else:
+            self.turn = self.config.max_turns
+
+        summary = {
+            "model_terminal": terminal,
+            "terminal_detail": detail,
+            "turns_used": self.turn,
+            "tool_histogram": dict(self.tool_histogram),
+            "first_write_turn": self.first_write_turn,
+            "test_executions": self.test_executions,
+            "invented_module_events": self.invented_module_events,
+            "invented_module_count": len(self.invented_module_events),
+            "peak_request_tokens": self.peak_request_tokens,
+            "request_token_estimates": self.request_token_estimates,
+            "compaction_count": self.compaction_count,
+            "nudges_fired": self.nudges_fired,
+            "files_read": sorted(self._files_read),
+            "files_written": self._files_written,
+            "wall_seconds": round(time.time() - self._started, 1),
+            "trace_path": str(self.trace_path) if self.trace_path else None,
+        }
+        self._trace("run_end", **{k: v for k, v in summary.items()
+                                  if k != "request_token_estimates"})
+        return ToolLoopResult(
+            model_terminal=terminal,
+            terminal_detail=detail,
+            turns_used=self.turn,
+            summary=summary,
+        )
