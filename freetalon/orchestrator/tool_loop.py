@@ -45,7 +45,7 @@ from .intake import (
     _record_transport_metadata,
     preflight_model_fit,
 )
-from .repo_index import build_repo_index, format_repo_context
+from .repo_index import build_repo_index
 
 # ---------------------------------------------------------------------------
 # Budgets and caps (design section 1.2/1.3 -- all hard, all logged)
@@ -61,7 +61,13 @@ COMPACT_AT_TOKENS = 16_000
 SEARCH_MAX_MATCHES = 50
 SEARCH_MAX_BYTES = 4_096
 READ_FILE_MAX_BYTES = 8_192
-READ_TOTAL_MAX_BYTES = 24_576
+READ_TOTAL_MAX_BYTES = 12_288
+# Run 49 returned 190,938 bytes through read_files alone and compacted
+# 25 times. The cumulative cap is deliberately much tighter than the
+# per-call cap: enough for a contract, one analogous module, and
+# targeted re-reads, but not repeated whole-file orientation cycles.
+READ_RUN_MAX_BYTES = 65_536
+REPO_INDEX_MAX_CHARS = 1_800
 RUN_OUTPUT_MAX_BYTES = 6_144
 RUN_COMMAND_TIMEOUT = 120
 
@@ -73,10 +79,11 @@ search_codebase, read_files, write_file, edit_file, run_commands, and
 the terminal tools submit_and_exit / give_up.
 
 Rules:
-- Look before you write. Read the specification and the existing code
-  with read_files / search_codebase. Never invent a file, module, or
-  API you have not seen; if a read is truncated, read the remaining
-  line ranges before relying on it.
+- Look before you write, but keep orientation bounded: read the
+  specification and at most one analogous module, then write a first
+  version by about turn 8. Never invent a file, module, or API you
+  have not seen. Re-read only targeted line ranges; whole-file
+  re-reads consume a cumulative read budget and crowd out building.
 - Write complete files with write_file; use edit_file for small
   anchored changes. After writing code, run it: execute the relevant
   tests with run_commands and react to the real output. A failing
@@ -114,7 +121,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_files",
-            "description": "Read files inside the worktree. Each file capped at 8KB; pass ranges ([start,end] line pairs, aligned with paths) to read specific line ranges of longer files.",
+            "description": "Read files inside the worktree. Each file capped at 8KB, each call at 12KB, and all reads in the run share a 64KB cumulative budget; pass ranges ([start,end] line pairs, aligned with paths) to read specific line ranges of longer files.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -208,6 +215,7 @@ class ToolLoopConfig:
     compact_at_tokens: int = COMPACT_AT_TOKENS
     num_ctx: int = NUM_CTX
     num_predict: int = NUM_PREDICT
+    read_run_max_bytes: int = READ_RUN_MAX_BYTES
 
 
 @dataclass
@@ -336,7 +344,8 @@ class ToolLoopRunner:
         self._nudged_hashes: set[str] = set()
         self._failed_command_counts: Counter[str] = Counter()
         self._nudged_commands: set[str] = set()
-        self._no_write_nudged = False
+        self._no_write_nudge_stages: set[int] = set()
+        self._read_bytes_total = 0
         self._activity: list[str] = []
         self._files_read: dict[str, str] = {}
         self._files_written: dict[str, dict[str, Any]] = {}
@@ -387,16 +396,61 @@ class ToolLoopRunner:
 
     # -- context ---------------------------------------------------------
 
-    def _opening_messages(self) -> list[dict[str, Any]]:
+    def _compact_repo_index(self) -> str:
+        """Goal-aware orientation map, not the planner's repo briefing.
+
+        Run 49's opening carried ~5.4k chars of routes, documents, and
+        an alphabetical module inventory; the model then spent its
+        first turns reading the highlighted api/installpath modules.
+        The tool loop only needs area shape plus whether paths named
+        by the goal already exist -- contents are one tool call away.
+        """
+        lines = ["Repo map (Python module counts by area):"]
+        goal_paths: list[str] = []
+        for match in re.finditer(
+            r"(?<![\w./-])((?:[\w.-]+/)+[\w.-]+\.(?:py|md)|(?:[\w.-]+/)+)"
+            r"(?![\w/-]|\.(?=[A-Za-z]))",
+            self.goal,
+        ):
+            path = match.group(1).rstrip(".,:;)")
+            if path not in goal_paths and self._resolve_inside(path) is not None:
+                goal_paths.append(path)
+        if goal_paths:
+            lines.append("Goal-named paths:")
+            for path in goal_paths[:12]:
+                state = "present" if (self.worktree / path).exists() else "not present"
+                lines.append(f"- {path} ({state})")
         try:
-            tree = format_repo_context(build_repo_index(self.worktree))
+            index = build_repo_index(self.worktree)
         except Exception:
-            tree = "(repo index unavailable; use search_codebase / run_commands ls)"
-        tree = tree[:6_000]
+            lines.append("- (module map unavailable; use search_codebase)")
+        else:
+            counts: Counter[str] = Counter()
+            for rel in index.files:
+                parts = Path(rel).parts
+                if len(parts) >= 3:
+                    area = "/".join(parts[:2])
+                elif len(parts) == 2:
+                    area = parts[0]
+                else:
+                    area = "(root)"
+                counts[area] += 1
+            for area, count in sorted(
+                counts.items(), key=lambda item: (-item[1], item[0])
+            )[:20]:
+                lines.append(f"- {area}: {count} modules")
+        text = "\n".join(lines)
+        if len(text) > REPO_INDEX_MAX_CHARS:
+            marker = "\n[... repo map truncated ...]"
+            text = text[: REPO_INDEX_MAX_CHARS - len(marker)].rstrip() + marker
+        return text
+
+    def _opening_messages(self) -> list[dict[str, Any]]:
+        tree = self._compact_repo_index()
         user = (
             f"GOAL:\n{self.goal}\n\n"
             f"Worktree: {self.worktree}\n\n"
-            f"Compact repo index (capped; look at the real files with tools):\n{tree}"
+            f"Compact repo map (look at real files with tools):\n{tree}"
         )
         return [
             {"role": "system", "content": SYSTEM_PROMPT},
@@ -537,7 +591,16 @@ class ToolLoopRunner:
         ranges = args.get("ranges") or []
         chunks: list[str] = []
         total = 0
+        read_any = False
         for i, raw in enumerate(paths):
+            if self._read_bytes_total >= self.config.read_run_max_bytes:
+                chunks.append(
+                    "[... omitted: cumulative read budget "
+                    f"{self.config.read_run_max_bytes} bytes exhausted; "
+                    "use search_codebase for targeted snippets, then "
+                    "write/test from what you have ...]"
+                )
+                break
             resolved = self._resolve_inside(str(raw))
             if resolved is None:
                 chunks.append(f"=== {raw} ===\nERROR: path escapes the worktree")
@@ -551,7 +614,6 @@ class ToolLoopRunner:
             except OSError as exc:
                 chunks.append(f"=== {rel} ===\nERROR: {exc}")
                 continue
-            self._files_read[rel] = "read"
             all_lines = text.splitlines()
             rng = ranges[i] if i < len(ranges) else None
             if rng and len(rng) == 2:
@@ -578,16 +640,70 @@ class ToolLoopRunner:
                         f"{shown_lines + 1}-{len(all_lines)} for the rest ...]"
                     )
             chunk = f"{header}\n{body}"
-            total += len(chunk.encode())
-            if total > READ_TOTAL_MAX_BYTES:
-                chunks.append(
-                    f"=== {rel} ===\n[... omitted: read total cap "
-                    f"{READ_TOTAL_MAX_BYTES} bytes reached; read it in a "
-                    "separate call ...]"
-                )
+            chunk_bytes = len(chunk.encode())
+            per_call_remaining = READ_TOTAL_MAX_BYTES - total
+            run_remaining = (
+                self.config.read_run_max_bytes - self._read_bytes_total
+            )
+            allowed = min(per_call_remaining, run_remaining)
+            if chunk_bytes > allowed:
+                if allowed < 512:
+                    if run_remaining <= per_call_remaining:
+                        chunks.append(
+                            f"=== {rel} ===\n[... omitted: cumulative "
+                            "read budget "
+                            f"{self.config.read_run_max_bytes} bytes "
+                            "exhausted; use search_codebase for targeted "
+                            "snippets, then write/test from what you "
+                            "have ...]"
+                        )
+                    else:
+                        chunks.append(
+                            f"=== {rel} ===\n[... omitted: read call cap "
+                            f"{READ_TOTAL_MAX_BYTES} bytes reached; read "
+                            "it in a separate call ...]"
+                        )
+                    break
+                if run_remaining <= per_call_remaining:
+                    notice = (
+                        "\n[... truncated: cumulative read budget "
+                        f"{self.config.read_run_max_bytes} bytes exhausted; "
+                        "use search_codebase for targeted snippets, then "
+                        "write/test from what you have ...]"
+                    )
+                else:
+                    notice = (
+                        "\n[... truncated: read call cap "
+                        f"{READ_TOTAL_MAX_BYTES} bytes reached; read the "
+                        "rest in a separate call ...]"
+                    )
+                body_part = chunk.encode()[
+                    : max(0, allowed - len(notice.encode()))
+                ].decode("utf-8", "replace")
+                while body_part and len((body_part + notice).encode()) > allowed:
+                    body_part = body_part[:-16]
+                chunk = body_part + notice
+                chunk_bytes = len(chunk.encode())
+                total += chunk_bytes
+                self._read_bytes_total += chunk_bytes
+                self._files_read[rel] = "read"
+                read_any = True
+                chunks.append(chunk)
                 break
+            total += chunk_bytes
+            self._read_bytes_total += chunk_bytes
+            self._files_read[rel] = "read"
+            read_any = True
             chunks.append(chunk)
-        return "\n\n".join(chunks) if chunks else "ERROR: no paths given"
+        if not chunks:
+            return "ERROR: no paths given"
+        result = "\n\n".join(chunks)
+        if read_any:
+            result += (
+                f"\n\n[read budget: {self._read_bytes_total}/"
+                f"{self.config.read_run_max_bytes} bytes used this run]"
+            )
+        return result
 
     def _compile_check(self, path: Path, content: str) -> str:
         if path.suffix != ".py":
@@ -747,17 +863,30 @@ class ToolLoopRunner:
 
     def _maybe_nudge(self, name: str, args: dict[str, Any], result: str) -> str | None:
         notes: list[str] = []
-        if (
-            not self._no_write_nudged
-            and self.turn >= 12
-            and self.first_write_turn is None
-        ):
-            self._no_write_nudged = True
-            notes.append(
-                f"Machinery note: turn {self.turn} of {self.config.max_turns} "
-                "and no file has been written yet. Stop exploring and write "
-                "the first module now; you can revise it after running tests."
-            )
+        if self.first_write_turn is None:
+            # Run 49 first wrote at turn 14 after a turn-12 nudge.
+            # Escalate earlier and direct the next action explicitly;
+            # stages are non-resetting like every other nudge budget.
+            if self.turn >= 8 and 8 not in self._no_write_nudge_stages:
+                self._no_write_nudge_stages.add(8)
+                notes.append(
+                    f"Machinery note: turn {self.turn} of "
+                    f"{self.config.max_turns} and no file has been written "
+                    "yet. STOP exploring: your next tool call must be "
+                    "write_file or edit_file. Write the first module from "
+                    "what you have now; targeted reads and revisions come "
+                    "after tests expose concrete gaps."
+                )
+            elif self.turn >= 12 and 12 not in self._no_write_nudge_stages:
+                self._no_write_nudge_stages.add(12)
+                notes.append(
+                    f"Machinery note: turn {self.turn} of "
+                    f"{self.config.max_turns} and still no file has been "
+                    "written. This is the final write nudge: write an "
+                    "incomplete first module on your next tool call, even "
+                    "if details remain uncertain. Do not read, search, or "
+                    "list files again before that write."
+                )
         call_hash = hashlib.sha256(
             json.dumps([name, args], sort_keys=True, default=str).encode()
         ).hexdigest()
@@ -934,6 +1063,8 @@ class ToolLoopRunner:
             "peak_request_tokens": self.peak_request_tokens,
             "request_token_estimates": self.request_token_estimates,
             "compaction_count": self.compaction_count,
+            "read_bytes_total": self._read_bytes_total,
+            "read_budget_bytes": self.config.read_run_max_bytes,
             "nudges_fired": self.nudges_fired,
             "files_read": sorted(self._files_read),
             "files_written": self._files_written,

@@ -14,6 +14,7 @@ from pathlib import Path
 
 from freetalon.orchestrator.intake import LLMSettings
 from freetalon.orchestrator.tool_loop import (
+    REPO_INDEX_MAX_CHARS,
     TOOL_DEFINITIONS,
     ToolLoopConfig,
     ToolLoopRunner,
@@ -98,6 +99,43 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self.assertIn("run_start", events)
         self.assertIn("run_end", events)
         self.assertEqual(events.count("tool_call"), 5)
+
+    def test_opening_repo_map_is_compact_and_goal_aware(self):
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (package / "CONTRACT.md").write_text("# contract\n")
+        for i in range(30):
+            module = self.root / "freetalon" / f"irrelevant_{i}.py"
+            module.write_text(f"def irrelevant_symbol_{i}():\n    pass\n")
+        (self.root / "IRRELEVANT.md").write_text("# irrelevant\n")
+        runner = self._runner([])
+        runner.goal = (
+            "Implement freetalon/logstream/store.py per "
+            "freetalon/logstream/CONTRACT.md. Do not modify freetalon/api.py."
+        )
+        opening = runner._opening_messages()[1]["content"]
+        repo_map = opening.split("Compact repo map (look at real files with tools):\n", 1)[1]
+        self.assertLessEqual(len(repo_map), REPO_INDEX_MAX_CHARS)
+        self.assertIn("freetalon/logstream/store.py (not present)", repo_map)
+        self.assertIn("freetalon/logstream/CONTRACT.md (present)", repo_map)
+        self.assertIn("freetalon/api.py (not present)", repo_map)
+        self.assertNotIn("irrelevant_symbol", repo_map)
+        self.assertNotIn("IRRELEVANT.md", repo_map)
+
+    def test_cumulative_read_budget_fails_soft(self):
+        (self.root / "a.txt").write_text("a" * 4_000)
+        (self.root / "b.txt").write_text("b" * 4_000)
+        runner = self._runner(
+            [], config=ToolLoopConfig(read_run_max_bytes=3_000))
+        first = runner._tool_read({"paths": ["a.txt"]})
+        self.assertIn("cumulative read budget", first)
+        self.assertIn("search_codebase", first)
+        self.assertLessEqual(runner._read_bytes_total, 3_000)
+        used = runner._read_bytes_total
+        second = runner._tool_read({"paths": ["b.txt"]})
+        self.assertIn("cumulative read budget", second)
+        self.assertIn("write/test", second)
+        self.assertEqual(runner._read_bytes_total, used)
 
     def test_give_up_and_no_tool_error(self):
         result = self._runner([
@@ -187,7 +225,15 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         result = self._runner(turns).run()
         notes = " ".join(n["note"] for n in result.summary["nudges_fired"])
         self.assertIn("no file has been written", notes)
+        self.assertIn("next tool call must be write_file or edit_file", notes)
+        self.assertIn("final write nudge", notes)
         self.assertIn("identical search_codebase call", notes)
+        write_nudge_turns = [
+            n["turn"] for n in result.summary["nudges_fired"]
+            if "no file has been written" in n["note"]
+            or "still no file has been written" in n["note"]
+        ]
+        self.assertEqual(write_nudge_turns, [8, 12])
 
     def test_turn_budget_terminal(self):
         turns = [
