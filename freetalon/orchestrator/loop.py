@@ -3161,6 +3161,33 @@ class LoopRunner:
                 "fired": int(_sgc_state.get("fired") or 0),
                 "not_fired": int(_sgc_state.get("not_fired") or 0),
             }
+        # Observability rider (2026-12-23, blocked/oscillation
+        # diagnosis): unittest_module_completions gets the same
+        # run_state serialization suite_gate_completions has had
+        # since 2026-12-19 -- before the rider a failed call's
+        # completion counters were persisted nowhere (they rode
+        # only the accepted plan's metadata), and a diagnosis had
+        # to reconstruct consultation by offline simulation. The
+        # plan stamp wins; the planning_failure stamp is the
+        # fallback, mirroring delta_recovery above. Absent when
+        # no consultation was ever counted.
+        _umc_state = (plan.metadata or {}).get(
+            "unittest_module_completions"
+        )
+        if not isinstance(_umc_state, dict):
+            _pf_umc = (plan.metadata or {}).get("planning_failure")
+            _umc_state = (
+                _pf_umc.get("unittest_module_completions")
+                if isinstance(_pf_umc, dict)
+                else None
+            )
+        if isinstance(_umc_state, dict) and (
+            _umc_state.get("fired") or _umc_state.get("not_fired")
+        ):
+            state["unittest_module_completions"] = {
+                "fired": int(_umc_state.get("fired") or 0),
+                "not_fired": int(_umc_state.get("not_fired") or 0),
+            }
         self._run_store.write_run_state(run_id, state)
 
     def _finish_run(

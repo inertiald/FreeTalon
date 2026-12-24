@@ -378,6 +378,16 @@ class RunStagnationBudget:
     # planner on first flag-on use. Typed as Any for the same
     # circular-import reason as recovery_ledger above.
     delta_accounting: Any = None
+    # Monotone re-plan freeze (2026-12-23, blocked/oscillation
+    # diagnosis): the ReplanFreeze for this run -- the clause
+    # declarations and verifier command strings an attempt in
+    # this run proved good, re-imposed deterministically on
+    # later candidates instead of being re-sampled by the model.
+    # Carried here beside signature_history so it survives every
+    # planning call / re-brief in the run exactly as the ledger
+    # does. Created lazily by the planner on first flag-on use;
+    # typed as Any for the same circular-import reason.
+    replan_freeze: Any = None
 
     def observe_signature(self, signature) -> None:
         """Record one counted rejection signature, run-scoped."""

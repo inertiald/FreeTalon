@@ -672,6 +672,285 @@ def attach_delta_accounting(exc: BaseException, accounting: Any) -> BaseExceptio
     return exc
 
 
+def attach_completion_accounting(
+    exc: BaseException,
+    *,
+    suite_gate_completions: Any = None,
+    unittest_module_completions: Any = None,
+) -> BaseException:
+    """Persist per-call completion counters on a terminal exception.
+
+    Observability rider (2026-12-23, blocked/oscillation
+    diagnosis): the suite-gate and unittest-module completion
+    counters are per-planning-call locals the accepted path
+    stamps into plan metadata -- but a fully rejected or blocked
+    call returns no plan, so its counters were persisted nowhere
+    and a diagnosis had to reconstruct consultation by offline
+    simulation. Mirroring attach_delta_accounting, the counters
+    now ride the terminal exception as ``suite_gate_completions``
+    / ``unittest_module_completions`` dict attributes, for the
+    planning-failure stamp and run_state to serialize. Attaching
+    changes no planning decision; a counter is attached only
+    when it counted at least one consultation.
+    """
+    for key, counts in (
+        ("suite_gate_completions", suite_gate_completions),
+        ("unittest_module_completions", unittest_module_completions),
+    ):
+        if isinstance(counts, dict) and (
+            counts.get("fired") or counts.get("not_fired")
+        ):
+            try:
+                setattr(
+                    exc,
+                    key,
+                    {
+                        "fired": int(counts.get("fired") or 0),
+                        "not_fired": int(counts.get("not_fired") or 0),
+                    },
+                )
+            except Exception:
+                pass
+    return exc
+
+
+# ---------------------------------------------------------------------------
+# Monotone re-plan freeze (2026-12-23, blocked/oscillation diagnosis).
+#
+# The diagnosed runs died of stateless whole-fragment re-emission:
+# every repair attempt re-drew every field of the fragment, so a
+# property one attempt won (a clause shape that cleared
+# clause_coverage, a verifier command that cleared
+# unittest_module) was re-sampled -- and lost -- by the next. The
+# model's verifier-node prior couples the constraints into two
+# attractors; each repair switches attractor wholesale, fixing the
+# named rejection and re-breaking the other (run 43 inv 1:
+# A/B/A/B across three attempts, closed by the period-2 detector
+# over the run-scoped history).
+#
+# The freeze is the ratchet the delta path's locked nodes already
+# give code fields, applied to the two coupled constraint fields:
+# once any attempt in the run CLEARS a constraint class, the
+# satisfying field values are frozen and re-imposed
+# deterministically on every later candidate (recorded, like the
+# suite-gate and unittest-module completions). First clearing
+# wins; a freeze is never overwritten by a later attempt. A freeze
+# YIELDS to a named rejection on the same field: a candidate that
+# carries the imposed value and still draws the rejection proves
+# the frozen value wrong for this fragment shape, so the freeze
+# on that field is dropped and the model repairs freely again.
+# State lives on the run budget beside signature_history when a
+# budget is in effect (per planning call otherwise), so it
+# survives re-briefs exactly as the ledger does. Flag-gated with
+# the rest of this module: the planner consults it only when the
+# localized-recovery ledger exists.
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ReplanFreeze:
+    """Run-scoped monotone freeze over coupled repair fields.
+
+    ``clause_declarations``: node id -> {"implements": tuple,
+    "verifies": tuple}, frozen from the first attempt in the run
+    whose rejection carried no clause_coverage record.
+    ``commands``: node id -> the node's own command string,
+    frozen from the first attempt whose rejection carried no
+    unittest_module record naming that node. ``yielded`` counts
+    freezes dropped after a named rejection on the frozen field.
+    """
+
+    clause_declarations: dict = field(default_factory=dict)
+    clause_frozen: bool = False
+    commands: dict = field(default_factory=dict)
+    yielded: int = 0
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "clause_frozen": self.clause_frozen,
+            "clause_nodes": sorted(self.clause_declarations),
+            "command_nodes": sorted(self.commands),
+            "yielded": self.yielded,
+        }
+
+
+_UNITTEST_INVOCATION_RE = re.compile(r"-m\s+unittest\b")
+
+
+def _node_command(node: dict) -> tuple[str | None, str | None]:
+    """(key, command) for a node dict's own command input."""
+    inputs = node.get("inputs")
+    if not isinstance(inputs, dict):
+        return None, None
+    key = "command" if inputs.get("command") else "cmd"
+    command = inputs.get(key)
+    if isinstance(command, str) and command.strip():
+        return key, command
+    return None, None
+
+
+def freeze_observe(
+    freeze: ReplanFreeze,
+    nodes: list,
+    error_records: Collection,
+    *,
+    imposed_clause: bool = False,
+    imposed_commands: Collection = (),
+) -> int:
+    """Learn from one rejected candidate; returns freezes yielded.
+
+    ``nodes`` are the judged candidate's node dicts (post any
+    freeze imposition -- the values validation actually saw) and
+    ``error_records`` the rejection's structured records.
+    ``imposed_clause`` / ``imposed_commands`` name the fields the
+    freeze itself imposed on this candidate, so a rejection that
+    lands on an imposed field yields that freeze instead of
+    re-learning from it.
+    """
+    records = list(error_records or [])
+    codes = {_record_field(record, "code") for record in records}
+    yielded = 0
+    # Clause declarations: freeze from the first attempt that
+    # clears clause_coverage; yield when a rejection names
+    # clause_coverage on a candidate the freeze was imposed on.
+    if "clause_coverage" in codes:
+        if imposed_clause and freeze.clause_frozen:
+            freeze.clause_declarations = {}
+            freeze.clause_frozen = False
+            freeze.yielded += 1
+            yielded += 1
+    elif not freeze.clause_frozen:
+        learned: dict[str, dict[str, tuple]] = {}
+        for node in nodes or []:
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            clauses = inputs.get("clauses")
+            if not isinstance(clauses, dict):
+                continue
+            learned[str(node.get("id"))] = {
+                "implements": tuple(
+                    str(item) for item in clauses.get("implements") or ()
+                ),
+                "verifies": tuple(
+                    str(item) for item in clauses.get("verifies") or ()
+                ),
+            }
+        if learned:
+            freeze.clause_declarations = learned
+            freeze.clause_frozen = True
+    # Verifier commands: freeze per node from the first attempt
+    # that draws no unittest_module record naming the node; yield
+    # a node's freeze when a record names that node on a
+    # candidate the freeze was imposed on.
+    named: set[str] = set()
+    for record in records:
+        if _record_field(record, "code") != "unittest_module":
+            continue
+        node_id = _record_field(record, "node_id")
+        if not node_id:
+            node_id = validator_node_id_from_message(
+                str(_record_field(record, "message") or "")
+            )
+        if node_id:
+            named.add(str(node_id))
+    imposed = {str(node_id) for node_id in imposed_commands or ()}
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        if (node.get("assigned_claw") or "") not in ("bash", "shell_exec"):
+            continue
+        node_id = str(node.get("id"))
+        _key, command = _node_command(node)
+        if node_id in named:
+            if node_id in imposed and node_id in freeze.commands:
+                del freeze.commands[node_id]
+                freeze.yielded += 1
+                yielded += 1
+            continue
+        # Only a command that actually invokes the unittest
+        # module runner was JUDGED by the unittest_module
+        # validator; a command without one (a placeholder, a
+        # discover form, another tool entirely) clears the class
+        # only vacuously, and freezing it would pin junk over a
+        # later repair's real verifier command.
+        if (
+            command is not None
+            and _UNITTEST_INVOCATION_RE.search(command)
+            and node_id not in freeze.commands
+        ):
+            freeze.commands[node_id] = command
+    return yielded
+
+
+def freeze_apply(freeze: ReplanFreeze, nodes: list) -> list:
+    """Re-impose frozen fields on a candidate; returns records.
+
+    Mutates the node dicts in place, one record per imposed
+    field, so the transform is recorded, never silent -- the
+    same contract as the deterministic completions. A field
+    already carrying the frozen value is left byte-identical
+    and records nothing.
+    """
+    records: list[dict[str, Any]] = []
+    for node in nodes or []:
+        if not isinstance(node, dict):
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        node_id = str(node.get("id"))
+        if freeze.clause_frozen:
+            frozen = freeze.clause_declarations.get(node_id)
+            if frozen is not None:
+                current = inputs.get("clauses")
+                current_pair = None
+                if isinstance(current, dict):
+                    current_pair = (
+                        tuple(
+                            str(item)
+                            for item in current.get("implements") or ()
+                        ),
+                        tuple(
+                            str(item)
+                            for item in current.get("verifies") or ()
+                        ),
+                    )
+                if current_pair != (
+                    frozen["implements"],
+                    frozen["verifies"],
+                ):
+                    inputs["clauses"] = {
+                        "implements": list(frozen["implements"]),
+                        "verifies": list(frozen["verifies"]),
+                    }
+                    records.append(
+                        {
+                            "node": node_id,
+                            "field": "clauses",
+                            "implements": list(frozen["implements"]),
+                            "verifies": list(frozen["verifies"]),
+                        }
+                    )
+        frozen_command = freeze.commands.get(node_id)
+        if frozen_command is not None and (
+            node.get("assigned_claw") or ""
+        ) in ("bash", "shell_exec"):
+            key, command = _node_command(node)
+            if key is not None and command != frozen_command:
+                inputs[key] = frozen_command
+                records.append(
+                    {
+                        "node": node_id,
+                        "field": "command",
+                        "command": frozen_command,
+                    }
+                )
+    return records
+
+
 def _json_object_from_text(text: str) -> dict[str, Any] | None:
     """The first JSON object in raw model text, or None.
 

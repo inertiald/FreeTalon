@@ -129,12 +129,17 @@ from .localized_recovery import (
     DeltaAccounting,
     LocalizedRecoveryBlockedError,
     RecoveryLedger,
+    ReplanFreeze,
     SequentialRepairPlan,
+    _json_object_from_text,
     apply_delta,
+    attach_completion_accounting,
     attach_delta_accounting,
     delta_failing_node_ids,
     delta_repair_prompt,
     extract_plan_nodes,
+    freeze_apply,
+    freeze_observe,
     joint_constraint_block,
     localized_recovery_enabled,
     parse_delta_nodes,
@@ -10774,7 +10779,12 @@ def _declared_rel_path(target: str, root: Path) -> str:
     return path.as_posix()
 
 
-def _module_resolves(module: str, root: Path, declared: set[str]) -> bool:
+def _module_resolves(
+    module: str,
+    root: Path,
+    declared: set[str],
+    declared_dirs: Collection[str] | None = None,
+) -> bool:
     """True when a dotted unittest module argument names a real module.
 
     The walk mirrors import semantics over the tree at ``root`` plus
@@ -10784,21 +10794,41 @@ def _module_resolves(module: str, root: Path, declared: set[str]) -> bool:
     prefix landing on a ``.py`` module file resolves the remaining
     segments as an attribute path (unittest accepts
     ``pkg.mod.Class.test_method`` spellings).
+
+    ``declared_dirs`` (2026-12-23, blocked/oscillation diagnosis
+    Slice B): the directories the plan's declared writes imply.
+    An intermediate segment naming one of them resolves against
+    the post-execution tree the plan itself creates -- before the
+    fix the walk consulted the disk only, so a module under a
+    directory the plan writes into existence (run 106 attempt #2:
+    the test file moved to freetalon/notes/tests/, a directory
+    no earlier version had created) never resolved even though
+    the plan's own declared write lands exactly there.
     """
     parts = module.split(".")
     if any(not part or part in (".", "..") for part in parts):
         return False
+    implied = set(declared_dirs or ())
     for depth in range(1, len(parts) + 1):
         prefix = parts[:depth]
         rel_file = "/".join(prefix) + ".py"
         if rel_file in declared or (root / rel_file).is_file():
             return True
-        if (root / "/".join(prefix)).is_dir():
+        if (root / "/".join(prefix)).is_dir() or "/".join(prefix) in implied:
             if depth == len(parts):
                 return True
             continue
         return False
     return False
+
+
+def _declared_dirs_for(declared: Collection[str]) -> set[str]:
+    """The directories a set of declared write paths implies."""
+    return {
+        "/".join(path.split("/")[:depth])
+        for path in declared
+        for depth in range(1, len(path.split("/")))
+    }
 
 
 def _dotted_module_for_path(rel_path: str) -> str | None:
@@ -10903,11 +10933,7 @@ def _unittest_module_errors(
             if entry.is_dir() and (entry / "__init__.py").is_file()
         }
     package_tops -= {"tests", "test"}
-    declared_dirs = {
-        "/".join(path.split("/")[:depth])
-        for path in declared
-        for depth in range(1, len(path.split("/")))
-    }
+    declared_dirs = _declared_dirs_for(declared)
     top_segments = {path.split("/")[0] for path in declared if "/" in path}
     test_modules = sorted(
         dotted
@@ -10918,17 +10944,33 @@ def _unittest_module_errors(
         )
         if dotted
     )
-    if len(test_modules) == 1:
+    # Steering honesty (2026-12-23, diagnosis Slice B): the
+    # steering names only declared test modules that RESOLVE.
+    # Run 106 attempt #2's rejection steered the model TO the
+    # bad module itself -- the repair had moved the test file to
+    # the invented module's path, so the steering computation
+    # (declared writes, unchecked) named the very module being
+    # rejected, and the validator simultaneously rejected the
+    # module and named it as the fix. A declared test module
+    # that does not resolve is never steering; when none
+    # resolves, the generic grounded steering below stands.
+    steering_modules = [
+        dotted
+        for dotted in test_modules
+        if _module_resolves(dotted, root_path, declared, declared_dirs)
+    ]
+    if len(steering_modules) == 1:
         steering = (
             "the plan's own test file is run as \"python -m unittest "
-            + test_modules[0]
+            + steering_modules[0]
             + "\""
         )
-    elif test_modules:
+    elif steering_modules:
         steering = (
             "the plan's own test files are run as "
             + ", ".join(
-                '\"python -m unittest ' + name + '\"' for name in test_modules
+                '\"python -m unittest ' + name + '\"'
+                for name in steering_modules
             )
         )
     else:
@@ -10961,7 +11003,9 @@ def _unittest_module_errors(
                     continue
                 if not writes_own_tests and top not in package_tops:
                     continue
-                if _module_resolves(module, root_path, declared):
+                if _module_resolves(
+                    module, root_path, declared, declared_dirs
+                ):
                     continue
                 errors.append(
                     "Planner node '"
@@ -11822,7 +11866,9 @@ def _complete_unittest_module_delta(
     bad_modules = {
         module
         for module in _unittest_module_args(command)
-        if not _module_resolves(module, root_path, declared)
+        if not _module_resolves(
+            module, root_path, declared, _declared_dirs_for(declared)
+        )
     }
     # The recorded rejection names the module it judged; when it
     # does, only that module is this completion's business -- an
@@ -17855,6 +17901,7 @@ def _call_llm_with_repair(
     test_suspect_files: dict[str, str] | None = None,
     clause_facts: Any = None,
     run_budget: RunStagnationBudget | None = None,
+    accumulated_written: Collection[str] | None = None,
 ) -> tuple[list[PlanNode], dict[str, Any]]:
     """Call the LLM and parse the plan, repairing rejected output.
 
@@ -18283,6 +18330,40 @@ def _call_llm_with_repair(
             sequential_plan = SequentialRepairPlan()
     seq_block = ""
     seq_rejection_text: str | None = None
+    # Monotone re-plan freeze (2026-12-23, blocked/oscillation
+    # diagnosis Slice C): beside the ledger, on the run budget
+    # when one is in effect (per planning call otherwise), so
+    # the frozen fields survive re-briefs exactly as the ledger
+    # does. Flag off, the ledger is None, no freeze exists, and
+    # nothing in this loop consults it. The per-attempt
+    # imposition trackers name the fields the freeze imposed on
+    # the CURRENT candidate, so a rejection landing on an imposed
+    # field yields that freeze (see freeze_observe).
+    replan_freeze = None
+    if recovery_ledger is not None:
+        if _run_budget is not None:
+            if _run_budget.replan_freeze is None:
+                _run_budget.replan_freeze = ReplanFreeze()
+            replan_freeze = _run_budget.replan_freeze
+        else:
+            replan_freeze = ReplanFreeze()
+    freeze_counts = {"clause_imposed": 0, "command_imposed": 0, "yielded": 0}
+    _freeze_imposed_clause = False
+    _freeze_imposed_commands: set[str] = set()
+
+    def _attach_call_accounting(exc):
+        # Observability rider (2026-12-23): the terminal error
+        # carries this call's delta accounting AND its completion
+        # counters, so a failed call's engagement is persisted
+        # (planning-failure stamp -> run_state) instead of riding
+        # only the accepted plan's metadata.
+        attach_delta_accounting(exc, delta_accounting)
+        attach_completion_accounting(
+            exc,
+            suite_gate_completions=suite_gate_completion_counts,
+            unittest_module_completions=unittest_module_completion_counts,
+        )
+        return exc
     # The pending delta for the NEXT attempt: (candidate node
     # dicts, failing node ids, rejection records) when the repair prompt just built
     # was a delta prompt, else None. The next response is then
@@ -18323,6 +18404,8 @@ def _call_llm_with_repair(
     # trail — system-owned, never carried in from a payload.
     two_pass_totals = {"calls": 0, "fields_filled": 0, "nodes_completed": 0}
     while True:
+        _freeze_imposed_clause = False
+        _freeze_imposed_commands = set()
         endorsed_paths |= _prompt_named_paths(prompt)
         try:
             response_text = call_llm(
@@ -18490,6 +18573,7 @@ def _call_llm_with_repair(
                             _merged,
                             _suite_records,
                             repo_root=repo_root,
+                            extra_written=accumulated_written,
                         )
                     )
                     if _unittest_completion_records:
@@ -18554,6 +18638,31 @@ def _call_llm_with_repair(
             )
             for key in two_pass_totals:
                 two_pass_totals[key] += pass_stats[key]
+        if replan_freeze is not None and not delta_attempt:
+            # Monotone freeze (Slice C), whole-plan path: the
+            # frozen fields are re-imposed on the emitted
+            # candidate before validation -- recorded in
+            # freeze_counts and stamped on acceptance, never
+            # silent. The delta branch imposes on the merged plan
+            # instead (above). An empty freeze (first attempts,
+            # flag off) makes this a no-op.
+            _frozen_payload = _json_object_from_text(response_text)
+            _frozen_nodes = (
+                _frozen_payload.get("nodes")
+                if isinstance(_frozen_payload, dict)
+                else None
+            )
+            if isinstance(_frozen_nodes, list) and _frozen_nodes:
+                _freeze_records = freeze_apply(replan_freeze, _frozen_nodes)
+                if _freeze_records:
+                    for _rec in _freeze_records:
+                        if _rec["field"] == "clauses":
+                            freeze_counts["clause_imposed"] += 1
+                            _freeze_imposed_clause = True
+                        else:
+                            freeze_counts["command_imposed"] += 1
+                            _freeze_imposed_commands.add(_rec["node"])
+                    response_text = json.dumps(_frozen_payload)
         try:
             if delta_refusal is not None:
                 # Delta caller (slice 4): a refused delta is this
@@ -18561,8 +18670,7 @@ def _call_llm_with_repair(
                 # and budgeted by the same except path as any
                 # validator rejection below.
                 raise delta_refusal
-            nodes, metadata = parse_planner_response(
-                response_text,
+            _parse_kwargs: dict[str, Any] = dict(
                 goal_text=goal_text,
                 workspace=workspace,
                 repo_root=repo_root,
@@ -18595,6 +18703,73 @@ def _call_llm_with_repair(
                     planner_schema_owned and clause_mode == "full"
                 ),
             )
+            try:
+                nodes, metadata = parse_planner_response(
+                    response_text, **_parse_kwargs
+                )
+            except LLMResponseError as _consult_exc:
+                # Whole-plan completion consultation (2026-12-23,
+                # blocked/oscillation diagnosis Slice A.2/A.3): a
+                # candidate whose ONLY rejection class is
+                # unittest_module is put to the deterministic
+                # completion -- with the run's accumulated writes
+                # in scope -- BEFORE
+                # any rejection signature is counted or the
+                # recovery ledger observes it. A candidate the
+                # machine repairs is accepted here and never arms
+                # a policy switch or a run-wide block; a candidate
+                # it cannot repair propagates unchanged to the
+                # except path below. Gated on the ledger existing
+                # (localized recovery on), mirroring the delta
+                # consultation's flag discipline, and scoped to
+                # the re-planning layer (replan_skeleton): every
+                # diagnosed death was a re-plan call's whole-
+                # fragment re-emission, while the initial planner's
+                # sole-unittest_module candidates already have
+                # their route -- the ledger's delta caller (runs
+                # 104/105 completed through it) -- and keep it
+                # byte-identically.
+                _consult_records: list[dict[str, Any]] = []
+                if (
+                    recovery_ledger is not None
+                    and attempt_phase == "replan_skeleton"
+                ):
+                    _consult_codes = {
+                        _record.code
+                        for _record in (_consult_exc.plan_errors or [])
+                    }
+                    if _consult_codes == {"unittest_module"}:
+                        _consult_payload = _json_object_from_text(
+                            response_text
+                        )
+                        _consult_nodes = (
+                            _consult_payload.get("nodes")
+                            if isinstance(_consult_payload, dict)
+                            else None
+                        )
+                        if isinstance(_consult_nodes, list) and _consult_nodes:
+                            _consult_records = (
+                                _complete_unittest_module_delta(
+                                    _consult_nodes,
+                                    list(_consult_exc.plan_errors or []),
+                                    repo_root=repo_root,
+                                    extra_written=accumulated_written,
+                                )
+                            )
+                            if _consult_records:
+                                unittest_module_completion_counts[
+                                    "fired"
+                                ] += len(_consult_records)
+                                response_text = json.dumps(_consult_payload)
+                            else:
+                                unittest_module_completion_counts[
+                                    "not_fired"
+                                ] += 1
+                if not _consult_records:
+                    raise
+                nodes, metadata = parse_planner_response(
+                    response_text, **_parse_kwargs
+                )
             if attempt_phase == "replan_skeleton":
                 payload_error = _replan_skeleton_payload_error(response_text)
                 if payload_error is not None:
@@ -18690,6 +18865,24 @@ def _call_llm_with_repair(
                 metadata["unittest_module_completions"] = dict(
                     unittest_module_completion_counts
                 )
+            metadata.pop("replan_freeze", None)
+            if replan_freeze is not None and (
+                freeze_counts["clause_imposed"]
+                or freeze_counts["command_imposed"]
+                or freeze_counts["yielded"]
+                or replan_freeze.clause_frozen
+                or replan_freeze.commands
+            ):
+                # System-owned like the completion counters: the
+                # freeze state this call ended with, plus how
+                # often it was imposed / yielded in this call.
+                metadata["replan_freeze"] = {
+                    **replan_freeze.as_dict(),
+                    "imposed": {
+                        "clause": freeze_counts["clause_imposed"],
+                        "command": freeze_counts["command_imposed"],
+                    },
+                }
             if two_pass_totals["calls"]:
                 metadata["two_pass"] = dict(two_pass_totals)
             # Campaign build #4: the anchoring trail is system-owned
@@ -18798,7 +18991,7 @@ def _call_llm_with_repair(
                     failure_signature=stagnation_fp.failure_signature,
                     stagnation_count=stagnation_count,
                 )
-                attach_delta_accounting(stalled_error, delta_accounting)
+                _attach_call_accounting(stalled_error)
                 raise _attach_plan_errors(
                     stalled_error,
                     getattr(exc, "plan_errors", None) or [],
@@ -18816,6 +19009,30 @@ def _call_llm_with_repair(
                     clause_required,
                 )
             )
+            if replan_freeze is not None:
+                # Monotone freeze learning (Slice C): learn from
+                # the candidate validation actually judged (the
+                # response text as it stands here -- post freeze
+                # imposition and any formatter passes; for a delta
+                # attempt, the merged plan the delta branch
+                # re-serialized) and this rejection's records:
+                # freeze the fields this attempt cleared; yield a
+                # freeze whose imposed value this rejection names.
+                # Learning reads delta merges too -- run 43's
+                # clause-clearing attempt WAS a merged candidate --
+                # but imposition (above) is whole-plan only: the
+                # delta path already ratchets through its locked
+                # nodes, and a freeze imposed over a merged plan
+                # would fight the delta's own named repairs.
+                _candidate_dicts = extract_plan_nodes(response_text)
+                if _candidate_dicts:
+                    freeze_counts["yielded"] += freeze_observe(
+                        replan_freeze,
+                        _candidate_dicts,
+                        list(getattr(exc, "plan_errors", None) or []),
+                        imposed_clause=_freeze_imposed_clause,
+                        imposed_commands=_freeze_imposed_commands,
+                    )
             for approach in _rejected_approaches(error_codes):
                 if approach not in rejected_approaches:
                     rejected_approaches.append(approach)
@@ -18871,7 +19088,7 @@ def _call_llm_with_repair(
                         _stuck = _stuck_repair_error(
                             exc, signature, signature_streak
                         )
-                        attach_delta_accounting(_stuck, delta_accounting)
+                        _attach_call_accounting(_stuck)
                         raise _stuck from exc
                     # BACKLOG #160 (F4): period-2 oscillation —
                     # A/B/A/B across the call's counted signatures
@@ -18959,13 +19176,13 @@ def _call_llm_with_repair(
                             _osc = _oscillation_repair_error(
                                 exc, oscillation[0], oscillation[1]
                             )
-                            attach_delta_accounting(_osc, delta_accounting)
+                            _attach_call_accounting(_osc)
                             raise _osc from exc
                     elif oscillation is not None:
                         _osc = _oscillation_repair_error(
                             exc, oscillation[0], oscillation[1]
                         )
-                        attach_delta_accounting(_osc, delta_accounting)
+                        _attach_call_accounting(_osc)
                         raise _osc from exc
             if isinstance(exc, EmptyPlanError):
                 empty_streak += 1
@@ -19344,9 +19561,9 @@ def _call_llm_with_repair(
             _attach_plan_errors(
                 escalation, getattr(last_error, "plan_errors", None) or []
             )
-            attach_delta_accounting(escalation, delta_accounting)
+            _attach_call_accounting(escalation)
             raise escalation from last_error
-    attach_delta_accounting(last_error, delta_accounting)
+    _attach_call_accounting(last_error)
     raise last_error
 
 
@@ -23619,6 +23836,19 @@ def plan_task_intent(
         delta_recovery = getattr(exc, "delta_recovery", None)
         if isinstance(delta_recovery, dict):
             failure["delta_recovery"] = delta_recovery
+        # Observability rider (2026-12-23): the terminal
+        # exception's completion counters (attach_completion_
+        # accounting) are serialized into the stamp beside
+        # delta_recovery, so a failed call's completion
+        # engagement reaches run_state instead of being lost
+        # with the call.
+        for _counter_key in (
+            "suite_gate_completions",
+            "unittest_module_completions",
+        ):
+            _counter = getattr(exc, _counter_key, None)
+            if isinstance(_counter, dict):
+                failure[_counter_key] = _counter
         error_records = getattr(exc, "plan_errors", None)
         if error_records:
             failure["error_codes"] = sorted(
@@ -25445,6 +25675,19 @@ def _replan_from_brief(
         attempt_phase="replan_skeleton",
         test_suspect_files=test_suspect_files or None,
         clause_facts=brief.get("clause_system_facts"),
+        # Diagnosis Slice A.1 (2026-12-23): the brief's
+        # produced_files are the run's accumulated writes -- the
+        # files earlier plan versions in this run wrote and the
+        # run has executed. The unittest-module completion judges
+        # against them (a test file an earlier version created
+        # grounds the command even when this fragment declares no
+        # test file of its own: run 107 inv 2 #1).
+        accumulated_written=[
+            path
+            for path in (brief.get("produced_files") or [])
+            if isinstance(path, str)
+        ]
+        or None,
     )
     # Campaign build #9, phase 2 + assembly: fill each content-less
     # write node of the accepted delta skeleton with its own call
