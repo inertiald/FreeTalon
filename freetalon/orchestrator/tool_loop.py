@@ -1891,10 +1891,10 @@ def main():
         store_cls = getattr(store_mod, cfg["store_class"])
         tmp = tempfile.mkdtemp(prefix="probe-store-")
         store_path = tmp + "/store.json"
-        try:
-            store = store_cls(store_path)
-        except TypeError:
-            store = store_cls()
+        # Round H (G5): strict pinned construction -- a TypeError
+        # is a named construction failure, never retried without
+        # the pinned path argument.
+        store = store_cls(store_path)
         server_mod = importlib.import_module(cfg["server_module"])
         factory = getattr(server_mod, cfg["factory"])
         params = inspect.signature(factory).parameters
@@ -1925,6 +1925,9 @@ def main():
     except Exception as exc:
         out["construction"] = {
             "ok": False,
+            "failure": ("constructor_mismatch"
+                        if isinstance(exc, TypeError)
+                        else "construction_error"),
             "error": f"{type(exc).__name__}: {exc}"[:300],
         }
         print(json.dumps(out))
@@ -2054,10 +2057,14 @@ def main():
     clock = _Clock()
 
     def construct(path, **kw):
-        try:
-            return cls(path, now_fn=clock, **kw)
-        except TypeError:
-            return cls(path, **kw)
+        # Round H (G5): construct EXACTLY as the contract pins --
+        # now_fn= included. A TypeError from this construction is
+        # a named construction failure reported through the
+        # construction result; it is NEVER retried without the
+        # pinned argument. (The Round G fallback masked run 96's
+        # now_fn rename and printed 14/16 over a scorer-zero
+        # store.)
+        return cls(path, now_fn=clock, **kw)
 
     def raises(fn, kinds):
         try:
@@ -2087,12 +2094,18 @@ def main():
                                "store_module": cfg["store_module"],
                                "store_class": cfg["store_class"]}
     except Exception as exc:
+        mismatch = isinstance(exc, TypeError)
         out["construction"] = {
             "ok": False,
+            "failure": ("constructor_mismatch" if mismatch
+                        else "construction_error"),
             "error": f"{type(exc).__name__}: {exc}"[:300],
         }
         for probe in plan["probes"]:
             record(probe["id"], False,
+                   "store construction failed: constructor mismatch "
+                   "(pinned construction rejected); see construction "
+                   "error" if mismatch else
                    "store construction failed; see construction error")
         out["results"] = [results[p["id"]] for p in plan["probes"]]
         print(json.dumps(out))
@@ -2580,6 +2593,15 @@ class ToolLoopRunner:
         self._store_probe_last_passed: int = 0
         self._store_probe_last_failed: int = 0
         self._store_probe_generated: int = 0
+        # Round H state (G2 widened): construction/signature
+        # failures named by the machinery, the files they
+        # implicate, and the forced re-probes they arm. A
+        # construction failure arms a forced re-probe on the next
+        # substantive edit to an implicated file, even when
+        # another trigger has already spent its one-shot.
+        self.construction_failures: list[dict[str, Any]] = []
+        self._construction_armed: set[str] = set()
+        self._construction_reprobe_pending: set[str] = set()
 
     # -- transport -----------------------------------------------------
 
@@ -3283,6 +3305,11 @@ class ToolLoopRunner:
         self._last_edit_turn = self.turn
         self._edits_since_probe += 1
         self._auto_failure_armed = True
+        # Round H (G2): a substantive edit to a file implicated
+        # by a construction failure makes a forced re-probe due
+        # at this turn's trigger evaluation.
+        if rel in self._construction_armed:
+            self._construction_reprobe_pending.add(rel)
         if not _is_test_path(rel) and self._first_impl_write_turn is None:
             self._first_impl_write_turn = self.turn
         self._test_result_hashes = []
@@ -4628,6 +4655,10 @@ class ToolLoopRunner:
                     + " -- no probe could execute. The pinned "
                     "construction is part of the contract."
                 )
+                note = self._note_construction_failure(
+                    "wire", construction)
+                if note:
+                    lines.append(note)
             for outcome in outcomes:
                 label = (
                     f"{outcome['id']} {outcome['method']} "
@@ -4765,10 +4796,21 @@ class ToolLoopRunner:
                     "probes passed."
                 )
             else:
+                named = (
+                    " -- named construction failure "
+                    "(constructor mismatch): "
+                    if construction.get("failure")
+                    == "constructor_mismatch"
+                    else ": "
+                )
                 lines.append(
-                    "Store construction FAILED: "
+                    "Store construction FAILED" + named
                     + str(construction.get("error", "unknown"))
                 )
+                note = self._note_construction_failure(
+                    "store", construction)
+                if note:
+                    lines.append(note)
             for outcome in outcomes:
                 if outcome["outcome"] == "pass":
                     continue
@@ -4865,6 +4907,168 @@ class ToolLoopRunner:
                 self._auto_failure_armed = False
                 return self._auto_probe("first_failing_test_after_edit")
         return None
+
+    def _implicated_files(self, source: str) -> list[str]:
+        target = self._probe_target()
+        if target is None:
+            return []
+        module = (
+            target["server_module"] if source == "wire"
+            else target["store_module"]
+        )
+        return [module.replace(".", "/") + ".py"]
+
+    def _pinned_signature_mismatch(self, source: str) -> str | None:
+        """G2 (widened): diff the implicated symbol's actual
+        signature against the construction the spec pins.
+        Returns a named mismatch note, or None when no diff
+        can be stated from the source."""
+        target = self._probe_target()
+        if target is None:
+            return None
+        try:
+            if source == "wire":
+                module = target["server_module"]
+                symbol = target["factory"]
+                path = self.worktree / (
+                    module.replace(".", "/") + ".py")
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+                for node in tree.body:
+                    if not (
+                        isinstance(node, ast.FunctionDef)
+                        and node.name == symbol
+                    ):
+                        continue
+                    args = node.args
+                    positional = (
+                        list(args.posonlyargs) + list(args.args))
+                    defaults = (
+                        [None] * (len(positional) - len(args.defaults))
+                        + list(args.defaults)
+                    )
+                    named = [
+                        a.arg
+                        for a, d in zip(positional[1:], defaults[1:])
+                        if d is None and a.arg not in ("host", "port")
+                    ]
+                    named += [
+                        a.arg
+                        for a, d in zip(
+                            args.kwonlyargs, args.kw_defaults)
+                        if d is None
+                    ]
+                    if named:
+                        return (
+                            "Machinery construction-mismatch note: "
+                            f"the pinned construction is "
+                            f"{symbol}(store), but {symbol} in "
+                            f"{module}.py requires unpinned "
+                            "parameter(s): "
+                            + ", ".join(named)
+                            + ". Remove the unpinned parameter(s) "
+                            "or give them defaults so the pinned "
+                            "construction works."
+                        )
+                    return None
+                return None
+            module = target["store_module"]
+            symbol = target["store_class"]
+            path = self.worktree / (
+                module.replace(".", "/") + ".py")
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if not (
+                    isinstance(node, ast.ClassDef)
+                    and node.name == symbol
+                ):
+                    continue
+                for item in node.body:
+                    if not (
+                        isinstance(item, ast.FunctionDef)
+                        and item.name == "__init__"
+                    ):
+                        continue
+                    args = item.args
+                    params = [
+                        a.arg for a in (
+                            list(args.posonlyargs)
+                            + list(args.args)
+                            + list(args.kwonlyargs))
+                    ]
+                    if "now_fn" in params or args.kwarg is not None:
+                        return None
+                    return (
+                        "Machinery construction-mismatch note: "
+                        f"the pinned store construction is "
+                        f"{symbol}(path, now_fn=<clock>), but "
+                        f"{symbol}.__init__ in {module}.py does "
+                        "not accept 'now_fn' (parameters: "
+                        + ", ".join(params)
+                        + "). Rename the clock parameter to the "
+                        "pinned 'now_fn'."
+                    )
+                return None
+            return None
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            return None
+
+    def _note_construction_failure(
+        self, source: str, construction: dict[str, Any]
+    ) -> str | None:
+        """G2 (widened): record a construction/signature
+        failure, name its signature mismatch when one can be
+        diffed, and arm a forced re-probe on the next edit to
+        the implicated file. Covers BOTH the server factory
+        (wire probes) and the store constructor (store
+        probes). Returns the machinery-note text."""
+        if construction.get("ok"):
+            return None
+        error = str(construction.get("error", "unknown"))
+        files = self._implicated_files(source)
+        mismatch = self._pinned_signature_mismatch(source)
+        self.construction_failures.append({
+            "turn": self.turn,
+            "source": source,
+            "error": error,
+            "mismatch": mismatch,
+            "implicated_files": files,
+        })
+        self._construction_armed.update(files)
+        self._trace(
+            "construction_failure",
+            source=source,
+            error=error,
+            mismatch=mismatch,
+            implicated_files=files,
+        )
+        lines = []
+        if mismatch:
+            lines.append(mismatch)
+        lines.append(
+            "Machinery note: this construction failure arms a "
+            "forced re-probe -- the next substantive edit to "
+            + (", ".join(files) or "the implicated file")
+            + " triggers a machinery re-probe automatically, "
+            "even if another auto-probe trigger has already "
+            "spent its one-shot."
+        )
+        return "\n".join(lines)
+
+    def _maybe_construction_reprobe(
+        self, executed: bool
+    ) -> str | None:
+        """G2: fire the forced re-probe armed by a construction
+        failure when an implicated file has just been edited.
+        Independent of the G1 one-shot flags; counts against
+        the shared auto-probe cap."""
+        if not executed or not self._construction_reprobe_pending:
+            return None
+        if not self._auto_probe_available():
+            return None
+        pending = sorted(self._construction_reprobe_pending)
+        self._construction_reprobe_pending.clear()
+        self._construction_armed.difference_update(pending)
+        return self._auto_probe("construction_repair_reprobe")
 
     def _maybe_nudge(self, name: str, args: dict[str, Any], result: str) -> str | None:
         notes: list[str] = []
@@ -5643,6 +5847,12 @@ class ToolLoopRunner:
                         self.messages.append(
                             {"role": "user", "content": auto_note}
                         )
+                    reprobe_note = self._maybe_construction_reprobe(
+                        executed)
+                    if reprobe_note:
+                        self.messages.append(
+                            {"role": "user", "content": reprobe_note}
+                        )
                 if stop:
                     break
             if stop:
@@ -5738,6 +5948,13 @@ class ToolLoopRunner:
             "store_probe_pass_trajectory": [
                 e["store_passed"] for e in self.probe_auto_history
             ],
+            "construction_failures": self.construction_failures,
+            "construction_failure_count":
+                len(self.construction_failures),
+            "construction_reprobes": sum(
+                1 for e in self.probe_auto_history
+                if e["trigger"] == "construction_repair_reprobe"
+            ),
             "cosmetic_edits": self.cosmetic_edits,
             "cosmetic_edit_count": len(self.cosmetic_edits),
             "full_suite_runs": self.full_suite_runs,
