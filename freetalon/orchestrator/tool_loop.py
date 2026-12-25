@@ -1454,6 +1454,30 @@ def _route_envelope(
                     if kind in ("record", "text"):
                         return {"key": key, "inner": kind}
             return {"bare": True}
+    # Round M (M3): line-wrapped contracts split the route
+    # mention itself across lines ("`POST\n/ingest/text` takes
+    # ..."), which breaks the per-line backtick pairing above:
+    # the live /ingest/text envelope read as None, P10 sent a
+    # bare record, and every contract-correct server 400s it
+    # (probe/scorer agreement 1/4 across Rounds J-L). Retry
+    # against whitespace-normalized text, where the wrapped
+    # mention is one line again.
+    for _label, text in sources:
+        flat = re.sub(r"\s+", " ", text)
+        for match in re.finditer(
+            re.escape(route["path"]) + r"(?![\w/-])"
+            r".{0,40}?takes\s*`(\{[^`]*\})`",
+            flat,
+        ):
+            template = _template_from_snippet(match.group(1))
+            if not isinstance(template, dict):
+                continue
+            for key, value in template.items():
+                if isinstance(value, dict) and _PROBE_MARKER_KEY in value:
+                    kind = value[_PROBE_MARKER_KEY]
+                    if kind in ("record", "text"):
+                        return {"key": key, "inner": kind}
+            return {"bare": True}
     return None
 
 
@@ -1599,9 +1623,15 @@ def _compile_probes(
         return re.sub(r"<([\w-]+)>", _sub, route["path"])
 
     def query_param(route: dict[str, Any]) -> str | None:
+        # Round M (M2): whitespace-tolerant -- the live contract
+        # phrases the stats parameter across a line break
+        # ("query\nparameter,"), which Round L's literal-space
+        # pattern could never match, so the stats-query probes
+        # were generated 0/4 live while the fixture test passed.
         pattern = re.compile(
             re.escape(route["path"])
-            + r".{0,60}?query parameter,?\s*`(\w+)`"
+            + r".{0,60}?query\s+parameter,?\s*`(\w+)`",
+            re.DOTALL,
         )
         match = pattern.search(full_text)
         return match.group(1) if match else None
@@ -1972,6 +2002,42 @@ def _compile_probes(
                 break
 
     return {"probes": probes, "record": record, "skipped": skipped}
+
+
+def _probe_coverage_gaps(
+    sources: list[tuple[str, str]],
+    plan: dict[str, Any],
+) -> list[str]:
+    """Round M (M2): the contract-named probe kinds a compiled
+    battery is missing. A battery missing a contract-named kind
+    is a named preflight failure, not a silent 26-instead-of-28
+    (Round L: the stats-query closure never existed live while
+    the fixture test asserting it passed)."""
+    kinds = {p.get("kind") for p in plan.get("probes") or []}
+    missing: list[str] = []
+    globals_ = _global_error_statements(sources)
+    if "wrong_method" in globals_ and \
+            "wrong_method_closed_set" not in kinds:
+        missing.append("wrong_method_closed_set")
+    if "unknown" in globals_ and \
+            "unknown_route_closed_set" not in kinds:
+        missing.append("unknown_route_closed_set")
+    full_text = "\n".join(text for _label, text in sources)
+    for route in _parse_routes(sources):
+        if route["method"] != "GET" or route["shape"] != "aggregate":
+            continue
+        pattern = re.compile(
+            re.escape(route["path"])
+            + r".{0,60}?query\s+parameter,?\s*`(\w+)`",
+            re.DOTALL,
+        )
+        if not pattern.search(full_text):
+            continue
+        for kind in ("query_filter", "query_unknown_ignored"):
+            if kind not in kinds:
+                missing.append(kind)
+        break
+    return missing
 
 
 # The standalone probe runner: executed in a subprocess with the
@@ -2898,6 +2964,20 @@ class ToolLoopRunner:
         self.submit_confirmation_scheduled: int = 0
         self.submit_confirmation_probes: int = 0
         self._final_probe_state: dict[str, Any] | None = None
+        # Round M (M1/M2/M4) state: per-half probe generation
+        # stamps (the turn each half was last measured), the
+        # last joint-generation probe turn, the edit episode a
+        # joint re-probe was last scheduled for, joint re-probe
+        # accounting, the probe-kind census / coverage gaps
+        # (M2), and the final-probe arming phase flag (M1c).
+        self._wire_probe_turn: int | None = None
+        self._store_probe_turn: int | None = None
+        self._last_joint_probe_turn: int | None = None
+        self._edit_reprobe_stamp: int | None = None
+        self.joint_reprobes: int = 0
+        self._probe_kind_census: dict[str, int] = {}
+        self._probe_missing_kinds: list[str] = []
+        self._final_probe_phase: bool = False
         self.machinery_submits: list[dict[str, Any]] = []
         self._machinery_submit_requested: bool = False
         self._construction_gate_files: set[str] = set()
@@ -4805,6 +4885,19 @@ class ToolLoopRunner:
         plan = _compile_probes(sources, clauses)
         probes = plan["probes"]
         self._probe_generated_count = len(probes)
+        self._wire_probe_turn = self.turn
+        # Round M (M2): the kind census + coverage gaps are
+        # recorded at generation time; a missing contract-named
+        # kind is a named preflight failure.
+        self._probe_kind_census = dict(
+            Counter(p.get("kind") for p in probes))
+        self._probe_missing_kinds = _probe_coverage_gaps(
+            sources, plan)
+        if self._probe_missing_kinds:
+            self._trace(
+                "probe_preflight_failure",
+                missing_kinds=self._probe_missing_kinds,
+                generated=len(probes))
         header = (
             "Machinery contract probes -- executed by the machinery "
             "against a fresh construction of your implementation "
@@ -5067,6 +5160,7 @@ class ToolLoopRunner:
         machinery-note text; stamps the outcomes. Information,
         never a gate, exactly like the wire probes.
         """
+        self._store_probe_turn = self.turn
         header = (
             "Machinery store probes -- executed directly against "
             "the pinned store (no HTTP), with an injected clock."
@@ -5232,6 +5326,11 @@ class ToolLoopRunner:
         }
         self.probe_auto_history.append(entry)
         self._trace("probe_auto_run", **entry)
+        if (
+            self._wire_probe_turn is not None
+            and self._wire_probe_turn == self._store_probe_turn
+        ):
+            self._last_joint_probe_turn = self.turn
         text = (
             f"[machinery auto-probe -- trigger: {trigger}. The "
             "machinery executed the contract probes itself; no "
@@ -5281,6 +5380,20 @@ class ToolLoopRunner:
             if self._auto_probe_available():
                 self._auto_failure_armed = False
                 return self._auto_probe("first_failing_test_after_edit")
+        # Round M (M1b): the first test execution following any
+        # edit that post-dates the last joint probe schedules a
+        # joint re-probe -- not only the first FAILING one.
+        # Round L run 116's repair completed at t37 and no
+        # trigger re-measured the store for 21 turns.
+        if (
+            self._edits_since_probe > 0
+            and self._last_joint_probe_turn is not None
+            and self._last_edit_turn > self._last_joint_probe_turn
+            and self._edit_reprobe_stamp != self._last_edit_turn
+            and self._auto_probe_available()
+        ):
+            self._edit_reprobe_stamp = self._last_edit_turn
+            return self._auto_probe("first_test_after_edit")
         return None
 
     def _implicated_files(self, source: str) -> list[str]:
@@ -5506,6 +5619,38 @@ class ToolLoopRunner:
         verbatim, and flags the run to terminate as a submit. No
         note, no model decision. A drop below threshold resets
         the consecutive count and the arming."""
+        # Round M (M1): joint-generation arming. Round L's
+        # check composed halves measured in DIFFERENT
+        # generations (run 116: fresh wire 25/26 with store
+        # 5/16 from 8 turns earlier) and never armed a 22/22
+        # tree. When the halves come from different turns, the
+        # machinery re-probes the stale half in this same turn
+        # before judging -- the check never evaluates a
+        # mixed-generation state.
+        if (
+            self._wire_probe_turn != self._store_probe_turn
+            and self._probe_target() is not None
+        ):
+            if (
+                self._wire_probe_turn is None
+                or (
+                    self._store_probe_turn is not None
+                    and self._wire_probe_turn < self._store_probe_turn
+                )
+            ):
+                stale = "wire"
+                self._tool_probe({})
+            else:
+                stale = "store"
+                self._tool_store_probe()
+            self.joint_reprobes += 1
+            self._trace(
+                "joint_generation_reprobe", source=source,
+                stale_half=stale, turn=self.turn,
+                wire_passed=self._probe_last_passed,
+                store_passed=self._store_probe_last_passed)
+            if self._wire_probe_turn == self._store_probe_turn:
+                self._last_joint_probe_turn = self.turn
         self.submit_point_checks += 1
         wire_passed = self._probe_last_passed
         wire_failed = self._probe_last_failed
@@ -5550,9 +5695,31 @@ class ToolLoopRunner:
                     "store_passed": store_passed,
                     "store_failed": store_failed,
                     "plan_status": "submitted_by_machinery",
+                    "label": (
+                        "post_budget_confirmation"
+                        if self._final_probe_phase
+                        else "machinery_submit"),
                     "files_written": sorted(self._files_written),
                 }
                 self.machinery_submits.append(event)
+                # Round M (M4): a machinery submit records the
+                # confirming probe state as the record's final
+                # probe state. Round L's one submitted run (117)
+                # carried final_probe_state=None, so the
+                # freshness bar was unverifiable in form for
+                # exactly the run that succeeded.
+                self._final_probe_state = {
+                    "turn": self.turn,
+                    "label": (
+                        "submit_confirmation"
+                        if self.submit_confirmation_probes
+                        else "machinery_submit"),
+                    "counted_toward_submit": True,
+                    "wire_passed": wire_passed,
+                    "wire_failed": wire_failed,
+                    "store_passed": store_passed,
+                    "store_failed": store_failed,
+                }
                 self._trace("machinery_submit", **event)
             return None
         if self._submit_point_armed:
@@ -6829,33 +6996,59 @@ class ToolLoopRunner:
         else:
             self.turn = self.config.max_turns
 
-        # Round L (L3): one final probe battery at turn-budget
-        # exhaustion, before the result record is written. Round
-        # K's budget runs carried probe states up to 20 turns
-        # stale (run 113: last probe t40, edits to t54). The final
-        # battery is labelled post-budget and is NOT run through
-        # the post-probe hook, so it never counts toward submit
-        # decisions.
+        # Round L (L3) + Round M (M1c): one final probe
+        # battery at turn-budget exhaustion, before the result
+        # record is written. Round K's budget runs carried probe
+        # states up to 20 turns stale. Round L fenced the final
+        # battery off from the submit hook -- and in run 116
+        # that fence is exactly where conversion died (the t60
+        # joint reading, wire 25/26 + store 16/16 on a 22/22
+        # tree, was recorded and deliberately not acted on).
+        # Round M runs the final battery through the hook for
+        # ARMING only: a first crossing schedules the L2
+        # confirmation, the confirmation probe fires once, and
+        # a held state submits at budget end, labelled
+        # post_budget_confirmation. Freshness that cannot act
+        # is telemetry, not machinery.
         if terminal == "budget" and self._probe_target() is not None:
+            self._final_probe_phase = True
             try:
                 self._tool_probe({})
                 self._tool_store_probe()
-                self._final_probe_state = {
-                    "turn": self.turn,
-                    "label": "post_budget",
-                    "counted_toward_submit": False,
-                    "wire_passed": self._probe_last_passed,
-                    "wire_failed": self._probe_last_failed,
-                    "store_passed": self._store_probe_last_passed,
-                    "store_failed": self._store_probe_last_failed,
-                }
-                self._trace(
-                    "final_probe_post_budget",
-                    **self._final_probe_state)
+                self._post_probe_hook("final")
+                if (
+                    self._submit_confirmation_pending
+                    and not self._machinery_submit_requested
+                ):
+                    self._submit_confirmation_pending = False
+                    self.submit_confirmation_probes += 1
+                    self._trace(
+                        "submit_confirmation_probe", turn=self.turn)
+                    self._tool_probe({})
+                    self._tool_store_probe()
+                    self._post_probe_hook("final")
+                machinery_terminal = self._machinery_submit_terminal()
+                if machinery_terminal is not None:
+                    terminal, detail = machinery_terminal
+                else:
+                    self._final_probe_state = {
+                        "turn": self.turn,
+                        "label": "post_budget",
+                        "counted_toward_submit": False,
+                        "wire_passed": self._probe_last_passed,
+                        "wire_failed": self._probe_last_failed,
+                        "store_passed": self._store_probe_last_passed,
+                        "store_failed": self._store_probe_last_failed,
+                    }
+                    self._trace(
+                        "final_probe_post_budget",
+                        **self._final_probe_state)
             except Exception as exc:  # never lose the result record
                 self._trace(
                     "final_probe_post_budget_error",
                     error=f"{type(exc).__name__}: {exc}"[:300])
+            finally:
+                self._final_probe_phase = False
 
         summary = {
             "model_terminal": terminal,
@@ -6949,6 +7142,9 @@ class ToolLoopRunner:
                 self.submit_confirmation_scheduled,
             "submit_confirmation_probe_count":
                 self.submit_confirmation_probes,
+            "joint_generation_reprobe_count": self.joint_reprobes,
+            "probe_kind_census": self._probe_kind_census,
+            "probe_missing_kinds": self._probe_missing_kinds,
             "final_probe_state": self._final_probe_state,
             "final_probe_turn": (
                 self._final_probe_state["turn"]
