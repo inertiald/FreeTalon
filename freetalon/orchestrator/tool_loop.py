@@ -1828,6 +1828,80 @@ def _compile_probes(
                 }
             )
 
+    # 4b. Round L (L1): the closed method set. The contract pins
+    # "a known path with the wrong method -> 405" as a closed
+    # statement, but the swap probes above only ever send GET or
+    # POST. A tree with no do_DELETE/do_PUT falls through to the
+    # stdlib 501 page on those verbs, and the scorer tests exactly
+    # that (Round K report section 4: fails 4/4 while P15-P22 read
+    # 8/8). Probe a non-GET/POST verb on a known path (DELETE on
+    # the first path that does not allow it, PUT on the aggregate
+    # path when one is pinned), and a non-GET/POST verb on the
+    # unknown path (404, not 405).
+    if "wrong_method" in globals_:
+        existing = {(pr["method"], pr["path"]) for pr in probes}
+        by_path_l: dict[str, set[str]] = {}
+        for route in routes:
+            by_path_l.setdefault(route["path"], set()).add(route["method"])
+        delete_path = None
+        for path, allowed in by_path_l.items():
+            if "DELETE" not in allowed:
+                delete_path = re.sub(r"<([\w-]+)>", "0", path)
+                break
+        if delete_path and ("DELETE", delete_path) not in existing:
+            add(
+                {
+                    "clause": None,
+                    "kind": "wrong_method_closed_set",
+                    "method": "DELETE",
+                    "path": delete_path,
+                    "body": None,
+                    "expect_status": globals_["wrong_method"]["status"],
+                    "template": globals_["wrong_method"]["template"],
+                    "expect_values": None,
+                }
+            )
+        put_route = next(
+            (r for r in routes if r["shape"] == "aggregate"), None)
+        put_path = None
+        if put_route is not None and "PUT" not in by_path_l.get(
+                put_route["path"], set()):
+            put_path = re.sub(r"<([\w-]+)>", "0", put_route["path"])
+        else:
+            for path, allowed in by_path_l.items():
+                cand = re.sub(r"<([\w-]+)>", "0", path)
+                if "PUT" not in allowed and cand != delete_path:
+                    put_path = cand
+                    break
+        if put_path and ("PUT", put_path) not in existing:
+            add(
+                {
+                    "clause": None,
+                    "kind": "wrong_method_closed_set",
+                    "method": "PUT",
+                    "path": put_path,
+                    "body": None,
+                    "expect_status": globals_["wrong_method"]["status"],
+                    "template": globals_["wrong_method"]["template"],
+                    "expect_values": None,
+                }
+            )
+    if "unknown" in globals_:
+        existing = {(pr["method"], pr["path"]) for pr in probes}
+        if ("DELETE", _PROBE_UNKNOWN_PATH) not in existing:
+            add(
+                {
+                    "clause": None,
+                    "kind": "unknown_route_closed_set",
+                    "method": "DELETE",
+                    "path": _PROBE_UNKNOWN_PATH,
+                    "body": None,
+                    "expect_status": globals_["unknown"]["status"],
+                    "template": globals_["unknown"]["template"],
+                    "expect_values": None,
+                }
+            )
+
     # 5. Oversized body against the pinned cap.
     if "body_cap" in globals_ and post_routes:
         cap = globals_["body_cap"]["bytes"]
@@ -1846,6 +1920,56 @@ def _compile_probes(
                 "expect_values": None,
             }
         )
+
+    # 6. Round L (L1): the aggregate query parameter over HTTP.
+    # The contract pins GET /stats accepting one query parameter
+    # (`source`); any other parameter is ignored. The section-1
+    # query probe reads a fresh store and cannot see a handler
+    # that drops the query string (Round K section 5: the scorer
+    # failed 2/4 while P2 read 4/4). These probes run last, after
+    # the POST success probes have ingested a known number of
+    # copies of the synthesized record, so the filtered aggregate
+    # has pinned values: the filter value selects exactly those
+    # records, and an unknown parameter is ignored (unfiltered).
+    if record is not None:
+        ingested = sum(
+            1 for pr in probes
+            if pr["kind"] == "route_success" and pr["method"] == "POST"
+        )
+        if ingested:
+            for route in routes:
+                if route["method"] != "GET" or route["shape"] != "aggregate":
+                    continue
+                param = query_param(route)
+                if not param or param not in record:
+                    continue
+                base = concrete_path(route)
+                add(
+                    {
+                        "clause": clause_for(route),
+                        "kind": "query_filter",
+                        "method": "GET",
+                        "path": f"{base}?{param}={record[param]}",
+                        "body": None,
+                        "expect_status": route["success"],
+                        "template": resolve_template(route),
+                        "expect_values": {
+                            "count": ingested, param: record[param]},
+                    }
+                )
+                add(
+                    {
+                        "clause": clause_for(route),
+                        "kind": "query_unknown_ignored",
+                        "method": "GET",
+                        "path": f"{base}?__contract_probe_unknown_param__=1",
+                        "body": None,
+                        "expect_status": route["success"],
+                        "template": resolve_template(route),
+                        "expect_values": {"count": ingested, param: None},
+                    }
+                )
+                break
 
     return {"probes": probes, "record": record, "skipped": skipped}
 
@@ -2769,6 +2893,11 @@ class ToolLoopRunner:
         # probe-test injections it triggers.
         self.submit_point_checks: int = 0
         self._submit_point_consecutive: int = 0
+        # Round L (L2/L3) state.
+        self._submit_confirmation_pending: bool = False
+        self.submit_confirmation_scheduled: int = 0
+        self.submit_confirmation_probes: int = 0
+        self._final_probe_state: dict[str, Any] | None = None
         self.machinery_submits: list[dict[str, Any]] = []
         self._machinery_submit_requested: bool = False
         self._construction_gate_files: set[str] = set()
@@ -5346,12 +5475,16 @@ class ToolLoopRunner:
     # -- Round J: G6 submit conversion ---------------------------
 
     def _probe_state_at_threshold(self) -> bool:
-        """The G6a passing state: wire >= 22/23 AND store 16/16."""
+        """The G6a passing state: wire within one of the full
+        battery (22/23 at the Round K battery; Round L's new
+        probes count in the total, so the bar moves with it)
+        AND store 16/16."""
         wire_total = self._probe_last_passed + self._probe_last_failed
         store_total = (
             self._store_probe_last_passed + self._store_probe_last_failed)
         return (
-            wire_total >= 23 and self._probe_last_passed >= 22
+            wire_total >= 23
+            and self._probe_last_passed >= wire_total - 1
             and store_total >= 16 and self._store_probe_last_passed >= 16
             and self._store_probe_last_failed == 0
         )
@@ -5381,7 +5514,7 @@ class ToolLoopRunner:
         wire_total = wire_passed + wire_failed
         store_total = store_passed + store_failed
         at_threshold = (
-            wire_total >= 23 and wire_passed >= 22
+            wire_total >= 23 and wire_passed >= wire_total - 1
             and store_total >= 16 and store_passed >= 16
             and store_failed == 0
         )
@@ -5398,15 +5531,20 @@ class ToolLoopRunner:
         if not at_threshold:
             self._submit_point_consecutive = 0
             self._submit_point_armed = False
+            self._submit_confirmation_pending = False
             return None
         if self._tests_since_write < 1:
             return None
         self._submit_point_consecutive += 1
         if self._submit_point_consecutive >= 2:
+            self._submit_confirmation_pending = False
             if not self._machinery_submit_requested:
                 self._machinery_submit_requested = True
                 event = {
                     "turn": self.turn,
+                    "armed_turn": (
+                        self.submit_point_events[-1]["turn"]
+                        if self.submit_point_events else self.turn),
                     "wire_passed": wire_passed,
                     "wire_failed": wire_failed,
                     "store_passed": store_passed,
@@ -5420,6 +5558,18 @@ class ToolLoopRunner:
         if self._submit_point_armed:
             return None
         self._submit_point_armed = True
+        # Round L (L2): the machinery itself schedules a
+        # confirmation probe on the immediately following turn.
+        # Round K's two-consecutive rule waited on probe events
+        # the model happened to schedule: arm->submit latency was
+        # 14 turns (run 111), 7 (112), and never within budget
+        # (110, armed t58 of 60). The model keeps the intervening
+        # turn; it does not control whether the confirmation runs.
+        self._submit_confirmation_pending = True
+        self.submit_confirmation_scheduled += 1
+        self._trace(
+            "submit_confirmation_scheduled", turn=self.turn,
+            wire_passed=wire_passed, store_passed=store_passed)
         event = {
             "turn": self.turn,
             "wire_passed": wire_passed,
@@ -5810,6 +5960,20 @@ class ToolLoopRunner:
             # The budgeter always returns an estimate (Round C):
             # the escape valve degrades context rather than
             # terminating the run on compaction failure.
+            # Round L (L2): a pending submit confirmation fires
+            # FIRST this turn, machinery-invoked, before the model
+            # is called. If the state holds it is the second
+            # consecutive crossing and the hook submits; if it
+            # dropped, the hook has already disarmed.
+            if self._submit_confirmation_pending:
+                self._submit_confirmation_pending = False
+                self.submit_confirmation_probes += 1
+                self._trace(
+                    "submit_confirmation_probe", turn=turn)
+                self.messages.append(
+                    {"role": "user",
+                     "content": self._auto_probe("submit_confirmation")}
+                )
             # G1 point 3 (idle streak): 8 turns without an edit
             # while no probe has run yet -- run 90's shape,
             # intercepted by machinery instead of never.
@@ -6027,14 +6191,16 @@ class ToolLoopRunner:
                         # write_file call -- the estimate is null
                         # instead, with the basis naming why.
                         retry_call_size: int | None = None
-                        if candidate is not None:
+                        _retry_calls = (
+                            candidate.get("tool_calls") or []
+                            if candidate is not None else [])
+                        if _retry_calls:
                             retry_call_size = sum(
                                 len(json.dumps(
                                     (c.get("function") or {}).get(
                                         "arguments"),
                                     default=str))
-                                for c in (
-                                    candidate.get("tool_calls") or [])
+                                for c in _retry_calls
                             )
                             if (
                                 failed_tool == "write_file"
@@ -6047,6 +6213,19 @@ class ToolLoopRunner:
                             else:
                                 size_estimate = retry_call_size
                                 size_basis = "retry_payload"
+                        else:
+                            # Round L (L4 rider): EVERY attempt is
+                            # stamped, attempt 1 included. Where
+                            # the attempt returns no call (it raised,
+                            # or returned content only), the retry
+                            # payload size is null and the basis
+                            # says so -- Round K's run 112 attempt 1
+                            # instead carried the retry REQUEST's
+                            # size under basis "retry_request" with
+                            # the payload size null and unexplained.
+                            retry_call_size = None
+                            size_estimate = None
+                            size_basis = "no_call_returned"
                         retry_record = {
                             "turn": self.turn,
                             "error": str(last_exc)[:300],
@@ -6650,6 +6829,34 @@ class ToolLoopRunner:
         else:
             self.turn = self.config.max_turns
 
+        # Round L (L3): one final probe battery at turn-budget
+        # exhaustion, before the result record is written. Round
+        # K's budget runs carried probe states up to 20 turns
+        # stale (run 113: last probe t40, edits to t54). The final
+        # battery is labelled post-budget and is NOT run through
+        # the post-probe hook, so it never counts toward submit
+        # decisions.
+        if terminal == "budget" and self._probe_target() is not None:
+            try:
+                self._tool_probe({})
+                self._tool_store_probe()
+                self._final_probe_state = {
+                    "turn": self.turn,
+                    "label": "post_budget",
+                    "counted_toward_submit": False,
+                    "wire_passed": self._probe_last_passed,
+                    "wire_failed": self._probe_last_failed,
+                    "store_passed": self._store_probe_last_passed,
+                    "store_failed": self._store_probe_last_failed,
+                }
+                self._trace(
+                    "final_probe_post_budget",
+                    **self._final_probe_state)
+            except Exception as exc:  # never lose the result record
+                self._trace(
+                    "final_probe_post_budget_error",
+                    error=f"{type(exc).__name__}: {exc}"[:300])
+
         summary = {
             "model_terminal": terminal,
             "terminal_detail": detail,
@@ -6738,6 +6945,14 @@ class ToolLoopRunner:
             "store_probe_pass_trajectory": [
                 e["store_passed"] for e in self.probe_auto_history
             ],
+            "submit_confirmation_scheduled_count":
+                self.submit_confirmation_scheduled,
+            "submit_confirmation_probe_count":
+                self.submit_confirmation_probes,
+            "final_probe_state": self._final_probe_state,
+            "final_probe_turn": (
+                self._final_probe_state["turn"]
+                if self._final_probe_state else None),
             "submit_point_events": self.submit_point_events,
             "submit_point_armed_count": len(self.submit_point_events),
             "submit_point_check_count": self.submit_point_checks,
