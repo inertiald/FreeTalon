@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import subprocess
 import tempfile
 import time
 import unittest
@@ -238,8 +240,11 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         for i in range(30):
             runner.messages.append({"role": "assistant", "content": "",
                                     "tool_calls": [_call("read_files", {"paths": ["x"]})]})
+            # Distinct contents per turn: byte-identical results
+            # are the stale class B5 prunes before folding, and
+            # this test prices the fold itself.
             runner.messages.append({"role": "tool", "tool_name": "read_files",
-                                    "content": "y" * 4_000})
+                                    "content": "y" * 4_000 + f" {i}"})
             runner._activity.append(f"turn {i}: read_files -> 4000 bytes")
         self.assertGreater(
             estimate_tokens(runner.messages, TOOL_DEFINITIONS), 16_000)
@@ -435,21 +440,28 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         # Run 54: byte-identical test results turns 50-60 via flag
         # variants. Three identical results refuse the next test
         # command until an edit; command text is excluded from the
-        # comparison so variants still plateau.
+        # comparison so variants still plateau. Round B note: the
+        # variants below are distinct CORE commands (different
+        # path spellings of one deterministic test script) --
+        # suffix-shaped variants of a single core command now
+        # belong to the normalized-signature repeat_call refusal
+        # (B3), and the plateau is the cross-command shape.
         self._thing_and_test()
-        run = lambda pat: {"content": "", "tool_calls": [_call(
-            "run_commands", {"commands": [
-                "python3 -m unittest tests.test_thing 2>&1 "
-                f"| grep {pat}"]})]}
+        (self.root / "tests" / "test_thing.py").write_text(
+            "print('OK')\n")
+        run = lambda cmd: {"content": "", "tool_calls": [_call(
+            "run_commands", {"commands": [cmd]})]}
         turns = [
             {"content": "", "tool_calls": [_call("write_file", {
                 "path": "freetalon/thing.py", "content": "x = 1\n"})]},
-            run("OK"), run("-E OK"), run("'^OK'"),
-            run("-c OK"),  # plateau: refused before executing
+            run("python3 tests/test_thing.py"),
+            run("python3 ./tests/test_thing.py"),
+            run("python3 tests/../tests/test_thing.py"),
+            run("python3 tests//test_thing.py"),  # plateau: refused
             {"content": "", "tool_calls": [_call("edit_file", {
                 "path": "freetalon/thing.py",
                 "old_text": "x = 1", "new_text": "x = 2"})]},
-            run("OK"),
+            run("python3 tests/test_thing.py"),
             {"content": "", "tool_calls": [_call("submit_and_exit",
                                                   {"summary": "done"})]},
         ]
@@ -620,7 +632,11 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         result = self._runner(turns).run()
         s = result.summary
         self.assertEqual(result.model_terminal, "submit")
-        self.assertEqual(result.terminal_detail, "confirmed")
+        # Round B (B6b): the submit detail is machinery-prefixed
+        # with the executed test verdict line; the model's own
+        # summary follows it verbatim.
+        self.assertIn("confirmed", result.terminal_detail)
+        self.assertIn("[machinery test verdict:", result.terminal_detail)
         self.assertEqual(result.turns_used, 4)
         self.assertTrue(s["submit_gate_fired"])
         self.assertEqual(s["submit_gate_turn"], 2)
@@ -994,7 +1010,11 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self.assertEqual(
             [r["kind"] for r in s["refusals"]], ["submit_after_failure"])
         self.assertEqual(result.model_terminal, "submit")
-        self.assertEqual(result.terminal_detail, "verified now")
+        # Round B (B6b): machinery verdict prefix precedes the
+        # model's summary (here: no task-scoped test ran at all).
+        self.assertIn("verified now", result.terminal_detail)
+        self.assertIn("no task-scoped test execution",
+                      result.terminal_detail)
         self.assertEqual(result.turns_used, 2)
 
     def test_transport_error_classification(self):
@@ -1064,6 +1084,456 @@ class ToolLoopMechanicsTest(unittest.TestCase):
             turns, config=ToolLoopConfig(max_turns=4)).run()
         self.assertEqual(result.model_terminal, "budget")
         self.assertEqual(result.turns_used, 4)
+
+
+class ToolLoopRoundBTest(unittest.TestCase):
+    """Round B mechanics (diagnosis 2026-12-24, rotation 70-73).
+
+    Each test is the fail-before/pass-after proof for one slice,
+    scripted from the raw trace shape that indicted it. CPU-only,
+    stub transport, like the mechanics class above.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "freetalon").mkdir()
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text("# spec\nbuild the thing\n")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, goal="Build the thing per SPEC.md", **kw):
+        # Trace outside the worktree (as in exam runs): inside, a
+        # git stash (B2 baseline) or a search could meet it.
+        return ToolLoopRunner(
+            self.root, goal,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    # -- B1: restriction must survive cosmetic edits ----------------
+
+    def test_cosmetic_edit_does_not_clear_escalation(self):
+        # Run 72, turns 22-60: restriction turns 25/35/40/44/48/52/
+        # 56/60 were each answered by a docstring-only edit to the
+        # run's own test file; every edit cleared the latch, so the
+        # refusal -> restriction -> cosmetic-edit cycle never
+        # terminated. Pass-after: the docstring edit is stamped
+        # cosmetic and the latch, counters, and restriction all
+        # survive it; only the substantive edit clears them.
+        test_cmd = {"commands": ["python3 -m unittest tests.test_thing"]}
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "tests/test_thing.py",
+                "content": (
+                    '"""Thing contract tests.\n\n'
+                    "Original note line.\n"
+                    '"""\n'
+                    "import unittest\n\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n")})]},
+            {"content": "", "tool_calls": [_call("run_commands", test_cmd)]},
+            {"content": "", "tool_calls": [_call("run_commands", test_cmd)]},
+            {"content": "", "tool_calls": [_call("run_commands", test_cmd)]},
+            {"content": "", "tool_calls": [_call("run_commands", test_cmd)]},
+            # Restriction latched by the third refusal. The answer
+            # run 72 gave eight times: a docstring-only edit.
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "tests/test_thing.py",
+                "old_text": "Original note line.",
+                "new_text": "Original note line, annotated."})]},
+            {"content": "", "tool_calls": [_call("run_commands", test_cmd)]},
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/thing.py",
+                "old_text": "x = 1", "new_text": "x = 2"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        chat = _scripted(turns)
+        result = self._runner(turns, chat_fn=chat, config=ToolLoopConfig(
+            streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+            endgame_turn=10_000)).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(s["cosmetic_edit_count"], 1)
+        self.assertEqual(s["cosmetic_edits"][0]["path"],
+                         "tests/test_thing.py")
+        # The latch survived the cosmetic edit: turns 7, 8, 9 all
+        # opened restricted, and the run under restriction was
+        # refused as escalation with no fresh refusal ramp.
+        self.assertEqual(s["tool_restriction_turns"], [7, 8, 9])
+        self.assertEqual(
+            [r["kind"] for r in s["refusals"]],
+            ["repeat_run"] * 3 + ["refusal_escalation"])
+        self.assertEqual(s["max_consecutive_refusals"], 4)
+        self.assertFalse(s["refusal_escalation_active"])
+        restricted = [list(CONVERSION_TOOLS)] * 3
+        self.assertEqual(
+            [call["tools"] for call in chat.calls[6:9]], restricted)
+
+    def test_substantive_test_edit_clears_escalation(self):
+        # B1 route 2: an edit to a TEST file whose diff changes a
+        # real code line (not docstring/comment) is substantive
+        # and clears the latch like any implementation edit.
+        runner = self._runner([])
+        target = self.root / "tests" / "test_thing.py"
+        target.write_text(
+            '"""Docs."""\nimport unittest\n\n\n'
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n")
+        runner._tool_edit({
+            "path": "tests/test_thing.py",
+            "old_text": "self.assertTrue(True)",
+            "new_text": "self.assertEqual(1, 1)",
+        })
+        # The edit above changed parsed code (docstrings aside);
+        # assert the classifier agrees it is substantive (not
+        # stamped cosmetic). A comment-ONLY change is cosmetic.
+        self.assertEqual(runner.cosmetic_edits, [])
+        runner._tool_edit({
+            "path": "tests/test_thing.py",
+            "old_text": "import unittest\n",
+            "new_text": "import unittest  # comment only\n",
+        })
+        self.assertEqual(len(runner.cosmetic_edits), 1)
+
+    # -- B2: verification-scope guard + baseline --------------------
+
+    def test_full_suite_classification(self):
+        f = tool_loop._is_full_suite_command
+        self.assertTrue(f(
+            "python3 -m unittest discover -s tests -p 'test_*.py' -v"))
+        self.assertTrue(f("pytest tests/ -q -p no:cacheprovider"))
+        self.assertTrue(f("python3 -m pytest tests/"))
+        self.assertTrue(f("pytest"))
+        self.assertFalse(f("python3 -m unittest tests.test_thing"))
+        self.assertFalse(f("pytest tests/test_thing.py -q"))
+        self.assertFalse(f(
+            "python3 -m unittest discover -s tests "
+            "-p 'test_thing*.py'"))
+        self.assertFalse(f("echo hello"))
+
+    def _git(self, *args):
+        env = dict(os.environ,
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        subprocess.run(["git", "-C", str(self.root), *args],
+                       env=env, check=True, capture_output=True)
+
+    def test_full_suite_guard_and_baseline(self):
+        # Runs 70/72: one full-suite run surfaced pre-existing
+        # failures in unrelated modules and the model spent the
+        # rest of the budget re-running the whole suite. Pass-
+        # after: at most one executed full-suite run per no-write
+        # streak; the second is refused with the baseline offer;
+        # accepting runs the machinery baseline (changes stashed)
+        # and returns the named pre-existing failures; later
+        # full-suite runs are refused citing it. Task-scoped runs
+        # are never refused by this slice.
+        (self.root / "tests" / "test_preexisting.py").write_text(
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_broken(self):\n"
+            "        self.assertTrue(False)\n")
+        (self.root / "tests" / "test_thing.py").write_text(
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n")
+        self._git("init", "-q")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "fixture")
+        suite = {"commands": [
+            "python3 -m unittest discover -s tests -p 'test_*.py'"]}
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("run_commands", suite)]},
+            {"content": "", "tool_calls": [_call("run_commands", suite)]},
+            {"content": "", "tool_calls": [_call("run_commands", suite)]},
+            {"content": "", "tool_calls": [_call("run_commands", suite)]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest tests.test_thing"]})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        with mock.patch.dict(os.environ, env):
+            runner = self._runner(turns, config=ToolLoopConfig(
+                streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+                endgame_turn=10_000, test_streak_cap=10_000,
+                test_plateau_repeats=10_000))
+            result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(s["full_suite_run_count"], 1)
+        self.assertEqual(
+            [r["kind"] for r in s["refusals"]],
+            ["full_suite", "full_suite"])
+        self.assertEqual(len(s["baseline_comparisons"]), 1)
+        baseline = s["baseline_comparisons"][0]
+        self.assertTrue(baseline["available"])
+        self.assertTrue(any(
+            "test_preexisting" in name or "test_broken" in name
+            for name in baseline["preexisting_failures"]))
+        tool_results = [
+            m["content"] for m in runner.messages
+            if m.get("role") == "tool"
+        ]
+        self.assertIn("baseline", tool_results[2])
+        self.assertIn("pre-date your changes", tool_results[3])
+        self.assertIn("test_broken", tool_results[3])
+        # The stash was popped: the run's own file is back.
+        self.assertTrue((self.root / "freetalon" / "thing.py").exists())
+
+    # -- B3: signature counts the goal, not the byte shape ----------
+
+    def test_run_command_signature_normalization(self):
+        sig = lambda cmds: _call_signature(
+            "run_commands", {"commands": cmds})
+        core = ("python3 -m unittest tests.test_anchor_retry "
+                "tests.test_backlog_160 tests.test_backlog_164")
+        base = sig([core])
+        self.assertEqual(base, sig([core + " 2>&1 | tail -8"]))
+        self.assertEqual(base, sig([core + " > /tmp/suite_out.txt"]))
+        self.assertEqual(base, sig([core + " 2>&1 | grep FAIL"]))
+        self.assertEqual(base, sig([core + "; grep -n FAIL /tmp/suite_out.txt"]))
+        self.assertNotEqual(base, sig([
+            "python3 -m unittest tests.test_other"]))
+        # Other tools keep byte-exact signatures.
+        self.assertNotEqual(
+            _call_signature("read_files", {"paths": ["a"]}),
+            _call_signature("read_files", {"paths": ["b"]}))
+
+    def test_signature_streak_merges_suffix_variants(self):
+        # Run 72 turns 22-36: the same core command mutated across
+        # output-shaping suffixes; each mutation was a fresh
+        # signature with a fresh streak, so the repeat refusal
+        # only built on the final byte-identical variant (turn
+        # 37). Pass-after: the variants share one normalized
+        # signature and one identical-result streak; the fourth
+        # variant is refused before executing.
+        (self.root / "f.txt").write_text("alpha\nbeta\ngamma\n")
+        cmd = lambda suffix: {"content": "", "tool_calls": [_call(
+            "run_commands", {"commands": [
+                f"grep -c a f.txt {suffix}"]})]}
+        turns = [
+            cmd("| tail -1"), cmd("| tail -3"), cmd("| head -5"),
+            cmd("| tail -2"),  # streak 3 already: refused
+            {"content": "", "tool_calls": [_call("give_up",
+                                                  {"reason": "saw it"})]},
+        ]
+        result = self._runner(turns, config=ToolLoopConfig(
+            streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+            endgame_turn=10_000)).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "give_up")
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["repeat_call"])
+        self.assertEqual(s["signature_tracked_count"], 1)
+
+    # -- B4: submit-gate deadline + verification contract -----------
+
+    def _wire_spec(self):
+        (self.root / "SPEC.md").write_text(
+            "# spec\n"
+            "POST /ingest/text accepts a text/plain request body.\n"
+            "The response status is 201 with a JSON payload.\n"
+            '  "id": 1\n')
+
+    def test_submit_gate_deadline_window(self):
+        # Run 73: first submit at turn 59 of 60; the gate fired
+        # and the one remaining turn went to a re-read -- budget
+        # death. A gate inside the deadline window (fewer than 5
+        # turns left) is functionally a refusal. Pass-after: the
+        # submit is terminal as-is.
+        self._wire_spec()
+        turns = [
+            {"content": "", "tool_calls": [
+                _call("search_codebase", {"pattern": f"p{i}"})]}
+            for i in range(6)
+        ] + [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "late"})]},
+        ]
+        result = self._runner(
+            turns, config=ToolLoopConfig(max_turns=10)).run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(result.terminal_detail.splitlines()[-1], "late")
+        self.assertFalse(result.summary["submit_gate_fired"])
+
+    def test_submit_gate_requires_verification_before_resubmit(self):
+        # Run 71: gate at turn 17, then re-reads only, then a
+        # resubmit whose "verification" never executed a test or
+        # an edit -- the broken wire shape passed straight
+        # through. Pass-after: a resubmit with neither an executed
+        # task-scoped test run nor a substantive edit since the
+        # gate is refused once with that stated reason.
+        self._wire_spec()
+        (self.root / "tests" / "test_thing.py").write_text(
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n")
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("read_files",
+                                                  {"paths": ["SPEC.md"]})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "resubmit"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest tests.test_thing"]})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "verified"})]},
+        ]
+        result = self._runner(turns).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertTrue(s["submit_gate_fired"])
+        self.assertEqual(s["submit_gate_verify_refusals"], 1)
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["submit_gate_unverified"])
+        self.assertIn("verified", result.terminal_detail)
+
+    # -- B5: working-set protection in compaction -------------------
+
+    def test_compaction_pins_working_set(self):
+        # Run 70: 9 compactions; after each, the model re-read
+        # CONTRACT.md in fragments through run_commands sed
+        # ranges because compaction had evicted the content (the
+        # FILES section keeps names, not bytes). Pass-after: the
+        # contract/spec file and any file read >= 2 times are
+        # pinned into the compacted context verbatim.
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (package / "CONTRACT.md").write_text(
+            "# contract\n"
+            "PINNED-CONTRACT-LINE: POST /ingest/text returns "
+            "status 201.\n" + "filler line\n" * 50)
+        runner = self._runner(
+            [], goal="Implement freetalon/logstream per "
+                     "freetalon/logstream/CONTRACT.md")
+        runner.messages = runner._opening_messages()
+        runner._tool_read({"paths": ["freetalon/logstream/CONTRACT.md"]})
+        runner._tool_read({
+            "paths": ["freetalon/logstream/CONTRACT.md"],
+            "ranges": [[1, 5]]})
+        for i in range(30):
+            runner.messages.append({
+                "role": "assistant", "content": "",
+                "tool_calls": [_call("read_files", {"paths": ["x"]})]})
+            runner.messages.append({
+                "role": "tool", "tool_name": "read_files",
+                "content": "y" * 4_000 + f" {i}"})
+            runner._activity.append(f"turn {i}: read_files -> bytes")
+        estimate = runner._budgeted_messages()
+        self.assertIsNotNone(estimate)
+        self.assertLessEqual(estimate, 20_000)
+        self.assertGreaterEqual(runner.compaction_count, 1)
+        joined = json.dumps(runner.messages)
+        self.assertIn("PINNED-CONTRACT-LINE", joined)
+        self.assertIn("freetalon/logstream/CONTRACT.md",
+                      runner._working_set())
+        trace = [json.loads(line) for line in
+                 Path(self._tmp.name + "-trace", "trace.jsonl")
+                 .read_text().splitlines()]
+        compactions = [e for e in trace if e["event"] == "compaction"]
+        self.assertTrue(any(
+            "freetalon/logstream/CONTRACT.md"
+            in e.get("working_set_pinned", [])
+            for e in compactions))
+
+    # -- B6: task-target accounting ---------------------------------
+
+    def test_off_target_accounting_and_submit_verdict_prefix(self):
+        # Run 73: the run drifted onto the pre-existing look-alike
+        # tests/test_backlog_155.py (edits at turns 43/44/51) with
+        # zero machinery signal; run 71's submit summary claimed
+        # "all 17 tests pass" over a scorer verdict of 8 FAILs.
+        # Pass-after: the first write to an existing non-own test
+        # file is refused once with a redirect naming the own-test
+        # path; off-target test executions are stamped; the submit
+        # detail is prefixed with the machinery's own executed
+        # test verdict.
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (package / "CONTRACT.md").write_text(
+            "# contract\nImplement the logstream package.\n")
+        (self.root / "tests" / "test_backlog_155.py").write_text(
+            "def _raw_scaffold(node_id):\n    return node_id\n")
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/logstream/store.py",
+                "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "tests/test_logstream_contract.py",
+                "content": (
+                    "import unittest\n\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_ok(self):\n"
+                    "        self.assertTrue(True)\n")})]},
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "tests/test_backlog_155.py",
+                "old_text": "def _raw_scaffold(node_id):",
+                "new_text": "def _raw_scaffold(node_id, extra):"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": [
+                    "python3 -m unittest tests.test_backlog_155"]})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": [
+                    "python3 -m unittest "
+                    "tests.test_logstream_contract"]})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "all tests pass"})]},
+        ]
+        runner = self._runner(
+            turns, goal="Implement freetalon/logstream/store.py per "
+                        "freetalon/logstream/CONTRACT.md")
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["off_target_write"])
+        tool_results = [
+            m["content"] for m in runner.messages
+            if m.get("role") == "tool"
+        ]
+        self.assertIn("tests/test_logstream_contract.py",
+                      tool_results[2])
+        # The drift target was not modified by the refused edit.
+        self.assertEqual(
+            (self.root / "tests" / "test_backlog_155.py").read_text(),
+            "def _raw_scaffold(node_id):\n    return node_id\n")
+        off_target = s["off_target_events"]
+        self.assertTrue(any(
+            e["kind"] == "test_execution"
+            and e["path"] == "tests/test_backlog_155.py"
+            for e in off_target))
+        # The machinery verdict rides in front of the claim.
+        self.assertTrue(result.terminal_detail.startswith(
+            "[machinery test verdict:"))
+        self.assertIn("all tests pass", result.terminal_detail)
+        verdict = s["submit_test_verdict"]
+        self.assertIsNotNone(verdict)
+        self.assertEqual(verdict["ran"], 1)
+        self.assertEqual(verdict["failures"], 0)
+        self.assertEqual(verdict["errors"], 0)
 
 
 if __name__ == "__main__":

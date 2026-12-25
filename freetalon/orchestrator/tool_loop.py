@@ -31,6 +31,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -128,7 +129,18 @@ Rules:
   clean) are refused. Your
   first submit_and_exit may be held once while machinery returns
   specification wire-format excerpts for a final check; edit if
-  they expose a mismatch, then submit again to confirm.
+  they expose a mismatch, then submit again to confirm. After a
+  held submit, the confirming resubmit must follow an executed
+  run of your own tests or a substantive edit -- re-reading alone
+  does not verify. Whole-suite runs (unittest discover over the
+  repo, pytest over all of tests/) are refused after the first in
+  a stretch without edits; machinery instead offers a one-shot
+  baseline comparison naming the failures that pre-date your
+  changes -- re-issue the suite command to run it. Docstring-only
+  or comment-only edits do not clear machinery restriction or
+  refusal counts; only substantive code changes do. Write your
+  tests in your own new test file: edits to pre-existing test
+  files that are not yours are refused.
 - Keep commands non-interactive and inside the worktree. No network,
   no package installs, no sudo.
 - Do not restate the specification back. Act.
@@ -307,6 +319,11 @@ class ToolLoopConfig:
     token_calibration_max_factor: float = 4.0
     edit_diff_max_lines: int = 40
     run_command_timeout: float = RUN_COMMAND_TIMEOUT
+    # Round B (diagnosis 2026-12-24): the submit gate never fires
+    # inside the deadline window -- a hold with fewer turns left
+    # than this is a refusal in disguise (run 73's gate fired at
+    # turn 59 of 60 and the run died on the re-read).
+    submit_gate_deadline_turns: int = 5
 
 
 @dataclass
@@ -373,10 +390,276 @@ def _parse_tool_arguments(
 
 def _call_signature(name: str, args: dict[str, Any]) -> str:
     """Canonical signature of a tool call: name + sorted-key args
-    (Cline's ``toolCallSignature``)."""
+    (Cline's ``toolCallSignature``).
+
+    Round B (B3): a ``run_commands`` signature is computed over
+    the NORMALIZED commands -- output-shaping suffixes stripped --
+    so the identical-result streak counts the goal of the command,
+    not its byte shape. Run 72 mutated one core command across
+    ``| tail`` / ``| grep`` / ``> file`` suffixes for 15 turns and
+    every mutation was a fresh signature with a fresh streak.
+    Other tools keep byte-exact signatures.
+    """
+    if name == "run_commands":
+        commands = args.get("commands") or []
+        if isinstance(commands, str):
+            commands = [commands]
+        args = {
+            **args,
+            "commands": [
+                _normalize_run_command(str(c)) for c in commands
+            ],
+        }
     return hashlib.sha256(
         json.dumps([name, args], sort_keys=True, default=str).encode()
     ).hexdigest()
+
+
+# Output-shaping pipe targets (B3): a pipe into one of these only
+# reshapes how a result is displayed; it is not a new command.
+_OUTPUT_SHAPER_RE = re.compile(
+    r"\|\s*(?:tail|head|grep|sort|uniq|wc|tee|cat|less|more)\b"
+)
+# Post-processing segment verbs after ; or && (B3): reading back a
+# result file is part of the previous command's display, not a new
+# goal. The FIRST segment is never dropped -- a command that IS a
+# grep is a real command.
+_SEGMENT_SHAPER_VERBS = frozenset(
+    {"echo", "grep", "cat", "head", "tail"}
+)
+_REDIRECT_RE = re.compile(r"\d*>>?\s*\S+")
+
+
+def _normalize_run_command(command: str) -> str:
+    """Strip output shaping from a shell command (B3).
+
+    Removes a pipe into an output shaper, trailing post-processing
+    segments (``; grep -n FAIL /tmp/out``), and redirections
+    (``> file``, ``2>&1``), then collapses whitespace. What
+    remains is the command's goal: the program and its real
+    arguments.
+    """
+    text = command.strip()
+    match = _OUTPUT_SHAPER_RE.search(text)
+    if match:
+        text = text[: match.start()]
+    segments = re.split(r";|&&", text)
+    kept = [segments[0]]
+    for segment in segments[1:]:
+        stripped = segment.strip()
+        verb = stripped.split(None, 1)[0] if stripped else ""
+        if verb in _SEGMENT_SHAPER_VERBS:
+            break
+        kept.append(segment)
+    text = ";".join(kept)
+    text = _REDIRECT_RE.sub(" ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _strip_command_echo(result: str, commands: list[str]) -> str:
+    """Remove the ``$ <command>`` header lines from a run result.
+
+    The identical-result streak for a normalized signature (B3)
+    must compare outcomes, not echoes: two suffix variants of one
+    core command echo different headers over the same body. The
+    test-plateau hash in ``_tool_run`` already excludes the echoed
+    command line for the same reason.
+    """
+    for command in commands:
+        result = result.replace(f"$ {command}\n", "", 1)
+    return result
+
+
+def _is_test_path(rel: str) -> bool:
+    parts = Path(rel).parts
+    if not parts:
+        return False
+    name = parts[-1]
+    return (
+        "tests" in parts
+        or name.startswith("test_")
+        or name.endswith("_test.py")
+    )
+
+
+def _program_dump(source: str) -> str | None:
+    """AST dump of a Python source with docstrings removed.
+
+    Two sources with equal dumps differ only in docstrings,
+    comments, and formatting -- the B1 definition of a cosmetic
+    change. None when the source does not parse.
+    """
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    for node in list(ast.walk(tree)):
+        if not isinstance(
+            node,
+            (ast.Module, ast.ClassDef, ast.FunctionDef,
+             ast.AsyncFunctionDef),
+        ):
+            continue
+        body = node.body
+        if (
+            body
+            and isinstance(body[0], ast.Expr)
+            and isinstance(body[0].value, ast.Constant)
+            and isinstance(body[0].value.value, str)
+        ):
+            node.body = body[1:] if len(body) > 1 else [ast.Pass()]
+    return ast.dump(tree)
+
+
+def _write_is_substantive(
+    rel: str, before: str | None, after: str
+) -> bool:
+    """Whether a successful write/edit is SUBSTANTIVE (B1).
+
+    Substantive = a real change to a non-test file, or any change
+    whose parsed program changes once docstrings are removed.
+    Run 72 answered eight restriction turns with docstring-only
+    edits to its own test file; under the old rule every one
+    cleared the escalation latch and both consecutive counters.
+    A no-op write (content unchanged) is never substantive.
+    """
+    if before == after:
+        return False
+    if not _is_test_path(rel):
+        return True
+    if rel.endswith(".py"):
+        before_dump = _program_dump(before or "")
+        after_dump = _program_dump(after)
+        if before_dump is not None and after_dump is not None:
+            return before_dump != after_dump
+    changed = set((before or "").splitlines()) ^ set(
+        after.splitlines()
+    )
+    return any(
+        line.strip() and not line.strip().startswith("#")
+        for line in changed
+    )
+
+
+_PYTEST_OPTS_WITH_VALUE = frozenset({
+    "-p", "-k", "-m", "-o", "-c", "--maxfail", "--rootdir",
+    "--confcutdir", "--timeout", "--deselect", "--ignore",
+    "--basetemp", "--junitxml", "--log-file",
+})
+
+
+def _is_full_suite_command(command: str) -> bool:
+    """Whether a command runs the WHOLE repo suite (B2).
+
+    Full = unittest discover over the tests root with the default
+    pattern, or a pytest invocation whose only positional targets
+    are the tests root (or nothing). Any module/file/pattern
+    restriction makes it task-scoped, never full.
+    """
+    text = command.strip()
+    if re.search(r"\bunittest\s+discover\b", text):
+        start_match = re.search(
+            r"(?:-s|--start-directory)(?:\s+|=)(\S+)", text)
+        start = (
+            start_match.group(1).strip("'\"") if start_match else "."
+        )
+        pattern_match = re.search(
+            r"(?:-p|--pattern)(?:\s+|=)(\S+)", text)
+        pattern = (
+            pattern_match.group(1).strip("'\"")
+            if pattern_match
+            else "test*.py"
+        )
+        return start in (".", "./", "tests", "tests/", "./tests") \
+            and pattern in ("test*.py", "test_*.py")
+    for segment in re.split(r";|&&|\|", text):
+        try:
+            tokens = shlex.split(segment)
+        except ValueError:
+            tokens = segment.split()
+        index: int | None = None
+        for i, token in enumerate(tokens):
+            if token in ("pytest", "py.test"):
+                index = i
+                break
+            if (
+                token == "-m"
+                and i + 1 < len(tokens)
+                and tokens[i + 1] == "pytest"
+            ):
+                index = i + 1
+                break
+        if index is None:
+            continue
+        positionals: list[str] = []
+        skip_next = False
+        for token in tokens[index + 1:]:
+            if skip_next:
+                skip_next = False
+                continue
+            if token in _PYTEST_OPTS_WITH_VALUE:
+                skip_next = True
+                continue
+            if token.startswith("-"):
+                continue
+            positionals.append(token.strip("'\""))
+        if not positionals:
+            return True
+        return all(
+            p in ("tests", "tests/", ".", "./") for p in positionals
+        )
+    return False
+
+
+_TEST_VERDICT_UNITTEST_RE = re.compile(r"Ran (\d+) tests?")
+_TEST_VERDICT_FAILED_RE = re.compile(
+    r"FAILED \(failures=(\d+)(?:, errors=(\d+))?\)")
+_TEST_VERDICT_ERRORS_RE = re.compile(
+    r"FAILED \(errors=(\d+)(?:, failures=(\d+))?\)")
+
+
+def _parse_test_verdict(
+    body: str, exit_code: int
+) -> dict[str, Any] | None:
+    """Pass/fail counts from an executed test run's output (B6).
+
+    The machinery's own reading of the last task-scoped test
+    execution, so a submit summary is printed next to an executed
+    count -- run 71's summary claimed "all 17 tests pass" over a
+    scorer verdict of 8 FAILs + 1 ERROR, and nothing in the loop
+    contradicted it.
+    """
+    match = _TEST_VERDICT_UNITTEST_RE.search(body)
+    if match:
+        failures = errors = 0
+        failed = _TEST_VERDICT_FAILED_RE.search(body)
+        errors_first = _TEST_VERDICT_ERRORS_RE.search(body)
+        if failed:
+            failures = int(failed.group(1))
+            errors = int(failed.group(2) or 0)
+        elif errors_first:
+            errors = int(errors_first.group(1))
+            failures = int(errors_first.group(2) or 0)
+        return {
+            "ran": int(match.group(1)),
+            "failures": failures,
+            "errors": errors,
+            "exit_code": exit_code,
+        }
+    passed = re.search(r"(\d+) passed", body)
+    failed = re.search(r"(\d+) failed", body)
+    if passed or failed:
+        passed_n = int(passed.group(1)) if passed else 0
+        failed_n = int(failed.group(1)) if failed else 0
+        errors_match = re.search(r"(\d+) errors?\b", body)
+        errors_n = int(errors_match.group(1)) if errors_match else 0
+        return {
+            "ran": passed_n + failed_n + errors_n,
+            "failures": failed_n,
+            "errors": errors_n,
+            "exit_code": exit_code,
+        }
+    return None
 
 
 def _call_failed(result: str, exit_codes: list[int]) -> bool:
@@ -648,6 +931,28 @@ class ToolLoopRunner:
         self._activity: list[str] = []
         self._files_read: dict[str, str] = {}
         self._files_written: dict[str, dict[str, Any]] = {}
+        # Round B state (diagnosis 2026-12-24): cosmetic-edit
+        # stamps (B1); the full-suite streak and its one-shot
+        # baseline (B2); the submit gate's verification contract
+        # (B4); per-file read counts for the compaction working
+        # set (B5); task-target accounting -- own test files,
+        # off-target stamps, the executed test verdict (B6).
+        self.cosmetic_edits: list[dict[str, Any]] = []
+        self._read_counts: Counter[str] = Counter()
+        self._full_suite_streak_key: int | None = None
+        self._full_suite_count_in_streak: int = 0
+        self._full_suite_offered: bool = False
+        self._full_suite_baseline: dict[str, Any] | None = None
+        self.full_suite_runs: list[dict[str, Any]] = []
+        self.baseline_comparisons: list[dict[str, Any]] = []
+        self._submit_gate_verified: bool = False
+        self._submit_gate_verify_refused: bool = False
+        self.submit_gate_verify_refusals: int = 0
+        self._own_test_files: set[str] = set()
+        self._off_target_write_refused: set[str] = set()
+        self._off_target_stamped: set[str] = set()
+        self.off_target_events: list[dict[str, Any]] = []
+        self._last_task_test_verdict: dict[str, Any] | None = None
 
     # -- transport -----------------------------------------------------
 
@@ -732,6 +1037,49 @@ class ToolLoopRunner:
 
     # -- context ---------------------------------------------------------
 
+    def _goal_named_paths(self) -> list[str]:
+        """Paths the goal text itself names (files and dirs)."""
+        paths: list[str] = []
+        for match in re.finditer(
+            r"(?<![\w./-])((?:[\w.-]+/)+[\w.-]+\.(?:py|md)|(?:[\w.-]+/)+)"
+            r"(?![\w/-]|\.(?=[A-Za-z]))",
+            self.goal,
+        ):
+            path = match.group(1).rstrip(".,:;)")
+            if path not in paths and self._resolve_inside(path) is not None:
+                paths.append(path)
+        return paths
+
+    def _goal_named_dirs(self) -> list[str]:
+        """Directories the goal names, directly or as a named
+        file's parent -- the task's implementation package (B6)."""
+        dirs: list[str] = []
+        for path in self._goal_named_paths():
+            directory = (
+                path.rstrip("/")
+                if path.endswith("/")
+                else str(Path(path).parent)
+            )
+            if directory and directory != "." \
+                    and directory not in dirs:
+                dirs.append(directory)
+        return dirs
+
+    def _own_test_candidates(self) -> set[str]:
+        """The run's own test file(s), derived from the task (B6):
+        test files the goal names, plus the conventional contract
+        test for each goal-named package."""
+        candidates: set[str] = set()
+        for path in self._goal_named_paths():
+            if _is_test_path(path):
+                candidates.add(path)
+        for directory in self._goal_named_dirs():
+            package = Path(directory).name
+            if package:
+                candidates.add(f"tests/test_{package}_contract.py")
+                candidates.add(f"tests/test_{package}.py")
+        return candidates
+
     def _compact_repo_index(self) -> str:
         """Goal-aware orientation map, not the planner's repo briefing.
 
@@ -742,15 +1090,7 @@ class ToolLoopRunner:
         by the goal already exist -- contents are one tool call away.
         """
         lines = ["Repo map (Python module counts by area):"]
-        goal_paths: list[str] = []
-        for match in re.finditer(
-            r"(?<![\w./-])((?:[\w.-]+/)+[\w.-]+\.(?:py|md)|(?:[\w.-]+/)+)"
-            r"(?![\w/-]|\.(?=[A-Za-z]))",
-            self.goal,
-        ):
-            path = match.group(1).rstrip(".,:;)")
-            if path not in goal_paths and self._resolve_inside(path) is not None:
-                goal_paths.append(path)
+        goal_paths = self._goal_named_paths()
         if goal_paths:
             lines.append("Goal-named paths:")
             for path in goal_paths[:12]:
@@ -807,6 +1147,93 @@ class ToolLoopRunner:
             lines.append("- (none yet)")
         return "\n".join(lines)
 
+    # -- compaction working set (B5, steals #11/#12 reduced) --------
+
+    def _working_set(self) -> list[str]:
+        """Files compaction must not evict (B5): the task's
+        contract/spec files (by name, or named by the goal), and
+        any file read two or more times. Run 70 compacted 9 times
+        and re-read CONTRACT.md in sed fragments after every
+        compaction because the FILES section preserved the file's
+        NAME while its content was folded away."""
+        names: list[str] = []
+        for rel in sorted(set(self._files_read) | set(self._read_counts)):
+            base = Path(rel).name.upper()
+            if any(
+                token in base
+                for token in ("CONTRACT", "SPEC", "REQUIREMENT",
+                              "PROTOCOL")
+            ) or self._read_counts.get(rel, 0) >= 2:
+                names.append(rel)
+        for rel in self._goal_named_paths():
+            if rel.lower().endswith(".md") and rel not in names:
+                resolved = self._resolve_inside(rel)
+                if resolved is not None and resolved.is_file():
+                    names.append(rel)
+        return sorted(names)
+
+    def _pinned_section(self) -> tuple[str, list[str]]:
+        """Working-set contents, re-read from disk and re-injected
+        on every compaction, so the content survives verbatim
+        instead of being re-fetched through tool calls."""
+        parts: list[str] = []
+        included: list[str] = []
+        total = 0
+        for rel in self._working_set():
+            resolved = self._resolve_inside(rel)
+            if resolved is None or not resolved.is_file():
+                continue
+            try:
+                text = resolved.read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            body = text[:READ_FILE_MAX_BYTES]
+            if total + len(body.encode()) > 16_384:
+                continue
+            total += len(body.encode())
+            included.append(rel)
+            parts.append(f"=== {rel} ===\n{body}")
+        if not parts:
+            return "", []
+        return (
+            "\n\nWORKING SET (pinned across compaction by "
+            "machinery -- contents current as of this compaction):\n"
+            + "\n\n".join(parts),
+            included,
+        )
+
+    def _prune_duplicate_results(self) -> int:
+        """Prune stale tool results before folding (steal #11,
+        reduced): a tool result byte-identical to a LATER result
+        from the same tool is superseded; its content is replaced
+        in place by a one-line placeholder (message structure is
+        preserved). Returns the number pruned."""
+        seen: dict[tuple[str, str], int] = {}
+        pruned = 0
+        for i in range(len(self.messages) - 1, -1, -1):
+            message = self.messages[i]
+            if message.get("role") != "tool":
+                continue
+            key = (
+                str(message.get("tool_name", "")),
+                str(message.get("content", "")),
+            )
+            if key[1].startswith("[duplicate tool result pruned"):
+                continue
+            if key in seen:
+                message["content"] = (
+                    "[duplicate tool result pruned by machinery: "
+                    "an identical result from the same tool appears "
+                    "later in this run]"
+                )
+                pruned += 1
+            else:
+                seen[key] = i
+        if pruned:
+            self._trace("prune_duplicate_results", pruned=pruned)
+        return pruned
+
     def _compact(
         self,
         hard: bool = False,
@@ -815,8 +1242,9 @@ class ToolLoopRunner:
         """Deterministic basic compaction (design section 1.4).
 
         Keeps system + goal verbatim, rebuilds the FILES section and
-        an activity summary, and keeps recent turns verbatim. No
-        summarizer model call.
+        an activity summary, re-injects the pinned working set
+        (B5), and keeps recent turns verbatim. No summarizer model
+        call.
         """
         if len(self.messages) <= 4:
             return
@@ -837,11 +1265,13 @@ class ToolLoopRunner:
             ]
         activity = "\n".join(self._activity[-40:])
         offered_tools = TOOL_DEFINITIONS if tools is None else tools
+        pinned_text, pinned_files = self._pinned_section()
         summary_msg = {
             "role": "user",
             "content": (
                 "[Context compacted by machinery. Goal above is unchanged.]\n"
                 f"{self._files_section()}\n\nACTIVITY SO FAR:\n{activity}"
+                f"{pinned_text}"
             ),
         }
         before = self._estimate_tokens(self.messages, offered_tools)
@@ -849,7 +1279,8 @@ class ToolLoopRunner:
         self.compaction_count += 1
         after = self._estimate_tokens(self.messages, offered_tools)
         self._trace(
-            "compaction", hard=hard, tokens_before=before, tokens_after=after
+            "compaction", hard=hard, tokens_before=before,
+            tokens_after=after, working_set_pinned=pinned_files,
         )
 
     def _budgeted_messages(
@@ -858,6 +1289,11 @@ class ToolLoopRunner:
         """Compact until the request fits; None = cannot fit, do not send."""
         offered_tools = TOOL_DEFINITIONS if tools is None else tools
         est = self._estimate_tokens(self.messages, offered_tools)
+        if est > self.config.compact_at_tokens:
+            # Prune before folding (B5): superseded duplicate
+            # results leave first; folding is the last resort.
+            self._prune_duplicate_results()
+            est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.compact_at_tokens:
             self._compact(tools=offered_tools)
             est = self._estimate_tokens(self.messages, offered_tools)
@@ -1031,12 +1467,14 @@ class ToolLoopRunner:
                 total += chunk_bytes
                 self._read_bytes_total += chunk_bytes
                 self._files_read[rel] = "read"
+                self._read_counts[rel] += 1
                 read_any = True
                 chunks.append(chunk)
                 break
             total += chunk_bytes
             self._read_bytes_total += chunk_bytes
             self._files_read[rel] = "read"
+            self._read_counts[rel] += 1
             read_any = True
             chunks.append(chunk)
         if not chunks:
@@ -1058,7 +1496,13 @@ class ToolLoopRunner:
         except SyntaxError as exc:
             return f"SYNTAX ERROR line {exc.lineno}: {exc.msg}"
 
-    def _record_write(self, resolved: Path, content: str, compile_status: str) -> None:
+    def _record_write(
+        self,
+        resolved: Path,
+        content: str,
+        compile_status: str,
+        before: str | None = None,
+    ) -> None:
         rel = self._rel(resolved)
         self._files_written[rel] = {
             "sha256": hashlib.sha256(content.encode()).hexdigest(),
@@ -1067,6 +1511,25 @@ class ToolLoopRunner:
         }
         if self.first_write_turn is None:
             self.first_write_turn = self.turn
+        if _is_test_path(rel) and (
+            before is None or rel in self._own_test_candidates()
+        ):
+            self._own_test_files.add(rel)
+        if not _write_is_substantive(rel, before, content):
+            # B1: a cosmetic write (docstring/comment-only, or a
+            # no-op) is recorded, and the disk did change so the
+            # repeat tracker re-arms -- but it does NOT clear the
+            # escalation latch, does NOT reset the consecutive
+            # counters, does NOT re-arm the test channel, and does
+            # NOT restart the no-write streak. Run 72's cycle --
+            # restriction answered by a docstring edit, eight
+            # times -- depended on all four resets.
+            self.cosmetic_edits.append(
+                {"turn": self.turn, "path": rel}
+            )
+            self._trace("cosmetic_edit", path=rel)
+            self._write_since_run = True
+            return
         self._last_write_turn = self.turn
         self._write_since_run = True
         self._tests_since_write = 0
@@ -1074,6 +1537,11 @@ class ToolLoopRunner:
         self._consecutive_refusals = 0
         self._consecutive_failures = 0
         self._refusal_escalation_active = False
+        if self._submit_gate_fired:
+            # B4: a substantive edit after the gate is one of the
+            # two executed verifications the resubmit contract
+            # accepts.
+            self._submit_gate_verified = True
 
     def _tool_write(self, args: dict[str, Any]) -> str:
         raw = str(args.get("path", ""))
@@ -1091,7 +1559,7 @@ class ToolLoopRunner:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
         status = self._compile_check(resolved, content)
-        self._record_write(resolved, content, status)
+        self._record_write(resolved, content, status, before)
         result = (
             f"wrote {self._rel(resolved)} ({len(content.encode())} bytes); "
             f"py_compile: {status}"
@@ -1148,7 +1616,7 @@ class ToolLoopRunner:
         updated = text.replace(old, new, 1)
         resolved.write_text(updated, encoding="utf-8")
         status = self._compile_check(resolved, updated)
-        self._record_write(resolved, updated, status)
+        self._record_write(resolved, updated, status, text)
         result = f"edited {self._rel(resolved)}; py_compile: {status}"
         diff = _line_diff(text, updated, self.config.edit_diff_max_lines)
         if diff:
@@ -1353,6 +1821,299 @@ class ToolLoopRunner:
         )
         return message, [126]
 
+    # -- task-target accounting (B6) --------------------------------
+
+    def _write_target_class(
+        self, rel: str, before: str | None
+    ) -> str:
+        """Classify a write/edit target: own_test / on_target /
+        off_target_test / off_target.
+
+        On-target = goal-named, inside a goal-named package, a
+        file this run already wrote, or a file this call creates.
+        What remains is a PRE-EXISTING file the task never named
+        -- run 73's drift shape (edits to the look-alike
+        tests/test_backlog_155.py). Only pre-existing files can be
+        off-target; the run's own new files are its own work by
+        construction.
+        """
+        if rel in self._own_test_files \
+                or rel in self._own_test_candidates():
+            return "own_test" if _is_test_path(rel) else "on_target"
+        if rel in self._files_written or before is None:
+            return "on_target"
+        if rel in self._goal_named_paths():
+            return "on_target"
+        for directory in self._goal_named_dirs():
+            if rel.startswith(directory.rstrip("/") + "/"):
+                return "on_target"
+        if _is_test_path(rel):
+            return "off_target_test"
+        return "off_target"
+
+    def _own_test_display(self) -> str:
+        if self._own_test_files:
+            return sorted(self._own_test_files)[0]
+        candidates = sorted(self._own_test_candidates())
+        if candidates:
+            return candidates[0]
+        return "a new test file of your own under tests/"
+
+    def _off_target_write_gate(
+        self, args: dict[str, Any]
+    ) -> tuple[str, list[int]] | None:
+        """B6(a): the first write/edit to an existing test file
+        that is not the run's own test file is refused once, with
+        a redirect naming the own-test path; other off-target
+        writes are stamped, not refused (reporting, not gating).
+        Returns a refusal tuple or None to let the call proceed.
+        """
+        raw = str(args.get("path", ""))
+        if not raw:
+            return None
+        resolved = self._resolve_inside(raw)
+        if resolved is None:
+            return None
+        rel = self._rel(resolved)
+        before: str | None = None
+        if resolved.is_file():
+            try:
+                before = resolved.read_text(
+                    encoding="utf-8", errors="replace")
+            except OSError:
+                before = None
+        target_class = self._write_target_class(rel, before)
+        if target_class == "off_target_test":
+            self.off_target_events.append(
+                {"turn": self.turn, "kind": "write", "path": rel}
+            )
+            self._trace("off_target", kind="write", path=rel)
+            if rel in self._off_target_write_refused:
+                return None
+            self._off_target_write_refused.add(rel)
+            return self._refuse(
+                "off_target_write",
+                f"[refused by machinery: {rel} is a pre-existing "
+                "test file that is not this task's own test file. "
+                "Tests written there overwrite another task's "
+                "tests (run 73 wrote its contract tests into "
+                "tests/test_backlog_155.py this way). Write your "
+                f"tests in {self._own_test_display()} instead. "
+                "This refusal fires once per file; later attempts "
+                "are stamped off-target, not refused.]",
+            )
+        if target_class == "off_target" \
+                and rel not in self._off_target_stamped:
+            self._off_target_stamped.add(rel)
+            self.off_target_events.append(
+                {"turn": self.turn, "kind": "write", "path": rel}
+            )
+            self._trace("off_target", kind="write", path=rel)
+        return None
+
+    def _test_command_off_target(
+        self, command: str
+    ) -> str | None:
+        """The pre-existing non-own test file a test command
+        targets, if any (B6): unittest module targets and direct
+        test-file invocations, resolved against the worktree."""
+        candidates: list[str] = []
+        for dotted in _command_modules(command):
+            candidates.append("/".join(dotted.split(".")) + ".py")
+        for match in re.finditer(r"[\w./-]*test_\w+\.py", command):
+            candidates.append(match.group(0).lstrip("./"))
+        own = self._own_test_files | self._own_test_candidates()
+        for rel in candidates:
+            if rel in own or rel in self._files_written:
+                continue
+            if not _is_test_path(rel):
+                continue
+            resolved = self._resolve_inside(rel)
+            if resolved is not None and resolved.is_file():
+                return rel
+        return None
+
+    # -- verification-scope guard (B2) -------------------------------
+
+    def _full_suite_gate(
+        self, command: str, run_hash: str
+    ) -> tuple[str, list[int]] | None:
+        """B2: at most one executed full-suite run per no-write
+        streak. The second is refused with the baseline offer;
+        the third executes the machinery baseline INSTEAD of the
+        suite and returns its named pre-existing failures; later
+        ones are refused citing the baseline. None = proceed.
+        """
+        if self._full_suite_streak_key != self._last_write_turn:
+            self._full_suite_streak_key = self._last_write_turn
+            self._full_suite_count_in_streak = 0
+            self._full_suite_offered = False
+            self._full_suite_baseline = None
+        baseline = self._full_suite_baseline
+        if baseline is not None:
+            return self._refuse(
+                "full_suite",
+                "[refused by machinery: full-suite runs are "
+                "closed for the rest of this no-write streak. The "
+                "machinery baseline for this streak already ran: "
+                f"{baseline['summary_line']} Run your task's own "
+                f"tests ({self._own_test_display()}), edit a "
+                "file, or submit.]",
+                run_hash=run_hash,
+            )
+        if self._full_suite_count_in_streak >= 1 \
+                and self._full_suite_offered:
+            return self._execute_baseline(command), [0]
+        if self._full_suite_count_in_streak >= 1:
+            self._full_suite_offered = True
+            return self._refuse(
+                "full_suite",
+                "[refused by machinery: this is the second "
+                "full-suite run in this no-write streak. A "
+                "whole-repo result mixes failures that pre-date "
+                "your changes with yours and cannot guide the "
+                "task. Machinery offers a one-shot baseline "
+                "comparison instead: re-issue the same full-suite "
+                "command and machinery will run it with your "
+                "changes stashed, returning by name the failures "
+                "that pre-date your changes. Until then, run your "
+                f"task's own tests ({self._own_test_display()}), "
+                "edit a file, or submit.]",
+                run_hash=run_hash,
+            )
+        return None
+
+    def _run_env(self) -> dict[str, str]:
+        """The environment run_commands and machinery executions
+        share: worktree on PYTHONPATH, harness interpreter first
+        on PATH (rotation 54-57 evidence)."""
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(self.worktree) + os.pathsep \
+            + env.get("PYTHONPATH", "")
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        interpreter_dir = str(Path(sys.executable).resolve().parent)
+        env["PATH"] = interpreter_dir + os.pathsep + env.get("PATH", "")
+        return env
+
+    def _execute_baseline(self, command: str) -> str:
+        """Machinery-executed baseline comparison (B2): stash the
+        run's changes (untracked included), run the same suite
+        command on the untouched tree, restore. The result names
+        the failures that pre-date the run's changes. One shot per
+        no-write streak; the model's own denylist still forbids
+        the MODEL from stashing -- this is machinery, invoked by
+        machinery, for attribution."""
+        env = self._run_env()
+        record: dict[str, Any] = {
+            "turn": self.turn,
+            "command": command,
+            "available": False,
+            "preexisting_failures": [],
+            "timed_out": False,
+            "restored": True,
+        }
+
+        def git(*git_args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                ["git", "-C", str(self.worktree), *git_args],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+
+        def suite_output() -> tuple[str, bool]:
+            try:
+                proc = subprocess.run(
+                    ["bash", "-lc", command],
+                    cwd=self.worktree, env=env,
+                    capture_output=True, text=True,
+                    timeout=self.config.run_command_timeout,
+                )
+                return (proc.stdout or "") + (proc.stderr or ""), False
+            except subprocess.TimeoutExpired as exc:
+                out = exc.stdout or ""
+                err = exc.stderr or ""
+                if isinstance(out, bytes):
+                    out = out.decode("utf-8", "replace")
+                if isinstance(err, bytes):
+                    err = err.decode("utf-8", "replace")
+                return out + err, True
+
+        try:
+            inside = git("rev-parse", "--is-inside-work-tree")
+        except (OSError, subprocess.TimeoutExpired):
+            inside = None
+        if inside is None or inside.stdout.strip() != "true":
+            record["reason"] = "worktree is not a git checkout"
+            self.baseline_comparisons.append(record)
+            self._full_suite_baseline = {
+                **record,
+                "summary_line": (
+                    "baseline unavailable (not a git checkout); "
+                    "pre-existing failures cannot be separated "
+                    "from yours by machinery."
+                ),
+            }
+            self._trace("baseline_comparison", **record)
+            return (
+                "[machinery baseline unavailable: this worktree "
+                "is not a git checkout, so failures pre-dating "
+                "your changes cannot be separated from yours. "
+                "Full-suite runs stay refused for this streak; "
+                "run your task's own tests instead.]"
+            )
+        stash = git(
+            "stash", "push", "--include-untracked",
+            "-m", "freetalon-toolloop-baseline",
+        )
+        stashed = "No local changes" not in (stash.stdout or "")
+        try:
+            body, timed_out = suite_output()
+        finally:
+            if stashed:
+                pop = git("stash", "pop")
+                record["restored"] = pop.returncode == 0
+        names = sorted({
+            match.group(1)
+            for match in re.finditer(
+                r"^(?:FAIL|ERROR): (\S+)", body, re.MULTILINE)
+        } | {
+            match.group(1)
+            for match in re.finditer(
+                r"^FAILED (\S+)", body, re.MULTILINE)
+        })
+        record.update({
+            "available": True,
+            "preexisting_failures": names[:50],
+            "timed_out": timed_out,
+        })
+        listing = ", ".join(names[:12]) if names else "none"
+        if len(names) > 12:
+            listing += f" (+{len(names) - 12} more)"
+        record["summary_line"] = (
+            f"{len(names)} failing tests pre-date your changes: "
+            f"{listing}."
+        )
+        self.baseline_comparisons.append(record)
+        self._full_suite_baseline = record
+        self._trace("baseline_comparison", **record)
+        restore_note = (
+            "" if record["restored"]
+            else " WARNING: restoring your changes failed; check "
+                 "git stash before continuing."
+        )
+        timeout_note = (
+            " (the baseline run hit the command timeout; the "
+            "list covers the output produced)" if timed_out else ""
+        )
+        return (
+            "[machinery baseline comparison: your changes were "
+            "stashed, the same suite command ran on the untouched "
+            "tree, and your changes were restored. "
+            f"{record['summary_line']} Failures NOT in this list "
+            "are yours to fix. Full-suite runs are refused for "
+            "the rest of this streak; run your task's own tests."
+            f"{timeout_note}{restore_note}]"
+        )
+
     def _tool_run(self, args: dict[str, Any]) -> tuple[str, list[int]]:
         commands = args.get("commands") or []
         if isinstance(commands, str):
@@ -1378,6 +2139,18 @@ class ToolLoopRunner:
                     "tests, or call submit_and_exit / give_up.]",
                     run_hash=run_hash,
                 )
+        # Verification-scope guard (B2): a call carrying a
+        # full-suite command is gated as a whole, like the
+        # denylist -- runs 70/72 spent 20+ turns re-running the
+        # whole repo suite after one run surfaced pre-existing
+        # failures in modules the task never touched.
+        full_suite = next(
+            (c for c in commands if _is_full_suite_command(c)), None
+        )
+        if full_suite is not None:
+            gated = self._full_suite_gate(full_suite, run_hash)
+            if gated is not None:
+                return gated
         # Repetition refusal: an identical run_commands call with no
         # intervening write/edit cannot produce new information
         # (run 52: one grep issued 39 times, turns 22-60). Refusal
@@ -1466,24 +2239,48 @@ class ToolLoopRunner:
         self._write_since_run = False
         outputs: list[str] = []
         exit_codes: list[int] = []
-        env = dict(os.environ)
-        env["PYTHONPATH"] = str(self.worktree) + os.pathsep + env.get("PYTHONPATH", "")
-        env["PYTHONDONTWRITEBYTECODE"] = "1"
-        # Commands inherit the harness interpreter: rotation 54-57
-        # runs each burned 4-8 turns discovering that system python3
-        # lacks project dependencies and hunting for a venv. Putting
-        # the harness interpreter's directory first on PATH makes
-        # python3 -m pytest just work, in any deployment.
-        interpreter_dir = str(Path(sys.executable).resolve().parent)
-        env["PATH"] = interpreter_dir + os.pathsep + env.get("PATH", "")
+        # Commands inherit the harness interpreter via _run_env:
+        # rotation 54-57 runs each burned 4-8 turns discovering
+        # that system python3 lacks project dependencies.
+        env = self._run_env()
         for command in commands:
             command = str(command)
             is_test = bool(_TEST_COMMAND_RE.search(command))
+            is_full_suite = bool(
+                is_test and _is_full_suite_command(command)
+            )
+            off_target_path = (
+                self._test_command_off_target(command)
+                if is_test and not is_full_suite
+                else None
+            )
+            if off_target_path is not None:
+                # B6: a test execution against a pre-existing
+                # non-own test file is stamped, not refused.
+                self.off_target_events.append({
+                    "turn": self.turn,
+                    "kind": "test_execution",
+                    "path": off_target_path,
+                    "command": command,
+                })
+                self._trace(
+                    "off_target", kind="test_execution",
+                    path=off_target_path,
+                )
             if is_test:
                 self.test_executions += 1
                 self._tests_since_write += 1
                 self._max_tests_since_write = max(
                     self._max_tests_since_write, self._tests_since_write
+                )
+            if is_full_suite:
+                self._full_suite_count_in_streak += 1
+                self.full_suite_runs.append(
+                    {"turn": self.turn, "command": command}
+                )
+                self._trace(
+                    "full_suite_run", command=command,
+                    streak_count=self._full_suite_count_in_streak,
                 )
             for dotted in _command_modules(command):
                 if not self._module_exists(dotted):
@@ -1534,11 +2331,37 @@ class ToolLoopRunner:
                         f"{code}\n{body}".encode("utf-8", "replace")
                     ).hexdigest()
                 )
+                if not is_full_suite and off_target_path is None:
+                    # B6: the machinery's own verdict from the
+                    # last task-scoped test execution, and B4's
+                    # executed verification when it lands after
+                    # the submit gate fired.
+                    verdict = _parse_test_verdict(body, code)
+                    if verdict is not None:
+                        verdict["turn"] = self.turn
+                        verdict["command"] = command
+                        self._last_task_test_verdict = verdict
+                        if self._submit_gate_fired:
+                            self._submit_gate_verified = True
             if code != 0:
                 self._failed_command_counts[command] += 1
             exit_codes.append(code)
             outputs.append(f"$ {command}\n[exit {code}]\n{body.rstrip()}")
         return _cap_head_tail("\n\n".join(outputs), RUN_OUTPUT_MAX_BYTES), exit_codes
+
+    def _test_verdict_line(self) -> str:
+        """One-line machinery verdict from the last executed
+        task-scoped test run (B6b), or the fact that none ran."""
+        verdict = self._last_task_test_verdict
+        if verdict is None:
+            return "no task-scoped test execution recorded this run"
+        return (
+            f"last task-scoped test execution turn "
+            f"{verdict['turn']} ({verdict['command'][:80]}): "
+            f"{verdict['ran']} tests run, "
+            f"{verdict['failures']} failures, "
+            f"{verdict['errors']} errors"
+        )
 
     # -- submit gate ------------------------------------------------------
 
@@ -2111,10 +2934,19 @@ class ToolLoopRunner:
                     )
                     turn_tool_failed = True
                 elif name == "submit_and_exit":
+                    # B4(a): the gate never fires inside the
+                    # deadline window -- a hold with fewer than
+                    # submit_gate_deadline_turns left is a refusal
+                    # in disguise (run 73: gate at turn 59 of 60,
+                    # the last turn spent re-reading, budget death).
+                    in_deadline = (
+                        self.turn
+                        > self.config.max_turns
+                        - self.config.submit_gate_deadline_turns
+                    )
                     excerpts = (
                         []
-                        if self._submit_gate_fired
-                        or self.turn >= self.config.max_turns
+                        if self._submit_gate_fired or in_deadline
                         else self._spec_wire_excerpts()
                     )
                     if excerpts:
@@ -2123,9 +2955,7 @@ class ToolLoopRunner:
                         # runs while the prompt directive sat inert.
                         # Hold the first submit once, return the
                         # spec's own wire-format lines, and require
-                        # a confirm-and-resubmit. Never on the last
-                        # turn -- a held submit there would convert
-                        # a submission into budget death.
+                        # a confirm-and-resubmit.
                         self._submit_gate_fired = True
                         self._submit_gate_turn = self.turn
                         self._submit_gate_excerpt_lines = len(excerpts)
@@ -2146,8 +2976,46 @@ class ToolLoopRunner:
                             "re-run your tests. Then call "
                             "submit_and_exit again to confirm.]"
                         )
+                    elif (
+                        self._submit_gate_fired
+                        and not self._submit_gate_verified
+                        and not self._submit_gate_verify_refused
+                    ):
+                        # B4(b): the gate-to-resubmit contract.
+                        # Between the hold and the confirming
+                        # resubmit, the loop requires one executed
+                        # task-scoped test run or one substantive
+                        # edit; run 71's resubmit followed re-reads
+                        # only, and the broken wire shape passed
+                        # straight through. Refused once.
+                        self._submit_gate_verify_refused = True
+                        self.submit_gate_verify_refusals += 1
+                        self._trace("submit_gate_unverified")
+                        result, exit_codes = self._refuse(
+                            "submit_gate_unverified",
+                            "[refused by machinery: your first "
+                            "submit was held for a spec check, and "
+                            "since then you have neither run your "
+                            "task's tests nor made a substantive "
+                            "edit -- the verification the gate "
+                            "asked for has not happened. Run your "
+                            "task's own tests or edit the "
+                            "implementation, then submit again. "
+                            "This refusal fires once.]",
+                        )
+                        turn_tool_failed = True
                     else:
-                        terminal, detail = "submit", str(args.get("summary", ""))
+                        # B6(b): the machinery's executed test
+                        # verdict prefixes the model's summary, so
+                        # the claim is never printed without the
+                        # count next to it.
+                        model_summary = str(args.get("summary", ""))
+                        terminal = "submit"
+                        detail = (
+                            f"[machinery test verdict: "
+                            f"{self._test_verdict_line()}]\n"
+                            f"{model_summary}"
+                        )
                         result = "terminal: submit_and_exit recorded; scorer/judge decides the verdict"
                         stop = True
                 elif name == "give_up":
@@ -2160,12 +3028,17 @@ class ToolLoopRunner:
                 elif name == "read_files":
                     result = self._tool_read(args)
                     executed = True
-                elif name == "write_file":
-                    result = self._tool_write(args)
-                    executed = True
-                elif name == "edit_file":
-                    result = self._tool_edit(args)
-                    executed = True
+                elif name in ("write_file", "edit_file"):
+                    blocked = self._off_target_write_gate(args)
+                    if blocked is not None:
+                        result, exit_codes = blocked
+                        turn_tool_failed = True
+                    elif name == "write_file":
+                        result = self._tool_write(args)
+                        executed = True
+                    else:
+                        result = self._tool_edit(args)
+                        executed = True
                 elif name == "run_commands":
                     result, exit_codes = self._tool_run(args)
                     executed = True
@@ -2183,8 +3056,20 @@ class ToolLoopRunner:
                         turn_tool_failed = True
                     else:
                         if signature is not None:
+                            sig_result = result
+                            if name == "run_commands":
+                                # B3: compare outcomes, not the
+                                # echoed command headers (see
+                                # _strip_command_echo).
+                                raw_commands = args.get("commands") or []
+                                if isinstance(raw_commands, str):
+                                    raw_commands = [raw_commands]
+                                sig_result = _strip_command_echo(
+                                    result,
+                                    [str(c) for c in raw_commands],
+                                )
                             self._record_signature_result(
-                                signature, result
+                                signature, sig_result
                             )
                         if _call_failed(result, exit_codes):
                             self._note_failure(
@@ -2253,6 +3138,24 @@ class ToolLoopRunner:
             "submit_gate_fired": self._submit_gate_fired,
             "submit_gate_turn": self._submit_gate_turn,
             "submit_gate_excerpt_lines": self._submit_gate_excerpt_lines,
+            "submit_gate_verify_refusals":
+                self.submit_gate_verify_refusals,
+            "cosmetic_edits": self.cosmetic_edits,
+            "cosmetic_edit_count": len(self.cosmetic_edits),
+            "full_suite_runs": self.full_suite_runs,
+            "full_suite_run_count": len(self.full_suite_runs),
+            "baseline_comparisons": self.baseline_comparisons,
+            "off_target_events": self.off_target_events,
+            "off_target_write_count": sum(
+                1 for e in self.off_target_events
+                if e["kind"] == "write"
+            ),
+            "off_target_test_execution_count": sum(
+                1 for e in self.off_target_events
+                if e["kind"] == "test_execution"
+            ),
+            "submit_test_verdict": self._last_task_test_verdict,
+            "working_set_files": self._working_set(),
             "transport_retries": self._transport_retries,
             "consecutive_failures": self._consecutive_failures,
             "max_consecutive_failures": self._max_consecutive_failures,
