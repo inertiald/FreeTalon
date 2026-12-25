@@ -361,6 +361,12 @@ class ToolLoopConfig:
     # bounded window per probe_contract call; a hang in model
     # code under probe is a timeout outcome, never a stuck loop.
     probe_timeout_seconds: float = 90.0
+    # Round G (G1): machinery-executed auto-probes at named loop
+    # points. Hard cap on auto-probes per run; the idle-streak
+    # point fires after this many turns without an edit while no
+    # probe has run yet.
+    auto_probe_cap: int = 6
+    auto_probe_idle_turns: int = 8
 
 
 @dataclass
@@ -1992,6 +1998,414 @@ def main():
 main()
 '''
 
+# The standalone store-probe runner: executed in a subprocess with
+# the worktree on sys.path. It imports ONLY the implementation
+# under test, constructs the store directly (no HTTP) through the
+# pinned construction with an injected fake clock, and executes
+# the compiled store-semantics battery (Round G, G3). Each check
+# is independent: a missing pinned method fails the checks that
+# need it and names the method, it does not abort the battery.
+_STORE_PROBE_RUNNER_SOURCE = '''\
+import importlib
+import json
+import sys
+import tempfile
+
+
+class _Clock:
+    def __init__(self, t=1700000000.0):
+        self.t = t
+
+    def __call__(self):
+        return self.t
+
+
+def main():
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        cfg = json.load(handle)
+    plan = cfg["plan"]
+    out = {"construction": None, "results": []}
+    sys.path.insert(0, cfg["worktree"])
+    results = {}
+
+    def record(pid, ok, detail=""):
+        results[pid] = {
+            "id": pid, "outcome": "pass" if ok else "fail",
+            "detail": str(detail)[:300],
+        }
+
+    try:
+        mod = importlib.import_module(cfg["store_module"])
+        cls = getattr(mod, cfg["store_class"])
+    except Exception as exc:
+        out["construction"] = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+        for probe in plan["probes"]:
+            record(probe["id"], False,
+                   "store construction failed; see construction error")
+        out["results"] = [results[p["id"]] for p in plan["probes"]]
+        print(json.dumps(out))
+        return
+    invalid = getattr(mod, plan.get("invalid_error") or "InvalidRecord", None)
+    corrupt = getattr(mod, plan.get("corrupt_error") or "StoreCorruptError", None)
+    tmp = tempfile.mkdtemp(prefix="store-probe-")
+    clock = _Clock()
+
+    def construct(path, **kw):
+        try:
+            return cls(path, now_fn=clock, **kw)
+        except TypeError:
+            return cls(path, **kw)
+
+    def raises(fn, kinds):
+        try:
+            fn()
+        except Exception as exc:
+            return any(k is not None and isinstance(exc, k) for k in kinds)
+        return False
+
+    base = dict(plan["record"])
+    value_field = plan.get("value_field")
+    levels = plan.get("levels") or []
+    ws = int(plan.get("window_seconds") or 60)
+
+    def rec(ts=None, with_value=False, **over):
+        r = dict(base)
+        if ts is not None and "ts" in r:
+            r["ts"] = ts
+        if with_value and value_field:
+            r[value_field] = over.pop("value", 1.5)
+        r.update(over)
+        return r
+
+    store = None
+    try:
+        store = construct(tmp + "/main.json")
+        out["construction"] = {"ok": True,
+                               "store_module": cfg["store_module"],
+                               "store_class": cfg["store_class"]}
+    except Exception as exc:
+        out["construction"] = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+        for probe in plan["probes"]:
+            record(probe["id"], False,
+                   "store construction failed; see construction error")
+        out["results"] = [results[p["id"]] for p in plan["probes"]]
+        print(json.dumps(out))
+        return
+
+    methods = plan.get("methods") or []
+    known = [m for m in methods
+             if m in ("ingest", "ingest_text", "stats", "window",
+                      "windows", "recent")]
+    missing = [m for m in known if not hasattr(store, m)]
+    record("S1", not missing,
+           "missing pinned store methods: " + ", ".join(missing)
+           if missing else "pinned method surface complete")
+
+    def need(pid, names):
+        absent = [n for n in names if not hasattr(store, n)]
+        if absent:
+            record(pid, False,
+                   "missing pinned store method(s): " + ", ".join(absent))
+            return False
+        return True
+
+    # S2/S3/S4/S5/S6 share one store, in seq order.
+    if need("S2", ["ingest"]):
+        try:
+            view = store.ingest(rec(ts=120))
+            ok = value_field is None or view.get(value_field) is None
+            record("S2", ok,
+                   f"value-absent ingest stored {value_field}="
+                   f"{view.get(value_field)!r}, expected None"
+                   if not ok else "value-absent record ingested, value None")
+        except Exception as exc:
+            record("S2", False,
+                   f"value-absent ingest raised {type(exc).__name__}: {exc}")
+    if "S3" not in results:
+        if need("S3", ["ingest"]):
+            try:
+                view = store.ingest(rec(ts=121, with_value=True, value=3))
+                got = view.get(value_field) if value_field else None
+                record("S3", got == 3.0,
+                       f"value-present ingest stored {got!r}, expected 3.0")
+            except Exception as exc:
+                record("S3", False,
+                       f"value-present ingest raised {type(exc).__name__}: {exc}")
+    if need("S4", ["ingest"]):
+        try:
+            seqs = [store.ingest(rec(ts=122 + i)).get("seq") for i in range(2)]
+            prior = results.get("S2") and store
+            ok = seqs[0] is not None and seqs[1] == seqs[0] + 1
+            record("S4", bool(ok), f"seqs {seqs} not consecutive/increasing")
+        except Exception as exc:
+            record("S4", False, f"seq probe raised {type(exc).__name__}: {exc}")
+    if need("S5", ["ingest"]):
+        try:
+            view = store.ingest(rec(ts=130, source="  api  ")) \
+                if "source" in base else store.ingest(rec(ts=130))
+            got = view.get("source", "api")
+            record("S5", got == "api",
+                   f"source stored as {got!r}, expected stripped 'api'")
+        except Exception as exc:
+            record("S5", False,
+                   f"source-strip probe raised {type(exc).__name__}: {exc}")
+    if need("S6", ["ingest"]):
+        try:
+            v1 = store.ingest(rec(ts=131))
+            t1 = clock.t
+            clock.t += 7
+            v2 = store.ingest(rec(ts=132))
+            ok = v1.get("ingested_at") == t1 and v2.get("ingested_at") == clock.t
+            record("S6", bool(ok),
+                   f"ingested_at {v1.get('ingested_at')!r}/{v2.get('ingested_at')!r} "
+                   f"!= injected clock {t1!r}/{clock.t!r}")
+        except Exception as exc:
+            record("S6", False,
+                   f"clock probe raised {type(exc).__name__}: {exc}")
+    # S7 persistence roundtrip on its own store file.
+    if need("S7", ["ingest", "stats"]):
+        try:
+            path = tmp + "/persist.json"
+            s1 = construct(path)
+            s1.ingest(rec(ts=0, with_value=True))
+            s1.ingest(rec(ts=61))
+            s2 = construct(path)
+            count = s2.stats()["count"]
+            view = s2.ingest(rec(ts=62))
+            record("S7", count == 2 and view.get("seq") == 3,
+                   f"reopened count={count}, next seq={view.get('seq')}, "
+                   "expected 2 and 3")
+        except Exception as exc:
+            record("S7", False,
+                   f"persistence probe raised {type(exc).__name__}: {exc}")
+    if need("S8", ["ingest", "recent"]):
+        try:
+            s = construct(tmp + "/recent.json")
+            for i in range(3):
+                s.ingest(rec(ts=i))
+            order = [v["seq"] for v in s.recent()]
+            limited = [v["seq"] for v in s.recent(2)]
+            bad = raises(lambda: s.recent(0), [invalid])
+            record("S8", order == [3, 2, 1] and limited == [3, 2] and bad,
+                   f"recent order {order}, recent(2) {limited}, "
+                   f"recent(0) rejected={bad}")
+        except Exception as exc:
+            record("S8", False,
+                   f"recent probe raised {type(exc).__name__}: {exc}")
+    if need("S9", ["ingest", "stats"]):
+        try:
+            s = construct(tmp + "/stats.json")
+            for i, src in enumerate(["api", "api", "db"]):
+                s.ingest(rec(ts=10 + i, source=src))
+            total = s.stats()
+            filtered = s.stats(source="api")
+            zero = s.stats(source="nope")
+            bad = raises(lambda: s.stats(source=42), [invalid])
+            ok = (total["count"] == 3 and filtered["count"] == 2
+                  and zero["count"] == 0 and bad)
+            record("S9", bool(ok),
+                   f"stats total={total['count']} api={filtered['count']} "
+                   f"unknown={zero['count']} non-str rejected={bad}")
+        except Exception as exc:
+            record("S9", False,
+                   f"stats probe raised {type(exc).__name__}: {exc}")
+    if need("S10", ["ingest", "stats"]):
+        try:
+            s = construct(tmp + "/agg.json")
+            s.ingest(rec(ts=0, with_value=True, value=1.5))
+            s.ingest(rec(ts=1))
+            s.ingest(rec(ts=2, with_value=True, value=2.25))
+            st = s.stats()
+            ok = (st["value_count"] == 2 and st["value_sum"] == 3.75
+                  and st["value_min"] == 1.5 and st["value_max"] == 2.25)
+            record("S10", bool(ok),
+                   f"value aggregates count={st['value_count']} "
+                   f"sum={st['value_sum']} min={st['value_min']} "
+                   f"max={st['value_max']}, expected 2/3.75/1.5/2.25 "
+                   "(nulls skipped)")
+        except Exception as exc:
+            record("S10", False,
+                   f"aggregate probe raised {type(exc).__name__}: {exc}")
+    if need("S11", ["ingest", "window"]):
+        try:
+            s = construct(tmp + "/win.json")
+            s.ingest(rec(ts=0, with_value=True, value=1.5))
+            s.ingest(rec(ts=ws - 0.1))
+            s.ingest(rec(ts=ws))
+            w0 = s.window(0)
+            unaligned = ws // 2 if ws > 1 else 1
+            bad = raises(lambda: s.window(unaligned), [invalid])
+            custom = construct(tmp + "/win2.json", window_seconds=300)
+            custom.ingest(rec(ts=299))
+            cok = custom.window(300 - 300)["window_seconds"] == 300
+            ok = w0["count"] == 2 and s.window(ws)["count"] == 1 and bad and cok
+            record("S11", bool(ok),
+                   f"window(0) count={w0['count']} window({ws}) "
+                   f"count={s.window(ws)['count']} unaligned rejected={bad} "
+                   f"custom window_seconds ok={cok}")
+        except Exception as exc:
+            record("S11", False,
+                   f"window probe raised {type(exc).__name__}: {exc}")
+    if need("S12", ["ingest", "windows"]):
+        try:
+            s = construct(tmp + "/wins.json")
+            for ts in (125, 0, 61):
+                s.ingest(rec(ts=ts))
+            got = s.windows()
+            expect = sorted({float((ts // ws) * ws) for ts in (125, 0, 61)})
+            record("S12", got == expect,
+                   f"windows() {got} != expected sorted {expect}")
+        except Exception as exc:
+            record("S12", False,
+                   f"windows probe raised {type(exc).__name__}: {exc}")
+    if need("S13", ["ingest_text"]):
+        try:
+            import json as _json
+            s = construct(tmp + "/text.json")
+            good1 = _json.dumps(rec(ts=0))
+            good2 = _json.dumps(rec(ts=70))
+            bad_rec = dict(rec(ts=1))
+            bad_rec["ts"] = "bad"
+            text = "\\n".join([good1, "", "{not json", good2,
+                               _json.dumps(bad_rec), "   "])
+            outcome = s.ingest_text(text)
+            acc = [v["seq"] for v in outcome.accepted]
+            rej = outcome.rejected
+            ok = (acc == [1, 2] and rej == [
+                {"line": 3, "error": "invalid json"},
+                {"line": 5, "error": "invalid record"}])
+            record("S13", bool(ok),
+                   f"ingest_text accepted seqs {acc}, rejected {rej}")
+        except Exception as exc:
+            record("S13", False,
+                   f"ingest_text probe raised {type(exc).__name__}: {exc}")
+    # S14 corrupt file.
+    try:
+        path = tmp + "/corrupt.json"
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("{not json")
+        ok = raises(lambda: construct(path), [corrupt, Exception])
+        named = False
+        try:
+            construct(path)
+        except Exception as exc:
+            named = corrupt is not None and isinstance(exc, corrupt)
+        record("S14", bool(named),
+               "corrupt store file did not raise the pinned corrupt error"
+               if not named else "corrupt file raises the pinned error")
+    except Exception as exc:
+        record("S14", False, f"corrupt probe error: {type(exc).__name__}: {exc}")
+    if need("S15", ["ingest"]):
+        try:
+            s = construct(tmp + "/invalid.json")
+            missing = raises(lambda: s.ingest({}), [invalid])
+            extra = dict(rec(ts=0))
+            extra["unknown_key"] = 1
+            unknown = raises(lambda: s.ingest(extra), [invalid])
+            record("S15", bool(missing and unknown),
+                   f"empty record rejected={missing}, unknown key "
+                   f"rejected={unknown}")
+        except Exception as exc:
+            record("S15", False,
+                   f"invalid-record probe raised {type(exc).__name__}: {exc}")
+    # S16 window_seconds validation.
+    try:
+        ok = raises(lambda: construct(tmp + "/ws.json", window_seconds=0),
+                    [invalid])
+        record("S16", bool(ok),
+               "window_seconds=0 was accepted, expected the pinned error")
+    except Exception as exc:
+        record("S16", False,
+               f"window_seconds probe raised {type(exc).__name__}: {exc}")
+    out["results"] = [results[p["id"]] for p in plan["probes"]
+                      if p["id"] in results]
+    print(json.dumps(out))
+
+
+main()
+'''
+
+
+_STORE_PROBE_KINDS = [
+    ("method_surface", "every spec-named store method exists with the pinned name"),
+    ("value_absent_ingest", "ingest with the optional field absent stores null"),
+    ("value_present_ingest", "ingest with the optional field present stores it as a float"),
+    ("seq_monotonic", "seq assignment is consecutive and increasing"),
+    ("source_stripping", "source is stored stripped of surrounding whitespace"),
+    ("ingested_at_clock", "ingested_at comes from the injected clock"),
+    ("persistence_roundtrip", "reopen persists records and seq continues"),
+    ("recent_order_limits", "recent is most-recent-first and limit is validated"),
+    ("stats_totals_source_filter", "stats totals, source filter, unknown source zero aggregate"),
+    ("value_aggregates_skip_nulls", "value aggregates skip null values"),
+    ("window_assignment_alignment", "window assignment, alignment rejection, custom window_seconds"),
+    ("windows_listing_order", "windows() lists window starts sorted ascending"),
+    ("ingest_text_mixed", "ingest_text mixed valid/invalid lines with per-line rejections"),
+    ("corrupt_file_error", "a corrupt store file raises the pinned error"),
+    ("invalid_record_rejected", "missing-required and unknown-key records are rejected"),
+    ("window_seconds_validation", "window_seconds below 1 is rejected at construction"),
+]
+
+
+def _compile_store_probes(
+    sources: list[tuple[str, str]],
+) -> dict[str, Any] | None:
+    """Compile the direct-store probe plan (Round G, G3).
+
+    The wire probe set (Round F) exercises the store only through
+    HTTP, so it can see a symptom (a 400 on a valueless record)
+    but never name the mechanism. This plan is compiled from the
+    contract's Records / Public view / store-API sections: the
+    record schema (which fields are optional), the level
+    vocabulary, the pinned store method surface named in the
+    spec's API bullets, the default window size, and the pinned
+    error names. Returns None when the spec carries no record
+    table or no store-API surface to compile against -- the
+    machinery does not guess a store contract.
+    """
+    schema = _record_schema(sources)
+    if not schema:
+        return None
+    record = _synthesize_record(schema, sources)
+    if record is None:
+        return None
+    text = "\n".join(t for _label, t in sources)
+    methods: list[str] = []
+    for match in re.finditer(r"-\s+`(\w+)\(", text):
+        name = match.group(1)
+        if name in ("ingest", "ingest_text", "stats", "window",
+                    "windows", "recent") and name not in methods:
+            methods.append(name)
+    if not methods:
+        return None
+    optional = [e["name"] for e in schema if not e["required"]]
+    value_field = (
+        "value" if "value" in {e["name"] for e in schema}
+        else (optional[0] if optional else None)
+    )
+    window_match = re.search(r"window_seconds\s*=\s*(\d+)", text)
+    probes = [
+        {"id": f"S{i + 1}", "kind": kind, "name": name}
+        for i, (kind, name) in enumerate(_STORE_PROBE_KINDS)
+    ]
+    return {
+        "probes": probes,
+        "record": record,
+        "value_field": value_field,
+        "levels": _enum_values(sources, "level"),
+        "methods": methods,
+        "window_seconds": int(window_match.group(1)) if window_match else 60,
+        "invalid_error": "InvalidRecord" if "InvalidRecord" in text else None,
+        "corrupt_error": (
+            "StoreCorruptError" if "StoreCorruptError" in text else None
+        ),
+    }
+
 
 class ToolLoopRunner:
     """One tool-loop run against a worktree.
@@ -2150,6 +2564,22 @@ class ToolLoopRunner:
         self._probe_last_passed: int = 0
         self._probe_last_failed: int = 0
         self._probe_construction: dict[str, Any] | None = None
+        # Round G state (G1/G3): auto-probe invocations with their
+        # triggers and pass trajectory; per-trigger arming state;
+        # store-probe stamps from the most recent auto-probe.
+        self.probe_auto_invocations: int = 0
+        self.probe_auto_history: list[dict[str, Any]] = []
+        self._auto_first_test_fired: bool = False
+        self._auto_failure_armed: bool = False
+        self._auto_idle_fired: bool = False
+        self._pre_submit_probe_fired: bool = False
+        self._edits_since_probe: int = 0
+        self._last_edit_turn: int = 0
+        self._first_impl_write_turn: int | None = None
+        self._store_probe_last_outcomes: list[dict[str, Any]] = []
+        self._store_probe_last_passed: int = 0
+        self._store_probe_last_failed: int = 0
+        self._store_probe_generated: int = 0
 
     # -- transport -----------------------------------------------------
 
@@ -2847,6 +3277,14 @@ class ToolLoopRunner:
         self._last_write_turn = self.turn
         self._write_since_run = True
         self._tests_since_write = 0
+        # Round G (G1): a substantive edit arms the failure-point
+        # auto-probe (debounced: at most one per edit) and makes
+        # any earlier probe stale for the pre-submit point.
+        self._last_edit_turn = self.turn
+        self._edits_since_probe += 1
+        self._auto_failure_armed = True
+        if not _is_test_path(rel) and self._first_impl_write_turn is None:
+            self._first_impl_write_turn = self.turn
         self._test_result_hashes = []
         self._consecutive_refusals = 0
         self._consecutive_failures = 0
@@ -3963,6 +4401,7 @@ class ToolLoopRunner:
         outcomes are stamped and reported, and never count as a
         tool failure for the loop's accounting."""
         self.probe_invocations += 1
+        self._edits_since_probe = 0
         sources = self._spec_sources()
         clauses = self._contract_clauses()
         plan = _compile_probes(sources, clauses)
@@ -4216,7 +4655,216 @@ class ToolLoopRunner:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+
+    def _tool_store_probe(self) -> str:
+        """G3: machinery-executed direct-store probes (no HTTP).
+
+        Compiles the store-semantics battery from the contract
+        and executes it in a subprocess against the pinned store
+        construction with an injected fake clock. Returns the
+        machinery-note text; stamps the outcomes. Information,
+        never a gate, exactly like the wire probes.
+        """
+        header = (
+            "Machinery store probes -- executed directly against "
+            "the pinned store (no HTTP), with an injected clock."
+        )
+        sources = self._spec_sources()
+        plan = _compile_store_probes(sources)
+        if plan is None:
+            self._store_probe_generated = 0
+            self._store_probe_last_outcomes = []
+            return (
+                header
+                + "\nNo store probe plan could be compiled from "
+                "the specification (no record table or store-API "
+                "surface found), so none were executed."
+            )
+        self._store_probe_generated = len(plan["probes"])
+        target = self._probe_target()
+        if target is None:
+            self._store_probe_last_outcomes = []
+            self._store_probe_last_passed = 0
+            self._store_probe_last_failed = 0
+            return (
+                header
+                + f"\n{len(plan['probes'])} store probes were "
+                "compiled, but the machinery could not locate the "
+                "pinned store construction, so none were executed."
+            )
+        tmp = Path(tempfile.mkdtemp(prefix="toolloop-store-probes-"))
+        try:
+            config = {
+                "worktree": str(self.worktree),
+                "store_module": target["store_module"],
+                "store_class": target["store_class"],
+                "plan": plan,
+            }
+            config_path = tmp / "store-probe-config.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            runner_path = tmp / "store_probe_runner.py"
+            runner_path.write_text(
+                _STORE_PROBE_RUNNER_SOURCE, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(runner_path), str(config_path)],
+                    cwd=self.worktree,
+                    env=self._run_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.config.probe_timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                self._store_probe_last_outcomes = []
+                self._store_probe_last_passed = 0
+                self._store_probe_last_failed = len(plan["probes"])
+                return (
+                    header
+                    + "\nStore probe execution timed out -- "
+                    "constructing or exercising your store hung."
+                )
+            payload = None
+            for line in reversed((proc.stdout or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        payload = json.loads(line)
+                    except ValueError:
+                        payload = None
+                    break
+            if payload is None:
+                detail = (proc.stderr or proc.stdout or "")[-300:]
+                self._store_probe_last_outcomes = []
+                self._store_probe_last_passed = 0
+                self._store_probe_last_failed = 0
+                return (
+                    header
+                    + "\nThe store probe runner itself failed: "
+                    + detail
+                )
+            by_id = {p["id"]: p for p in plan["probes"]}
+            outcomes = []
+            for entry in payload.get("results") or []:
+                probe = by_id.get(entry.get("id"), {})
+                outcomes.append({
+                    "id": entry.get("id"),
+                    "kind": probe.get("kind"),
+                    "name": probe.get("name"),
+                    "outcome": entry.get("outcome"),
+                    "detail": entry.get("detail", ""),
+                })
+            self._store_probe_last_outcomes = outcomes
+            passed = sum(1 for o in outcomes if o["outcome"] == "pass")
+            self._store_probe_last_passed = passed
+            self._store_probe_last_failed = len(outcomes) - passed
+            construction = payload.get("construction") or {}
+            lines = [header]
+            if construction.get("ok"):
+                lines.append(
+                    f"Store result: {passed}/{len(outcomes)} store "
+                    "probes passed."
+                )
+            else:
+                lines.append(
+                    "Store construction FAILED: "
+                    + str(construction.get("error", "unknown"))
+                )
+            for outcome in outcomes:
+                if outcome["outcome"] == "pass":
+                    continue
+                lines.append(
+                    f"FAIL {outcome['id']} {outcome['kind']} -- "
+                    f"{outcome['detail']}"
+                )
+            passed_ids = [
+                o["id"] for o in outcomes if o["outcome"] == "pass"
+            ]
+            if passed_ids:
+                lines.append("PASS: " + ", ".join(passed_ids))
+            return _cap_head_tail(
+                "\n".join(lines), RUN_OUTPUT_MAX_BYTES)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _auto_probe_available(self) -> bool:
+        """An auto-probe can only fire when the machinery can
+        actually probe: a compiled wire plan and a locatable
+        pinned construction. Otherwise the trigger stays armed
+        and nothing is stamped -- a silent no-op is not a probe."""
+        if self.probe_auto_invocations >= self.config.auto_probe_cap:
+            return False
+        if self._probe_target() is None:
+            return False
+        sources = self._spec_sources()
+        plan = _compile_probes(sources, self._contract_clauses())
+        return bool(plan["probes"])
+
+    def _auto_probe(self, trigger: str) -> str:
+        """G1: machinery executes the compiled probe set itself
+        (wire probes + G3 store probes) at a named loop point,
+        without a model tool call. Results return as machinery
+        note text; the invocation is stamped with its trigger
+        and the pass trajectory."""
+        self.probe_auto_invocations += 1
+        self._edits_since_probe = 0
+        wire_text = self._tool_probe({})
+        store_text = self._tool_store_probe()
+        entry = {
+            "turn": self.turn,
+            "trigger": trigger,
+            "wire_passed": self._probe_last_passed,
+            "wire_failed": self._probe_last_failed,
+            "store_passed": self._store_probe_last_passed,
+            "store_failed": self._store_probe_last_failed,
+        }
+        self.probe_auto_history.append(entry)
+        self._trace("probe_auto_run", **entry)
+        return (
+            f"[machinery auto-probe -- trigger: {trigger}. The "
+            "machinery executed the contract probes itself; no "
+            "tool call of yours was used.]\n"
+            + wire_text + "\n" + store_text
+        )
+
     # -- nudges -------------------------------------------------------------
+
+    def _maybe_auto_probe(
+        self,
+        name: str,
+        args: dict[str, Any],
+        result: str,
+        executed: bool,
+        exit_codes: list[int],
+    ) -> str | None:
+        """G1 trigger evaluation after an executed tool call.
+
+        Point 1 (first test after the first implementation
+        write) and point 2 (first failing test after an edit,
+        debounced to one per edit) are evaluated here; points 3
+        (idle streak) and 4 (pre-submit) live in run() where
+        those events are processed.
+        """
+        if not executed or name != "run_commands":
+            return None
+        commands = args.get("commands") or []
+        if isinstance(commands, str):
+            commands = [commands]
+        if not any(
+            _TEST_COMMAND_RE.search(str(c)) for c in commands
+        ):
+            return None
+        if (
+            not self._auto_first_test_fired
+            and self._first_impl_write_turn is not None
+        ):
+            if self._auto_probe_available():
+                self._auto_first_test_fired = True
+                return self._auto_probe("first_test")
+        if self._auto_failure_armed and _call_failed(result, exit_codes):
+            if self._auto_probe_available():
+                self._auto_failure_armed = False
+                return self._auto_probe("first_failing_test_after_edit")
+        return None
 
     def _maybe_nudge(self, name: str, args: dict[str, Any], result: str) -> str | None:
         notes: list[str] = []
@@ -4335,6 +4983,22 @@ class ToolLoopRunner:
             # The budgeter always returns an estimate (Round C):
             # the escape valve degrades context rather than
             # terminating the run on compaction failure.
+            # G1 point 3 (idle streak): 8 turns without an edit
+            # while no probe has run yet -- run 90's shape,
+            # intercepted by machinery instead of never.
+            if (
+                not self._auto_idle_fired
+                and self.probe_invocations == 0
+                and self.probe_auto_invocations == 0
+                and turn - self._last_edit_turn
+                >= self.config.auto_probe_idle_turns
+                and self._auto_probe_available()
+            ):
+                self._auto_idle_fired = True
+                self.messages.append(
+                    {"role": "user",
+                     "content": self._auto_probe("idle_streak")}
+                )
             estimate = self._budgeted_messages(offered_tools)
             self.request_token_estimates.append(estimate)
             self.peak_request_tokens = max(self.peak_request_tokens, estimate)
@@ -4709,7 +5373,38 @@ class ToolLoopRunner:
                         if self._submit_gate_fired or in_deadline
                         else self._contract_clauses()
                     )
-                    if clauses:
+                    pre_submit_note = None
+                    if (
+                        not self._pre_submit_probe_fired
+                        and (
+                            self.probe_invocations
+                            + self.probe_auto_invocations
+                            == 0
+                            or self._edits_since_probe > 0
+                        )
+                        and self._auto_probe_available()
+                    ):
+                        # G1 point 4 (pre-submit): the first
+                        # submit triggers an auto-probe and the
+                        # outcomes return once as a machinery
+                        # note BEFORE the submit is processed.
+                        # Not a pass/fail gate: the model still
+                        # decides, on its next submit. Skipped
+                        # when a probe already ran against the
+                        # current code (nothing new to learn).
+                        self._pre_submit_probe_fired = True
+                        pre_submit_note = (
+                            "[submit paused by machinery: an "
+                            "auto-probe ran first; its outcomes "
+                            "follow. Your submit was NOT processed. "
+                            "Fix what the probes expose, or submit "
+                            "again to confirm -- the decision is "
+                            "yours.]\n"
+                            + self._auto_probe("pre_submit")
+                        )
+                    if pre_submit_note is not None:
+                        result = pre_submit_note
+                    elif clauses:
                         # Coverage hold (Round D): the excerpt
                         # gate's re-read demand failed its own
                         # purpose -- runs 78/81 submitted own
@@ -4940,6 +5635,14 @@ class ToolLoopRunner:
                 nudge = self._maybe_nudge(name, args or {}, result)
                 if nudge:
                     self.messages.append({"role": "user", "content": nudge})
+                if not stop:
+                    auto_note = self._maybe_auto_probe(
+                        name, args or {}, result, executed, exit_codes
+                    )
+                    if auto_note:
+                        self.messages.append(
+                            {"role": "user", "content": auto_note}
+                        )
                 if stop:
                     break
             if stop:
@@ -5019,6 +5722,22 @@ class ToolLoopRunner:
             "probe_last_outcomes": self._probe_last_outcomes,
             "probe_construction": self._probe_construction,
             "probe_history": self.probe_history,
+            "probe_auto_invocations": self.probe_auto_invocations,
+            "probe_auto_history": self.probe_auto_history,
+            "probe_auto_triggers": [
+                e["trigger"] for e in self.probe_auto_history
+            ],
+            "probe_pass_trajectory": [
+                e["wire_passed"] for e in self.probe_auto_history
+            ],
+            "store_probe_generated": self._store_probe_generated,
+            "store_probe_last_passed": self._store_probe_last_passed,
+            "store_probe_last_failed": self._store_probe_last_failed,
+            "store_probe_last_outcomes":
+                self._store_probe_last_outcomes,
+            "store_probe_pass_trajectory": [
+                e["store_passed"] for e in self.probe_auto_history
+            ],
             "cosmetic_edits": self.cosmetic_edits,
             "cosmetic_edit_count": len(self.cosmetic_edits),
             "full_suite_runs": self.full_suite_runs,
