@@ -768,8 +768,20 @@ _OVERFLOW_MARKERS = (
 # never auth, never other client errors, never overflow (overflow
 # has its own compaction recovery, steal #6).
 RETRYABLE_TRANSPORT_CLASSES = frozenset(
-    {"server", "rate_limit", "network"}
+    {"server", "rate_limit", "network", "truncated_tool_call"}
 )
+
+# Round J (T1): the serving layer rejects a model tool call whose
+# arguments are truncated JSON ("unexpected end of JSON input").
+# This is a length-shaped failure, not a transient server error:
+# it gets its own class, its own retry policy (split-write notes,
+# up to 3 attempts), and named substitution recording.
+_TRUNCATED_TOOL_CALL_MARKERS = (
+    "invalid tool call arguments",
+    "unexpected end of json input",
+)
+_FAILED_TOOL_RE = re.compile(
+    r'invalid tool call arguments for \"(\w+)\"')
 
 
 def _classify_transport_error(exc: BaseException) -> str:
@@ -782,6 +794,8 @@ def _classify_transport_error(exc: BaseException) -> str:
     """
     text = str(exc)
     lowered = text.lower()
+    if all(m in lowered for m in _TRUNCATED_TOOL_CALL_MARKERS):
+        return "truncated_tool_call"
     match = _HTTP_STATUS_RE.search(text)
     if match:
         code = int(match.group(1))
@@ -2607,6 +2621,16 @@ class ToolLoopRunner:
         self.construction_failures: list[dict[str, Any]] = []
         self._construction_armed: set[str] = set()
         self._construction_reprobe_pending: set[str] = set()
+        # Round J state (Round I report 2026-12-25, section 5):
+        # G6a submit-point armings, G6b verdict-divergence notes,
+        # T1 retry-substitution records, and machinery notes
+        # pending delivery to the model on the next turn.
+        self.submit_point_events: list[dict[str, Any]] = []
+        self._submit_point_armed: bool = False
+        self.verdict_divergences: list[dict[str, Any]] = []
+        self._divergence_last_key: tuple | None = None
+        self.retry_substituted_calls: list[dict[str, Any]] = []
+        self._pending_machinery_notes: list[str] = []
 
     # -- transport -----------------------------------------------------
 
@@ -4198,6 +4222,11 @@ class ToolLoopRunner:
                         verdict["turn"] = self.turn
                         verdict["command"] = command
                         self._last_task_test_verdict = verdict
+                        divergence_note = (
+                            self._check_verdict_divergence())
+                        if divergence_note:
+                            self._pending_machinery_notes.append(
+                                divergence_note)
                         if self._submit_gate_fired:
                             self._submit_gate_verified = True
             if code != 0:
@@ -4924,12 +4953,18 @@ class ToolLoopRunner:
         }
         self.probe_auto_history.append(entry)
         self._trace("probe_auto_run", **entry)
-        return (
+        text = (
             f"[machinery auto-probe -- trigger: {trigger}. The "
             "machinery executed the contract probes itself; no "
             "tool call of yours was used.]\n"
             + wire_text + "\n" + store_text
         )
+        submit_note = self._maybe_arm_submit_point(
+            entry["wire_passed"], entry["wire_failed"],
+            entry["store_passed"], entry["store_failed"])
+        if submit_note:
+            text += "\n" + submit_note
+        return text
 
     # -- nudges -------------------------------------------------------------
 
@@ -5089,6 +5124,9 @@ class ToolLoopRunner:
         error = str(construction.get("error", "unknown"))
         files = self._implicated_files(source)
         mismatch = self._pinned_signature_mismatch(source)
+        if mismatch is None:
+            mismatch = self._return_shape_mismatch(
+                source, construction)
         self.construction_failures.append({
             "turn": self.turn,
             "source": source,
@@ -5132,6 +5170,172 @@ class ToolLoopRunner:
         self._construction_reprobe_pending.clear()
         self._construction_armed.difference_update(pending)
         return self._auto_probe("construction_repair_reprobe")
+
+    # -- Round J: G6 submit conversion ---------------------------
+
+    def _probe_state_at_threshold(self) -> bool:
+        """The G6a passing state: wire >= 22/23 AND store 16/16."""
+        wire_total = self._probe_last_passed + self._probe_last_failed
+        store_total = (
+            self._store_probe_last_passed + self._store_probe_last_failed)
+        return (
+            wire_total >= 23 and self._probe_last_passed >= 22
+            and store_total >= 16 and self._store_probe_last_passed >= 16
+            and self._store_probe_last_failed == 0
+        )
+
+    def _maybe_arm_submit_point(
+        self, wire_passed: int, wire_failed: int,
+        store_passed: int, store_failed: int,
+    ) -> str | None:
+        """G6a: when an auto-probe first crosses the passing
+        threshold (wire >= 22/23 AND store = 16/16) with at least
+        one test execution since the last edit, arm a submit
+        point: a trace event plus a machinery note stating the
+        passing state verbatim and the choice. Fires once per
+        arming; re-arms only after the probe state drops below
+        threshold and re-crosses. Runs 102/104 reached this state
+        (turns 50/55) and never submitted."""
+        wire_total = wire_passed + wire_failed
+        store_total = store_passed + store_failed
+        at_threshold = (
+            wire_total >= 23 and wire_passed >= 22
+            and store_total >= 16 and store_passed >= 16
+            and store_failed == 0
+        )
+        if not at_threshold:
+            self._submit_point_armed = False
+            return None
+        if self._submit_point_armed:
+            return None
+        if self._tests_since_write < 1:
+            return None
+        self._submit_point_armed = True
+        event = {
+            "turn": self.turn,
+            "wire_passed": wire_passed,
+            "wire_failed": wire_failed,
+            "store_passed": store_passed,
+            "store_failed": store_failed,
+        }
+        self.submit_point_events.append(event)
+        self._trace("submit_point_armed", **event)
+        return (
+            "Machinery submit-point note: the machinery probes "
+            f"now read wire {wire_passed}/{wire_total} and store "
+            f"{store_passed}/{store_total} -- the passing state. "
+            "Call submit_and_exit now, or name the specific "
+            "failing check you are working on. Continuing to "
+            "explore past a passing state is how the last four "
+            "rotations ended: 0 submits in 16 runs."
+        )
+
+    def _check_verdict_divergence(self) -> str | None:
+        """G6b: when the model's own task-test verdict contradicts
+        the latest machinery probe state -- verdict failing while
+        probes are at/above the G6a threshold, or verdict clean
+        while probes are below it -- record a verdict_divergence
+        event and return a machinery note carrying BOTH numbers
+        verbatim. Run 104 turn 60 owed this note (own 23 ran /
+        5 failures vs probes 22/23 + 16/16); 0 fired."""
+        verdict = self._last_task_test_verdict
+        if verdict is None:
+            return None
+        if self.probe_invocations + self.probe_auto_invocations == 0:
+            return None
+        wire_total = self._probe_last_passed + self._probe_last_failed
+        store_total = (
+            self._store_probe_last_passed + self._store_probe_last_failed)
+        if wire_total == 0 and store_total == 0:
+            return None
+        bad = verdict["failures"] + verdict["errors"]
+        at_threshold = self._probe_state_at_threshold()
+        divergent = (bad > 0 and at_threshold) or (
+            bad == 0 and not at_threshold)
+        if not divergent:
+            return None
+        key = (
+            verdict.get("turn"), verdict["ran"], verdict["failures"],
+            verdict["errors"], self._probe_last_passed,
+            self._store_probe_last_passed,
+        )
+        if key == self._divergence_last_key:
+            return None
+        self._divergence_last_key = key
+        event = {
+            "turn": self.turn,
+            "verdict_ran": verdict["ran"],
+            "verdict_failures": verdict["failures"],
+            "verdict_errors": verdict["errors"],
+            "wire_passed": self._probe_last_passed,
+            "wire_total": wire_total,
+            "store_passed": self._store_probe_last_passed,
+            "store_total": store_total,
+        }
+        self.verdict_divergences.append(event)
+        self._trace("verdict_divergence", **event)
+        return (
+            "Machinery verdict-divergence note: your own test "
+            f"verdict reads {verdict['ran']} ran, "
+            f"{verdict['failures']} failures, "
+            f"{verdict['errors']} errors, but the machinery "
+            f"probes read wire {self._probe_last_passed}/"
+            f"{wire_total} and store "
+            f"{self._store_probe_last_passed}/{store_total}. "
+            "The divergence itself is the object now: trust the "
+            "machinery numbers, reconcile the difference (your "
+            "tests may not pin the contract), and act on the "
+            "probe state."
+        )
+
+    def _return_shape_mismatch(
+        self, source: str, construction: dict[str, Any] | None
+    ) -> str | None:
+        """G2b rider: name return-shape mismatches -- the pinned
+        factory's result lacking the pinned surface (run 98's
+        failure: "the pinned factory's result has no
+        serve_forever", carried as mismatch: null because the
+        signature diff covered parameters only)."""
+        error = str((construction or {}).get("error", ""))
+        if source == "wire" and "serve_forever" in error:
+            return (
+                "Machinery construction-mismatch note: the "
+                "pinned factory's result has no serve_forever "
+                "-- returned a tuple? The pinned construction "
+                "must return the server object itself (exposing "
+                "serve_forever), not a tuple or wrapper around "
+                "it."
+            )
+        target = self._probe_target()
+        if target is None or source != "wire":
+            return None
+        try:
+            module = target["server_module"]
+            symbol = target["factory"]
+            path = self.worktree / (
+                module.replace(".", "/") + ".py")
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in tree.body:
+                if not (
+                    isinstance(node, ast.FunctionDef)
+                    and node.name == symbol
+                ):
+                    continue
+                for sub in ast.walk(node):
+                    if isinstance(sub, ast.Return) and isinstance(
+                            sub.value, ast.Tuple):
+                        return (
+                            "Machinery construction-mismatch "
+                            f"note: {symbol} in {module}.py "
+                            "returns a tuple -- the pinned "
+                            "factory's result has no serve_forever "
+                            "on a tuple. Return the server object "
+                            "itself."
+                        )
+                return None
+            return None
+        except (OSError, SyntaxError, UnicodeDecodeError):
+            return None
 
     def _maybe_nudge(self, name: str, args: dict[str, Any], result: str) -> str | None:
         notes: list[str] = []
@@ -5342,78 +5546,187 @@ class ToolLoopRunner:
                     and fatal is None
                     and error_class in RETRYABLE_TRANSPORT_CLASSES
                 ):
-                    if error_class == "server":
-                        note_text = (
-                            "Machinery note: the serving layer "
-                            "rejected your previous response as a "
-                            "malformed tool call (HTTP 500). Re-emit "
-                            "one complete tool call with valid JSON "
-                            "arguments. If a write_file payload is "
-                            "too large to emit reliably, write a "
-                            "smaller complete file or use edit_file "
-                            "for a smaller anchored change."
+                    # T1 (Round J): truncated_tool_call is a
+                    # length-shaped failure -- a temperature
+                    # perturbation cannot shorten it. It gets up
+                    # to 3 attempts total, each retry note naming
+                    # the failure and instructing a split write.
+                    # Other transient classes keep the standing
+                    # one perturbed retry. A retry that returns a
+                    # different tool than the failed one is a
+                    # named retry_substituted_call event, never a
+                    # silent success (run 103 turn 10 lost a
+                    # write_file that way).
+                    truncated = (
+                        error_class == "truncated_tool_call")
+                    max_retries = 2 if truncated else 1
+                    failed_tool_match = _FAILED_TOOL_RE.search(
+                        str(exc))
+                    failed_tool = (
+                        failed_tool_match.group(1)
+                        if failed_tool_match else None
+                    )
+                    # Argument-size instrumentation: the failed
+                    # call never arrived, so estimate its size
+                    # from the largest tool-call argument payload
+                    # already in this run's history (write_file
+                    # contents dominate), so the prediction-cap
+                    # hypothesis becomes measurable.
+                    arg_size_estimate = 0
+                    for past in self.messages:
+                        for past_call in (
+                                past.get("tool_calls") or []):
+                            raw_args = (
+                                past_call.get("function") or {}
+                            ).get("arguments")
+                            if raw_args is not None:
+                                arg_size_estimate = max(
+                                    arg_size_estimate,
+                                    len(json.dumps(
+                                        raw_args, default=str)))
+                    attempt = 0
+                    last_exc: BaseException = exc
+                    while (
+                        message is None and fatal is None
+                        and attempt < max_retries
+                    ):
+                        attempt += 1
+                        if truncated:
+                            note_text = (
+                                "Machinery note: the serving "
+                                "layer rejected your previous "
+                                "tool call because its arguments "
+                                "were truncated JSON (unexpected "
+                                "end of JSON input) -- a "
+                                "length-shaped failure, named "
+                                "class truncated_tool_call. Do "
+                                "NOT re-send the same oversized "
+                                "call. Use a split write instead: emit "
+                                "write_file with only the first "
+                                "part of the file, then append "
+                                "the remaining parts with "
+                                "edit_file calls, each small "
+                                "enough to complete."
+                            )
+                        elif error_class == "server":
+                            note_text = (
+                                "Machinery note: the serving layer "
+                                "rejected your previous response as a "
+                                "malformed tool call (HTTP 500). Re-emit "
+                                "one complete tool call with valid JSON "
+                                "arguments. If a write_file payload is "
+                                "too large to emit reliably, write a "
+                                "smaller complete file or use edit_file "
+                                "for a smaller anchored change."
+                            )
+                        else:
+                            note_text = (
+                                "Machinery note: the serving layer "
+                                "dropped your previous response to a "
+                                f"transient {error_class} error. Re-emit "
+                                "one complete tool call with valid JSON "
+                                "arguments."
+                            )
+                        retry_note = {
+                            "role": "user", "content": note_text}
+                        retry_messages = [
+                            *self.messages, retry_note]
+                        size_estimate = (
+                            arg_size_estimate
+                            or len(json.dumps(
+                                retry_messages, default=str)))
+                        retry_estimate = self._estimate_tokens(
+                            retry_messages, offered_tools
                         )
-                    else:
-                        note_text = (
-                            "Machinery note: the serving layer "
-                            "dropped your previous response to a "
-                            f"transient {error_class} error. Re-emit "
-                            "one complete tool call with valid JSON "
-                            "arguments."
+                        note_included = (
+                            retry_estimate
+                            <= self.config.max_request_tokens
                         )
-                    retry_note = {"role": "user", "content": note_text}
-                    retry_messages = [*self.messages, retry_note]
-                    retry_estimate = self._estimate_tokens(
-                        retry_messages, offered_tools
-                    )
-                    note_included = (
-                        retry_estimate <= self.config.max_request_tokens
-                    )
-                    if not note_included:
-                        retry_messages = self.messages
-                        retry_estimate = estimate
-                    retry_temperature = max(
-                        self.settings.temperature, 0.2
-                    )
-                    retry_settings = replace(
-                        self.settings, temperature=retry_temperature
-                    )
-                    perturbation = (
-                        "machinery_note+temperature"
-                        if note_included
-                        else "temperature_only_request_ceiling"
-                    )
-                    self._transport_retries.append(
-                        {
-                            "turn": self.turn,
-                            "error": str(exc)[:300],
-                            "error_class": error_class,
-                            "perturbation": perturbation,
-                            "retry_temperature": retry_temperature,
-                            "retry_request_tokens_estimate": retry_estimate,
-                        }
-                    )
-                    self._trace(
-                        "transport_retry",
-                        error=str(exc)[:300],
-                        error_class=error_class,
-                        perturbation=perturbation,
-                        retry_temperature=retry_temperature,
-                        retry_request_tokens_estimate=retry_estimate,
-                    )
-                    self.peak_request_tokens = max(
-                        self.peak_request_tokens, retry_estimate
-                    )
-                    try:
-                        message = self.chat_fn(
-                            retry_messages, offered_tools, retry_settings
+                        if not note_included:
+                            retry_messages = self.messages
+                            retry_estimate = estimate
+                        retry_temperature = max(
+                            self.settings.temperature, 0.2
                         )
-                    except Exception as exc2:
-                        fatal = str(exc2)
-                    else:
+                        retry_settings = replace(
+                            self.settings,
+                            temperature=retry_temperature
+                        )
+                        perturbation = (
+                            "machinery_note+temperature"
+                            if note_included
+                            else "temperature_only_request_ceiling"
+                        )
+                        self._transport_retries.append(
+                            {
+                                "turn": self.turn,
+                                "error": str(last_exc)[:300],
+                                "error_class": error_class,
+                                "attempt": attempt,
+                                "perturbation": perturbation,
+                                "retry_temperature":
+                                    retry_temperature,
+                                "retry_request_tokens_estimate":
+                                    retry_estimate,
+                                "failed_tool": failed_tool,
+                                "failed_call_argument_size_estimate":
+                                    size_estimate,
+                            }
+                        )
+                        self._trace(
+                            "transport_retry",
+                            error=str(last_exc)[:300],
+                            error_class=error_class,
+                            attempt=attempt,
+                            perturbation=perturbation,
+                            retry_temperature=retry_temperature,
+                            retry_request_tokens_estimate=
+                            retry_estimate,
+                            failed_tool=failed_tool,
+                            failed_call_argument_size_estimate=
+                            size_estimate,
+                        )
+                        self.peak_request_tokens = max(
+                            self.peak_request_tokens, retry_estimate
+                        )
+                        try:
+                            candidate = self.chat_fn(
+                                retry_messages, offered_tools,
+                                retry_settings
+                            )
+                        except Exception as exc2:
+                            if attempt >= max_retries:
+                                fatal = str(exc2)
+                            else:
+                                last_exc = exc2
+                            continue
+                        message = candidate
+                        returned_tools = [
+                            str(
+                                (c.get("function") or {}).get(
+                                    "name", "")
+                            )
+                            for c in (
+                                candidate.get("tool_calls") or [])
+                        ]
+                        if (
+                            failed_tool and returned_tools
+                            and failed_tool not in returned_tools
+                        ):
+                            sub = {
+                                "turn": self.turn,
+                                "failed_tool": failed_tool,
+                                "returned_tools": returned_tools,
+                                "attempt": attempt,
+                            }
+                            self.retry_substituted_calls.append(
+                                sub)
+                            self._trace(
+                                "retry_substituted_call", **sub)
                         if note_included:
-                            # Keep history identical to the request
-                            # that produced the recovered turn.
+                            # Keep history identical to the
+                            # request that produced the recovered
+                            # turn.
                             self.messages.append(retry_note)
                 if message is None:
                     terminal = "error"
@@ -5902,6 +6215,11 @@ class ToolLoopRunner:
                 nudge = self._maybe_nudge(name, args or {}, result)
                 if nudge:
                     self.messages.append({"role": "user", "content": nudge})
+                while self._pending_machinery_notes:
+                    self.messages.append({
+                        "role": "user",
+                        "content": self._pending_machinery_notes.pop(0),
+                    })
                 if not stop:
                     auto_note = self._maybe_auto_probe(
                         name, args or {}, result, executed, exit_codes
@@ -6011,6 +6329,13 @@ class ToolLoopRunner:
             "store_probe_pass_trajectory": [
                 e["store_passed"] for e in self.probe_auto_history
             ],
+            "submit_point_events": self.submit_point_events,
+            "submit_point_armed_count": len(self.submit_point_events),
+            "verdict_divergences": self.verdict_divergences,
+            "verdict_divergence_count": len(self.verdict_divergences),
+            "retry_substituted_calls": self.retry_substituted_calls,
+            "retry_substituted_call_count": len(
+                self.retry_substituted_calls),
             "construction_failures": self.construction_failures,
             "construction_failure_count":
                 len(self.construction_failures),
