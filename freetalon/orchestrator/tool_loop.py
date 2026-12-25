@@ -24,6 +24,7 @@ beyond the intake transport/settings and the repo index.
 
 from __future__ import annotations
 
+import ast
 import difflib
 import hashlib
 import json
@@ -73,6 +74,7 @@ RUN_OUTPUT_MAX_BYTES = 6_144
 RUN_COMMAND_TIMEOUT = 120
 
 TERMINAL_TOOLS = ("submit_and_exit", "give_up")
+CONVERSION_TOOLS = ("write_file", "edit_file", *TERMINAL_TOOLS)
 
 SYSTEM_PROMPT = """\
 You are a coding agent working inside a git worktree. You have tools:
@@ -111,8 +113,9 @@ Rules:
   a file or submit. The productive cycle is edit, test, edit.
   After 3 machinery refusals with no successful edit between them,
   only write_file, edit_file, submit_and_exit, and give_up are
-  accepted until you write. Work-destroying git commands (stash,
-  checkout --, restore, reset --hard, clean) are refused. Your
+  offered until you write. Work-destroying git commands (stash
+  except read-only list/show, checkout --, restore, reset --hard,
+  clean) are refused. Your
   first submit_and_exit may be held once while machinery returns
   specification wire-format excerpts for a final check; edit if
   they expose a mismatch, then submit again to confirm.
@@ -231,6 +234,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
 ]
 
+# While refusal escalation is latched, non-conversion tools are not
+# merely refused after the model calls them: they are absent from
+# the request. Run 65 absorbed 39 escalation refusals re-issuing
+# one pytest command; changing only the refusal text cannot break
+# that loop. A successful write/edit clears the latch and restores
+# the full surface on the next request.
+RESTRICTED_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    definition
+    for definition in TOOL_DEFINITIONS
+    if definition["function"]["name"] in CONVERSION_TOOLS
+]
+
 
 @dataclass
 class ToolLoopConfig:
@@ -262,7 +277,9 @@ class ToolLoopConfig:
     # ended on 9 repeat_run refusals; healthy submit runs 55/56
     # had zero refusals. Three refusals since the last successful
     # write is therefore already outside the healthy shape: from
-    # there only write/edit/submit/give_up are accepted.
+    # there only write/edit/submit/give_up are offered (run 65
+    # burned 39 refusals when they were merely the only tools
+    # accepted after the fact).
     refusal_escalation_threshold: int = 3
     run_command_timeout: float = RUN_COMMAND_TIMEOUT
 
@@ -300,7 +317,10 @@ _DENY_PATTERNS = [
     # `git stash -u`; had it executed it would have stashed the
     # model's own work). The loop edits files directly; it never
     # needs to move HEAD or discard worktree state.
-    re.compile(r"\bgit\s+stash\b"),
+    # Read-only `git stash list|show` is allowed (runs 62/64 were
+    # false positives); every other stash verb remains denied,
+    # including a destructive stash later in a compound command.
+    re.compile(r"\bgit\s+stash\b(?!\s+(?:list|show)\b)"),
     re.compile(r"\bgit\s+checkout\s+--(?:\s|$)"),
     re.compile(r"\bgit\s+restore\b"),
     re.compile(r"\bgit\s+reset\b[^|;&]*--hard\b"),
@@ -434,6 +454,7 @@ class ToolLoopRunner:
         self._max_consecutive_refusals: int = 0
         self._refusal_escalation_active: bool = False
         self._refusal_escalations: int = 0
+        self._tool_restriction_turns: list[int] = []
         self._refused_call_hashes: set[str] = set()
         self._submit_gate_fired: bool = False
         self._submit_gate_turn: int | None = None
@@ -564,7 +585,11 @@ class ToolLoopRunner:
             lines.append("- (none yet)")
         return "\n".join(lines)
 
-    def _compact(self, hard: bool = False) -> None:
+    def _compact(
+        self,
+        hard: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> None:
         """Deterministic basic compaction (design section 1.4).
 
         Keeps system + goal verbatim, rebuilds the FILES section and
@@ -589,6 +614,7 @@ class ToolLoopRunner:
                 for m in tail
             ]
         activity = "\n".join(self._activity[-40:])
+        offered_tools = TOOL_DEFINITIONS if tools is None else tools
         summary_msg = {
             "role": "user",
             "content": (
@@ -596,23 +622,26 @@ class ToolLoopRunner:
                 f"{self._files_section()}\n\nACTIVITY SO FAR:\n{activity}"
             ),
         }
-        before = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        before = estimate_tokens(self.messages, offered_tools)
         self.messages = head + [summary_msg] + tail
         self.compaction_count += 1
-        after = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        after = estimate_tokens(self.messages, offered_tools)
         self._trace(
             "compaction", hard=hard, tokens_before=before, tokens_after=after
         )
 
-    def _budgeted_messages(self) -> int | None:
+    def _budgeted_messages(
+        self, tools: list[dict[str, Any]] | None = None
+    ) -> int | None:
         """Compact until the request fits; None = cannot fit, do not send."""
-        est = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+        offered_tools = TOOL_DEFINITIONS if tools is None else tools
+        est = estimate_tokens(self.messages, offered_tools)
         if est > self.config.compact_at_tokens:
-            self._compact()
-            est = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+            self._compact(tools=offered_tools)
+            est = estimate_tokens(self.messages, offered_tools)
         if est > self.config.max_request_tokens:
-            self._compact(hard=True)
-            est = estimate_tokens(self.messages, TOOL_DEFINITIONS)
+            self._compact(hard=True, tools=offered_tools)
+            est = estimate_tokens(self.messages, offered_tools)
         if est > self.config.max_request_tokens:
             self._trace("request_over_ceiling", estimate=est)
             return None
@@ -888,18 +917,65 @@ class ToolLoopRunner:
         return f"edited {self._rel(resolved)}; py_compile: {status}"
 
     def _module_exists(self, dotted: str) -> bool:
-        top = dotted.split(".")[0]
+        """Whether a dotted command target names a real module.
+
+        Unittest targets may be class/method-qualified
+        (``tests.test_thing.T.test_ok``). Resolve the longest
+        existing module-file prefix before judging invention; run
+        62's three events were exactly that false-positive shape.
+        A package prefix alone does not rescue a missing submodule
+        (``freetalon.nope_xyz`` remains invented), unless the next
+        component is a top-level name defined/imported by the
+        package ``__init__``.
+        """
+        parts = dotted.split(".")
+        top = parts[0]
         if top in sys.stdlib_module_names:
             return True
-        parts = dotted.split(".")
-        candidate = self.worktree.joinpath(*parts)
-        if candidate.with_suffix(".py").is_file():
-            return True
-        if (candidate / "__init__.py").is_file():
-            return True
+        for prefix_len in range(len(parts), 0, -1):
+            candidate = self.worktree.joinpath(*parts[:prefix_len])
+            if candidate.with_suffix(".py").is_file():
+                return True
+            init = candidate / "__init__.py"
+            if not init.is_file():
+                continue
+            if prefix_len == len(parts):
+                return True
+            try:
+                tree = ast.parse(
+                    init.read_text(encoding="utf-8", errors="replace")
+                )
+            except (OSError, SyntaxError):
+                continue
+            exported: set[str] = set()
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    exported.add(node.name)
+                elif isinstance(node, ast.Assign):
+                    exported.update(
+                        target.id
+                        for target in node.targets
+                        if isinstance(target, ast.Name)
+                    )
+                elif isinstance(node, ast.AnnAssign) and isinstance(
+                    node.target, ast.Name
+                ):
+                    exported.add(node.target.id)
+                elif isinstance(node, ast.Import):
+                    exported.update(
+                        alias.asname or alias.name.split(".")[0]
+                        for alias in node.names
+                    )
+                elif isinstance(node, ast.ImportFrom):
+                    exported.update(
+                        alias.asname or alias.name for alias in node.names
+                    )
+            if parts[prefix_len] in exported:
+                return True
         # Installed / venv modules are knowable only by trying; only
         # project-shaped names (a top-level package dir in the
-        # worktree) are judged invented when the submodule is absent.
+        # worktree) are judged invented when no module prefix or
+        # package export resolves.
         return not (self.worktree / top).is_dir()
 
     def _no_write_streak(self) -> int | None:
@@ -1349,7 +1425,22 @@ class ToolLoopRunner:
             if time.time() - self._started > self.config.wall_seconds:
                 terminal, detail = "wall", "wall-clock budget exhausted"
                 break
-            estimate = self._budgeted_messages()
+            offered_tools = (
+                RESTRICTED_TOOL_DEFINITIONS
+                if self._refusal_escalation_active
+                else TOOL_DEFINITIONS
+            )
+            offered_tool_names = [
+                definition["function"]["name"]
+                for definition in offered_tools
+            ]
+            if self._refusal_escalation_active:
+                self._tool_restriction_turns.append(turn)
+                self._trace(
+                    "tool_restriction",
+                    offered_tools=offered_tool_names,
+                )
+            estimate = self._budgeted_messages(offered_tools)
             if estimate is None:
                 terminal = "error"
                 detail = "request could not be compacted under the token ceiling; not sent"
@@ -1357,32 +1448,89 @@ class ToolLoopRunner:
             self.request_token_estimates.append(estimate)
             self.peak_request_tokens = max(self.peak_request_tokens, estimate)
             try:
-                message = self.chat_fn(self.messages, TOOL_DEFINITIONS, self.settings)
+                message = self.chat_fn(self.messages, offered_tools, self.settings)
             except Exception as exc:
-                # One retry on a serving-layer HTTP 500 with the
-                # identical request (run 59: llama-server rejected
-                # a truncated write_file tool call at turn 46 and
-                # the run died at 20/22). A second failure is
-                # terminal, recorded as before.
+                # One retry on a serving-layer HTTP 500, but not
+                # byte-identical: run 64 proved that at temperature
+                # 0.0 the identical request reproduces the invalid
+                # write_file tool-call JSON and the same 500. The
+                # retry deterministically appends a machinery note
+                # naming the malformed-call failure and raises this
+                # one call's temperature to at least 0.2. A second
+                # failure is terminal, recorded as before.
                 if not re.search(r"\bHTTP 500\b", str(exc)):
                     terminal, detail = "error", f"transport error: {exc}"
                     self._trace("transport_error", error=str(exc))
                     break
-                self._transport_retries.append(
-                    {"turn": self.turn, "error": str(exc)[:300]}
+                retry_note = {
+                    "role": "user",
+                    "content": (
+                        "Machinery note: the serving layer rejected "
+                        "your previous response as a malformed tool "
+                        "call (HTTP 500). Re-emit one complete tool "
+                        "call with valid JSON arguments. If a "
+                        "write_file payload is too large to emit "
+                        "reliably, write a smaller complete file or "
+                        "use edit_file for a smaller anchored change."
+                    ),
+                }
+                retry_messages = [*self.messages, retry_note]
+                retry_estimate = estimate_tokens(
+                    retry_messages, offered_tools
                 )
-                self._trace("transport_retry", error=str(exc)[:300])
+                note_included = (
+                    retry_estimate <= self.config.max_request_tokens
+                )
+                if not note_included:
+                    retry_messages = self.messages
+                    retry_estimate = estimate
+                retry_temperature = max(self.settings.temperature, 0.2)
+                retry_settings = replace(
+                    self.settings, temperature=retry_temperature
+                )
+                perturbation = (
+                    "machinery_note+temperature"
+                    if note_included
+                    else "temperature_only_request_ceiling"
+                )
+                self._transport_retries.append(
+                    {
+                        "turn": self.turn,
+                        "error": str(exc)[:300],
+                        "perturbation": perturbation,
+                        "retry_temperature": retry_temperature,
+                        "retry_request_tokens_estimate": retry_estimate,
+                    }
+                )
+                self._trace(
+                    "transport_retry",
+                    error=str(exc)[:300],
+                    perturbation=perturbation,
+                    retry_temperature=retry_temperature,
+                    retry_request_tokens_estimate=retry_estimate,
+                )
+                self.peak_request_tokens = max(
+                    self.peak_request_tokens, retry_estimate
+                )
                 try:
                     message = self.chat_fn(
-                        self.messages, TOOL_DEFINITIONS, self.settings
+                        retry_messages, offered_tools, retry_settings
                     )
                 except Exception as exc2:
                     terminal, detail = "error", f"transport error: {exc2}"
                     self._trace("transport_error", error=str(exc2))
                     break
+                if note_included:
+                    # Keep history identical to the request that
+                    # produced the recovered assistant turn.
+                    self.messages.append(retry_note)
             self._trace(
                 "model_turn",
                 request_tokens_estimate=estimate,
+                offered_tools=offered_tool_names,
+                tool_restriction_active=(
+                    turn in self._tool_restriction_turns
+                ),
                 content_chars=len(str(message.get("content") or "")),
                 tool_calls=[
                     (c.get("function") or {}).get("name")
@@ -1410,7 +1558,9 @@ class ToolLoopRunner:
                         "role": "user",
                         "content": (
                             "Machinery note: no tool was called. Act through "
-                            "the tools; the run ends only via submit_and_exit "
+                            "the offered tools ("
+                            + ", ".join(offered_tool_names)
+                            + "); the run ends only via submit_and_exit "
                             "or give_up."
                         ),
                     }
@@ -1432,16 +1582,17 @@ class ToolLoopRunner:
                     args = dict(raw_args)
                 self.tool_histogram[name] += 1
                 exit_codes: list[int] = []
-                if self._refusal_escalation_active and name not in (
-                    "write_file",
-                    "edit_file",
-                    "submit_and_exit",
-                    "give_up",
-                ):
-                    # Refusal-loop escalation (rotation 58-61):
+                if (
+                    self._refusal_escalation_active
+                    or turn in self._tool_restriction_turns
+                ) and name not in CONVERSION_TOOLS:
+                    # Refusal-loop escalation (rotation 58-65):
                     # after K refusals with no successful write,
-                    # only conversion tools are accepted. Anything
-                    # else is refused with that directive, stamped.
+                    # only conversion tools are offered. This is
+                    # the backstop for a model emitting an absent
+                    # tool anyway (or a later call in the same
+                    # assistant turn after the latch fires); it is
+                    # refused with that directive, stamped.
                     call_hash = hashlib.sha256(
                         json.dumps(
                             [name, args], sort_keys=True, default=str
@@ -1463,7 +1614,7 @@ class ToolLoopRunner:
                         f"{self._consecutive_refusals} refusals since "
                         "your last successful edit. Only write_file, "
                         "edit_file, submit_and_exit, and give_up are "
-                        "accepted until you write. Convert what the "
+                        "offered until you write. Convert what the "
                         "results already show into an edit, or submit "
                         "-- submitting with partial checks passing "
                         "beats exhausting the turn budget.]",
@@ -1574,6 +1725,10 @@ class ToolLoopRunner:
             "max_consecutive_refusals": self._max_consecutive_refusals,
             "refusal_escalations": self._refusal_escalations,
             "refusal_escalation_active": self._refusal_escalation_active,
+            "tool_restriction_turns": self._tool_restriction_turns,
+            "tool_restriction_turn_count": len(
+                self._tool_restriction_turns
+            ),
             "refused_call_hash_count": len(self._refused_call_hashes),
             "submit_gate_fired": self._submit_gate_fired,
             "submit_gate_turn": self._submit_gate_turn,

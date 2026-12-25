@@ -7,15 +7,20 @@ held-out exam rotation, not this file.
 
 from __future__ import annotations
 
+import copy
 import json
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from freetalon.orchestrator import tool_loop
 from freetalon.orchestrator.intake import LLMSettings
 from freetalon.orchestrator.tool_loop import (
+    CONVERSION_TOOLS,
     REPO_INDEX_MAX_CHARS,
+    RESTRICTED_TOOL_DEFINITIONS,
     SYSTEM_PROMPT,
     TOOL_DEFINITIONS,
     ToolLoopConfig,
@@ -33,12 +38,18 @@ def _scripted(turns):
     state = {"i": 0}
 
     def chat(messages, tools, settings):
+        chat.calls.append({
+            "messages": copy.deepcopy(messages),
+            "tools": [tool["function"]["name"] for tool in tools],
+            "settings": settings,
+        })
         i = state["i"]
         state["i"] += 1
         if i < len(turns):
             return turns[i]
         return {"content": "", "tool_calls": [_call("give_up", {"reason": "script end"})]}
 
+    chat.calls = []
     return chat
 
 
@@ -54,11 +65,12 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _runner(self, turns, **kw):
+        chat_fn = kw.pop("chat_fn", None) or _scripted(turns)
         return ToolLoopRunner(
             self.root,
             "Build the thing per SPEC.md",
             settings=LLMSettings(model="stub"),
-            chat_fn=_scripted(turns),
+            chat_fn=chat_fn,
             trace_path=self.root / "trace.jsonl",
             **kw,
         )
@@ -195,6 +207,25 @@ class ToolLoopMechanicsTest(unittest.TestCase):
             result.summary["invented_module_events"][0]["module"],
             "freetalon.nope_xyz",
         )
+
+    def test_class_qualified_unittest_target_not_invented(self):
+        # Run 62's stamp counted class-qualified targets in an
+        # existing test module as invented modules.
+        self._thing_and_test()
+        runner = self._runner([])
+        self.assertTrue(runner._module_exists("tests.test_thing.T"))
+        self.assertTrue(
+            runner._module_exists("tests.test_thing.T.test_ok"))
+        self.assertFalse(runner._module_exists("tests.nope_xyz.T"))
+        turns = [
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": [
+                    "python3 -m unittest tests.test_thing.T.test_ok"],
+            })]},
+            {"content": "", "tool_calls": [_call("give_up", {"reason": "saw it"})]},
+        ]
+        result = self._runner(turns).run()
+        self.assertEqual(result.summary["invented_module_count"], 0)
 
     def test_budgeter_compacts_and_preserves_goal_and_files(self):
         runner = self._runner([])
@@ -424,7 +455,9 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         # 26-60 into 35 refusals: the refused call never entered
         # the repeat tracker. Now it does (second identical call
         # is repeat_run), and after 3 refusals since the last
-        # successful write only write/edit/submit/give_up run.
+        # successful write only write/edit/submit/give_up are
+        # offered. Run 65 then burned 39 refusals when those were
+        # merely the only tools accepted after the fact.
         self._thing_and_test()
         run = lambda tail: {"content": "", "tool_calls": [_call(
             "run_commands", {"commands": [
@@ -445,7 +478,8 @@ class ToolLoopMechanicsTest(unittest.TestCase):
             {"content": "", "tool_calls": [_call("submit_and_exit",
                                                   {"summary": "done"})]},
         ]
-        result = self._runner(turns, config=ToolLoopConfig(
+        chat = _scripted(turns)
+        result = self._runner(turns, chat_fn=chat, config=ToolLoopConfig(
             test_streak_cap=1, test_plateau_repeats=10_000,
             streak_nudge_turns=10_000, streak_refuse_turns=10_000,
             endgame_turn=10_000)).run()
@@ -457,6 +491,16 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self.assertEqual(s["max_consecutive_refusals"], 4)
         self.assertEqual(s["refusal_escalations"], 1)
         self.assertFalse(s["refusal_escalation_active"])
+        self.assertEqual(s["tool_restriction_turns"], [6, 7])
+        self.assertEqual(s["tool_restriction_turn_count"], 2)
+        full_tools = [tool["function"]["name"]
+                      for tool in TOOL_DEFINITIONS]
+        self.assertEqual(
+            [call["tools"] for call in chat.calls],
+            [full_tools] * 5
+            + [list(CONVERSION_TOOLS)] * 2
+            + [full_tools] * 2,
+        )
         self.assertGreaterEqual(s["refused_call_hash_count"], 3)
         self.assertEqual(s["test_executions"], 2)
         self.assertEqual(result.model_terminal, "submit")
@@ -464,12 +508,42 @@ class ToolLoopMechanicsTest(unittest.TestCase):
                  (self.root / "trace.jsonl").read_text().splitlines()]
         self.assertIn("refusal_escalation",
                       [e["event"] for e in trace])
+        restricted = [e for e in trace
+                      if e["event"] == "model_turn"
+                      and e["tool_restriction_active"]]
+        self.assertEqual([e["turn"] for e in restricted], [6, 7])
+        self.assertTrue(all(
+            e["offered_tools"] == list(CONVERSION_TOOLS)
+            for e in restricted
+        ))
+
+    def test_ollama_payload_carries_restricted_tools(self):
+        # The transport seam must pass the per-request tool list
+        # through to the Ollama payload unchanged; otherwise the
+        # restriction would exist only in runner state.
+        runner = self._runner([])
+        runner._preflight_done = True
+        response = {"message": {"content": "", "tool_calls": []}}
+        with mock.patch.object(
+            tool_loop, "_post_chat_json", return_value=response
+        ) as post:
+            runner._ollama_chat(
+                [{"role": "user", "content": "act"}],
+                RESTRICTED_TOOL_DEFINITIONS,
+                runner.settings,
+            )
+        payload = post.call_args.args[1]
+        self.assertEqual(
+            [tool["function"]["name"] for tool in payload["tools"]],
+            list(CONVERSION_TOOLS),
+        )
 
     def test_work_destroying_git_denylist(self):
         # Run 61's refused command began `git stash -u`; executed,
         # it would have stashed the model's own work.
         for command in (
             "git stash -u -q && python3 -m unittest tests.test_thing",
+            "git stash list && git stash pop",
             "git checkout -- freetalon/thing.py",
             "git restore freetalon/thing.py",
             "git reset --hard HEAD",
@@ -481,6 +555,13 @@ class ToolLoopMechanicsTest(unittest.TestCase):
             self.assertIn("denylist", out)
             self.assertEqual(
                 [r["kind"] for r in runner.refusals], ["denylist"])
+        # Runs 62/64 were refused for read-only stash inspection.
+        for command in ("git stash list", "git stash show"):
+            runner = self._runner([])
+            out, codes = runner._tool_run({"commands": [command]})
+            self.assertNotEqual(codes, [126], command)
+            self.assertNotIn("denylist", out)
+            self.assertEqual(runner.refusals, [])
 
     def test_run_timeout_kills_process_group(self):
         # Rotation 58-61 discover timeouts orphaned grandchildren.
@@ -537,12 +618,18 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self.assertFalse(result.summary["submit_gate_fired"])
 
     def test_transport_http500_retried_once(self):
-        # Run 59 died at turn 46 on a serving-layer HTTP 500.
-        calls = {"n": 0}
+        # Run 59 died at turn 46 on a serving-layer HTTP 500; run
+        # 64 proved a byte-identical retry at temperature 0.0
+        # reproduces it. The retry must perturb the request.
+        calls = []
 
         def flaky(messages, tools, settings):
-            calls["n"] += 1
-            if calls["n"] == 1:
+            calls.append({
+                "messages": copy.deepcopy(messages),
+                "tools": [tool["function"]["name"] for tool in tools],
+                "temperature": settings.temperature,
+            })
+            if len(calls) == 1:
                 raise RuntimeError(
                     "LLM request failed with HTTP 500: invalid tool call")
             return {"content": "", "tool_calls": [
@@ -555,6 +642,15 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         result = runner.run()
         self.assertEqual(result.model_terminal, "submit")
         self.assertEqual(len(result.summary["transport_retries"]), 1)
+        retry = result.summary["transport_retries"][0]
+        self.assertEqual(retry["perturbation"],
+                         "machinery_note+temperature")
+        self.assertEqual(retry["retry_temperature"], 0.2)
+        self.assertEqual(calls[0]["temperature"], 0.0)
+        self.assertEqual(calls[1]["temperature"], 0.2)
+        self.assertNotEqual(calls[0]["messages"], calls[1]["messages"])
+        self.assertIn("malformed tool call",
+                      calls[1]["messages"][-1]["content"])
 
         def down(messages, tools, settings):
             raise RuntimeError("LLM request failed with HTTP 500: nope")
