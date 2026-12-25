@@ -14,9 +14,11 @@ verdict (scorer + judge + gates) stays outside the loop entirely --
 Context discipline is the centerpiece (clinefix evidence: the loop
 shape works on bms2-s22; context overflow is what killed runs):
 lean system prompt, hard tool-result caps, a pre-send token budgeter
-that never emits a request over the ceiling, and deterministic basic
-compaction (no summarizer model call) preserving goal + a structured
-FILES section + recent turns verbatim.
+that compacts every request under the ceiling -- degrading context
+through a stamped escape valve (pins yield, window narrows) rather
+than ever terminating a run on compaction failure -- and
+deterministic basic compaction (no summarizer model call) preserving
+goal + a structured FILES section + recent turns verbatim.
 
 Additive only: nothing in the plan-first stack is modified or reused
 beyond the intake transport/settings and the repo index.
@@ -73,6 +75,10 @@ READ_TOTAL_MAX_BYTES = 12_288
 # per-call cap: enough for a contract, one analogous module, and
 # targeted re-reads, but not repeated whole-file orientation cycles.
 READ_RUN_MAX_BYTES = 65_536
+# Total bytes of pinned working-set content one compaction injects
+# (B5). Under token pressure the budgeter's escape valve lowers
+# this cap rung by rung and the oldest pins yield first (Round C).
+PINNED_SECTION_MAX_BYTES = 16_384
 REPO_INDEX_MAX_CHARS = 1_800
 RUN_OUTPUT_MAX_BYTES = 6_144
 RUN_COMMAND_TIMEOUT = 120
@@ -953,6 +959,14 @@ class ToolLoopRunner:
         self._off_target_stamped: set[str] = set()
         self.off_target_events: list[dict[str, Any]] = []
         self._last_task_test_verdict: dict[str, Any] | None = None
+        # Round C state (Round B report 2026-12-24): budgeter
+        # escape-valve events -- pin yields and recent-window
+        # narrowings that kept a run alive under token pressure.
+        # Run 77 died at turn 31 when hard compaction bottomed out
+        # at 21,940 against the 20,000 ceiling and the budgeter
+        # had no rung left; the valve degrades context instead.
+        self.budget_escape_events: list[dict[str, Any]] = []
+        self._budget_breaches: int = 0
 
     # -- transport -----------------------------------------------------
 
@@ -1172,13 +1186,34 @@ class ToolLoopRunner:
                     names.append(rel)
         return sorted(names)
 
-    def _pinned_section(self) -> tuple[str, list[str]]:
+    def _pin_age(self, rel: str) -> int:
+        """Pin age for yield order (Round C): the position of the
+        pin's first read in this run. A pin the model never read
+        (pinned by name only -- a goal-named spec file) is the
+        oldest: its content was never actually consumed, so it
+        yields before content the run demonstrably works from."""
+        if rel in self._files_read:
+            return list(self._files_read).index(rel)
+        return -1
+
+    def _pinned_section(
+        self, pin_cap_bytes: int | None = None
+    ) -> tuple[str, list[str], list[str]]:
         """Working-set contents, re-read from disk and re-injected
         on every compaction, so the content survives verbatim
-        instead of being re-fetched through tool calls."""
-        parts: list[str] = []
-        included: list[str] = []
-        total = 0
+        instead of being re-fetched through tool calls.
+
+        Returns (section text, included pins, yielded pins). When
+        the set fits the cap every pin is included, as before.
+        When it does not fit -- always the case under the escape
+        valve's reduced caps -- the OLDEST pins yield first
+        (Round C): the most recently read pins that fit are kept.
+        """
+        cap = (
+            PINNED_SECTION_MAX_BYTES
+            if pin_cap_bytes is None else pin_cap_bytes
+        )
+        entries: list[tuple[str, str]] = []
         for rel in self._working_set():
             resolved = self._resolve_inside(rel)
             if resolved is None or not resolved.is_file():
@@ -1188,19 +1223,39 @@ class ToolLoopRunner:
                     encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            body = text[:READ_FILE_MAX_BYTES]
-            if total + len(body.encode()) > 16_384:
-                continue
-            total += len(body.encode())
-            included.append(rel)
-            parts.append(f"=== {rel} ===\n{body}")
-        if not parts:
-            return "", []
+            entries.append((rel, text[:READ_FILE_MAX_BYTES]))
+        total = sum(len(body.encode()) for _, body in entries)
+        if total <= cap:
+            included = [rel for rel, _ in entries]
+            yielded: list[str] = []
+            kept = dict(entries)
+        else:
+            kept = {}
+            used = 0
+            newest_first = sorted(
+                entries,
+                key=lambda entry: self._pin_age(entry[0]),
+                reverse=True,
+            )
+            for rel, body in newest_first:
+                size = len(body.encode())
+                if used + size > cap:
+                    continue
+                used += size
+                kept[rel] = body
+            included = [rel for rel, _ in entries if rel in kept]
+            yielded = [rel for rel, _ in entries if rel not in kept]
+        if not included:
+            return "", [], yielded
+        parts = [
+            f"=== {rel} ===\n{kept[rel]}" for rel in included
+        ]
         return (
             "\n\nWORKING SET (pinned across compaction by "
             "machinery -- contents current as of this compaction):\n"
             + "\n\n".join(parts),
             included,
+            yielded,
         )
 
     def _prune_duplicate_results(self) -> int:
@@ -1238,6 +1293,8 @@ class ToolLoopRunner:
         self,
         hard: bool = False,
         tools: list[dict[str, Any]] | None = None,
+        pin_cap_bytes: int | None = None,
+        keep_recent: int | None = None,
     ) -> None:
         """Deterministic basic compaction (design section 1.4).
 
@@ -1245,12 +1302,20 @@ class ToolLoopRunner:
         an activity summary, re-injects the pinned working set
         (B5), and keeps recent turns verbatim. No summarizer model
         call.
+
+        Round C: ``pin_cap_bytes`` and ``keep_recent`` are the
+        escape valve's degradation controls -- a reduced pin cap
+        yields the oldest pins, a reduced keep narrows the recent
+        window below even the hard-compaction tail.
         """
         if len(self.messages) <= 4:
             return
-        keep = 6 if hard else 12
+        keep = (
+            keep_recent if keep_recent is not None
+            else 6 if hard else 12
+        )
         head = self.messages[:2]
-        tail = self.messages[-keep:]
+        tail = self.messages[-keep:] if keep > 0 else []
         # Never start the kept tail on an orphan tool result.
         while tail and tail[0].get("role") == "tool":
             tail = tail[1:]
@@ -1265,7 +1330,9 @@ class ToolLoopRunner:
             ]
         activity = "\n".join(self._activity[-40:])
         offered_tools = TOOL_DEFINITIONS if tools is None else tools
-        pinned_text, pinned_files = self._pinned_section()
+        pinned_text, pinned_files, yielded_files = self._pinned_section(
+            pin_cap_bytes
+        )
         summary_msg = {
             "role": "user",
             "content": (
@@ -1281,12 +1348,77 @@ class ToolLoopRunner:
         self._trace(
             "compaction", hard=hard, tokens_before=before,
             tokens_after=after, working_set_pinned=pinned_files,
+            working_set_yielded=yielded_files,
+            pin_cap_bytes=(
+                PINNED_SECTION_MAX_BYTES
+                if pin_cap_bytes is None else pin_cap_bytes
+            ),
+            kept_recent=len(tail),
         )
+
+    # Escape-valve rungs (Round C): (pin cap bytes, recent turns
+    # kept), most context first. Run 77's irreducible floor was
+    # pins at the full 16,384-byte cap plus the hard tail of 6;
+    # the ladder yields pins, then narrows the window, and only
+    # the final rung sends over the ceiling (stamped as a breach).
+    _ESCAPE_RUNGS: tuple[tuple[int, int], ...] = (
+        (8_192, 6),
+        (4_096, 4),
+        (0, 4),
+        (0, 2),
+        (0, 0),
+    )
+
+    def _escape_valve(
+        self, offered_tools: list[dict[str, Any]], est: int
+    ) -> int:
+        """Degrade the request until it fits; never refuse to send.
+
+        Each rung hard-compacts with a smaller pinned set and a
+        narrower recent window and is stamped as a budget_escape
+        event. If even head + summary alone exceeds the ceiling,
+        the request is sent anyway -- the ceiling is machinery's
+        own budget, and a run that loses context can still finish,
+        while a run terminated by its budgeter cannot (run 77).
+        That final send is the valve's one sanctioned breach of
+        the nominal ceiling and is stamped as such.
+        """
+        ceiling = self.config.max_request_tokens
+        for pin_cap, keep in self._ESCAPE_RUNGS:
+            self._compact(
+                hard=True, tools=offered_tools,
+                pin_cap_bytes=pin_cap, keep_recent=keep,
+            )
+            est = self._estimate_tokens(self.messages, offered_tools)
+            event = {
+                "turn": self.turn,
+                "pin_cap_bytes": pin_cap,
+                "kept_recent": keep,
+                "tokens_after": est,
+                "breached": est > ceiling,
+            }
+            self.budget_escape_events.append(event)
+            self._trace("budget_escape", **event)
+            if est <= ceiling:
+                break
+        if est > ceiling:
+            self._budget_breaches += 1
+            self._trace(
+                "request_over_ceiling", estimate=est, breached=True
+            )
+        return est
 
     def _budgeted_messages(
         self, tools: list[dict[str, Any]] | None = None
-    ) -> int | None:
-        """Compact until the request fits; None = cannot fit, do not send."""
+    ) -> int:
+        """Compact until the request fits the ceiling.
+
+        Always returns an estimate: when ordinary and hard
+        compaction bottom out over the ceiling, the escape valve
+        degrades the context (pins yield, window narrows) and, in
+        the last resort, sanctions a stamped over-ceiling send.
+        A run may lose context; it never terminates here.
+        """
         offered_tools = TOOL_DEFINITIONS if tools is None else tools
         est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.compact_at_tokens:
@@ -1301,8 +1433,7 @@ class ToolLoopRunner:
             self._compact(hard=True, tools=offered_tools)
             est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.max_request_tokens:
-            self._trace("request_over_ceiling", estimate=est)
-            return None
+            est = self._escape_valve(offered_tools, est)
         return est
 
     # -- path confinement -------------------------------------------------
@@ -1997,16 +2128,29 @@ class ToolLoopRunner:
 
     def _execute_baseline(self, command: str) -> str:
         """Machinery-executed baseline comparison (B2): stash the
-        run's changes (untracked included), run the same suite
-        command on the untouched tree, restore. The result names
-        the failures that pre-date the run's changes. One shot per
-        no-write streak; the model's own denylist still forbids
-        the MODEL from stashing -- this is machinery, invoked by
-        machinery, for attribution."""
+        run's changes (untracked included), run the suite on the
+        untouched tree, restore. The result names the failures
+        that pre-date the run's changes. One shot per no-write
+        streak; the model's own denylist still forbids the MODEL
+        from stashing -- this is machinery, invoked by machinery,
+        for attribution.
+
+        Round C: the baseline runs the B3-NORMALIZED core command
+        with full capture, never the model's command verbatim.
+        Rotation 74-77's baselines all reported 0 pre-existing
+        failures because the model's shaping (`| tail -15`) was
+        part of the executed command: the FAIL lines scrolled out
+        of the captured window before extraction, and a baseline
+        whose value is complete output cannot inherit a shaped
+        view of it.
+        """
         env = self._run_env()
+        core_command = _normalize_run_command(command) or command
         record: dict[str, Any] = {
             "turn": self.turn,
             "command": command,
+            "executed_command": core_command,
+            "capture": "full",
             "available": False,
             "preexisting_failures": [],
             "timed_out": False,
@@ -2022,7 +2166,7 @@ class ToolLoopRunner:
         def suite_output() -> tuple[str, bool]:
             try:
                 proc = subprocess.run(
-                    ["bash", "-lc", command],
+                    ["bash", "-lc", core_command],
                     cwd=self.worktree, env=env,
                     capture_output=True, text=True,
                     timeout=self.config.run_command_timeout,
@@ -2106,8 +2250,10 @@ class ToolLoopRunner:
         )
         return (
             "[machinery baseline comparison: your changes were "
-            "stashed, the same suite command ran on the untouched "
-            "tree, and your changes were restored. "
+            "stashed, the suite's core command ran on the "
+            "untouched tree with full output capture "
+            "(output-shaping pipes removed), and your changes "
+            "were restored. "
             f"{record['summary_line']} Failures NOT in this list "
             "are yours to fix. Full-suite runs are refused for "
             "the rest of this streak; run your task's own tests."
@@ -2571,11 +2717,10 @@ class ToolLoopRunner:
                     "tool_restriction",
                     offered_tools=offered_tool_names,
                 )
+            # The budgeter always returns an estimate (Round C):
+            # the escape valve degrades context rather than
+            # terminating the run on compaction failure.
             estimate = self._budgeted_messages(offered_tools)
-            if estimate is None:
-                terminal = "error"
-                detail = "request could not be compacted under the token ceiling; not sent"
-                break
             self.request_token_estimates.append(estimate)
             self.peak_request_tokens = max(self.peak_request_tokens, estimate)
             try:
@@ -3122,6 +3267,9 @@ class ToolLoopRunner:
             "peak_request_tokens": self.peak_request_tokens,
             "request_token_estimates": self.request_token_estimates,
             "compaction_count": self.compaction_count,
+            "budget_escape_events": self.budget_escape_events,
+            "budget_escape_count": len(self.budget_escape_events),
+            "budget_breach_count": self._budget_breaches,
             "read_bytes_total": self._read_bytes_total,
             "read_budget_bytes": self.config.read_run_max_bytes,
             "nudges_fired": self.nudges_fired,

@@ -1536,5 +1536,216 @@ class ToolLoopRoundBTest(unittest.TestCase):
         self.assertEqual(verdict["errors"], 0)
 
 
+class ToolLoopRoundCTest(unittest.TestCase):
+    """Round C mechanics (Round B report 2026-12-24, rotation
+    74-77 residuals #1 and #3).
+
+    Each test is the fail-before/pass-after proof for one slice,
+    scripted from the raw trace shape that indicted it. CPU-only,
+    stub transport, like the classes above.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "freetalon").mkdir()
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text("# spec\nbuild the thing\n")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, goal="Build the thing per SPEC.md", **kw):
+        # Trace outside the worktree, as in the Round B class: a
+        # git stash (baseline) or a search could meet it inside.
+        return ToolLoopRunner(
+            self.root, goal,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _git(self, *args):
+        env = dict(os.environ,
+                   GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+        subprocess.run(["git", "-C", str(self.root), *args],
+                       env=env, check=True, capture_output=True)
+
+    # -- C1: pins yield oldest-first under a reduced cap -----------
+
+    def test_pinned_section_yields_oldest_first(self):
+        # Run 77: the pinned working set (re-injected on every
+        # compaction) set an irreducible floor over the ceiling.
+        # Pass-after: under a reduced pin cap the OLDEST pins
+        # yield first; the most recently read pins survive.
+        for name, marker in (("fa", "AAA"), ("fb", "BBB"),
+                             ("fc", "CCC")):
+            (self.root / "freetalon" / f"{name}.py").write_text(
+                f"# {marker}\n" + "x" * 3_000 + "\n")
+        runner = self._runner([])
+        runner.messages = runner._opening_messages()
+        for name in ("fa", "fb", "fc"):
+            runner._tool_read({"paths": [f"freetalon/{name}.py"]})
+            runner._tool_read({"paths": [f"freetalon/{name}.py"]})
+        self.assertEqual(
+            runner._working_set(),
+            ["freetalon/fa.py", "freetalon/fb.py", "freetalon/fc.py"])
+        text, included, yielded = runner._pinned_section()
+        self.assertEqual(included, [
+            "freetalon/fa.py", "freetalon/fb.py", "freetalon/fc.py"])
+        self.assertEqual(yielded, [])
+        self.assertIn("AAA", text)
+        text, included, yielded = runner._pinned_section(6_500)
+        self.assertEqual(included,
+                         ["freetalon/fb.py", "freetalon/fc.py"])
+        self.assertEqual(yielded, ["freetalon/fa.py"])
+        self.assertNotIn("AAA", text)
+        self.assertIn("CCC", text)
+        text, included, yielded = runner._pinned_section(3_500)
+        self.assertEqual(included, ["freetalon/fc.py"])
+        self.assertEqual(yielded,
+                         ["freetalon/fa.py", "freetalon/fb.py"])
+
+    # -- C1: the run-77 shape degrades instead of dying ------------
+
+    def test_run77_shape_degrades_instead_of_dying(self):
+        # Run 77, turn 31: request estimated 22,900; hard
+        # compaction reached only 21,940 -- still over the 20,000
+        # ceiling -- and the run terminated with "request could
+        # not be compacted under the token ceiling; not sent".
+        # The shape, constructed directly: an oversized pinned
+        # set plus a full recent window, under a calibrated
+        # estimator (the budgeter acts on calibrated estimates;
+        # run 77's floor was in that space). Pass-after: the
+        # escape valve yields pins and narrows the window until
+        # the request fits -- an estimate comes back, stamped,
+        # and no terminal can ever come out of the budgeter.
+        names = ["pa", "pb", "pc", "pd"]
+        for name in names:
+            (self.root / "freetalon" / f"{name}.py").write_text(
+                f"# PIN-{name}\n" + "y" * 7_800 + "\n")
+        runner = self._runner([])
+        runner._token_calibration_factor = 2.5
+        runner.messages = runner._opening_messages()
+        for name in names + names:
+            runner._tool_read({"paths": [f"freetalon/{name}.py"]})
+        for i in range(20):
+            runner.messages.append({
+                "role": "assistant", "content": "",
+                "tool_calls": [_call("read_files", {"paths": ["x"]})]})
+            runner.messages.append({
+                "role": "tool", "tool_name": "read_files",
+                "content": "q" * 4_000 + f" {i}"})
+            runner._activity.append(f"turn {i}: read_files -> bytes")
+        self.assertGreater(
+            runner._estimate_tokens(runner.messages, TOOL_DEFINITIONS),
+            20_000)
+        estimate = runner._budgeted_messages()
+        self.assertIsNotNone(estimate)
+        self.assertLessEqual(estimate, 20_000)
+        self.assertGreaterEqual(len(runner.budget_escape_events), 1)
+        self.assertEqual(
+            runner.budget_escape_events[0]["pin_cap_bytes"], 8_192)
+        self.assertEqual(runner._budget_breaches, 0)
+        joined = json.dumps(runner.messages)
+        self.assertIn("Build the thing per SPEC.md", joined)
+        # The yielded pins' content is gone from the request; the
+        # run degraded its context instead of dying.
+        self.assertNotIn("PIN-pa", joined)
+        trace = [json.loads(line) for line in
+                 Path(self._tmp.name + "-trace", "trace.jsonl")
+                 .read_text().splitlines()]
+        events = [e["event"] for e in trace]
+        self.assertIn("budget_escape", events)
+        self.assertNotIn("request_over_ceiling", events)
+        compactions = [e for e in trace if e["event"] == "compaction"]
+        self.assertTrue(any(
+            e.get("working_set_yielded") for e in compactions))
+
+    def test_escape_valve_breach_is_stamped_not_terminal(self):
+        # The last rung: even system + goal alone exceeds the
+        # ceiling (a goal text larger than the whole budget).
+        # The valve sends anyway -- stamped as a breach -- because
+        # the ceiling is machinery's own budget and a degraded
+        # request can still be answered. Pass-after: an estimate
+        # comes back, the breach is counted, nothing terminates.
+        runner = self._runner(
+            [], goal="Build " + "z" * 30_000,
+            config=ToolLoopConfig(max_request_tokens=3_000,
+                                  compact_at_tokens=2_000))
+        runner.messages = runner._opening_messages()
+        estimate = runner._budgeted_messages()
+        self.assertIsNotNone(estimate)
+        self.assertGreater(estimate, 3_000)
+        self.assertEqual(runner._budget_breaches, 1)
+        self.assertEqual(len(runner.budget_escape_events), 5)
+        self.assertTrue(runner.budget_escape_events[-1]["breached"])
+
+    # -- C2: baseline runs the normalized core, full capture -------
+
+    def test_baseline_uses_normalized_core_with_full_capture(self):
+        # Rotation 74-77: every baseline reported 0 pre-existing
+        # failures because the baseline executed the model's
+        # command verbatim -- `| tail -15` scrolled the FAIL
+        # lines out of the captured window before extraction.
+        # Pass-after: machinery runs the B3-normalized core
+        # command with full capture, and the record stamps what
+        # actually executed.
+        (self.root / "tests" / "test_preexisting.py").write_text(
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_broken(self):\n"
+            "        self.assertTrue(False)\n")
+        (self.root / "tests" / "test_thing.py").write_text(
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n")
+        self._git("init", "-q")
+        self._git("add", "-A")
+        self._git("commit", "-q", "-m", "fixture")
+        suite = {"commands": [
+            "python3 -m unittest discover -s tests "
+            "-p 'test_*.py' 2>&1 | tail -3"]}
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("run_commands", suite)]},
+            {"content": "", "tool_calls": [_call("run_commands", suite)]},
+            {"content": "", "tool_calls": [_call("run_commands", suite)]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+               "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+        with mock.patch.dict(os.environ, env):
+            runner = self._runner(turns, config=ToolLoopConfig(
+                streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+                endgame_turn=10_000, test_streak_cap=10_000,
+                test_plateau_repeats=10_000))
+            result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(len(s["baseline_comparisons"]), 1)
+        baseline = s["baseline_comparisons"][0]
+        self.assertTrue(baseline["available"])
+        self.assertEqual(
+            baseline["executed_command"],
+            "python3 -m unittest discover -s tests -p 'test_*.py'")
+        self.assertEqual(baseline["capture"], "full")
+        self.assertTrue(any(
+            "test_broken" in name
+            for name in baseline["preexisting_failures"]))
+        tool_results = [
+            m["content"] for m in runner.messages
+            if m.get("role") == "tool"
+        ]
+        self.assertIn("full output capture", tool_results[3])
+
+
 if __name__ == "__main__":
     unittest.main()
