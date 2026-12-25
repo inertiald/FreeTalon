@@ -4688,5 +4688,214 @@ class ToolLoopRoundNTest(unittest.TestCase):
         self.assertTrue(any(e.get("health_check") for e in failures))
 
 
+
+class ToolLoopRoundNPlus1Test(unittest.TestCase):
+    """Round N+1 mechanics (Round N report 2026-12-25 residuals
+    R1-R4 + N5 follow-on): N+1.1 wire-signature repair gate,
+    N+1.2 mid-battery disconnect containment, N+1.3 /ingest/text
+    shape gate, N+1.4 edit-only restriction on the second
+    store-gate firing, N+1.5 deterministic P28/P29 adjudication
+    (nested-null pin rewrite; kinds formally retired from
+    arming), N+1.6 stagnation termination.
+
+    Fail-before at 90edc98 is recorded in the Round N+1 build
+    report (2026-12-25): every test here errors or fails there
+    (no wire gate, no containment, no ingest/text gate, no
+    edit-only state, nested nulls pinned literally, no
+    stagnation machinery).
+    """
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self, server_source=None, store_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER_M if server_source is None
+            else server_source)
+
+    # -- N+1.5: pin rewrite + formal retirement ------------------
+
+    def test_nplus15_nested_null_becomes_any_marker(self):
+        out = tool_loop._shape_only_template(
+            {"first_ts": None, "count": 0, "nested": {"last_ts": None}})
+        self.assertEqual(out["first_ts"], {"$probe": "any"})
+        self.assertEqual(out["nested"]["last_ts"], {"$probe": "any"})
+        self.assertEqual(out["count"], {"$probe": "int"})
+        self.assertIsNone(tool_loop._shape_only_template(None))
+
+    def test_nplus15_query_probes_have_no_null_leaf_and_kinds_retired(self):
+        runner = self._runner([])
+        plan = tool_loop._compile_probes(
+            runner._spec_sources(), runner._contract_clauses())
+        for kind in ("query_filter", "query_unknown_ignored"):
+            probe = next(p for p in plan["probes"] if p["kind"] == kind)
+            leaves = []
+
+            def walk(node):
+                if isinstance(node, dict):
+                    if "$probe" in node:
+                        return
+                    for v in node.values():
+                        walk(v)
+                elif isinstance(node, list):
+                    for v in node:
+                        walk(v)
+                else:
+                    leaves.append(node)
+
+            if probe["template"] is not None:
+                walk(probe["template"])
+            self.assertNotIn(None, leaves)
+            self.assertIn(kind, tool_loop.UNRECONCILED_PROBE_KINDS)
+        adjudication = tool_loop.PROBE_KIND_ADJUDICATION_NPLUS1
+        self.assertEqual(adjudication["decision"],
+                         "formally retired from arming; execute + report only")
+
+    def test_nplus15_reference_battery_still_29_of_29(self):
+        runner = self._runner([])
+        self._write_impl()
+        runner._tool_probe({})
+        failing = [o["id"] for o in runner._probe_last_outcomes
+                   if o["outcome"] != "pass"]
+        self.assertEqual(failing, [])
+
+    # -- N+1.1: wire-signature gate -------------------------------
+
+    def test_nplus11_wire_signature_repeat_injects_and_gates_server(self):
+        self._write_impl()
+        runner = self._runner([])
+        failing = [
+            {"id": "P17", "kind": "wrong_method", "outcome": "fail",
+             "detail": "status 404 != pinned 405"},
+            {"id": "P18", "kind": "wrong_method", "outcome": "fail",
+             "detail": "status 404 != pinned 405"},
+        ]
+        runner._probe_last_outcomes = failing
+        self.assertIsNone(runner._note_wire_signature_repeat(failing))
+        self.assertEqual(runner.wire_signature_gates, [])
+        note = runner._note_wire_signature_repeat(failing)
+        self.assertIsNotNone(note)
+        self.assertEqual(len(runner.wire_signature_gates), 1)
+        self.assertTrue(runner.wire_signature_gates[0]["injected"])
+        self.assertEqual(runner._construction_gate_files,
+                         {"freetalon/logstream/server.py"})
+
+    # -- N+1.2: mid-battery containment ---------------------------
+
+    def test_nplus12_disconnect_reprobes_once_then_gates(self):
+        self._write_impl()
+        runner = self._runner([])
+        outcomes = [{"id": "P12", "kind": "route_success",
+                     "outcome": "fail",
+                     "detail": "probe execution error: "
+                               "RemoteDisconnected: Remote end closed"}]
+        first = runner._note_mid_battery_disconnect(outcomes)
+        self.assertEqual(first[0], "reprobe")
+        self.assertEqual(runner._construction_gate_files, set())
+        runner._mid_battery_reprobe_done = True
+        second = runner._note_mid_battery_disconnect(outcomes)
+        self.assertEqual(second[0], "gated")
+        self.assertEqual(runner._construction_gate_files,
+                         {"freetalon/logstream/server.py"})
+        self.assertIn("RemoteDisconnected", runner._gate_reason)
+        self.assertEqual(len(runner.mid_battery_disconnects), 2)
+
+    # -- N+1.3: ingest/text shape gate ----------------------------
+
+    def test_nplus13_ingest_text_shape_gates_then_clears_on_pass(self):
+        self._write_impl()
+        runner = self._runner([])
+        failing = [{"id": "P11", "kind": "route_success",
+                    "method": "POST", "path": "/ingest/text",
+                    "outcome": "fail",
+                    "detail": "status 201 != pinned 200; body is "
+                              "list, pinned object shape"}]
+        runner._probe_last_outcomes = failing
+        note = runner._note_ingest_text_shape(failing)
+        self.assertIsNotNone(note)
+        self.assertTrue(runner._ingest_text_gate_active)
+        self.assertEqual(runner._construction_gate_files,
+                         {"freetalon/logstream/server.py"})
+        passing = [dict(failing[0], outcome="pass",
+                        detail="status 200 as pinned")]
+        cleared = runner._note_ingest_text_shape(passing)
+        self.assertIsNotNone(cleared)
+        self.assertFalse(runner._ingest_text_gate_active)
+        self.assertEqual(runner._construction_gate_files, set())
+
+    # -- N+1.4: edit-only on second store-gate firing -------------
+
+    def test_nplus14_second_store_gate_firing_is_edit_only(self):
+        self._write_impl()
+        runner = self._runner([])
+        failing = [{"id": "S13", "kind": "ingest_text_mixed",
+                    "outcome": "fail",
+                    "detail": "rejected is tuple, pinned list"}]
+        runner._store_probe_last_outcomes = failing
+        runner._note_store_signature_repeat(failing)
+        runner._note_store_signature_repeat(failing)
+        self.assertEqual(runner._store_gate_fire_count, 1)
+        self.assertIsNone(runner._edit_only_file)
+        # Gate cleared by an edit (signature state reset), then
+        # the same signature repeats at two probe points again.
+        runner._store_gate_signature = None
+        runner._note_store_signature_repeat(failing)
+        self.assertEqual(runner._store_gate_fire_count, 2)
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/store.py")
+        # The edit the restriction waits for lifts it.
+        runner._record_write(
+            self.root / "freetalon" / "logstream" / "store.py",
+            _LOGSTREAM_STORE + "\n# repair\n", "ok",
+            before=_LOGSTREAM_STORE)
+        self.assertIsNone(runner._edit_only_file)
+
+    # -- N+1.6: stagnation termination ----------------------------
+
+    def test_nplus16_flat_core_three_points_terminates_and_banks(self):
+        runner = self._runner([])
+        for turn in (5, 9, 14):
+            runner.turn = turn
+            fired = runner._note_stagnation(20, False)
+        self.assertTrue(fired)
+        terminal = runner._stagnation_terminal()
+        self.assertIsNotNone(terminal)
+        self.assertEqual(terminal[0], "budget")
+        self.assertIn("partial state banked", terminal[1])
+        self.assertIn("flat at 20", terminal[1])
+
+    def test_nplus16_moving_core_does_not_terminate(self):
+        runner = self._runner([])
+        for turn, total in ((5, 18), (9, 20), (14, 22)):
+            runner.turn = turn
+            self.assertFalse(runner._note_stagnation(total, False))
+        self.assertIsNone(runner._stagnation_terminal())
+
+
 if __name__ == "__main__":
     unittest.main()
