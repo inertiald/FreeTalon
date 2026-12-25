@@ -3330,17 +3330,22 @@ class ToolLoopRoundJTest(unittest.TestCase):
         self.assertTrue(any("split" in n for n in notes))
 
     def test_t1_three_consecutive_truncations_terminal_class(self):
+        # Round N (N3) supersedes the J/K expectation below: after
+        # the machinery split directive, transport exhaustion on a
+        # truncated write_file terminates as a budget-preserving
+        # partial state, NOT a run error (Round M: error terminals
+        # 2/4). The original J/K assertions (terminal "error",
+        # transport_error trace) are retained in git history.
         def always(messages, tools, settings):
             raise Exception(self.TRUNCATED)
 
         runner = self._runner([], chat_fn=always)
         result = runner.run()
-        self.assertEqual(result.model_terminal, "error")
-        self.assertIn("transport error", result.terminal_detail)
-        errors = [e for e in self._trace(runner)
-                  if e["event"] == "transport_error"]
-        self.assertEqual(errors[-1]["error_class"],
-                         "truncated_tool_call")
+        self.assertEqual(result.model_terminal, "budget")
+        self.assertIn("partial state preserved", result.terminal_detail)
+        events = [e for e in self._trace(runner)
+                  if e["event"] == "truncated_split_exhaustion"]
+        self.assertEqual(len(events), 1)
 
     def test_t1_retry_substitution_is_named_not_silent(self):
         calls = {"n": 0}
@@ -4397,6 +4402,290 @@ class ToolLoopRoundMTest(unittest.TestCase):
             final["turn"], runner.machinery_submits[0]["turn"])
         self.assertEqual(
             result.summary["final_probe_turn"], final["turn"])
+
+
+_DEAD_SERVER_N = '''
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+
+class _H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    probe = ThreadingHTTPServer((host, 0), _H)
+    addr = probe.server_address
+    probe.server_close()
+
+    class _Dead:
+        server_address = addr
+
+        def serve_forever(self, *a, **k):
+            raise RuntimeError("serve_forever died")
+
+        def shutdown(self):
+            pass
+
+        def server_close(self):
+            pass
+
+    return _Dead()
+'''
+
+
+class ToolLoopRoundNTest(unittest.TestCase):
+    """Round N mechanics (Round M report 2026-12-25, section 7):
+    N5 P28/P29 pin reconciliation (CPU rider, built first), N1
+    unreconciled probes excluded from arming, N2 repeated
+    store-signature repair gate, N3 truncated write_file split,
+    N4 construction health check.
+
+    Fail-before (at 2ff407c, measured in M): run 120, scorer
+    21/22 + store 16/16, never armed -- wire 26/29 vs a 28/29
+    threshold, 2 of the 3 failures from P28/P29 whose aggregate
+    template pinned the contract's EMPTY-store example literals
+    against a post-ingest state; the exact-keys store signature
+    sat unrepaired 41 turns in run 121; error terminals 2/4 on
+    second truncations of the same write_file call; run 121's
+    wire server died at construction with no server-side
+    exception recorded anywhere.
+    """
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _trace(self, runner):
+        return [json.loads(line) for line in
+                Path(self._tmp.name + "-trace", "trace.jsonl")
+                .read_text().splitlines()]
+
+    def _write_impl(self, server_source=None, store_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER_M if server_source is None
+            else server_source)
+
+    def _plan(self, runner):
+        return tool_loop._compile_probes(
+            runner._spec_sources(), runner._contract_clauses())
+
+    # -- N5: pin reconciliation on the reference server ---------
+
+    def test_n5_reference_battery_29_of_29(self):
+        runner = self._runner([])
+        plan = self._plan(runner)
+        self.assertEqual(len(plan["probes"]), 29)
+        self._write_impl()
+        runner._tool_probe({})
+        outcomes = runner._probe_last_outcomes
+        self.assertEqual(len(outcomes), 29)
+        failing = [o["id"] for o in outcomes if o["outcome"] != "pass"]
+        self.assertEqual(failing, [])
+
+    def test_n5_query_probes_shape_only_template_values_pinned(self):
+        runner = self._runner([])
+        plan = self._plan(runner)
+        for kind in ("query_filter", "query_unknown_ignored"):
+            probe = next(p for p in plan["probes"] if p["kind"] == kind)
+            # No literal scalar survives in the template: shape only.
+            self.assertEqual(
+                probe["template"],
+                tool_loop._shape_only_template(probe["template"]))
+            leaves = []
+
+            def walk(node):
+                if isinstance(node, dict):
+                    if "$probe" in node:
+                        return
+                    for v in node.values():
+                        walk(v)
+                elif isinstance(node, list):
+                    for v in node:
+                        walk(v)
+                else:
+                    leaves.append(node)
+
+            if probe["template"] is not None:
+                walk(probe["template"])
+            self.assertEqual(leaves, [])
+        filtered = next(p for p in plan["probes"]
+                        if p["kind"] == "query_filter")
+        # The value pin is the machinery-known ingested count:
+        # POST /ingest + POST /ingest/text accepted = 2 records,
+        # both carrying the synthesized record's source.
+        self.assertEqual(filtered["expect_values"],
+                         {"count": 2, "source": "probe"})
+        ignored = next(p for p in plan["probes"]
+                       if p["kind"] == "query_unknown_ignored")
+        self.assertEqual(ignored["expect_values"],
+                         {"count": 2, "source": None})
+
+    # -- N1: unreconciled kinds excluded from arming ------------
+
+    def _stamp_120_shape(self, runner):
+        outcomes = []
+        for i in range(26):
+            outcomes.append({"id": f"P{i+1}", "kind": "route_success",
+                             "outcome": "pass", "detail": ""})
+        outcomes.append({"id": "PX", "kind": "route_success",
+                         "outcome": "fail", "detail": "P24 family"})
+        outcomes.append({"id": "P28", "kind": "query_filter",
+                         "outcome": "fail", "detail": "unreconciled"})
+        outcomes.append({"id": "P29", "kind": "query_unknown_ignored",
+                         "outcome": "fail", "detail": "unreconciled"})
+        runner._probe_last_outcomes = outcomes
+        runner._probe_last_passed = 26
+        runner._probe_last_failed = 3
+        runner._probe_core_passed = 26
+        runner._probe_core_failed = 1
+        runner._store_probe_last_passed = 16
+        runner._store_probe_last_failed = 0
+        runner._tests_since_write = 1
+
+    def test_n1_120_shaped_state_arms_and_submits_on_core(self):
+        runner = self._runner([])
+        self._stamp_120_shape(runner)
+        self.assertEqual(runner._core_wire_counts(), (26, 1))
+        note = runner._post_probe_hook("auto")
+        self.assertIsNotNone(note)
+        self.assertEqual(len(runner.submit_point_events), 1)
+        check = [e for e in self._trace(runner)
+                 if e["event"] == "submit_point_check"][-1]
+        self.assertTrue(check["at_threshold"])
+        self.assertEqual(check["wire_full_passed"], 26)
+        self.assertEqual(check["wire_full_failed"], 3)
+        # Second consecutive core crossing: machinery submits.
+        self._stamp_120_shape(runner)
+        runner._post_probe_hook("auto")
+        self.assertEqual(len(runner.machinery_submits), 1)
+
+    def test_n1_core_below_bar_does_not_arm(self):
+        runner = self._runner([])
+        self._stamp_120_shape(runner)
+        runner._probe_core_passed = 24
+        runner._probe_core_failed = 3
+        self.assertIsNone(runner._post_probe_hook("auto"))
+        self.assertEqual(runner.submit_point_events, [])
+
+    # -- N2: repeated store signature -> injection + gate --------
+
+    def test_n2_repeated_store_signature_injects_and_gates(self):
+        buggy = _LOGSTREAM_STORE.replace(
+            "REQUIRE_VALUE = False", "REQUIRE_VALUE = True")
+        self.assertNotEqual(buggy, _LOGSTREAM_STORE)
+        self._write_impl(store_source=buggy)
+        runner = self._runner([])
+        runner._tool_store_probe()
+        self.assertEqual(runner.store_signature_gates, [])
+        self.assertEqual(runner._construction_gate_files, set())
+        runner._tool_store_probe()
+        self.assertEqual(len(runner.store_signature_gates), 1)
+        gate = runner.store_signature_gates[0]
+        self.assertTrue(gate["injected"])
+        self.assertEqual(runner._construction_gate_files,
+                         {"freetalon/logstream/store.py"})
+        self.assertTrue(
+            (self.root / "tests" / "test_probe_pinned.py").is_file())
+        self.assertEqual(len(runner.probe_test_injections), 1)
+        # The gate clears on an edit to the implicated file, and
+        # the repair re-probe is armed for the next test run.
+        runner._tool_edit({
+            "path": "freetalon/logstream/store.py",
+            "old_text": "REQUIRE_VALUE = True",
+            "new_text": "REQUIRE_VALUE = False"})
+        self.assertEqual(runner._construction_gate_files, set())
+        self.assertTrue(runner._store_gate_repair_pending)
+        captured = []
+        runner._auto_probe = (
+            lambda trigger: captured.append(trigger) or "")
+        runner._auto_probe_available = lambda: True
+        runner._maybe_auto_probe(
+            "run_commands",
+            {"commands": ["python -m unittest discover -s tests"]},
+            "ok", True, [0])
+        self.assertEqual(captured, ["store_gate_repair"])
+
+    # -- N3: truncated write_file split + partial exhaustion -----
+
+    def test_n3_split_payload_halves_join_at_line_boundary(self):
+        content = "".join(f"line {i}\n" for i in range(20))
+        first, second = tool_loop._split_write_payload(content)
+        self.assertEqual(first + second, content)
+        self.assertTrue(first.endswith("\n"))
+        self.assertTrue(second)
+
+    TRUNCATED_N = (
+        'LLM request failed with HTTP 500: {"error":"llama-server '
+        'returned invalid tool call arguments for "write_file": '
+        'unexpected end of JSON input"}'
+    )
+
+    def test_n3_exhaustion_is_partial_budget_not_error(self):
+        seen_notes = []
+
+        def always(messages, tools, settings):
+            seen_notes.append(
+                str(messages[-1].get("content", ""))
+                if messages else "")
+            raise Exception(self.TRUNCATED_N)
+
+        runner = self._runner([], chat_fn=always)
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "budget")
+        self.assertIn("partial state preserved", result.terminal_detail)
+        self.assertEqual(len(runner.truncated_split_exhaustions), 1)
+        retries = [e for e in self._trace(runner)
+                   if e["event"] == "transport_retry"]
+        self.assertEqual(len(retries), 2)
+        self.assertEqual(retries[0]["payload_cap_fraction"], 0.5)
+        self.assertTrue(retries[0]["split_directive"])
+        self.assertTrue(retries[1]["split_directive"])
+        self.assertTrue(any("HALF" in n for n in seen_notes))
+        self.assertTrue(any("SECOND truncation" in n for n in seen_notes))
+
+    # -- N4: construction health check ---------------------------
+
+    def test_n4_dead_construction_named_and_gated(self):
+        self._write_impl(server_source=_DEAD_SERVER_N)
+        runner = self._runner([])
+        runner._tool_probe({})
+        construction = runner._probe_construction
+        self.assertFalse(construction["ok"])
+        self.assertEqual(construction["failure"],
+                         "construction_health_check")
+        self.assertIn("serve_forever died",
+                      construction["server_exception"])
+        self.assertEqual(runner._construction_gate_files,
+                         {"freetalon/logstream/server.py"})
+        self.assertIn("health check", runner._gate_reason)
+        failures = [e for e in self._trace(runner)
+                    if e["event"] == "construction_gate_armed"]
+        self.assertTrue(any(e.get("health_check") for e in failures))
 
 
 if __name__ == "__main__":
