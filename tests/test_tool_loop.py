@@ -3103,5 +3103,250 @@ class ToolLoopRoundITest(unittest.TestCase):
         self.assertEqual(len(compactions), 1)
 
 
+
+class ToolLoopRoundJTest(unittest.TestCase):
+    """Round J mechanics (Round I report 2026-12-25, section 5):
+    G6a passing-state submit point, G6b own-test-vs-probe
+    divergence note, G2b return-shape mismatch naming, T1
+    truncated-tool-call transport class.
+
+    Fail-before (at 7cb84a4): no submit_point_armed event or
+    machinery exists (runs 102/104 reached wire 22/23 + store
+    16/16 and never submitted, 0 attempts in 16 runs); no
+    verdict_divergence note (run 104 owed 1, fired 0); a
+    factory returning a tuple carried mismatch: null (run 98's
+    shape); the truncated write_file JSON error folded into
+    generic "server" with one perturbed retry and a silent
+    tool substitution on retry success (run 103 turn 10).
+    """
+
+    GOAL = (
+        "Build the log stream service per SPEC.md: "
+        "freetalon/logstream/store.py providing LogStreamStore and "
+        "freetalon/logstream/server.py providing make_server."
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _trace(self, runner):
+        return [json.loads(line) for line in
+                Path(self._tmp.name + "-trace", "trace.jsonl")
+                .read_text().splitlines()]
+
+    def _write_impl(self, store_source=None, server_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER if server_source is None
+            else server_source)
+
+    # -- G6a: passing-state submit point ------------------------
+
+    def test_g6a_arms_once_on_threshold_crossing(self):
+        runner = self._runner([])
+        runner._tests_since_write = 1
+        note = runner._maybe_arm_submit_point(22, 1, 16, 0)
+        self.assertIsNotNone(note)
+        self.assertIn("submit_and_exit", note)
+        self.assertIn("22/23", note)
+        self.assertIn("16/16", note)
+        events = [e for e in self._trace(runner)
+                  if e["event"] == "submit_point_armed"]
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0]["wire_passed"], 22)
+        self.assertEqual(events[0]["store_passed"], 16)
+        # Still above threshold: no second arming.
+        self.assertIsNone(runner._maybe_arm_submit_point(22, 1, 16, 0))
+        self.assertEqual(len(runner.submit_point_events), 1)
+
+    def test_g6a_no_arm_below_threshold_and_rearm_after_drop(self):
+        runner = self._runner([])
+        runner._tests_since_write = 1
+        self.assertIsNone(runner._maybe_arm_submit_point(21, 2, 16, 0))
+        self.assertIsNone(runner._maybe_arm_submit_point(22, 1, 15, 1))
+        self.assertEqual(runner.submit_point_events, [])
+        self.assertIsNotNone(runner._maybe_arm_submit_point(22, 1, 16, 0))
+        # Drop below threshold, then re-cross: second arming.
+        self.assertIsNone(runner._maybe_arm_submit_point(20, 3, 16, 0))
+        self.assertIsNotNone(runner._maybe_arm_submit_point(23, 0, 16, 0))
+        self.assertEqual(len(runner.submit_point_events), 2)
+
+    def test_g6a_requires_test_execution_since_last_edit(self):
+        runner = self._runner([])
+        runner._tests_since_write = 0
+        self.assertIsNone(runner._maybe_arm_submit_point(22, 1, 16, 0))
+        self.assertEqual(runner.submit_point_events, [])
+
+    # -- G6b: own-test-vs-probe divergence note -----------------
+
+    def test_g6b_divergence_note_carries_both_numbers(self):
+        runner = self._runner([])
+        runner._probe_last_passed, runner._probe_last_failed = 22, 1
+        runner._store_probe_last_passed = 16
+        runner._store_probe_last_failed = 0
+        runner.probe_invocations = 1
+        runner._last_task_test_verdict = {
+            "ran": 23, "failures": 5, "errors": 0, "turn": 60,
+            "command": "python3 -m unittest tests.test_logstream",
+        }
+        note = runner._check_verdict_divergence()
+        self.assertIsNotNone(note)
+        self.assertIn("23", note)
+        self.assertIn("5 failures", note)
+        self.assertIn("22/23", note)
+        self.assertIn("16/16", note)
+        events = [e for e in self._trace(runner)
+                  if e["event"] == "verdict_divergence"]
+        self.assertEqual(len(events), 1)
+        # Same verdict + same probe state: no duplicate note.
+        self.assertIsNone(runner._check_verdict_divergence())
+
+    def test_g6b_clean_verdict_below_threshold_diverges(self):
+        runner = self._runner([])
+        runner._probe_last_passed, runner._probe_last_failed = 10, 13
+        runner._store_probe_last_passed = 9
+        runner._store_probe_last_failed = 7
+        runner.probe_invocations = 1
+        runner._last_task_test_verdict = {
+            "ran": 25, "failures": 0, "errors": 0, "turn": 58,
+            "command": "python3 -m unittest tests.test_logstream",
+        }
+        note = runner._check_verdict_divergence()
+        self.assertIsNotNone(note)
+        self.assertIn("0 failures", note)
+        self.assertIn("10/23", note)
+
+    def test_g6b_convergent_verdict_no_note(self):
+        runner = self._runner([])
+        runner._probe_last_passed, runner._probe_last_failed = 22, 1
+        runner._store_probe_last_passed = 16
+        runner._store_probe_last_failed = 0
+        runner.probe_invocations = 1
+        runner._last_task_test_verdict = {
+            "ran": 22, "failures": 0, "errors": 0, "turn": 58,
+            "command": "python3 -m unittest tests.test_logstream",
+        }
+        self.assertIsNone(runner._check_verdict_divergence())
+        self.assertEqual(runner.verdict_divergences, [])
+
+    # -- G2b: return-shape mismatch naming ----------------------
+
+    def test_g2b_tuple_factory_result_names_serve_forever(self):
+        tuple_server = _LOGSTREAM_SERVER.replace(
+            "return ThreadingHTTPServer((host, port), Handler)",
+            "return ThreadingHTTPServer((host, port), Handler), store")
+        self.assertNotEqual(tuple_server, _LOGSTREAM_SERVER)
+        self._write_impl(server_source=tuple_server)
+        runner = self._runner([])
+        text = runner._tool_probe({})
+        self.assertFalse(runner._probe_construction.get("ok"))
+        self.assertIn("serve_forever", text)
+        failures = [f for f in runner.construction_failures
+                    if f["source"] == "wire"]
+        self.assertTrue(failures)
+        self.assertIn("serve_forever", failures[0]["mismatch"] or "")
+        self.assertIn("tuple", failures[0]["mismatch"] or "")
+
+    # -- T1: truncated tool-call transport class ----------------
+
+    TRUNCATED = (
+        'LLM request failed with HTTP 500: {"error":"llama-server '
+        'returned invalid tool call arguments for "write_file": '
+        'unexpected end of JSON input"}'
+    )
+
+    def test_t1_classification_is_its_own_class(self):
+        self.assertEqual(
+            _classify_transport_error(Exception(self.TRUNCATED)),
+            "truncated_tool_call")
+
+    def test_t1_recovers_after_two_truncations_with_split_note(self):
+        calls = {"n": 0}
+
+        def flaky(messages, tools, settings):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise Exception(self.TRUNCATED)
+            if calls["n"] == 3:
+                return {"content": "", "tool_calls": [
+                    _call("write_file", {
+                        "path": "freetalon/logstream/extra.py",
+                        "content": "X = 1\n"})]}
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "done"})]}
+
+        runner = self._runner([], chat_fn=flaky)
+        result = runner.run()
+        self.assertNotEqual(result.model_terminal, "error")
+        retries = [e for e in self._trace(runner)
+                   if e["event"] == "transport_retry"]
+        self.assertEqual(len(retries), 2)
+        for event in retries:
+            self.assertEqual(event["error_class"],
+                             "truncated_tool_call")
+            self.assertGreater(
+                event["failed_call_argument_size_estimate"], 0)
+        notes = [m.get("content", "") for m in runner.messages
+                 if m.get("role") == "user"]
+        self.assertTrue(any("split" in n for n in notes))
+
+    def test_t1_three_consecutive_truncations_terminal_class(self):
+        def always(messages, tools, settings):
+            raise Exception(self.TRUNCATED)
+
+        runner = self._runner([], chat_fn=always)
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "error")
+        self.assertIn("transport error", result.terminal_detail)
+        errors = [e for e in self._trace(runner)
+                  if e["event"] == "transport_error"]
+        self.assertEqual(errors[-1]["error_class"],
+                         "truncated_tool_call")
+
+    def test_t1_retry_substitution_is_named_not_silent(self):
+        calls = {"n": 0}
+
+        def substituting(messages, tools, settings):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise Exception(self.TRUNCATED)
+            if calls["n"] == 2:
+                return {"content": "", "tool_calls": [
+                    _call("run_commands", {"commands": ["true"]})]}
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "done"})]}
+
+        runner = self._runner([], chat_fn=substituting)
+        result = runner.run()
+        self.assertNotEqual(result.model_terminal, "error")
+        subs = [e for e in self._trace(runner)
+                if e["event"] == "retry_substituted_call"]
+        self.assertEqual(len(subs), 1)
+        self.assertEqual(subs[0]["failed_tool"], "write_file")
+        self.assertEqual(subs[0]["returned_tools"], ["run_commands"])
+        self.assertEqual(len(runner.retry_substituted_calls), 1)
+
 if __name__ == "__main__":
     unittest.main()
