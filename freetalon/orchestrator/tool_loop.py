@@ -782,6 +782,32 @@ _TRUNCATED_TOOL_CALL_MARKERS = (
 )
 _FAILED_TOOL_RE = re.compile(
     r'invalid tool call arguments for \"(\w+)\"')
+# Round K (K4): the serving layer's error text reaches the loop
+# JSON-escaped (for \"write_file\") or single-quoted as often as
+# plain-quoted, and the plain-quote regex alone landed failed_tool
+# null in 5/5 live truncation records (Round J). Parse tolerantly:
+# escaped/plain/single quotes, then a known-tool-name scan.
+_FAILED_TOOL_RES = (
+    re.compile(r'invalid tool call arguments for \\?"(\w+)\\?"'),
+    re.compile(r"invalid tool call arguments for \\?'(\w+)\\?'"),
+    re.compile(r"invalid tool call arguments for (\w+)"),
+)
+
+
+def _failed_tool_from_error(text: str) -> str | None:
+    """The tool named by a truncated-tool-call serving error, or
+    None when the error names none. Round K (K4)."""
+    for pattern in _FAILED_TOOL_RES:
+        match = pattern.search(text)
+        if match:
+            return match.group(1)
+    lowered = text.lower()
+    if "invalid tool call" in lowered or "truncated" in lowered:
+        for definition in TOOL_DEFINITIONS:
+            name = definition["function"]["name"]
+            if name in text:
+                return name
+    return None
 
 
 def _classify_transport_error(exc: BaseException) -> str:
@@ -1923,10 +1949,21 @@ def main():
             server = factory(store, "127.0.0.1", 0)
         else:
             server = factory(store)
-        if not hasattr(server, "serve_forever"):
+        # Round K (K2): probe the FULL pinned surface the scorer
+        # uses (serve_forever + server_address + shutdown), not
+        # serve_forever alone -- run 107's wrapper carried
+        # serve_forever, lacked server_address, and zeroed the
+        # server half 0/8 with the gap carried as mismatch: null.
+        missing = [attr for attr in
+                   ("serve_forever", "server_address", "shutdown")
+                   if not hasattr(server, attr)]
+        if missing:
             out["construction"] = {
                 "ok": False,
-                "error": "the pinned factory's result has no serve_forever",
+                "error": ("the pinned factory's result is missing "
+                          "pinned surface attribute(s): "
+                          + ", ".join(missing)),
+                "missing_surface": missing,
             }
             print(json.dumps(out))
             return
@@ -2439,6 +2476,98 @@ def _compile_store_probes(
     }
 
 
+def _probe_pinned_test_source(
+    wire_cfg: dict[str, Any],
+    store_cfg: dict[str, Any],
+    wire_ids: list[str],
+    store_ids: list[str],
+) -> str:
+    """K3: the machinery-written test file injected into a run's
+    worktree. Self-contained: it embeds the probe runner sources
+    and the compiled probe configs, re-executes them against the
+    worktree, and asserts each injected probe case passes."""
+    def _methods(kind: str, ids: list[str]) -> str:
+        lines = []
+        for pid in ids:
+            safe = re.sub(r"\W", "_", str(pid))
+            lines.append(
+                f"    def test_{kind}_{safe}(self):\n"
+                f"        outcome = _run({kind!r}).get({pid!r}, "
+                f"('fail', 'probe did not execute'))\n"
+                f"        self.assertEqual(outcome[0], 'pass', "
+                f"f'{pid}: ' + str(outcome[1]))"
+            )
+        return "\n\n".join(lines)
+
+    parts = [
+        '"""Machinery-injected probe-pinned tests (Round K, K3).\n'
+        "\n"
+        "Written by the tool-loop machinery from its own probe\n"
+        "generators after the run's own tests read clean against\n"
+        "failing probes twice. Each test re-runs the machinery\n"
+        "probe runner and asserts the named probe case passes.\n"
+        '"""\n',
+        "import json\nimport subprocess\nimport sys\n"
+        "import tempfile\nimport unittest\nfrom pathlib import Path\n",
+        "ROOT = Path(__file__).resolve().parent.parent\n",
+        f"WIRE_RUNNER = {_PROBE_RUNNER_SOURCE!r}\n",
+        f"STORE_RUNNER = {_STORE_PROBE_RUNNER_SOURCE!r}\n",
+        f"WIRE_CFG = {wire_cfg!r}\n",
+        f"STORE_CFG = {store_cfg!r}\n",
+        "_cache = {}\n\n\n"
+        "def _run(kind):\n"
+        "    if kind in _cache:\n"
+        "        return _cache[kind]\n"
+        "    if kind == 'wire':\n"
+        "        source, cfg = WIRE_RUNNER, dict(WIRE_CFG)\n"
+        "    else:\n"
+        "        source, cfg = STORE_RUNNER, dict(STORE_CFG)\n"
+        "    cfg['worktree'] = str(ROOT)\n"
+        "    tmp = Path(tempfile.mkdtemp(prefix='probe-pinned-'))\n"
+        "    (tmp / 'runner.py').write_text(source, encoding='utf-8')\n"
+        "    (tmp / 'cfg.json').write_text(json.dumps(cfg), "
+        "encoding='utf-8')\n"
+        "    proc = subprocess.run(\n"
+        "        [sys.executable, str(tmp / 'runner.py'), "
+        "str(tmp / 'cfg.json')],\n"
+        "        cwd=str(ROOT), capture_output=True, text=True, "
+        "timeout=120)\n"
+        "    payload = None\n"
+        "    for line in reversed((proc.stdout or '').splitlines()):\n"
+        "        line = line.strip()\n"
+        "        if line.startswith('{'):\n"
+        "            try:\n"
+        "                payload = json.loads(line)\n"
+        "            except ValueError:\n"
+        "                payload = None\n"
+        "            break\n"
+        "    outcomes = {}\n"
+        "    if payload is not None:\n"
+        "        for entry in payload.get('results') or []:\n"
+        "            outcomes[entry.get('id')] = (\n"
+        "                entry.get('outcome'), entry.get('detail', ''))\n"
+        "        construction = payload.get('construction') or {}\n"
+        "        if not construction.get('ok'):\n"
+        "            for pid in outcomes:\n"
+        "                outcomes[pid] = (\n"
+        "                    'fail', 'construction failed: '\n"
+        "                    + str(construction.get('error', '')))\n"
+        "    _cache[kind] = outcomes\n"
+        "    return outcomes\n",
+    ]
+    if wire_ids:
+        parts.append(
+            "\n\nclass TestProbePinnedWire(unittest.TestCase):\n"
+            + _methods("wire", wire_ids) + "\n")
+    if store_ids:
+        parts.append(
+            "\n\nclass TestProbePinnedStore(unittest.TestCase):\n"
+            + _methods("store", store_ids) + "\n")
+    parts.append(
+        '\n\nif __name__ == "__main__":\n    unittest.main()\n')
+    return "".join(parts)
+
+
 class ToolLoopRunner:
     """One tool-loop run against a worktree.
 
@@ -2631,6 +2760,21 @@ class ToolLoopRunner:
         self._divergence_last_key: tuple | None = None
         self.retry_substituted_calls: list[dict[str, Any]] = []
         self._pending_machinery_notes: list[str] = []
+        # Round K state (Round J report 2026-12-25, section 8):
+        # K1 -- the post-probe hook's check count, consecutive
+        # at-threshold crossings, and machinery-executed submits;
+        # K2 -- the construction-shape gate (implicated files +
+        # missing surface attributes) armed by a surface failure;
+        # K3 -- clean-own/failing-probe divergence count and the
+        # probe-test injections it triggers.
+        self.submit_point_checks: int = 0
+        self._submit_point_consecutive: int = 0
+        self.machinery_submits: list[dict[str, Any]] = []
+        self._machinery_submit_requested: bool = False
+        self._construction_gate_files: set[str] = set()
+        self._construction_gate_missing: list[str] = []
+        self._clean_divergence_count: int = 0
+        self.probe_test_injections: list[dict[str, Any]] = []
 
     # -- transport -----------------------------------------------------
 
@@ -3397,6 +3541,12 @@ class ToolLoopRunner:
         # at this turn's trigger evaluation.
         if rel in self._construction_armed:
             self._construction_reprobe_pending.add(rel)
+        if rel in self._construction_gate_files:
+            # K2: a substantive edit to the implicated file is
+            # the repair the construction gate waits for.
+            self._construction_gate_files = set()
+            self._construction_gate_missing = []
+            self._trace("construction_gate_cleared", path=rel)
         if not _is_test_path(rel) and self._first_impl_write_turn is None:
             self._first_impl_write_turn = self.turn
         self._test_result_hashes = []
@@ -4959,9 +5109,7 @@ class ToolLoopRunner:
             "tool call of yours was used.]\n"
             + wire_text + "\n" + store_text
         )
-        submit_note = self._maybe_arm_submit_point(
-            entry["wire_passed"], entry["wire_failed"],
-            entry["store_passed"], entry["store_failed"])
+        submit_note = self._post_probe_hook("auto")
         if submit_note:
             text += "\n" + submit_note
         return text
@@ -5127,13 +5275,26 @@ class ToolLoopRunner:
         if mismatch is None:
             mismatch = self._return_shape_mismatch(
                 source, construction)
+        missing_surface = list(construction.get("missing_surface") or [])
         self.construction_failures.append({
             "turn": self.turn,
             "source": source,
             "error": error,
             "mismatch": mismatch,
             "implicated_files": files,
+            "missing_surface": missing_surface,
         })
+        if source == "wire" and missing_surface:
+            # K2: a pinned-surface failure arms the construction
+            # gate -- non-edit turns are refused until an edit
+            # lands in the implicated file (see run()).
+            self._construction_gate_files = set(files)
+            self._construction_gate_missing = missing_surface
+            self._trace(
+                "construction_gate_armed",
+                missing_surface=missing_surface,
+                implicated_files=files,
+            )
         self._construction_armed.update(files)
         self._trace(
             "construction_failure",
@@ -5153,6 +5314,17 @@ class ToolLoopRunner:
             "even if another auto-probe trigger has already "
             "spent its one-shot."
         )
+        if source == "wire" and missing_surface:
+            lines.append(
+                "Machinery construction gate: the pinned "
+                "factory's result is missing pinned surface "
+                "attribute(s): "
+                + ", ".join(missing_surface)
+                + ". Non-edit tool calls are refused until an "
+                "edit lands in "
+                + (", ".join(files) or "the implicated file")
+                + "."
+            )
         return "\n".join(lines)
 
     def _maybe_construction_reprobe(
@@ -5184,18 +5356,28 @@ class ToolLoopRunner:
             and self._store_probe_last_failed == 0
         )
 
-    def _maybe_arm_submit_point(
-        self, wire_passed: int, wire_failed: int,
-        store_passed: int, store_failed: int,
-    ) -> str | None:
-        """G6a: when an auto-probe first crosses the passing
-        threshold (wire >= 22/23 AND store = 16/16) with at least
-        one test execution since the last edit, arm a submit
-        point: a trace event plus a machinery note stating the
-        passing state verbatim and the choice. Fires once per
-        arming; re-arms only after the probe state drops below
-        threshold and re-crosses. Runs 102/104 reached this state
-        (turns 50/55) and never submitted."""
+    def _post_probe_hook(self, source: str) -> str | None:
+        """K1: the shared post-probe hook. EVERY probe completion
+        runs it -- machinery auto-probes (source "auto") and
+        model-invoked probe_contract completions (source "model")
+        alike. G6a's check lived only inside _auto_probe, so the
+        passing states run 109 attained through probe_contract
+        (wire 22/23 + store 16/16, held turns 50-60) were never
+        checked: armed 0/4, submits 0/20 runs F-J.
+
+        First consecutive at-threshold completion: record the
+        armed event (telemetry) and return the submit-point note.
+        SECOND consecutive at-threshold completion: the machinery
+        itself submits -- it snapshots the worktree state, records
+        plan_status=submitted_by_machinery with the probe state
+        verbatim, and flags the run to terminate as a submit. No
+        note, no model decision. A drop below threshold resets
+        the consecutive count and the arming."""
+        self.submit_point_checks += 1
+        wire_passed = self._probe_last_passed
+        wire_failed = self._probe_last_failed
+        store_passed = self._store_probe_last_passed
+        store_failed = self._store_probe_last_failed
         wire_total = wire_passed + wire_failed
         store_total = store_passed + store_failed
         at_threshold = (
@@ -5203,12 +5385,39 @@ class ToolLoopRunner:
             and store_total >= 16 and store_passed >= 16
             and store_failed == 0
         )
+        self._trace(
+            "submit_point_check",
+            source=source,
+            wire_passed=wire_passed,
+            wire_failed=wire_failed,
+            store_passed=store_passed,
+            store_failed=store_failed,
+            at_threshold=at_threshold,
+            consecutive=self._submit_point_consecutive,
+        )
         if not at_threshold:
+            self._submit_point_consecutive = 0
             self._submit_point_armed = False
             return None
-        if self._submit_point_armed:
-            return None
         if self._tests_since_write < 1:
+            return None
+        self._submit_point_consecutive += 1
+        if self._submit_point_consecutive >= 2:
+            if not self._machinery_submit_requested:
+                self._machinery_submit_requested = True
+                event = {
+                    "turn": self.turn,
+                    "wire_passed": wire_passed,
+                    "wire_failed": wire_failed,
+                    "store_passed": store_passed,
+                    "store_failed": store_failed,
+                    "plan_status": "submitted_by_machinery",
+                    "files_written": sorted(self._files_written),
+                }
+                self.machinery_submits.append(event)
+                self._trace("machinery_submit", **event)
+            return None
+        if self._submit_point_armed:
             return None
         self._submit_point_armed = True
         event = {
@@ -5229,6 +5438,39 @@ class ToolLoopRunner:
             "explore past a passing state is how the last four "
             "rotations ended: 0 submits in 16 runs."
         )
+
+    def _maybe_arm_submit_point(
+        self, wire_passed: int, wire_failed: int,
+        store_passed: int, store_failed: int,
+    ) -> str | None:
+        """G6a arming, retained as a thin stamp-and-check wrapper
+        over the K1 post-probe hook (Round J tests call it
+        directly)."""
+        self._probe_last_passed = wire_passed
+        self._probe_last_failed = wire_failed
+        self._store_probe_last_passed = store_passed
+        self._store_probe_last_failed = store_failed
+        return self._post_probe_hook("auto")
+
+    def _machinery_submit_terminal(self) -> tuple[str, str] | None:
+        """The (terminal, detail) for a K1 machinery-executed
+        submit, once the hook has requested one."""
+        if not self._machinery_submit_requested or not self.machinery_submits:
+            return None
+        event = self.machinery_submits[-1]
+        wire_total = event["wire_passed"] + event["wire_failed"]
+        store_total = event["store_passed"] + event["store_failed"]
+        detail = (
+            "[machinery-executed submit: "
+            "plan_status=submitted_by_machinery; machinery probes "
+            f"read wire {event['wire_passed']}/{wire_total} and "
+            f"store {event['store_passed']}/{store_total} on two "
+            "consecutive probe completions; worktree snapshot "
+            "files: "
+            + (", ".join(event["files_written"]) or "(none)")
+            + "]"
+        )
+        return "submit", detail
 
     def _check_verdict_divergence(self) -> str | None:
         """G6b: when the model's own task-test verdict contradicts
@@ -5274,7 +5516,7 @@ class ToolLoopRunner:
         }
         self.verdict_divergences.append(event)
         self._trace("verdict_divergence", **event)
-        return (
+        note = (
             "Machinery verdict-divergence note: your own test "
             f"verdict reads {verdict['ran']} ran, "
             f"{verdict['failures']} failures, "
@@ -5287,6 +5529,92 @@ class ToolLoopRunner:
             "tests may not pin the contract), and act on the "
             "probe state."
         )
+        if bad == 0 and not at_threshold:
+            # K3: a clean own verdict against failing probes is
+            # the run-108 shape (own 18/18, store probes 5/16).
+            # The SECOND such divergence in a run stops being a
+            # note: the machinery injects the failing probe cases
+            # themselves into the worktree as a test file, and
+            # the run's own-test verdict counts against it from
+            # then on.
+            self._clean_divergence_count += 1
+            if (
+                self._clean_divergence_count >= 2
+                and not self.probe_test_injections
+            ):
+                injected = self._inject_probe_tests()
+                if injected:
+                    note += "\n" + injected
+        return note
+
+    def _inject_probe_tests(self) -> str | None:
+        """K3: write the currently failing probe cases into the
+        worktree as tests/test_probe_pinned.py (machinery-written,
+        from the probe generators). Each generated test re-runs
+        the machinery probe runner for its battery and asserts
+        its probe case passes, so the model's own test loop --
+        and its verdict -- now includes the probe cases. Fires
+        once per run. Returns the machinery note, or None when
+        there is nothing to inject."""
+        wire_fail = [
+            o["id"] for o in self._probe_last_outcomes
+            if o.get("outcome") != "pass" and o.get("id")
+        ]
+        store_fail = [
+            o["id"] for o in self._store_probe_last_outcomes
+            if o.get("outcome") != "pass" and o.get("id")
+        ]
+        if not wire_fail and not store_fail:
+            return None
+        target = self._probe_target()
+        if target is None:
+            return None
+        sources = self._spec_sources()
+        wire_cfg: dict[str, Any] = {}
+        if wire_fail:
+            plan = _compile_probes(sources, self._contract_clauses())
+            wire_cfg = {**target, "probes": plan["probes"]}
+        store_cfg: dict[str, Any] = {}
+        if store_fail:
+            store_plan = _compile_store_probes(sources)
+            if store_plan is None:
+                store_fail = []
+            else:
+                store_cfg = {
+                    "store_module": target["store_module"],
+                    "store_class": target["store_class"],
+                    "plan": store_plan,
+                }
+        if not wire_fail and not store_fail:
+            return None
+        try:
+            content = _probe_pinned_test_source(
+                wire_cfg, store_cfg, wire_fail, store_fail)
+        except (TypeError, ValueError):
+            return None
+        path = self.worktree / "tests" / "test_probe_pinned.py"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        rel = "tests/test_probe_pinned.py"
+        self._own_test_files.add(rel)
+        event = {
+            "turn": self.turn,
+            "path": rel,
+            "wire_ids": wire_fail,
+            "store_ids": store_fail,
+        }
+        self.probe_test_injections.append(event)
+        self._trace("probe_test_injection", **event)
+        ids = ", ".join(wire_fail + store_fail)
+        return (
+            "Machinery probe-test injection: your own tests have "
+            "read clean against failing machinery probes twice, "
+            f"so the machinery has written the failing probe "
+            f"cases ({ids}) into {rel} as tests. Run your test "
+            "suite including that file: your verdict now counts "
+            "against the probe cases themselves. Fix the "
+            "implementation until the injected tests pass."
+        )
 
     def _return_shape_mismatch(
         self, source: str, construction: dict[str, Any] | None
@@ -5297,6 +5625,27 @@ class ToolLoopRunner:
         serve_forever", carried as mismatch: null because the
         signature diff covered parameters only)."""
         error = str((construction or {}).get("error", ""))
+        missing_surface = list(
+            (construction or {}).get("missing_surface") or [])
+        if source == "wire" and missing_surface:
+            # K2: name the full missing pinned surface. A tuple
+            # return keeps its own sharper note (it explains the
+            # shape); any other result gets the missing attribute
+            # names verbatim (run 107's wrapper lacked
+            # server_address and carried mismatch: null).
+            tuple_note = self._tuple_return_note()
+            if tuple_note is not None:
+                return tuple_note
+            return (
+                "Machinery construction-mismatch note: the "
+                "pinned factory's result is missing pinned "
+                "surface attribute(s): "
+                + ", ".join(missing_surface)
+                + " -- the pinned construction must return the "
+                "server object itself, exposing serve_forever, "
+                "server_address and shutdown, not a wrapper or "
+                "partial object around it."
+            )
         if source == "wire" and "serve_forever" in error:
             return (
                 "Machinery construction-mismatch note: the "
@@ -5306,8 +5655,15 @@ class ToolLoopRunner:
                 "serve_forever), not a tuple or wrapper around "
                 "it."
             )
+        if source != "wire":
+            return None
+        return self._tuple_return_note()
+
+    def _tuple_return_note(self) -> str | None:
+        """The G2b tuple note when the pinned factory's source
+        returns a tuple, else None."""
         target = self._probe_target()
-        if target is None or source != "wire":
+        if target is None:
             return None
         try:
             module = target["server_module"]
@@ -5470,6 +5826,10 @@ class ToolLoopRunner:
                     {"role": "user",
                      "content": self._auto_probe("idle_streak")}
                 )
+            machinery_terminal = self._machinery_submit_terminal()
+            if machinery_terminal is not None:
+                terminal, detail = machinery_terminal
+                break
             estimate = self._budgeted_messages(offered_tools)
             self.request_token_estimates.append(estimate)
             self.peak_request_tokens = max(self.peak_request_tokens, estimate)
@@ -5560,30 +5920,17 @@ class ToolLoopRunner:
                     truncated = (
                         error_class == "truncated_tool_call")
                     max_retries = 2 if truncated else 1
-                    failed_tool_match = _FAILED_TOOL_RE.search(
-                        str(exc))
-                    failed_tool = (
-                        failed_tool_match.group(1)
-                        if failed_tool_match else None
-                    )
-                    # Argument-size instrumentation: the failed
-                    # call never arrived, so estimate its size
-                    # from the largest tool-call argument payload
-                    # already in this run's history (write_file
-                    # contents dominate), so the prediction-cap
-                    # hypothesis becomes measurable.
-                    arg_size_estimate = 0
-                    for past in self.messages:
-                        for past_call in (
-                                past.get("tool_calls") or []):
-                            raw_args = (
-                                past_call.get("function") or {}
-                            ).get("arguments")
-                            if raw_args is not None:
-                                arg_size_estimate = max(
-                                    arg_size_estimate,
-                                    len(json.dumps(
-                                        raw_args, default=str)))
+                    # K4: parse the failed tool name tolerantly
+                    # (the serving error reaches the loop
+                    # JSON-escaped as often as plain; Round J
+                    # recorded failed_tool null 5/5).
+                    failed_tool = _failed_tool_from_error(str(exc))
+                    # K4: size instrumentation records the RETRY
+                    # payload actually sent/returned, never a
+                    # history max (Round J recorded 103B as the
+                    # size of a truncated call). The record is
+                    # stamped after the attempt's outcome is
+                    # known, below.
                     attempt = 0
                     last_exc: BaseException = exc
                     while (
@@ -5631,10 +5978,12 @@ class ToolLoopRunner:
                             "role": "user", "content": note_text}
                         retry_messages = [
                             *self.messages, retry_note]
-                        size_estimate = (
-                            arg_size_estimate
-                            or len(json.dumps(
-                                retry_messages, default=str)))
+                        # K4: the retry REQUEST's payload size --
+                        # the fallback figure when the attempt
+                        # returns no call at all.
+                        size_estimate = len(json.dumps(
+                            retry_messages, default=str))
+                        size_basis = "retry_request"
                         retry_estimate = self._estimate_tokens(
                             retry_messages, offered_tools
                         )
@@ -5657,48 +6006,71 @@ class ToolLoopRunner:
                             if note_included
                             else "temperature_only_request_ceiling"
                         )
-                        self._transport_retries.append(
-                            {
-                                "turn": self.turn,
-                                "error": str(last_exc)[:300],
-                                "error_class": error_class,
-                                "attempt": attempt,
-                                "perturbation": perturbation,
-                                "retry_temperature":
-                                    retry_temperature,
-                                "retry_request_tokens_estimate":
-                                    retry_estimate,
-                                "failed_tool": failed_tool,
-                                "failed_call_argument_size_estimate":
-                                    size_estimate,
-                            }
-                        )
-                        self._trace(
-                            "transport_retry",
-                            error=str(last_exc)[:300],
-                            error_class=error_class,
-                            attempt=attempt,
-                            perturbation=perturbation,
-                            retry_temperature=retry_temperature,
-                            retry_request_tokens_estimate=
-                            retry_estimate,
-                            failed_tool=failed_tool,
-                            failed_call_argument_size_estimate=
-                            size_estimate,
-                        )
                         self.peak_request_tokens = max(
                             self.peak_request_tokens, retry_estimate
                         )
+                        candidate = None
+                        retry_exc: Exception | None = None
                         try:
                             candidate = self.chat_fn(
                                 retry_messages, offered_tools,
                                 retry_settings
                             )
                         except Exception as exc2:
-                            if attempt >= max_retries:
-                                fatal = str(exc2)
+                            retry_exc = exc2
+                        # K4: stamp the retry record now that the
+                        # attempt's outcome is known. On success
+                        # the size figure is the retry call's own
+                        # argument payload (basis retry_payload);
+                        # a sub-1000B payload is never recorded
+                        # as the size estimate of a truncated
+                        # write_file call -- the estimate is null
+                        # instead, with the basis naming why.
+                        retry_call_size: int | None = None
+                        if candidate is not None:
+                            retry_call_size = sum(
+                                len(json.dumps(
+                                    (c.get("function") or {}).get(
+                                        "arguments"),
+                                    default=str))
+                                for c in (
+                                    candidate.get("tool_calls") or [])
+                            )
+                            if (
+                                failed_tool == "write_file"
+                                and retry_call_size < 1000
+                            ):
+                                size_estimate = None
+                                size_basis = (
+                                    "retry_payload_below_"
+                                    "write_file_truncation_minimum")
                             else:
-                                last_exc = exc2
+                                size_estimate = retry_call_size
+                                size_basis = "retry_payload"
+                        retry_record = {
+                            "turn": self.turn,
+                            "error": str(last_exc)[:300],
+                            "error_class": error_class,
+                            "attempt": attempt,
+                            "perturbation": perturbation,
+                            "retry_temperature":
+                                retry_temperature,
+                            "retry_request_tokens_estimate":
+                                retry_estimate,
+                            "failed_tool": failed_tool,
+                            "failed_call_argument_size_estimate":
+                                size_estimate,
+                            "retry_call_argument_size":
+                                retry_call_size,
+                            "size_basis": size_basis,
+                        }
+                        self._transport_retries.append(retry_record)
+                        self._trace("transport_retry", **retry_record)
+                        if retry_exc is not None:
+                            if attempt >= max_retries:
+                                fatal = str(retry_exc)
+                            else:
+                                last_exc = retry_exc
                             continue
                         message = candidate
                         returned_tools = [
@@ -6123,6 +6495,31 @@ class ToolLoopRunner:
                     terminal, detail = "give_up", str(args.get("reason", ""))
                     result = "terminal: give_up recorded"
                     stop = True
+                elif (
+                    self._construction_gate_files
+                    and name not in ("write_file", "edit_file")
+                ):
+                    # K2: the construction gate -- after a
+                    # pinned-surface failure, non-edit turns are
+                    # refused until an edit lands in the
+                    # implicated file. The refusal carries the
+                    # missing attribute names.
+                    result, exit_codes = self._refuse(
+                        "construction_gate",
+                        "[refused by machinery: construction "
+                        "gate -- the pinned factory's result is "
+                        "missing pinned surface attribute(s): "
+                        + ", ".join(self._construction_gate_missing)
+                        + ". Until an edit lands in "
+                        + ", ".join(sorted(
+                            self._construction_gate_files))
+                        + ", only edit_file/write_file (and the "
+                        "terminal tools) are accepted. Return the "
+                        "server object itself, exposing "
+                        "serve_forever, server_address and "
+                        "shutdown.]",
+                    )
+                    turn_tool_failed = True
                 elif name == "search_codebase":
                     result = self._tool_search(args)
                     executed = True
@@ -6146,6 +6543,12 @@ class ToolLoopRunner:
                 elif name == "probe_contract":
                     result = self._tool_probe(args)
                     executed = True
+                    # K1: model-invoked probe completions run the
+                    # shared post-probe hook too (G6a checked only
+                    # the auto-probe path).
+                    hook_note = self._post_probe_hook("model")
+                    if hook_note:
+                        result += "\n" + hook_note
                 else:
                     result = f"ERROR: unknown tool {name!r}"
                     executed = True
@@ -6234,6 +6637,12 @@ class ToolLoopRunner:
                         self.messages.append(
                             {"role": "user", "content": reprobe_note}
                         )
+                if not stop:
+                    machinery_terminal = (
+                        self._machinery_submit_terminal())
+                    if machinery_terminal is not None:
+                        terminal, detail = machinery_terminal
+                        stop = True
                 if stop:
                     break
             if stop:
@@ -6331,6 +6740,20 @@ class ToolLoopRunner:
             ],
             "submit_point_events": self.submit_point_events,
             "submit_point_armed_count": len(self.submit_point_events),
+            "submit_point_check_count": self.submit_point_checks,
+            "machinery_submits": self.machinery_submits,
+            "machinery_submit_count": len(self.machinery_submits),
+            "plan_status": (
+                "submitted_by_machinery" if self.machinery_submits
+                else None
+            ),
+            "construction_gate_missing":
+                self._construction_gate_missing,
+            "construction_gate_files": sorted(
+                self._construction_gate_files),
+            "probe_test_injections": self.probe_test_injections,
+            "probe_test_injection_count": len(
+                self.probe_test_injections),
             "verdict_divergences": self.verdict_divergences,
             "verdict_divergence_count": len(self.verdict_divergences),
             "retry_substituted_calls": self.retry_substituted_calls,
