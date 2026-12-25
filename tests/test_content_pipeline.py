@@ -9,13 +9,16 @@ shapes and the failure behavior.
 from __future__ import annotations
 
 import json
+import os
 import struct
 import unittest
+from unittest.mock import patch
 
 from freetalon.content.generator import (
     ContentGenerator,
     clean_draft,
     parse_youtube_draft,
+    settings_from_env,
 )
 from freetalon.content.media_info import image_dimensions
 from freetalon.content.prompts import blog_prompt, entry_context
@@ -168,6 +171,21 @@ class DraftShapingTests(unittest.TestCase):
     def test_context_without_blurb_or_media(self):
         context = entry_context({"blurb": "", "media": []})
         self.assertIn("(no notes provided)", context)
+
+
+class SettingsTests(unittest.TestCase):
+    def test_default_model_is_production_default(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            settings = settings_from_env()
+        self.assertEqual(settings.model, "bms2-s22")
+        self.assertFalse(settings.think)
+
+    def test_content_model_env_override_wins(self) -> None:
+        with patch.dict(
+            os.environ, {"CONTENT_OLLAMA_MODEL": "qwen3.8:27b"}, clear=True
+        ):
+            settings = settings_from_env()
+        self.assertEqual(settings.model, "qwen3.8:27b")
 
 
 class StubClient:

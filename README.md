@@ -131,7 +131,8 @@ The installer does not download any model. It generates a `docker-compose.yml`
 whose `ollama` service runs the pinned image
 `ollama/ollama:0.40.16@sha256:910d0d8107b538fb0894e63163eb195de0cc7aefcbc666dc62d3b18f71124592`
 (ROCm variant on AMD hosts) with model storage in the `freetalon-ollama-models`
-volume and the API on `127.0.0.1:11434`. Provision a model explicitly:
+volume and the API on `127.0.0.1:11434`. Provision the model named by your
+configuration explicitly. For example, the incumbent/control model is:
 
 ```bash
 docker compose up -d ollama
@@ -139,15 +140,23 @@ docker compose exec ollama ollama pull qwen3.8:27b
 curl -s http://127.0.0.1:11434/api/tags
 ```
 
-- Default model: `qwen3.8:27b` — the screening/host-profile default
-  (`freetalon/screening/host_profile.py`). The pull is ~17.7 GB; verify the
-  entry in `/api/tags` reports digest
+- Code default: `bms2-s22` — the intake, content-generation, and
+  screening/host-profile default. The installer does not provision or register
+  that model. Before relying on the defaults, verify `/api/tags` contains
+  `bms2-s22` (or `bms2-s22:latest`), or set the component model variables below
+  to a provisioned tag.
+- `qwen3.8:27b` is an explicit incumbent/control alternate, not the default.
+  Its pull is ~17.7 GB; verify the entry in `/api/tags` reports digest
   `aaee06c39dcf2437cde036998d960e1fc1494b8191be7cc9657d01e509097813`.
   If the digest differs, the registry served a different artifact than the
-  one this documentation was written against; record the digest you got.
+  one this documentation was written against; record the digest you got. If
+  using it, set `FREETALON_OLLAMA_MODEL=qwen3.8:27b` and
+  `CONTENT_OLLAMA_MODEL=qwen3.8:27b` so no component silently seeks the code
+  default instead.
 - Which endpoint and model a component uses is environment configuration,
   never code: `FREETALON_OLLAMA_BASE_URL` / `FREETALON_OLLAMA_MODEL` for the
-  screening host profile, `FREETALON_CRITIC_OLLAMA_BASE_URL` /
+  intake/planner and screening host profile, `CONTENT_OLLAMA_MODEL` for
+  content draft generation, `FREETALON_CRITIC_OLLAMA_BASE_URL` /
   `FREETALON_CRITIC_OLLAMA_MODEL` for the critic, and
   `FREETALON_FORMATTER_OLLAMA_BASE_URL` / `FREETALON_FORMATTER_OLLAMA_MODEL`
   for the formatter. A fleet node normally points `FREETALON_OLLAMA_BASE_URL`

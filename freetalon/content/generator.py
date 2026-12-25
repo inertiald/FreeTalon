@@ -91,7 +91,7 @@ VideoFn = Callable[[list[bytes], str], "RenderedVideo"]
 FramesFn = Callable[[bytes], list]
 
 _DEFAULT_SITE_BASE_URL = "http://100.87.140.12:3000"
-_DEFAULT_MODEL = "qwen3.8:27b"
+_DEFAULT_MODEL = "bms2-s22"
 _DEFAULT_VISION_MODEL = "gemma3:27b"
 
 
@@ -562,8 +562,8 @@ class ContentGenerator:
 
 
 def settings_from_env() -> LLMSettings:
-    """Generation settings: qwen3.8 with thinking off (the /health
-    proof's configuration) at a copy-friendly temperature."""
+    """Generation settings: the production-default bms2-s22 with
+    thinking off at a copy-friendly temperature."""
     return LLMSettings(
         model=os.environ.get("CONTENT_OLLAMA_MODEL", _DEFAULT_MODEL),
         timeout_seconds=600.0,
