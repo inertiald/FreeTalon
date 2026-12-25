@@ -134,11 +134,16 @@ Rules:
   except read-only list/show, checkout --, restore, reset --hard,
   clean) are refused. Your
   first submit_and_exit may be held once while machinery returns
-  specification wire-format excerpts for a final check; edit if
-  they expose a mismatch, then submit again to confirm. After a
-  held submit, the confirming resubmit must follow an executed
-  run of your own tests or a substantive edit -- re-reading alone
-  does not verify. Whole-suite runs (unittest discover over the
+  the contract clauses it extracted from the specification, each
+  numbered. Your confirming submit's summary must answer the
+  coverage demand: for each clause Cn, cite the test you ran that
+  pins it (file and test name, e.g. 'C1: tests/test_x.py::test_y')
+  or state 'Cn: untested'. Or add the missing tests, run them,
+  then submit with the mapping. A clause you neither cite nor
+  mark untested is recorded as uncovered. After a held submit,
+  the confirming resubmit must follow an executed run of your
+  own tests, a substantive edit, or the coverage mapping itself
+  -- re-reading alone does not verify. Whole-suite runs (unittest discover over the
   repo, pytest over all of tests/) are refused after the first in
   a stretch without edits; machinery instead offers a one-shot
   baseline comparison naming the failures that pre-date your
@@ -914,6 +919,17 @@ class ToolLoopRunner:
         self._submit_gate_fired: bool = False
         self._submit_gate_turn: int | None = None
         self._submit_gate_excerpt_lines: int = 0
+        # Round D state (Round C report 2026-12-24): the coverage
+        # hold -- clauses extracted at the first submit, the
+        # model's citation mapping parsed at the confirming
+        # submit, and the test executions that land after the
+        # hold (the evidence the model answered it with work
+        # rather than words).
+        self._coverage_hold_fired: bool = False
+        self._coverage_hold_turn: int | None = None
+        self._coverage_clauses: list[dict[str, str]] = []
+        self._coverage_test_execs_at_hold: int = 0
+        self._coverage_report: dict[str, Any] | None = None
         self._transport_retries: list[dict[str, Any]] = []
         # Round A state (steal-list 2026-12-24): one consecutive-
         # failure counter over every failure class feeding the
@@ -2545,15 +2561,9 @@ class ToolLoopRunner:
         re.compile(r'^\s*"[\w-]+":'),
     )
 
-    def _spec_wire_excerpts(self) -> list[str]:
-        """Deterministic wire-format excerpts from spec text.
-
-        Sources: the goal text itself, goal-named .md files, and
-        spec-like files the model read. Generic extraction only --
-        routes, content types, status codes, payload shapes -- no
-        exam specifics. Returns [] when nothing wire-shaped is
-        found, in which case the submit gate does not fire.
-        """
+    def _spec_sources(self) -> list[tuple[str, str]]:
+        """Spec text sources for extraction: the goal text itself,
+        goal-named .md files, and spec-like files the model read."""
         sources: list[tuple[str, str]] = [("goal", self.goal)]
         paths: list[str] = []
         for match in re.finditer(
@@ -2580,10 +2590,23 @@ class ToolLoopRunner:
             except OSError:
                 continue
             sources.append((rel, text))
-        excerpts: list[str] = []
+        return sources
+
+    def _contract_clauses(self) -> list[dict[str, str]]:
+        """Deterministic contract clauses from spec text (Round D).
+
+        Same generic extraction family as the wire-format
+        excerpts -- routes, content types, status codes, payload
+        shapes -- but enumerated as a clause list the model must
+        answer clause by clause at submit. No exam specifics:
+        every clause is a spec line, with its source. Returns []
+        when nothing wire-shaped is found, in which case the
+        coverage hold does not fire.
+        """
+        clauses: list[dict[str, str]] = []
         seen: set[str] = set()
         total_chars = 0
-        for label, text in sources:
+        for label, text in self._spec_sources():
             for lineno, raw in enumerate(text.splitlines(), start=1):
                 line = raw.strip()
                 if not line or len(line) > 400:
@@ -2594,12 +2617,85 @@ class ToolLoopRunner:
                 if key in seen:
                     continue
                 seen.add(key)
-                excerpt = f"{label}:{lineno}: {line[:240]}"
-                excerpts.append(excerpt)
-                total_chars += len(excerpt)
-                if len(excerpts) >= 48 or total_chars >= 5_000:
-                    return excerpts
-        return excerpts
+                clause = {
+                    "id": f"C{len(clauses) + 1}",
+                    "source": f"{label}:{lineno}",
+                    "text": line[:240],
+                }
+                clauses.append(clause)
+                total_chars += len(clause["text"])
+                if len(clauses) >= 48 or total_chars >= 5_000:
+                    return clauses
+        return clauses
+
+    def _spec_wire_excerpts(self) -> list[str]:
+        """Deterministic wire-format excerpts from spec text, as
+        flat label:line strings (the pre-Round-D gate's shape)."""
+        return [
+            f"{clause['source']}: {clause['text']}"
+            for clause in self._contract_clauses()
+        ]
+
+    _CLAUSE_RANGE_RE = re.compile(
+        r"\bC(\d+)\s*[-\u2013]\s*C(\d+)\s*[:\-]?\s*([^\n;]*)"
+    )
+    _TEST_REF_RE = re.compile(r"[\w./\\-]+\.py|::|\btest_\w+")
+    _UNTESTED_RE = re.compile(
+        r"untested|not tested|no test|uncovered", re.IGNORECASE
+    )
+
+    def _coverage_mapping_present(self, summary: str) -> bool:
+        """True when a submit summary answers the coverage demand
+        at all -- any clause id cited, ranged, or marked."""
+        return bool(re.search(r"\bC\d+\b", summary))
+
+    def _parse_coverage(self, summary: str) -> dict[str, Any]:
+        """Parse the confirming submit's coverage mapping.
+
+        Per clause: cited (a test reference follows the id),
+        declared untested (the model says so), or uncited (the
+        id never appears, or appears with no test reference --
+        the machinery's signal). Cited-but-wrong is not judged
+        here; that stays the model's problem, by design.
+        """
+        ranged: dict[str, str] = {}
+        for match in self._CLAUSE_RANGE_RE.finditer(summary):
+            lo, hi = int(match.group(1)), int(match.group(2))
+            if lo <= hi and hi - lo <= 64:
+                for n in range(lo, hi + 1):
+                    ranged.setdefault(f"C{n}", match.group(3))
+        cited: list[str] = []
+        untested: list[str] = []
+        uncited: list[str] = []
+        for clause in self._coverage_clauses:
+            cid = clause["id"]
+            rest = ranged.get(cid)
+            if rest is None:
+                match = re.search(
+                    rf"\b{cid}\b\s*[:\-]?\s*([^\n;]*)", summary
+                )
+                rest = match.group(1) if match else None
+            if rest is None:
+                uncited.append(cid)
+            elif self._UNTESTED_RE.search(rest):
+                untested.append(cid)
+            elif self._TEST_REF_RE.search(rest):
+                cited.append(cid)
+            else:
+                uncited.append(cid)
+        post_hold = (
+            self.test_executions - self._coverage_test_execs_at_hold
+        )
+        return {
+            "clause_count": len(self._coverage_clauses),
+            "cited": cited,
+            "declared_untested": untested,
+            "uncited": uncited,
+            "post_hold_test_executions": post_hold,
+            "confirmed_anyway": bool(
+                (uncited or untested) and post_hold == 0
+            ),
+        }
 
     # -- nudges -------------------------------------------------------------
 
@@ -3089,42 +3185,74 @@ class ToolLoopRunner:
                         > self.config.max_turns
                         - self.config.submit_gate_deadline_turns
                     )
-                    excerpts = (
+                    clauses = (
                         []
                         if self._submit_gate_fired or in_deadline
-                        else self._spec_wire_excerpts()
+                        else self._contract_clauses()
                     )
-                    if excerpts:
-                        # Submit-time spec re-read gate: the
-                        # wire-format check failed 7 straight loaded
-                        # runs while the prompt directive sat inert.
-                        # Hold the first submit once, return the
-                        # spec's own wire-format lines, and require
-                        # a confirm-and-resubmit.
+                    if clauses:
+                        # Coverage hold (Round D): the excerpt
+                        # gate's re-read demand failed its own
+                        # purpose -- runs 78/81 submitted own
+                        # tests 20/20 and 19/19 green against a
+                        # scorer at 5/22 and 4/22, because the
+                        # model's tests were written from its own
+                        # reading of the spec and the re-read
+                        # changed nothing. Hold the first submit
+                        # once and return the extracted clause
+                        # list with a coverage demand instead:
+                        # per clause, cite the executed test that
+                        # pins it, or say it is untested. One hold
+                        # only; the confirming submit is accepted
+                        # with the mapping parsed and stamped.
                         self._submit_gate_fired = True
                         self._submit_gate_turn = self.turn
-                        self._submit_gate_excerpt_lines = len(excerpts)
+                        self._submit_gate_excerpt_lines = len(clauses)
+                        self._coverage_hold_fired = True
+                        self._coverage_hold_turn = self.turn
+                        self._coverage_clauses = clauses
+                        self._coverage_test_execs_at_hold = (
+                            self.test_executions
+                        )
                         self._trace(
-                            "submit_gate", excerpt_lines=len(excerpts)
+                            "submit_gate", excerpt_lines=len(clauses)
+                        )
+                        self._trace(
+                            "coverage_hold",
+                            clause_count=len(clauses),
+                            clauses=[c["id"] for c in clauses],
+                        )
+                        listing = "\n".join(
+                            f"{c['id']} [{c['source']}] {c['text']}"
+                            for c in clauses
                         )
                         result = (
-                            "[submit held by machinery for a final "
-                            "spec check. Re-read these wire-format "
-                            "excerpts from the specification and "
-                            "verify your implementation and your own "
-                            "tests against the literal routes, body "
-                            "shapes, content types, status codes, "
-                            "and fields they pin -- not a shape you "
-                            "invented:\n"
-                            + "\n".join(excerpts)
-                            + "\nIf anything mismatches, edit it and "
-                            "re-run your tests. Then call "
-                            "submit_and_exit again to confirm.]"
+                            "[submit held by machinery for a "
+                            "contract-coverage check. The machinery "
+                            "extracted these clauses from the "
+                            "specification:\n"
+                            + listing
+                            + "\nYour own tests passing proves only "
+                            "that the code matches your reading of "
+                            "the spec. For EACH clause above, your "
+                            "confirming submit's summary must cite "
+                            "the test you ran that pins it -- file "
+                            "and test name, e.g. 'C1: "
+                            "tests/test_x.py::test_y' -- or state "
+                            "'Cn: untested'. A clause you neither "
+                            "cite nor mark untested is recorded as "
+                            "uncovered. If a clause is untested, "
+                            "add the test, run it, then submit with "
+                            "the mapping; or submit with the "
+                            "mapping as-is to confirm anyway.]"
                         )
                     elif (
                         self._submit_gate_fired
                         and not self._submit_gate_verified
                         and not self._submit_gate_verify_refused
+                        and not self._coverage_mapping_present(
+                            str(args.get("summary", ""))
+                        )
                     ):
                         # B4(b): the gate-to-resubmit contract.
                         # Between the hold and the confirming
@@ -3150,6 +3278,40 @@ class ToolLoopRunner:
                         )
                         turn_tool_failed = True
                     else:
+                        if (
+                            self._coverage_hold_fired
+                            and self._coverage_report is None
+                        ):
+                            self._coverage_report = (
+                                self._parse_coverage(
+                                    str(args.get("summary", ""))
+                                )
+                            )
+                            self._trace(
+                                "coverage_report",
+                                clause_count=self._coverage_report[
+                                    "clause_count"
+                                ],
+                                cited=len(
+                                    self._coverage_report["cited"]
+                                ),
+                                declared_untested=len(
+                                    self._coverage_report[
+                                        "declared_untested"
+                                    ]
+                                ),
+                                uncited=self._coverage_report[
+                                    "uncited"
+                                ],
+                                post_hold_test_executions=(
+                                    self._coverage_report[
+                                        "post_hold_test_executions"
+                                    ]
+                                ),
+                                confirmed_anyway=self._coverage_report[
+                                    "confirmed_anyway"
+                                ],
+                            )
                         # B6(b): the machinery's executed test
                         # verdict prefixes the model's summary, so
                         # the claim is never printed without the
@@ -3288,6 +3450,37 @@ class ToolLoopRunner:
             "submit_gate_excerpt_lines": self._submit_gate_excerpt_lines,
             "submit_gate_verify_refusals":
                 self.submit_gate_verify_refusals,
+            "coverage_hold_fired": self._coverage_hold_fired,
+            "coverage_hold_turn": self._coverage_hold_turn,
+            "coverage_clauses": self._coverage_clauses,
+            "coverage_clause_count": len(self._coverage_clauses),
+            "coverage_cited": (
+                self._coverage_report["cited"]
+                if self._coverage_report else []
+            ),
+            "coverage_declared_untested": (
+                self._coverage_report["declared_untested"]
+                if self._coverage_report else []
+            ),
+            "coverage_uncited": (
+                self._coverage_report["uncited"]
+                if self._coverage_report
+                else [c["id"] for c in self._coverage_clauses]
+            ),
+            "coverage_post_hold_test_executions": (
+                self.test_executions
+                - self._coverage_test_execs_at_hold
+                if self._coverage_hold_fired else 0
+            ),
+            "coverage_confirmed_anyway": (
+                self._coverage_report["confirmed_anyway"]
+                if self._coverage_report else False
+            ),
+            "coverage_final_submit": (
+                "submitted" if self._coverage_report
+                else "held_not_confirmed"
+                if self._coverage_hold_fired else "no_hold"
+            ),
             "cosmetic_edits": self.cosmetic_edits,
             "cosmetic_edit_count": len(self.cosmetic_edits),
             "full_suite_runs": self.full_suite_runs,

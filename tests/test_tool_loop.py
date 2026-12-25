@@ -1747,5 +1747,184 @@ class ToolLoopRoundCTest(unittest.TestCase):
         self.assertIn("full output capture", tool_results[3])
 
 
+class ToolLoopRoundDTest(unittest.TestCase):
+    """Round D mechanics (Round C report 2026-12-24): contract-
+    coverage verification at submit.
+
+    The wall, from runs 78/81: own contract tests 20/20 and 19/19
+    green, scorer 5/22 and 4/22 -- the model verifies against
+    tests written from its own reading of the spec, and the
+    reading under-pins the wire contract. Pass-after: the first
+    submit is held once, the machinery returns the clauses it
+    extracted from the spec, and the confirming submit's summary
+    is parsed for a per-clause citation mapping -- cited,
+    declared untested, or uncited (the machinery's signal).
+    CPU-only, stub transport, like the classes above.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "freetalon").mkdir()
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(
+            "# spec\n"
+            "POST /items accepts an application/json request body.\n"
+            "The response status is 201 with a JSON payload.\n"
+            "GET /items returns status 200.\n"
+            '  "id": 1\n')
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _clause_ids(self):
+        probe = self._runner([])
+        return [c["id"] for c in probe._contract_clauses()]
+
+    def _write_impl(self):
+        return {"content": "", "tool_calls": [_call("write_file", {
+            "path": "freetalon/thing.py", "content": "x = 1\n"})]}
+
+    def _mapping(self, ids, ref="tests/test_thing.py::test_items"):
+        return "; ".join(f"{cid}: {ref}" for cid in ids)
+
+    # -- extraction: enumerated, deduped, sourced -----------------
+
+    def test_clause_extraction_enumerates_spec_lines(self):
+        clauses = self._runner([])._contract_clauses()
+        self.assertGreaterEqual(len(clauses), 4)
+        self.assertEqual(
+            [c["id"] for c in clauses],
+            [f"C{i}" for i in range(1, len(clauses) + 1)])
+        self.assertTrue(all(
+            c["source"].startswith(("SPEC.md:", "goal:"))
+            for c in clauses))
+        self.assertTrue(any(
+            "POST /items" in c["text"] for c in clauses))
+        # The flat excerpt view is the same lines, pre-Round-D shape.
+        excerpts = self._runner([])._spec_wire_excerpts()
+        self.assertEqual(len(excerpts), len(clauses))
+
+    # -- the hold fires once; a full mapping is accepted ----------
+
+    def test_coverage_hold_full_mapping_accepted(self):
+        ids = self._clause_ids()
+        turns = [
+            self._write_impl(),
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit", {
+                "summary": self._mapping(ids)})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertTrue(s["coverage_hold_fired"])
+        self.assertEqual(s["coverage_hold_turn"], 2)
+        self.assertEqual(s["coverage_clause_count"], len(ids))
+        self.assertEqual(s["coverage_cited"], ids)
+        self.assertEqual(s["coverage_declared_untested"], [])
+        self.assertEqual(s["coverage_uncited"], [])
+        self.assertFalse(s["coverage_confirmed_anyway"])
+        self.assertEqual(s["coverage_final_submit"], "submitted")
+        self.assertEqual(s["submit_gate_verify_refusals"], 0)
+        hold_results = [
+            m["content"] for m in runner.messages
+            if m.get("role") == "tool"
+            and "contract-coverage check" in m["content"]
+        ]
+        self.assertEqual(len(hold_results), 1)
+        self.assertIn("C1", hold_results[0])
+        trace = [json.loads(line) for line in
+                 Path(self._tmp.name + "-trace", "trace.jsonl")
+                 .read_text().splitlines()]
+        events = [e["event"] for e in trace]
+        self.assertEqual(events.count("coverage_hold"), 1)
+        self.assertIn("coverage_report", events)
+
+    # -- confirm anyway: partial mapping, uncited stamped ---------
+
+    def test_coverage_confirm_anyway_stamps_uncited(self):
+        ids = self._clause_ids()
+        self.assertGreaterEqual(len(ids), 2)
+        turns = [
+            self._write_impl(),
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit", {
+                "summary": f"{ids[0]}: untested"})]},
+        ]
+        result = self._runner(turns).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(s["coverage_cited"], [])
+        self.assertEqual(s["coverage_declared_untested"], [ids[0]])
+        self.assertEqual(s["coverage_uncited"], ids[1:])
+        self.assertEqual(s["coverage_post_hold_test_executions"], 0)
+        self.assertTrue(s["coverage_confirmed_anyway"])
+        self.assertEqual(s["submit_gate_verify_refusals"], 0)
+
+    # -- answer with work: tests after the hold -------------------
+
+    def test_coverage_answered_with_post_hold_tests(self):
+        ids = self._clause_ids()
+        turns = [
+            self._write_impl(),
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "tests/test_thing.py",
+                "content": (
+                    "import unittest\n\n\n"
+                    "class T(unittest.TestCase):\n"
+                    "    def test_items(self):\n"
+                    "        self.assertTrue(True)\n")})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest tests.test_thing"]})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit", {
+                "summary": self._mapping(ids)})]},
+        ]
+        result = self._runner(turns).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertGreaterEqual(
+            s["coverage_post_hold_test_executions"], 1)
+        self.assertEqual(s["coverage_cited"], ids)
+        self.assertEqual(s["coverage_uncited"], [])
+        self.assertFalse(s["coverage_confirmed_anyway"])
+
+    # -- held but never confirmed: everything stays uncited -------
+
+    def test_coverage_hold_unconfirmed_stamps_all_uncited(self):
+        ids = self._clause_ids()
+        turns = [
+            self._write_impl(),
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("give_up",
+                                                  {"reason": "stuck"})]},
+        ]
+        result = self._runner(turns).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "give_up")
+        self.assertTrue(s["coverage_hold_fired"])
+        self.assertEqual(s["coverage_uncited"], ids)
+        self.assertEqual(s["coverage_cited"], [])
+        self.assertEqual(
+            s["coverage_final_submit"], "held_not_confirmed")
+
+
 if __name__ == "__main__":
     unittest.main()
