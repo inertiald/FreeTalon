@@ -2345,5 +2345,476 @@ class ToolLoopRoundFTest(unittest.TestCase):
         self.assertIn("Construction FAILED", results[0])
 
 
+_LOGSTREAM_SPEC = (
+    "# Log stream -- module contract\n"
+    "\n"
+    "## Records\n"
+    "\n"
+    "A record is a JSON object with exactly these keys:\n"
+    "\n"
+    "| field | required | rule |\n"
+    "|-------|----------|------|\n"
+    "| `ts` | yes | epoch seconds: an int or float (a bool is not a number), finite, >= 0 |\n"
+    "| `source` | yes | string, non-empty after stripping, at most 64 chars; stored stripped |\n"
+    "| `level` | yes | exactly one of the level strings below |\n"
+    "| `message` | yes | string, at most 1024 chars |\n"
+    "| `value` | no | absent or null -> stored null; otherwise a number stored as float |\n"
+    "\n"
+    "Level vocabulary (exact strings): `DEBUG`, `INFO`, `WARN`, `ERROR`.\n"
+    "\n"
+    "## Clock seam\n"
+    "\n"
+    "`LogStreamStore(path, now_fn=time.time, window_seconds=60)`. "
+    "Every wall-clock read goes through `now_fn`. `window_seconds` "
+    "must be an int >= 1, else `InvalidRecord`.\n"
+    "\n"
+    "## Store API (`store.py`)\n"
+    "\n"
+    "All errors derive from `LogStreamError`; a corrupt file raises "
+    "`StoreCorruptError`.\n"
+    "\n"
+    "- `ingest(record)` -> the public view. Invalid -> `InvalidRecord`.\n"
+    "- `ingest_text(text)` -> outcome with accepted and rejected.\n"
+    "- `stats(source=None)` -> the aggregate dict.\n"
+    "- `window(window_start)` -> the aggregate for one window.\n"
+    "- `windows()` -> sorted list of window starts.\n"
+    "- `recent(limit=10)` -> public views, most recent first.\n"
+    "\n"
+    "## HTTP API (`server.py`)\n"
+    "\n"
+    "Stdlib http.server. Request bodies are capped at 65536 bytes "
+    "(`413` above that); unparseable JSON is `400`.\n"
+    "\n"
+    "| route | success | errors |\n"
+    "|-------|---------|--------|\n"
+    "| `GET /health` | `200` `{\"status\": \"ok\", \"count\": <int>}` | |\n"
+    "| `POST /ingest` | `201` -> public view | `400` invalid record |\n"
+    "| `GET /stats` | `200` -> the aggregate | |\n"
+    "\n"
+    "`POST /ingest` takes `{\"record\": {...}}`. A `400` from "
+    "`POST /ingest` carries `{\"error\": \"invalid record\"}`.\n"
+    "\n"
+    "Unknown routes -> `404 {\"error\": \"not found\"}`. A known path "
+    "with the wrong method -> `405 {\"error\": \"method not allowed\"}`.\n"
+)
+
+_LOGSTREAM_STORE = '''\
+import json
+import math
+import os
+import tempfile
+import time
+from dataclasses import dataclass, field as _dc_field
+from pathlib import Path
+
+LEVEL_DEBUG = "DEBUG"
+LEVEL_INFO = "INFO"
+LEVEL_WARN = "WARN"
+LEVEL_ERROR = "ERROR"
+LEVELS = (LEVEL_DEBUG, LEVEL_INFO, LEVEL_WARN, LEVEL_ERROR)
+REQUIRE_VALUE = False
+
+
+class LogStreamError(Exception):
+    pass
+
+
+class InvalidRecord(LogStreamError, ValueError):
+    pass
+
+
+class StoreCorruptError(LogStreamError):
+    pass
+
+
+@dataclass(frozen=True)
+class TextIngestOutcome:
+    accepted: list = _dc_field(default_factory=list)
+    rejected: list = _dc_field(default_factory=list)
+
+
+def _aggregate(records, source_marker, base=None):
+    agg = dict(base or {})
+    agg["count"] = len(records)
+    by_level = {lvl: 0 for lvl in LEVELS}
+    values = []
+    for r in records:
+        by_level[r["level"]] += 1
+        if r["value"] is not None:
+            values.append(r["value"])
+    agg["by_level"] = by_level
+    agg["value_count"] = len(values)
+    agg["value_sum"] = float(sum(values)) if values else 0.0
+    agg["value_min"] = min(values) if values else None
+    agg["value_max"] = max(values) if values else None
+    if source_marker is not ...:
+        agg["source"] = source_marker
+        agg["first_ts"] = min((r["ts"] for r in records), default=None)
+        agg["last_ts"] = max((r["ts"] for r in records), default=None)
+    return agg
+
+
+class LogStreamStore:
+    def __init__(self, path, now_fn=time.time, window_seconds=60):
+        if isinstance(window_seconds, bool) or not isinstance(window_seconds, int) or window_seconds < 1:
+            raise InvalidRecord("window_seconds must be an int >= 1")
+        self._path = Path(path)
+        self._now_fn = now_fn
+        self.window_seconds = window_seconds
+        self._records = []
+        self._next_seq = 1
+        if self._path.exists():
+            try:
+                data = json.loads(self._path.read_text(encoding="utf-8"))
+                self._records = list(data["records"])
+                self._next_seq = int(data["next_seq"])
+            except Exception as exc:
+                raise StoreCorruptError(str(exc)) from exc
+
+    def _save(self):
+        payload = {"version": 1, "next_seq": self._next_seq,
+                   "records": self._records}
+        fd, tmp = tempfile.mkstemp(dir=str(self._path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, self._path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def _validate(self, record):
+        if not isinstance(record, dict):
+            raise InvalidRecord("record must be an object")
+        keys = set(record)
+        required = {"ts", "source", "level", "message"}
+        allowed = required | {"value"}
+        if REQUIRE_VALUE:
+            required = allowed
+        if not required <= keys or not keys <= allowed:
+            raise InvalidRecord("record keys invalid")
+        ts = record["ts"]
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts) or ts < 0:
+            raise InvalidRecord("ts invalid")
+        source = record["source"]
+        if not isinstance(source, str) or not source.strip() or len(source.strip()) > 64:
+            raise InvalidRecord("source invalid")
+        if record["level"] not in LEVELS:
+            raise InvalidRecord("level invalid")
+        message = record["message"]
+        if not isinstance(message, str) or len(message) > 1024:
+            raise InvalidRecord("message invalid")
+        value = record.get("value")
+        if value is not None:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                raise InvalidRecord("value invalid")
+            value = float(value)
+        return {"ts": float(ts), "source": source.strip(),
+                "level": record["level"], "message": message,
+                "value": value}
+
+    def ingest(self, record):
+        clean = self._validate(record)
+        view = {"seq": self._next_seq, **clean,
+                "ingested_at": float(self._now_fn())}
+        self._next_seq += 1
+        self._records.append(view)
+        self._save()
+        return dict(view)
+
+    def ingest_text(self, text):
+        if not isinstance(text, str):
+            raise InvalidRecord("text must be a str")
+        accepted, rejected = [], []
+        for n, line in enumerate(text.split("\\n"), start=1):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                rejected.append({"line": n, "error": "invalid json"})
+                continue
+            try:
+                accepted.append(self.ingest(parsed))
+            except InvalidRecord:
+                rejected.append({"line": n, "error": "invalid record"})
+        return TextIngestOutcome(accepted=accepted, rejected=rejected)
+
+    def stats(self, source=None):
+        if source is not None and not isinstance(source, str):
+            raise InvalidRecord("source must be a str")
+        records = [r for r in self._records
+                   if source is None or r["source"] == source]
+        return _aggregate(records, source)
+
+    def window(self, window_start):
+        if isinstance(window_start, bool) or not isinstance(window_start, (int, float)):
+            raise InvalidRecord("window_start invalid")
+        if window_start < 0 or window_start % self.window_seconds != 0:
+            raise InvalidRecord("window_start not aligned")
+        start = float(window_start)
+        records = [r for r in self._records
+                   if start <= r["ts"] < start + self.window_seconds]
+        agg = _aggregate(records, ...)
+        agg["window_start"] = start
+        agg["window_seconds"] = self.window_seconds
+        return agg
+
+    def windows(self):
+        return sorted({float(int(r["ts"] // self.window_seconds) * self.window_seconds)
+                       for r in self._records})
+
+    def recent(self, limit=10):
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise InvalidRecord("limit must be an int in 1..100")
+        return [dict(r) for r in reversed(self._records)][:limit]
+'''
+
+_LOGSTREAM_SERVER = '''\
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, status, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"status": "ok",
+                                 "count": store.stats()["count"]})
+            elif self.path == "/stats":
+                self._send(200, store.stats())
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path != "/ingest":
+                self._send(405, {"error": "method not allowed"})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 65536:
+                self._send(413, {"error": "too large"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            try:
+                body = json.loads(raw.decode())
+                view = store.ingest(body["record"])
+            except Exception:
+                self._send(400, {"error": "invalid record"})
+                return
+            self._send(201, view)
+
+    return ThreadingHTTPServer((host, port), Handler)
+'''
+
+
+class ToolLoopRoundGTest(unittest.TestCase):
+    """Round G mechanics (Round F diagnosis 2026-12-25): G1
+    machinery-executed auto-probes at named loop points, and G3
+    direct store-semantics probes.
+
+    Fail-before (at 913a897): the machinery offered probe_contract
+    but never executed it itself -- runs 90/93 invoked it zero
+    times -- and the probe set contained zero direct-store
+    probes, so the value-absent misreading that broke 3/4 stores
+    in Round F was invisible in-run. Pass-after: auto-probes fire
+    at the first test after the first implementation write, at
+    the first failing test after an edit (debounced, capped), on
+    an 8-turn no-edit streak, and pre-submit; the store battery
+    is green on a known-good store and red on each transplanted
+    Round F defect (value-absent rejection in 90/91/92, the
+    renamed pinned method in 93).
+    """
+
+    GOAL = (
+        "Build the log stream service per SPEC.md: "
+        "freetalon/logstream/store.py providing LogStreamStore and "
+        "freetalon/logstream/server.py providing make_server."
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self, store_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(_LOGSTREAM_SERVER)
+
+    # -- G3: the compiler ---------------------------------------
+
+    def test_store_probe_compiler_builds_plan(self):
+        self._write_impl()
+        runner = self._runner([])
+        plan = tool_loop._compile_store_probes(runner._spec_sources())
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan["probes"]), 16)
+        self.assertEqual(plan["value_field"], "value")
+        self.assertEqual(
+            set(plan["methods"]),
+            {"ingest", "ingest_text", "stats", "window", "windows",
+             "recent"})
+        self.assertNotIn("value", plan["record"])
+
+    # -- G3: execution ------------------------------------------
+
+    def test_store_probes_pass_on_correct_store(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._tool_store_probe()
+        self.assertEqual(runner._store_probe_last_failed, 0)
+        self.assertEqual(runner._store_probe_last_passed, 16)
+
+    def test_store_probes_red_on_value_absent_defect(self):
+        buggy = _LOGSTREAM_STORE.replace(
+            "REQUIRE_VALUE = False", "REQUIRE_VALUE = True")
+        self._write_impl(store_source=buggy)
+        runner = self._runner([])
+        runner._tool_store_probe()
+        outcomes = {o["id"]: o for o in runner._store_probe_last_outcomes}
+        self.assertEqual(outcomes["S2"]["outcome"], "fail")
+        self.assertGreater(runner._store_probe_last_failed, 0)
+
+    def test_store_probes_red_on_method_surface_defect(self):
+        buggy = _LOGSTREAM_STORE.replace(
+            "    def ingest(self, record):",
+            "    def append(self, record):")
+        self._write_impl(store_source=buggy)
+        runner = self._runner([])
+        runner._tool_store_probe()
+        outcomes = {o["id"]: o for o in runner._store_probe_last_outcomes}
+        self.assertEqual(outcomes["S1"]["outcome"], "fail")
+        self.assertIn("ingest", outcomes["S1"]["detail"])
+
+    # -- G1: trigger points --------------------------------------
+
+    def test_auto_probe_fires_at_first_test(self):
+        self._write_impl()
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/logstream/extra.py",
+                "content": "X = 1\n"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest discover -s tests"]})]},
+            {"content": "", "tool_calls": [_call("give_up",
+                                                 {"reason": "done"})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertGreaterEqual(s["probe_auto_invocations"], 1)
+        self.assertEqual(s["probe_auto_triggers"][0], "first_test")
+        self.assertEqual(
+            len(s["probe_pass_trajectory"]),
+            s["probe_auto_invocations"])
+        notes = [m["content"] for m in runner.messages
+                 if m.get("role") == "user"
+                 and "auto-probe" in m.get("content", "")]
+        self.assertTrue(notes)
+        self.assertIn("Machinery store probes", notes[0])
+
+    def test_auto_probe_failure_point_debounced(self):
+        self._write_impl()
+        test_file = (
+            "import unittest\n\n\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_fails(self):\n"
+            "        self.assertTrue(False)\n")
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/logstream/extra.py",
+                "content": "X = 1\n"})]},
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "tests/test_probe_g.py",
+                "content": test_file})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest tests.test_probe_g"]})]},
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/logstream/extra.py",
+                "old_text": "X = 1", "new_text": "X = 2"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest tests.test_probe_g"]})]},
+            {"content": "", "tool_calls": [_call("give_up",
+                                                 {"reason": "done"})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(
+            s["probe_auto_triggers"],
+            ["first_test", "first_failing_test_after_edit"])
+        self.assertEqual(s["probe_auto_invocations"], 2)
+
+    def test_auto_probe_idle_streak(self):
+        self._write_impl()
+        turns = [
+            {"content": "", "tool_calls": [_call("search_codebase", {
+                "pattern": f"pattern{i}"})]}
+            for i in range(9)
+        ]
+        turns.append({"content": "", "tool_calls": [
+            _call("give_up", {"reason": "done"})]})
+        runner = self._runner(turns)
+        result = runner.run()
+        self.assertIn("idle_streak", result.summary["probe_auto_triggers"])
+
+    def test_auto_probe_pre_submit(self):
+        self._write_impl()
+        probe = self._runner([])
+        ids = [c["id"] for c in probe._contract_clauses()]
+        mapping = "; ".join(
+            f"{cid}: tests/test_probe_g.py::test_fails" for cid in ids)
+        turns = [
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                 {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                 {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit", {
+                "summary": mapping})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertIn("pre_submit", s["probe_auto_triggers"])
+        self.assertEqual(result.model_terminal, "submit")
+        notes = [m["content"] for m in runner.messages
+                 if m.get("role") == "tool"
+                 and "submit paused by machinery" in m.get("content", "")]
+        self.assertEqual(len(notes), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
