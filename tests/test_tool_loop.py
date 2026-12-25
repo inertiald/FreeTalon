@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -3306,8 +3307,14 @@ class ToolLoopRoundJTest(unittest.TestCase):
         for event in retries:
             self.assertEqual(event["error_class"],
                              "truncated_tool_call")
-            self.assertGreater(
-                event["failed_call_argument_size_estimate"], 0)
+            # Round K (K4) supersedes the J size assertion: the
+            # figure is now the retry payload/request size with a
+            # named basis, never a history max -- and never a
+            # sub-1000B figure claimed for a truncated write_file.
+            self.assertEqual(event["failed_tool"], "write_file")
+            estimate = event["failed_call_argument_size_estimate"]
+            self.assertTrue(estimate is None or estimate >= 1000
+                            or event["size_basis"] == "retry_request")
         notes = [m.get("content", "") for m in runner.messages
                  if m.get("role") == "user"]
         self.assertTrue(any("split" in n for n in notes))
@@ -3347,6 +3354,319 @@ class ToolLoopRoundJTest(unittest.TestCase):
         self.assertEqual(subs[0]["failed_tool"], "write_file")
         self.assertEqual(subs[0]["returned_tools"], ["run_commands"])
         self.assertEqual(len(runner.retry_substituted_calls), 1)
+
+
+_WRAPPER_SERVER = (
+    "class _Wrapper:\n"
+    "    def __init__(self, httpd):\n"
+    "        self._httpd = httpd\n"
+    "    def serve_forever(self, *a, **k):\n"
+    "        return self._httpd.serve_forever(*a, **k)\n"
+    "\n\n"
+    + _LOGSTREAM_SERVER.replace(
+        "    return ThreadingHTTPServer((host, port), Handler)",
+        "    return _Wrapper(ThreadingHTTPServer((host, port), Handler))")
+)
+
+
+class ToolLoopRoundKTest(unittest.TestCase):
+    """Round K mechanics (Round J report 2026-12-25, section 8):
+    K1 machinery-executed submit, K2 construction-shape closure,
+    K3 probe-pinned own-test gate, K4 T1 instrumentation honesty.
+
+    Fail-before (at bc94f6a, measured in J): G6a armed 0/4 -- its
+    only call site was inside _auto_probe, while run 109 attained
+    wire 22/23 + store 16/16 via model-invoked probe_contract and
+    wasted 10 turns at the passing state (submits 0/20 runs F-J);
+    run 107's wrapper lacking server_address carried mismatch:
+    null and zeroed server 8/8; run 108's own suite passed 18/18
+    while store probes read 5/16 and no probe case ever entered
+    its test loop (injection 0/2); T1 failed_tool was null 5/5 and
+    its size figure was a history max (103B claimed for a
+    truncated call).
+    """
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _trace(self, runner):
+        return [json.loads(line) for line in
+                Path(self._tmp.name + "-trace", "trace.jsonl")
+                .read_text().splitlines()]
+
+    def _write_impl(self, store_source=None, server_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER if server_source is None
+            else server_source)
+
+    def _stamp_threshold(self, runner):
+        runner._tests_since_write = 1
+        runner._probe_last_passed, runner._probe_last_failed = 22, 1
+        runner._store_probe_last_passed = 16
+        runner._store_probe_last_failed = 0
+
+    # -- K1: machinery-executed submit --------------------------
+
+    def test_k1_second_consecutive_crossing_submits_by_machinery(self):
+        runner = self._runner([])
+        self._stamp_threshold(runner)
+        note = runner._post_probe_hook("model")
+        self.assertIsNotNone(note)
+        self.assertEqual(len(runner.submit_point_events), 1)
+        self.assertFalse(runner._machinery_submit_requested)
+        note2 = runner._post_probe_hook("model")
+        self.assertIsNone(note2)
+        self.assertTrue(runner._machinery_submit_requested)
+        self.assertEqual(len(runner.machinery_submits), 1)
+        event = runner.machinery_submits[0]
+        self.assertEqual(event["plan_status"], "submitted_by_machinery")
+        self.assertEqual(event["wire_passed"], 22)
+        self.assertEqual(event["store_passed"], 16)
+        events = [e for e in self._trace(runner)
+                  if e["event"] == "machinery_submit"]
+        self.assertEqual(len(events), 1)
+        checks = [e for e in self._trace(runner)
+                  if e["event"] == "submit_point_check"]
+        self.assertEqual(len(checks), 2)
+
+    def test_k1_drop_below_threshold_resets_consecutive_count(self):
+        runner = self._runner([])
+        self._stamp_threshold(runner)
+        self.assertIsNotNone(runner._post_probe_hook("auto"))
+        runner._probe_last_passed = 20
+        runner._probe_last_failed = 3
+        self.assertIsNone(runner._post_probe_hook("auto"))
+        self.assertFalse(runner._machinery_submit_requested)
+        self._stamp_threshold(runner)
+        self.assertIsNotNone(runner._post_probe_hook("model"))
+        self.assertFalse(runner._machinery_submit_requested)
+        self.assertIsNone(runner._post_probe_hook("model"))
+        self.assertTrue(runner._machinery_submit_requested)
+
+    def test_k1_machinery_submit_ends_the_run(self):
+        self._write_impl()
+        runner = self._runner([])
+
+        def chat(messages, tools, settings):
+            self._stamp_threshold(runner)
+            runner._post_probe_hook("model")
+            runner._post_probe_hook("model")
+            return {"content": "", "tool_calls": [
+                _call("read_files", {"paths": ["SPEC.md"]})]}
+
+        runner.chat_fn = chat
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertIn("submitted_by_machinery", result.terminal_detail)
+        self.assertEqual(
+            result.summary["machinery_submit_count"], 1)
+        self.assertEqual(
+            result.summary["plan_status"], "submitted_by_machinery")
+
+    def test_k1_hook_runs_on_model_invoked_probe_completions(self):
+        self._write_impl()
+        turns = [
+            {"content": "", "tool_calls": [_call("probe_contract", {})]},
+            {"content": "", "tool_calls": [_call("probe_contract", {})]},
+            {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "done"})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        self.assertGreaterEqual(
+            result.summary["submit_point_check_count"], 2)
+        sources = [e["source"] for e in self._trace(runner)
+                   if e["event"] == "submit_point_check"]
+        self.assertIn("model", sources)
+
+    # -- K2: construction-shape closure -------------------------
+
+    def test_k2_wrapper_missing_surface_is_reported_in_full(self):
+        self._write_impl(server_source=_WRAPPER_SERVER)
+        runner = self._runner([])
+        runner._tool_probe({})
+        self.assertFalse(runner._probe_construction.get("ok"))
+        failures = [f for f in runner.construction_failures
+                    if f["source"] == "wire"]
+        self.assertTrue(failures)
+        missing = failures[0].get("missing_surface") or []
+        self.assertIn("server_address", missing)
+        self.assertIn("shutdown", missing)
+        self.assertIn("server_address", failures[0]["mismatch"] or "")
+
+    def test_k2_gate_refuses_non_edit_until_implicated_edit(self):
+        self._write_impl(server_source=_WRAPPER_SERVER)
+        turns = [
+            {"content": "", "tool_calls": [_call("probe_contract", {})]},
+            {"content": "", "tool_calls": [
+                _call("read_files", {"paths": ["SPEC.md"]})]},
+            {"content": "", "tool_calls": [
+                _call("run_commands", {"commands": ["true"]})]},
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/logstream/server.py",
+                "old_text": "return _Wrapper("
+                            "ThreadingHTTPServer((host, port), Handler))",
+                "new_text": "return ThreadingHTTPServer("
+                            "(host, port), Handler)"})]},
+            {"content": "", "tool_calls": [
+                _call("read_files", {"paths": ["SPEC.md"]})]},
+            {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "done"})]},
+        ]
+        runner = self._runner(turns)
+        runner.run()
+        gate_refusals = [r for r in runner.refusals
+                         if r["kind"] == "construction_gate"]
+        self.assertEqual(len(gate_refusals), 2)
+        tool_texts = [m.get("content", "") for m in runner.messages
+                      if m.get("role") == "tool"]
+        self.assertTrue(any(
+            "server_address" in t and "refused" in t for t in tool_texts))
+        self.assertIn("SPEC.md", runner._files_read)
+
+    # -- K3: probe-pinned own-test gate -------------------------
+
+    def _divergence_runner(self):
+        buggy = _LOGSTREAM_STORE.replace(
+            "REQUIRE_VALUE = False", "REQUIRE_VALUE = True")
+        self._write_impl(store_source=buggy)
+        runner = self._runner([])
+        runner._tool_store_probe()
+        # Wire stamps below threshold, stamped directly: the
+        # fixture's wire probes carry two pre-existing
+        # compiler/server divergences (P3 template, P9 404-vs-405)
+        # unrelated to the store defect under test.
+        runner._probe_last_passed, runner._probe_last_failed = 10, 13
+        runner.probe_invocations = 1
+        runner._last_task_test_verdict = {
+            "ran": 18, "failures": 0, "errors": 0, "turn": 22,
+            "command": "python3 -m unittest tests.test_logstream",
+        }
+        return runner
+
+    def test_k3_second_clean_divergence_injects_probe_tests(self):
+        runner = self._divergence_runner()
+        self.assertGreater(runner._store_probe_last_failed, 0)
+        self.assertIsNotNone(runner._check_verdict_divergence())
+        self.assertEqual(runner.probe_test_injections, [])
+        runner._last_task_test_verdict = {
+            "ran": 18, "failures": 0, "errors": 0, "turn": 32,
+            "command": "python3 -m unittest tests.test_logstream",
+        }
+        note = runner._check_verdict_divergence()
+        self.assertIsNotNone(note)
+        self.assertEqual(len(runner.probe_test_injections), 1)
+        injected = self.root / "tests" / "test_probe_pinned.py"
+        self.assertTrue(injected.is_file())
+        content = injected.read_text()
+        failing_ids = [o["id"] for o in runner._store_probe_last_outcomes
+                       if o["outcome"] != "pass"]
+        self.assertTrue(failing_ids)
+        for pid in failing_ids:
+            self.assertIn(pid, content)
+        events = [e for e in self._trace(runner)
+                  if e["event"] == "probe_test_injection"]
+        self.assertEqual(len(events), 1)
+        # A third divergence does not inject twice.
+        runner._last_task_test_verdict = {
+            "ran": 18, "failures": 0, "errors": 0, "turn": 44,
+            "command": "python3 -m unittest tests.test_logstream",
+        }
+        runner._check_verdict_divergence()
+        self.assertEqual(len(runner.probe_test_injections), 1)
+
+    def test_k3_injected_tests_fail_on_defect_and_pass_on_fix(self):
+        runner = self._divergence_runner()
+        runner._check_verdict_divergence()
+        runner._last_task_test_verdict = {
+            "ran": 18, "failures": 0, "errors": 0, "turn": 32,
+            "command": "python3 -m unittest tests.test_logstream",
+        }
+        runner._check_verdict_divergence()
+        self.assertEqual(len(runner.probe_test_injections), 1)
+        proc = subprocess.run(
+            [sys.executable, "-m", "unittest", "tests.test_probe_pinned"],
+            cwd=self.root, capture_output=True, text=True, timeout=300)
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self._write_impl()
+        proc = subprocess.run(
+            [sys.executable, "-m", "unittest", "tests.test_probe_pinned"],
+            cwd=self.root, capture_output=True, text=True, timeout=300)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    # -- K4: T1 instrumentation honesty -------------------------
+
+    TRUNCATED_ESCAPED = (
+        'LLM request failed with HTTP 500: {"error":"llama-server '
+        'returned invalid tool call arguments for \\"write_file\\": '
+        'unexpected end of JSON input"}'
+    )
+
+    def test_k4_failed_tool_parsed_from_escaped_error(self):
+        self.assertEqual(
+            tool_loop._failed_tool_from_error(self.TRUNCATED_ESCAPED),
+            "write_file")
+        self.assertEqual(
+            tool_loop._failed_tool_from_error(
+                ToolLoopRoundJTest.TRUNCATED),
+            "write_file")
+        self.assertIsNone(
+            tool_loop._failed_tool_from_error("HTTP 500: boom"))
+
+    def test_k4_retry_record_carries_failed_tool_and_retry_size(self):
+        calls = {"n": 0}
+        retry_args = {"path": "freetalon/logstream/extra.py",
+                      "content": "X = 1\n"}
+
+        def flaky(messages, tools, settings):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise Exception(self.TRUNCATED_ESCAPED)
+            if calls["n"] == 2:
+                return {"content": "", "tool_calls": [
+                    _call("write_file", retry_args)]}
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "done"})]}
+
+        runner = self._runner([], chat_fn=flaky)
+        result = runner.run()
+        self.assertNotEqual(result.model_terminal, "error")
+        retries = [e for e in self._trace(runner)
+                   if e["event"] == "transport_retry"]
+        self.assertEqual(len(retries), 1)
+        event = retries[0]
+        self.assertEqual(event["failed_tool"], "write_file")
+        expected = len(json.dumps(retry_args, default=str))
+        self.assertEqual(event["retry_call_argument_size"], expected)
+        estimate = event["failed_call_argument_size_estimate"]
+        # A sub-1000B figure is never recorded as the size estimate
+        # of a truncated write_file call (J: 103B claimed).
+        self.assertTrue(estimate is None or estimate >= 1000)
 
 if __name__ == "__main__":
     unittest.main()
