@@ -66,6 +66,10 @@ NUM_CTX = 24576
 NUM_PREDICT = 4096
 MAX_REQUEST_TOKENS = 20_000  # ceiling vs the 24,576 window
 COMPACT_AT_TOKENS = 16_000
+# G4 hysteresis (Round I): a compaction triggered at COMPACT_AT_TOKENS
+# must land at or below this target, not merely back under the
+# trigger, so the lane gets several turns of headroom per event.
+COMPACT_TO_TOKENS = 12_000
 
 SEARCH_MAX_MATCHES = 50
 SEARCH_MAX_BYTES = 4_096
@@ -307,6 +311,7 @@ class ToolLoopConfig:
     wall_seconds: float = WALL_SECONDS
     max_request_tokens: int = MAX_REQUEST_TOKENS
     compact_at_tokens: int = COMPACT_AT_TOKENS
+    compact_to_tokens: int = COMPACT_TO_TOKENS
     num_ctx: int = NUM_CTX
     num_predict: int = NUM_PREDICT
     read_run_max_bytes: int = READ_RUN_MAX_BYTES
@@ -2831,6 +2836,17 @@ class ToolLoopRunner:
             return list(self._files_read).index(rel)
         return -1
 
+    @staticmethod
+    def _is_permanent_pin(rel: str) -> bool:
+        """G4 spec pinning (Round I): CONTRACT.md is a permanent
+        pin -- it is never in any compaction's yielded set, at any
+        pin cap (including the escape valve's zero cap). H priced
+        the defect: CONTRACT yielded in 22/22, 21/21, 8/20, 16/23
+        compactions across runs 98-101 (it is goal-named and often
+        unread, so _pin_age made it the OLDEST pin and the first
+        to yield)."""
+        return "CONTRACT" in Path(rel).name.upper()
+
     def _pinned_section(
         self, pin_cap_bytes: int | None = None
     ) -> tuple[str, list[str], list[str]]:
@@ -2865,16 +2881,26 @@ class ToolLoopRunner:
             yielded: list[str] = []
             kept = dict(entries)
         else:
+            # Permanent pins (CONTRACT.md) are kept first and are
+            # exempt from the cap; the remaining cap is filled by
+            # the other pins newest-first, oldest yielding first.
             kept = {}
             used = 0
+            for rel, body in entries:
+                if self._is_permanent_pin(rel):
+                    kept[rel] = body
+                    used += len(body.encode())
+            remaining = max(0, cap - used)
+            used = 0
             newest_first = sorted(
-                entries,
+                (e for e in entries
+                 if not self._is_permanent_pin(e[0])),
                 key=lambda entry: self._pin_age(entry[0]),
                 reverse=True,
             )
             for rel, body in newest_first:
                 size = len(body.encode())
-                if used + size > cap:
+                if used + size > remaining:
                     continue
                 used += size
                 kept[rel] = body
@@ -2930,6 +2956,7 @@ class ToolLoopRunner:
         tools: list[dict[str, Any]] | None = None,
         pin_cap_bytes: int | None = None,
         keep_recent: int | None = None,
+        target_tokens: int | None = None,
     ) -> None:
         """Deterministic basic compaction (design section 1.4).
 
@@ -2942,53 +2969,86 @@ class ToolLoopRunner:
         escape valve's degradation controls -- a reduced pin cap
         yields the oldest pins, a reduced keep narrows the recent
         window below even the hard-compaction tail.
+
+        G4 hysteresis (Round I): when ``target_tokens`` is given,
+        this ONE compaction event selects the largest recent window
+        (stepping keep down 12/10/8/6/4/2/0, then a zero non-spec
+        pin cap) whose estimated size lands at or below the
+        target; if no candidate reaches the target the smallest
+        candidate is used. H baseline: 20-23 compactions/run and
+        run 101 had 7 events in turns 30-35 because each event
+        landed just under the 16,000 trigger and re-fired within
+        1-3 turns.
         """
         if len(self.messages) <= 4:
             return
-        keep = (
+        default_keep = (
             keep_recent if keep_recent is not None
             else 6 if hard else 12
         )
-        head = self.messages[:2]
-        tail = self.messages[-keep:] if keep > 0 else []
-        # Never start the kept tail on an orphan tool result.
-        while tail and tail[0].get("role") == "tool":
-            tail = tail[1:]
-        if hard:
-            tail = [
-                (
-                    {**m, "content": _cap_head_tail(str(m.get("content", "")), 2_000)}
-                    if m.get("role") == "tool"
-                    else m
-                )
-                for m in tail
-            ]
-        activity = "\n".join(self._activity[-40:])
         offered_tools = TOOL_DEFINITIONS if tools is None else tools
-        pinned_text, pinned_files, yielded_files = self._pinned_section(
-            pin_cap_bytes
-        )
-        summary_msg = {
-            "role": "user",
-            "content": (
-                "[Context compacted by machinery. Goal above is unchanged.]\n"
-                f"{self._files_section()}\n\nACTIVITY SO FAR:\n{activity}"
-                f"{pinned_text}"
-            ),
-        }
         before = self._estimate_tokens(self.messages, offered_tools)
-        self.messages = head + [summary_msg] + tail
+
+        def build(keep: int, cap: int | None):
+            tail_src = self.messages[-keep:] if keep > 0 else []
+            tail = list(tail_src)
+            # Never start the kept tail on an orphan tool result.
+            while tail and tail[0].get("role") == "tool":
+                tail = tail[1:]
+            if hard:
+                tail = [
+                    (
+                        {**m, "content": _cap_head_tail(str(m.get("content", "")), 2_000)}
+                        if m.get("role") == "tool"
+                        else m
+                    )
+                    for m in tail
+                ]
+            activity = "\n".join(self._activity[-40:])
+            pinned_text, pinned_files, yielded_files = (
+                self._pinned_section(cap)
+            )
+            summary_msg = {
+                "role": "user",
+                "content": (
+                    "[Context compacted by machinery. Goal above is unchanged.]\n"
+                    f"{self._files_section()}\n\nACTIVITY SO FAR:\n{activity}"
+                    f"{pinned_text}"
+                ),
+            }
+            msgs = self.messages[:2] + [summary_msg] + tail
+            return msgs, pinned_files, yielded_files, len(tail), cap
+
+        if target_tokens is None:
+            candidates = [(default_keep, pin_cap_bytes)]
+        else:
+            keeps: list[int] = []
+            for k in (default_keep, 10, 8, 6, 4, 2, 0):
+                if k <= default_keep and k not in keeps:
+                    keeps.append(k)
+            candidates = [(k, pin_cap_bytes) for k in keeps]
+            if pin_cap_bytes != 0:
+                candidates.append((0, 0))
+        chosen = None
+        for keep, cap in candidates:
+            cand = build(keep, cap)
+            est = self._estimate_tokens(cand[0], offered_tools)
+            chosen = (cand, est)
+            if target_tokens is None or est <= target_tokens:
+                break
+        (msgs, pinned_files, yielded_files, kept_n, used_cap), after = chosen
+        self.messages = msgs
         self.compaction_count += 1
-        after = self._estimate_tokens(self.messages, offered_tools)
         self._trace(
             "compaction", hard=hard, tokens_before=before,
             tokens_after=after, working_set_pinned=pinned_files,
             working_set_yielded=yielded_files,
             pin_cap_bytes=(
                 PINNED_SECTION_MAX_BYTES
-                if pin_cap_bytes is None else pin_cap_bytes
+                if used_cap is None else used_cap
             ),
-            kept_recent=len(tail),
+            kept_recent=kept_n,
+            target_tokens=target_tokens,
         )
 
     # Escape-valve rungs (Round C): (pin cap bytes, recent turns
@@ -3062,7 +3122,10 @@ class ToolLoopRunner:
             self._prune_duplicate_results()
             est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.compact_at_tokens:
-            self._compact(tools=offered_tools)
+            self._compact(
+                tools=offered_tools,
+                target_tokens=self.config.compact_to_tokens,
+            )
             est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.max_request_tokens:
             self._compact(hard=True, tools=offered_tools)
