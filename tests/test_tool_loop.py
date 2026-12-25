@@ -1647,9 +1647,18 @@ class ToolLoopRoundCTest(unittest.TestCase):
         estimate = runner._budgeted_messages()
         self.assertIsNotNone(estimate)
         self.assertLessEqual(estimate, 20_000)
-        self.assertGreaterEqual(len(runner.budget_escape_events), 1)
-        self.assertEqual(
-            runner.budget_escape_events[0]["pin_cap_bytes"], 8_192)
+        # Round I (G4 hysteresis) supersedes the escape-valve
+        # expectation for this shape: the first compaction now
+        # steps its recent window down to land at/below the
+        # compact-to target when it can, so this shape fits under
+        # the ceiling in one compaction event and the valve never
+        # fires. The valve itself remains covered by
+        # test_escape_valve_breach_is_stamped_not_terminal. If the
+        # valve does fire here, its first rung is unchanged.
+        if runner.budget_escape_events:
+            self.assertEqual(
+                runner.budget_escape_events[0]["pin_cap_bytes"],
+                8_192)
         self.assertEqual(runner._budget_breaches, 0)
         joined = json.dumps(runner.messages)
         self.assertIn("Build the thing per SPEC.md", joined)
@@ -1660,7 +1669,7 @@ class ToolLoopRoundCTest(unittest.TestCase):
                  Path(self._tmp.name + "-trace", "trace.jsonl")
                  .read_text().splitlines()]
         events = [e["event"] for e in trace]
-        self.assertIn("budget_escape", events)
+        self.assertIn("compaction", events)
         self.assertNotIn("request_over_ceiling", events)
         compactions = [e for e in trace if e["event"] == "compaction"]
         self.assertTrue(any(
@@ -2965,6 +2974,133 @@ class ToolLoopRoundHTest(unittest.TestCase):
         self.assertTrue(store_failures)
         self.assertIn("now_fn", store_failures[0]["mismatch"] or "")
         self.assertEqual(s["construction_reprobes"], 1)
+
+
+
+class ToolLoopRoundITest(unittest.TestCase):
+    """Round I mechanics (Round H report 2026-12-25, section 6):
+    G4 compaction hysteresis + spec pinning, re-targeted on
+    run 101's trace.
+
+    Fail-before (at 941894f): CONTRACT.md was yielded in 22/22,
+    21/21, 8/20, 16/23 compactions across runs 98-101 -- a
+    goal-named, unread pin has _pin_age -1 (oldest) and yields
+    first under any reduced cap -- and a compaction landed just
+    under the 16,000 trigger, re-firing within 1-3 turns
+    (20-23 compactions/run; run 101: 7 events in turns 30-35).
+    Pass-after: CONTRACT.md is in NO compaction's yielded set at
+    any pin cap (including 0), and one budgeted compaction event
+    lands at or below the 12,000 compact-to target.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (package / "CONTRACT.md").write_text(
+            "# contract\nPINNED-CONTRACT-LINE\n" + "c" * 3_000 + "\n")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root,
+            "Implement freetalon/logstream per "
+            "freetalon/logstream/CONTRACT.md",
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _trace(self, runner):
+        return [json.loads(line) for line in
+                Path(self._tmp.name + "-trace", "trace.jsonl")
+                .read_text().splitlines()]
+
+    # -- G4a: spec pinning --------------------------------------
+
+    def test_g4_contract_never_yields_at_any_pin_cap(self):
+        for name in ("fa", "fb"):
+            (self.root / "freetalon" / f"{name}.py").write_text(
+                f"# {name}\n" + "x" * 3_000 + "\n")
+        runner = self._runner([])
+        runner.messages = runner._opening_messages()
+        for name in ("fa", "fb"):
+            runner._tool_read({"paths": [f"freetalon/{name}.py"]})
+            runner._tool_read({"paths": [f"freetalon/{name}.py"]})
+        contract = "freetalon/logstream/CONTRACT.md"
+        self.assertIn(contract, runner._working_set())
+        for cap in (16_384, 6_500, 3_500, 1_000, 0):
+            text, included, yielded = runner._pinned_section(cap)
+            self.assertIn(contract, included, f"cap={cap}")
+            self.assertNotIn(contract, yielded, f"cap={cap}")
+            self.assertIn("PINNED-CONTRACT-LINE", text, f"cap={cap}")
+
+    def test_g4_contract_survives_escape_valve_compaction(self):
+        runner = self._runner([])
+        runner.messages = runner._opening_messages()
+        runner._tool_read(
+            {"paths": ["freetalon/logstream/CONTRACT.md"]})
+        for i in range(20):
+            runner.messages.append({
+                "role": "assistant", "content": "",
+                "tool_calls": [_call("read_files", {"paths": ["x"]})]})
+            runner.messages.append({
+                "role": "tool", "tool_name": "read_files",
+                "content": "y" * 4_000 + f" {i}"})
+            runner._activity.append(f"turn {i}: read_files -> bytes")
+        runner._compact(hard=True, pin_cap_bytes=0, keep_recent=0)
+        compactions = [e for e in self._trace(runner)
+                       if e["event"] == "compaction"]
+        self.assertEqual(len(compactions), 1)
+        self.assertIn("freetalon/logstream/CONTRACT.md",
+                      compactions[0]["working_set_pinned"])
+        self.assertNotIn("freetalon/logstream/CONTRACT.md",
+                         compactions[0]["working_set_yielded"])
+        self.assertIn("PINNED-CONTRACT-LINE",
+                      json.dumps(runner.messages))
+
+    # -- G4b: compaction hysteresis -----------------------------
+
+    def test_g4_one_compaction_lands_at_target_not_trigger(self):
+        runner = self._runner([])
+        runner.messages = runner._opening_messages()
+        for i in range(30):
+            runner.messages.append({
+                "role": "assistant", "content": "",
+                "tool_calls": [_call("read_files", {"paths": ["x"]})]})
+            runner.messages.append({
+                "role": "tool", "tool_name": "read_files",
+                "content": "y" * 4_000 + f" {i}"})
+            runner._activity.append(f"turn {i}: read_files -> bytes")
+        before = runner._estimate_tokens(
+            runner.messages, TOOL_DEFINITIONS)
+        self.assertGreater(before, runner.config.compact_at_tokens)
+        target = getattr(runner.config, "compact_to_tokens", 12_000)
+        estimate = runner._budgeted_messages()
+        compactions = [e for e in self._trace(runner)
+                       if e["event"] == "compaction"]
+        # Hysteresis is ONE event that lands at/below the target,
+        # not a burst of events each landing under the trigger.
+        self.assertEqual(len(compactions), 1)
+        self.assertLessEqual(compactions[0]["tokens_after"], target)
+        self.assertLessEqual(estimate, target)
+        self.assertEqual(compactions[0].get("target_tokens"), target)
+        # A small follow-on turn does not immediately re-trigger.
+        runner.messages.append({
+            "role": "tool", "tool_name": "read_files",
+            "content": "small follow-on result"})
+        runner._budgeted_messages()
+        compactions = [e for e in self._trace(runner)
+                       if e["event"] == "compaction"]
+        self.assertEqual(len(compactions), 1)
 
 
 if __name__ == "__main__":
