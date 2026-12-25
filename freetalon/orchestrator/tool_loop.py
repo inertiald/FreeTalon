@@ -2025,7 +2025,7 @@ def _compile_probes(
     return {"probes": probes, "record": record, "skipped": skipped}
 
 
-def _shape_only_template(template: Any) -> Any:
+def _shape_only_template(template: Any, _nested: bool = False) -> Any:
     """Round N (N5): a shape-only copy of a response template --
     every literal scalar becomes a type marker, key sets and
     structure are kept. The aggregate example in the contract is
@@ -2040,13 +2040,20 @@ def _shape_only_template(template: Any) -> Any:
     value pin for those probes is expect_values (machinery-known
     ingested counts); the template pins shape only."""
     if template is None:
-        return None
+        # Round N+1 (N+1.5): a NESTED null is a state-dependent
+        # literal (the empty-store example pins first_ts/last_ts
+        # null; after ingests the same fields carry event times --
+        # run 123's P28/P29 failed on exactly this: pinned None vs
+        # actual 0.0, while the scorer's stats test passed). Nested
+        # nulls become the "any" marker; only a whole-template None
+        # (no template at all) stays None.
+        return _probe_marker("any") if _nested else None
     if isinstance(template, dict):
         if _PROBE_MARKER_KEY in template:
             return template
-        return {k: _shape_only_template(v) for k, v in template.items()}
+        return {k: _shape_only_template(v, True) for k, v in template.items()}
     if isinstance(template, list):
-        return [_shape_only_template(v) for v in template]
+        return [_shape_only_template(v, True) for v in template]
     if isinstance(template, bool):
         return _probe_marker("bool")
     if isinstance(template, int):
@@ -2072,6 +2079,33 @@ def _shape_only_template(template: Any) -> Any:
 # excluded from arming.
 UNRECONCILED_PROBE_KINDS = frozenset(
     {"query_filter", "query_unknown_ignored"})
+
+# Round N+1 (N+1.5) DETERMINISTIC ADJUDICATION, 2026-12-25 (CPU,
+# before rotation 126-129): the expected post-ingest stats
+# semantics were derived from the contract fixture and the
+# scorer's stats test (first_ts/last_ts are EVENT times of the
+# ingested records; count is the machinery-known ingested count).
+# The pin was wrong, not the servers: _shape_only_template kept
+# nested null literals, so P28/P29 pinned first_ts/last_ts=None
+# (the empty-store example) against a post-ingest state -- run
+# 123 detail verbatim: "body.first_ts: 0.0 != pinned None" while
+# its scorer stats test passed. The pin is rewritten above
+# (nested null -> "any" marker; expect_values remains the value
+# pin). Live probe/scorer agreement in rotation 122-125 was 2/4
+# (probe fail in all four; scorer stats pass in 123/125, fail in
+# 122/124 on independent server defects), below the N1 >=3/4
+# promotion bar, so the kinds are FORMALLY RETIRED from arming:
+# they stay in UNRECONCILED_PROBE_KINDS by dated decision here,
+# execute and are reported every run, and may re-enter the core
+# only by a new dated adjudication after a rotation prices their
+# agreement at >=3/4 with the fixed pin.
+PROBE_KIND_ADJUDICATION_NPLUS1 = {
+    "date": "2026-12-25",
+    "kinds": ["query_filter", "query_unknown_ignored"],
+    "pin_rewritten": "nested null in shape-only template -> any marker",
+    "live_agreement_rotation_122_125": "2/4",
+    "decision": "formally retired from arming; execute + report only",
+}
 
 
 def _split_write_payload(content: str) -> tuple[str, str]:
@@ -3123,6 +3157,22 @@ class ToolLoopRunner:
         self._store_last_signature: tuple | None = None
         self._store_gate_signature: tuple | None = None
         self.store_signature_gates: list[dict[str, Any]] = []
+        # Round N+1 state: N+1.1 wire-signature gate, N+1.2
+        # mid-battery disconnect containment, N+1.3 ingest/text
+        # shape gate, N+1.4 edit-only restriction on the second
+        # store-gate firing, N+1.6 stagnation termination.
+        self._wire_last_signature: tuple | None = None
+        self._wire_gate_signature: tuple | None = None
+        self.wire_signature_gates: list[dict[str, Any]] = []
+        self._store_gate_fire_count: int = 0
+        self._edit_only_file: str | None = None
+        self.mid_battery_disconnects: list[dict[str, Any]] = []
+        self._mid_battery_reprobe_done: bool = False
+        self.ingest_text_gates: list[dict[str, Any]] = []
+        self._ingest_text_gate_active: bool = False
+        self._core_count_history: list[dict[str, Any]] = []
+        self.stagnation_events: list[dict[str, Any]] = []
+        self._stagnation_terminated: bool = False
         self._store_gate_repair_pending: bool = False
         self._gate_reason: str | None = None
         self.truncated_split_exhaustions: list[dict[str, Any]] = []
@@ -3898,6 +3948,11 @@ class ToolLoopRunner:
         # at this turn's trigger evaluation.
         if rel in self._construction_armed:
             self._construction_reprobe_pending.add(rel)
+        if self._edit_only_file is not None and rel == self._edit_only_file:
+            # Round N+1 (N+1.4): the edit the edit-only
+            # restriction waits for has landed; restriction lifts.
+            self._edit_only_file = None
+            self._trace("edit_only_restriction_cleared", path=rel)
         if rel in self._construction_gate_files:
             # K2: a substantive edit to the implicated file is
             # the repair the construction gate waits for.
@@ -5307,6 +5362,24 @@ class ToolLoopRunner:
                 lines.append(
                     f"NOT PROBED {skip['route']}: {skip['reason']}."
                 )
+            # Round N+1: wire-side ACTS machinery -- N+1.1
+            # wire-signature gate, N+1.3 ingest/text shape gate,
+            # N+1.2 mid-battery disconnect containment.
+            wire_note = self._note_wire_signature_repeat(outcomes)
+            if wire_note:
+                lines.append(wire_note)
+            ingest_note = self._note_ingest_text_shape(outcomes)
+            if ingest_note:
+                lines.append(ingest_note)
+            disc = self._note_mid_battery_disconnect(outcomes)
+            if disc is not None and disc[0] == "reprobe":
+                self._mid_battery_reprobe_done = True
+                reprobe_text = self._tool_probe({})
+                return _cap_head_tail(
+                    disc[1] + "\n--- machinery rebuild re-probe ---\n"
+                    + reprobe_text, RUN_OUTPUT_MAX_BYTES)
+            if disc is not None:
+                lines.append(disc[1])
             lines.append(
                 "Probes are information, not a gate: fix what they "
                 "expose, or submit anyway -- the scorer decides."
@@ -5493,6 +5566,15 @@ class ToolLoopRunner:
         if not files:
             return None
         self._store_gate_signature = failing
+        self._store_gate_fire_count += 1
+        if self._store_gate_fire_count >= 2 and files:
+            # Round N+1 (N+1.4): the SECOND store-gate firing
+            # hard-restricts tools to editing the implicated
+            # file only (run 124 fired the S13 gate three times
+            # while the model spent turns elsewhere; a repeated
+            # gate that still permits every tool is a note, not
+            # an act).
+            self._edit_only_file = files[0]
         ids = [pid for pid, _detail in failing]
         injected = self._inject_probe_tests()
         self._construction_gate_files = set(files)
@@ -5508,6 +5590,8 @@ class ToolLoopRunner:
             "signature_ids": ids,
             "implicated_files": files,
             "injected": bool(injected),
+            "fire_count": self._store_gate_fire_count,
+            "edit_only_file": self._edit_only_file,
         }
         self.store_signature_gates.append(event)
         self._trace("store_signature_gate_armed", **event)
@@ -5524,6 +5608,242 @@ class ToolLoopRunner:
         if injected:
             lines.append(injected)
         return "\n".join(lines)
+
+
+    def _note_wire_signature_repeat(
+        self, outcomes: list[dict[str, Any]]
+    ) -> str | None:
+        """Round N+1 (N+1.1): mirror of N2's store gate onto the
+        wire probes. Round N's residual R1 was a wrong-method /
+        closed-set cluster (P17-P23 returning 404 'not found' vs
+        pinned 405 'method not allowed'; 20 core wire fails) that
+        no slice targeted because wire signatures had no gate.
+        The SAME failing wire signature (id+detail set) at 2
+        consecutive probe points injects the pinned tests and
+        arms the repair gate on the server file; non-edit calls
+        are refused until an edit lands there."""
+        failing = tuple(sorted(
+            (str(o.get("id")), str(o.get("detail", "")))
+            for o in outcomes if o.get("outcome") != "pass"))
+        if not failing:
+            self._wire_last_signature = None
+            return None
+        previous = self._wire_last_signature
+        self._wire_last_signature = failing
+        if previous != failing or self._wire_gate_signature == failing:
+            return None
+        files = self._implicated_files("wire")
+        if not files:
+            return None
+        self._wire_gate_signature = failing
+        ids = [pid for pid, _detail in failing]
+        injected = self._inject_probe_tests()
+        self._construction_gate_files = set(files)
+        self._construction_gate_missing = [
+            "repeated wire-probe signature: " + ", ".join(ids)]
+        self._gate_reason = (
+            "the same wire-probe failure signature repeated at "
+            "2 consecutive probe points (failing: "
+            + ", ".join(ids) + "; first failure: "
+            + (failing[0][1] if failing else "") + ")")
+        event = {
+            "turn": self.turn,
+            "signature_ids": ids,
+            "implicated_files": files,
+            "injected": bool(injected),
+        }
+        self.wire_signature_gates.append(event)
+        self._trace("wire_signature_gate_armed", **event)
+        lines = [
+            "Machinery wire-signature gate: the identical "
+            "wire-probe failure signature has now repeated at "
+            "2 consecutive probe points (failing wire probes: "
+            + ", ".join(ids) + "). Non-edit tool calls are "
+            "refused until an edit lands in "
+            + ", ".join(files) + "."]
+        if injected:
+            lines.append(injected)
+        return "\n".join(lines)
+
+    def _note_ingest_text_shape(
+        self, outcomes: list[dict[str, Any]]
+    ) -> str | None:
+        """Round N+1 (N+1.3): a failing /ingest/text wire probe
+        (status or body-shape signature -- Round N residual R3:
+        a 201 + list-shaped body accepted where the contract
+        pins otherwise) injects the pinned contract test and
+        edit-gates the server file until a passing re-probe of
+        that route clears it. A single firing acts; the shape
+        defect is unambiguous, repetition is not required."""
+        route = [o for o in outcomes
+                 if "/ingest/text" in str(o.get("path", ""))]
+        if not route:
+            return None
+        outcome = route[0]
+        if outcome.get("outcome") == "pass":
+            if self._ingest_text_gate_active:
+                self._ingest_text_gate_active = False
+                if self._construction_gate_missing and any(
+                        "ingest/text" in m
+                        for m in self._construction_gate_missing):
+                    self._construction_gate_files = set()
+                    self._construction_gate_missing = []
+                    self._gate_reason = None
+                self._trace(
+                    "ingest_text_gate_cleared", turn=self.turn,
+                    probe_id=outcome.get("id"))
+                return (
+                    "Machinery ingest/text shape gate cleared: "
+                    "the /ingest/text probe now passes on "
+                    "re-probe.")
+            return None
+        if self._ingest_text_gate_active:
+            return None
+        files = self._implicated_files("wire")
+        if not files:
+            return None
+        self._ingest_text_gate_active = True
+        injected = self._inject_probe_tests()
+        self._construction_gate_files = set(files)
+        self._construction_gate_missing = [
+            "ingest/text shape signature: "
+            + str(outcome.get("id")) + " "
+            + str(outcome.get("detail", ""))[:200]]
+        self._gate_reason = (
+            "the /ingest/text probe failed its pinned status/"
+            "shape signature (" + str(outcome.get("id")) + ": "
+            + str(outcome.get("detail", ""))[:200]
+            + "); the server file is edit-gated until a passing "
+            "re-probe")
+        event = {
+            "turn": self.turn,
+            "probe_id": outcome.get("id"),
+            "detail": str(outcome.get("detail", ""))[:200],
+            "implicated_files": files,
+            "injected": bool(injected),
+        }
+        self.ingest_text_gates.append(event)
+        self._trace("ingest_text_gate_armed", **event)
+        lines = [
+            "Machinery ingest/text shape gate: probe "
+            + str(outcome.get("id")) + " failed ("
+            + str(outcome.get("detail", ""))[:200]
+            + "). Non-edit tool calls are refused until an "
+            "edit lands in " + ", ".join(files)
+            + ", and the gate clears only on a passing "
+            "re-probe of /ingest/text."]
+        if injected:
+            lines.append(injected)
+        return "\n".join(lines)
+
+    def _note_mid_battery_disconnect(
+        self, outcomes: list[dict[str, Any]]
+    ) -> tuple[str, str] | None:
+        """Round N+1 (N+1.2): mid-battery containment. N4's
+        health check sees construction time only; in run 124 the
+        server died MID-battery (RemoteDisconnected on P12, P15,
+        P24-P27) and every later probe failed against a dead
+        server with no containment. First disconnect in a run:
+        the machinery rebuilds and re-probes ONCE (the caller
+        performs the fresh-construction re-probe). A disconnect
+        that survives the rebuild gates the server file with the
+        exception named. Returns ("reprobe", note) or
+        ("gated", note) or None."""
+        disc = [o for o in outcomes
+                if "RemoteDisconnected" in str(o.get("detail", ""))]
+        if not disc:
+            return None
+        ids = [str(o.get("id")) for o in disc]
+        if not self._mid_battery_reprobe_done:
+            event = {
+                "turn": self.turn, "probe_ids": ids,
+                "action": "rebuild_reprobe_once",
+                "exception": "RemoteDisconnected",
+            }
+            self.mid_battery_disconnects.append(event)
+            self._trace("mid_battery_disconnect", **event)
+            return (
+                "reprobe",
+                "Machinery mid-battery containment: "
+                "RemoteDisconnected on probe(s) "
+                + ", ".join(ids)
+                + " -- the server died mid-battery. The "
+                "machinery rebuilds the construction and "
+                "re-probes once, now.")
+        files = self._implicated_files("wire")
+        event = {
+            "turn": self.turn, "probe_ids": ids,
+            "action": "gate_server",
+            "exception": "RemoteDisconnected",
+            "implicated_files": files,
+        }
+        self.mid_battery_disconnects.append(event)
+        self._trace("mid_battery_disconnect_gated", **event)
+        if files:
+            self._construction_gate_files = set(files)
+            self._construction_gate_missing = [
+                "mid-battery RemoteDisconnected on: "
+                + ", ".join(ids)]
+            self._gate_reason = (
+                "mid-battery RemoteDisconnected persisted "
+                "after one machinery rebuild/re-probe (probes: "
+                + ", ".join(ids)
+                + "); exception named: RemoteDisconnected: "
+                "Remote end closed connection without response")
+        return (
+            "gated",
+            "Machinery mid-battery containment: "
+            "RemoteDisconnected persisted after one rebuild/"
+            "re-probe (probes: " + ", ".join(ids)
+            + "). The server file is edit-gated with the "
+            "exception named: RemoteDisconnected.")
+
+    def _note_stagnation(self, core_total: int, at_threshold: bool) -> bool:
+        """Round N+1 (N+1.6): stagnation termination. The core
+        count (reconciled wire passed + store passed) flat
+        across 3 consecutive probe points at DISTINCT turns and
+        below the arming threshold means the loop is spending
+        budget without moving the measured state (runs 122/124
+        burned 60 turns). The machinery terminates the run and
+        banks the partial state; it does not wait for budget
+        exhaustion. Points at the same turn (joint re-probes,
+        mechanics stamps) are one point."""
+        if self._core_count_history and (
+                self._core_count_history[-1]["turn"] == self.turn):
+            return self._stagnation_terminated
+        self._core_count_history.append(
+            {"turn": self.turn, "core_total": core_total})
+        if at_threshold or len(self._core_count_history) < 3:
+            return self._stagnation_terminated
+        last3 = [e["core_total"] for e in self._core_count_history[-3:]]
+        if len(set(last3)) == 1 and not self._stagnation_terminated:
+            self._stagnation_terminated = True
+            event = {
+                "turn": self.turn, "core_total": last3[-1],
+                "probe_points": [e["turn"]
+                                 for e in self._core_count_history[-3:]],
+                "files_written": sorted(self._files_written),
+            }
+            self.stagnation_events.append(event)
+            self._trace("stagnation_termination", **event)
+        return self._stagnation_terminated
+
+    def _stagnation_terminal(self) -> tuple[str, str] | None:
+        """The (terminal, detail) for an N+1.6 stagnation
+        termination: budget terminal, partial state banked."""
+        if not self._stagnation_terminated or not self.stagnation_events:
+            return None
+        event = self.stagnation_events[-1]
+        detail = (
+            "[machinery stagnation termination: core count "
+            f"flat at {event['core_total']} across 3 consecutive "
+            "probe points (turns "
+            + ", ".join(str(t) for t in event["probe_points"])
+            + "), below the arming threshold; partial state "
+            "banked -- files written: "
+            + (", ".join(event["files_written"]) or "(none)")
+            + "]")
+        return "budget", detail
 
     def _auto_probe_available(self) -> bool:
         """An auto-probe can only fire when the machinery can
@@ -5971,6 +6291,9 @@ class ToolLoopRunner:
             at_threshold=at_threshold,
             consecutive=self._submit_point_consecutive,
         )
+        # Round N+1 (N+1.6): stagnation accounting on every
+        # probe completion (distinct-turn points only).
+        self._note_stagnation(wire_passed + store_passed, at_threshold)
         if not at_threshold:
             self._submit_point_consecutive = 0
             self._submit_point_armed = False
@@ -6462,6 +6785,10 @@ class ToolLoopRunner:
             machinery_terminal = self._machinery_submit_terminal()
             if machinery_terminal is not None:
                 terminal, detail = machinery_terminal
+                break
+            stagnation_terminal = self._stagnation_terminal()
+            if stagnation_terminal is not None:
+                terminal, detail = stagnation_terminal
                 break
             estimate = self._budgeted_messages(offered_tools)
             self.request_token_estimates.append(estimate)
@@ -7209,6 +7536,26 @@ class ToolLoopRunner:
                     result = "terminal: give_up recorded"
                     stop = True
                 elif (
+                    self._edit_only_file is not None
+                    and not (
+                        name == "edit_file"
+                        and self._edit_only_file
+                        in str(args.get("path", ""))
+                    )
+                ):
+                    # Round N+1 (N+1.4): after the second
+                    # store-gate firing, ONLY an edit_file call
+                    # on the implicated file is accepted; every
+                    # other tool call is refused.
+                    result, exit_codes = self._refuse(
+                        "edit_only_restriction",
+                        "[refused by machinery: edit-only "
+                        "restriction -- the store-signature gate "
+                        "has fired twice; only edit_file on "
+                        + self._edit_only_file
+                        + " is accepted until that edit lands.]")
+                    turn_tool_failed = True
+                elif (
                     self._construction_gate_files
                     and name not in ("write_file", "edit_file")
                 ):
@@ -7527,6 +7874,22 @@ class ToolLoopRunner:
             "store_signature_gates": self.store_signature_gates,
             "store_signature_gate_count": len(
                 self.store_signature_gates),
+            "wire_signature_gates": self.wire_signature_gates,
+            "wire_signature_gate_count": len(
+                self.wire_signature_gates),
+            "store_gate_fire_count": self._store_gate_fire_count,
+            "edit_only_file": self._edit_only_file,
+            "mid_battery_disconnects": self.mid_battery_disconnects,
+            "mid_battery_disconnect_count": len(
+                self.mid_battery_disconnects),
+            "ingest_text_gates": self.ingest_text_gates,
+            "ingest_text_gate_count": len(self.ingest_text_gates),
+            "stagnation_events": self.stagnation_events,
+            "stagnation_termination_count": len(
+                self.stagnation_events),
+            "core_count_history": self._core_count_history,
+            "probe_kind_adjudication_nplus1":
+                PROBE_KIND_ADJUDICATION_NPLUS1,
             "truncated_split_exhaustions":
                 self.truncated_split_exhaustions,
             "truncated_split_exhaustion_count": len(
