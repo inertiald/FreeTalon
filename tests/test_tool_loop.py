@@ -2816,5 +2816,156 @@ class ToolLoopRoundGTest(unittest.TestCase):
         self.assertEqual(len(notes), 1)
 
 
+class ToolLoopRoundHTest(unittest.TestCase):
+    """Round H mechanics (Round G report 2026-12-25, sections
+    4.1/5): G5 probe-runner strictness and G2 widened
+    (construction-mismatch note + forced re-probe covering BOTH
+    the server factory and the store constructor).
+
+    Fail-before (at e1b745b): the store runner's construct()
+    caught TypeError and retried without now_fn=, so run 96's
+    renamed-clock store scored store-probe 14/16 while the
+    scorer zeroed it; construction failures carried no named
+    mismatch and armed no re-probe (Round G priced fraction
+    followed by a machinery re-probe at 0/2). Pass-after: the
+    same store produces a named constructor-mismatch failure
+    with zero probes passed, and a construction failure arms a
+    forced re-probe on the next edit to the implicated file
+    even when a G1 one-shot trigger is already spent.
+    """
+
+    GOAL = (
+        "Build the log stream service per SPEC.md: "
+        "freetalon/logstream/store.py providing LogStreamStore and "
+        "freetalon/logstream/server.py providing make_server."
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self, store_source=None, server_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER if server_source is None
+            else server_source)
+
+    # -- G5: store runner strictness ---------------------------
+
+    def test_g5_store_probe_named_failure_on_clock_rename(self):
+        renamed = _LOGSTREAM_STORE.replace("now_fn", "clock")
+        self._write_impl(store_source=renamed)
+        runner = self._runner([])
+        text = runner._tool_store_probe()
+        self.assertEqual(runner._store_probe_last_passed, 0)
+        self.assertEqual(runner._store_probe_last_failed, 16)
+        self.assertIn("constructor mismatch", text)
+        self.assertIn("now_fn", text)
+        outcomes = {o["id"]: o for o in runner._store_probe_last_outcomes}
+        self.assertEqual(outcomes["S6"]["outcome"], "fail")
+        self.assertIn("constructor mismatch", outcomes["S6"]["detail"])
+
+    def test_g5_wire_probe_names_constructor_mismatch(self):
+        bad_server = _LOGSTREAM_SERVER.replace(
+            'def make_server(store, host="127.0.0.1", port=0):',
+            'def make_server(store, token, host="127.0.0.1", port=0):')
+        self.assertNotEqual(bad_server, _LOGSTREAM_SERVER)
+        self._write_impl(server_source=bad_server)
+        runner = self._runner([])
+        text = runner._tool_probe({})
+        self.assertFalse(runner._probe_construction.get("ok"))
+        self.assertEqual(
+            runner._probe_construction.get("failure"),
+            "constructor_mismatch")
+        self.assertIn("token", runner._probe_construction["error"])
+        self.assertIn("construction-mismatch", text)
+        self.assertIn("token", text)
+
+    # -- G2 widened: forced re-probe, server direction ---------
+
+    def test_g2_wire_reprobe_after_one_shot_spent(self):
+        bad_server = _LOGSTREAM_SERVER.replace(
+            'def make_server(store, host="127.0.0.1", port=0):',
+            'def make_server(store, token, host="127.0.0.1", port=0):')
+        self._write_impl(server_source=bad_server)
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/logstream/extra.py",
+                "content": "X = 1\n"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest discover -s tests"]})]},
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/logstream/server.py",
+                "content": _LOGSTREAM_SERVER})]},
+            {"content": "", "tool_calls": [_call("give_up",
+                                                 {"reason": "done"})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        # first_test spent its one-shot AND found the failure;
+        # the forced re-probe still fired on the server.py edit.
+        self.assertEqual(s["probe_auto_triggers"][0], "first_test")
+        self.assertIn("construction_repair_reprobe",
+                      s["probe_auto_triggers"])
+        self.assertGreaterEqual(s["construction_failure_count"], 1)
+        wire_failures = [
+            f for f in s["construction_failures"]
+            if f["source"] == "wire"]
+        self.assertTrue(wire_failures)
+        self.assertIn("token", wire_failures[0]["mismatch"] or "")
+        self.assertEqual(s["construction_reprobes"], 1)
+
+    # -- G2 widened: forced re-probe, store direction ----------
+
+    def test_g2_store_reprobe_and_mismatch_note(self):
+        renamed = _LOGSTREAM_STORE.replace("now_fn", "clock")
+        self._write_impl(store_source=renamed)
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/logstream/extra.py",
+                "content": "X = 1\n"})]},
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["python3 -m unittest discover -s tests"]})]},
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/logstream/store.py",
+                "content": _LOGSTREAM_STORE})]},
+            {"content": "", "tool_calls": [_call("give_up",
+                                                 {"reason": "done"})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertIn("construction_repair_reprobe",
+                      s["probe_auto_triggers"])
+        store_failures = [
+            f for f in s["construction_failures"]
+            if f["source"] == "store"]
+        self.assertTrue(store_failures)
+        self.assertIn("now_fn", store_failures[0]["mismatch"] or "")
+        self.assertEqual(s["construction_reprobes"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()
