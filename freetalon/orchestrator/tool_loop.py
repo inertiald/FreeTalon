@@ -93,10 +93,21 @@ Rules:
   name from the filesystem instead of retrying the same command.
   The grading tests are not in this worktree; do not search for
   them. Verify against the specification by writing and running
-  your own tests.
+  your own tests. python3 on PATH is the project interpreter with
+  dependencies installed; run your tests with it, e.g.
+  python3 -m unittest <module>.
+- Before submitting, re-read the specification's exact wire
+  formats -- routes, request body shapes, content types, status
+  codes, response fields -- and make your own tests exercise each
+  named surface through the real interface in the literal format
+  the specification pins, not a shape you invent. A test that
+  passes against your own invented envelope proves nothing.
 - Repeating an identical command without editing a file in between
   is refused by the machinery, as is prolonged exploration after
-  your first write. The productive cycle is edit, test, edit.
+  your first write. Test re-runs are also bounded: after several
+  test executions with no edit between them, or repeated identical
+  test results, further test commands are refused until you edit
+  a file or submit. The productive cycle is edit, test, edit.
 - Keep commands non-interactive and inside the worktree. No network,
   no package installs, no sudo.
 - Do not restate the specification back. Act.
@@ -225,10 +236,19 @@ class ToolLoopConfig:
     # Revision-behavior machinery (rotation 50-53 evidence): after the
     # first write, a no-write streak first nudges, then refuses
     # non-test exploration commands; the endgame turn applies the
-    # same refusal regardless of streak. Test commands always run.
+    # same refusal regardless of streak.
     streak_nudge_turns: int = 8
     streak_refuse_turns: int = 14
     endgame_turn: int = 50
+    # Test-channel bounds (rotation 54-57 evidence): exploration
+    # refusal routed runs 54/57 into test re-runs instead -- 22 and
+    # 15 test executions in one no-write streak, run 54 returning
+    # byte-identical results turns 50-60, neither submitting.
+    # Healthy submit runs (55/56) used at most 4 test executions
+    # per streak. Cap the streak and refuse on a result plateau;
+    # any write/edit re-arms both.
+    test_streak_cap: int = 6
+    test_plateau_repeats: int = 3
 
 
 @dataclass
@@ -378,6 +398,11 @@ class ToolLoopRunner:
         self._streak_nudged_episodes: set[int] = set()
         self._endgame_nudged: bool = False
         self._max_no_write_streak: int = 0
+        # Test-channel state (rotation 54-57): test executions and
+        # their result hashes since the last write/edit.
+        self._tests_since_write: int = 0
+        self._max_tests_since_write: int = 0
+        self._test_result_hashes: list[str] = []
         self._activity: list[str] = []
         self._files_read: dict[str, str] = {}
         self._files_written: dict[str, dict[str, Any]] = {}
@@ -757,6 +782,8 @@ class ToolLoopRunner:
             self.first_write_turn = self.turn
         self._last_write_turn = self.turn
         self._write_since_run = True
+        self._tests_since_write = 0
+        self._test_result_hashes = []
 
     def _tool_write(self, args: dict[str, Any]) -> str:
         raw = str(args.get("path", ""))
@@ -872,11 +899,47 @@ class ToolLoopRunner:
                 "(edit_file/write_file), run a different check, or call "
                 "submit_and_exit / give_up.]",
             )
+        # Test-channel refusals (rotation 54-57): with exploration
+        # closed, runs 54/57 burned their streaks on test re-runs
+        # instead -- 22/15 executions, run 54 byte-identical results
+        # turns 50-60, no edit, no submit. A result plateau (last N
+        # test results identical) or the per-streak test cap refuses
+        # further test commands until a write/edit or submission.
+        # Plateau is checked first: it is the more specific signal.
+        if any(_TEST_COMMAND_RE.search(c) for c in commands):
+            hashes = self._test_result_hashes
+            repeats = self.config.test_plateau_repeats
+            if (
+                repeats > 0
+                and len(hashes) >= repeats
+                and len(set(hashes[-repeats:])) == 1
+            ):
+                return self._refuse(
+                    "test_plateau",
+                    f"[refused by machinery: the last {repeats} test "
+                    "executions returned identical results and no file "
+                    "has been edited since. Re-running tests cannot "
+                    "change the outcome. Edit a file (edit_file/"
+                    "write_file) to fix what the results show, or call "
+                    "submit_and_exit -- submitting with partial checks "
+                    "passing beats exhausting the turn budget.]",
+                )
+            if self._tests_since_write >= self.config.test_streak_cap:
+                return self._refuse(
+                    "test_streak",
+                    "[refused by machinery: "
+                    f"{self._tests_since_write} test executions since "
+                    "your last edit, with no file changed between "
+                    "them. The results you have are the information "
+                    "available; convert them into an edit_file/"
+                    "write_file change, or call submit_and_exit -- "
+                    "submitting with partial checks passing beats "
+                    "exhausting the turn budget.]",
+                )
         # Exploration refusal: after a long no-write streak (run 50:
         # ~26 turns paging unrelated source via sed/grep after its
         # last write) or in the endgame, non-test commands are
-        # refused. Test commands always run; the productive cycle
-        # is edit, test, edit.
+        # refused. The productive cycle is edit, test, edit.
         streak = self._no_write_streak()
         exploration_locked = (
             streak is not None and streak >= self.config.streak_refuse_turns
@@ -909,6 +972,13 @@ class ToolLoopRunner:
         env = dict(os.environ)
         env["PYTHONPATH"] = str(self.worktree) + os.pathsep + env.get("PYTHONPATH", "")
         env["PYTHONDONTWRITEBYTECODE"] = "1"
+        # Commands inherit the harness interpreter: rotation 54-57
+        # runs each burned 4-8 turns discovering that system python3
+        # lacks project dependencies and hunting for a venv. Putting
+        # the harness interpreter's directory first on PATH makes
+        # python3 -m pytest just work, in any deployment.
+        interpreter_dir = str(Path(sys.executable).resolve().parent)
+        env["PATH"] = interpreter_dir + os.pathsep + env.get("PATH", "")
         for command in commands:
             command = str(command)
             denied = next(
@@ -920,8 +990,13 @@ class ToolLoopRunner:
                 )
                 exit_codes.append(126)
                 continue
-            if _TEST_COMMAND_RE.search(command):
+            is_test = bool(_TEST_COMMAND_RE.search(command))
+            if is_test:
                 self.test_executions += 1
+                self._tests_since_write += 1
+                self._max_tests_since_write = max(
+                    self._max_tests_since_write, self._tests_since_write
+                )
             for dotted in _command_modules(command):
                 if not self._module_exists(dotted):
                     self.invented_module_events.append(
@@ -950,6 +1025,15 @@ class ToolLoopRunner:
                 code = 124
             if "ModuleNotFoundError" in body or "No module named" in body:
                 self._trace("module_not_found_observed", command=command)
+            if is_test:
+                # Plateau signal: result body + exit code, excluding
+                # the echoed command line so flag variants of the
+                # same run still compare equal.
+                self._test_result_hashes.append(
+                    hashlib.sha256(
+                        f"{code}\n{body}".encode("utf-8", "replace")
+                    ).hexdigest()
+                )
             if code != 0:
                 self._failed_command_counts[command] += 1
             exit_codes.append(code)
@@ -1197,6 +1281,7 @@ class ToolLoopRunner:
             "edit_file_uses": self.tool_histogram.get("edit_file", 0),
             "last_write_turn": self._last_write_turn,
             "max_no_write_streak": self._max_no_write_streak,
+            "max_tests_since_write": self._max_tests_since_write,
             "files_read": sorted(self._files_read),
             "files_written": self._files_written,
             "wall_seconds": round(time.time() - self._started, 1),

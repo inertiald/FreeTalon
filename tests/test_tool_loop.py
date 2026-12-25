@@ -336,6 +336,88 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self.assertIn("grading tests are not in this worktree",
                       SYSTEM_PROMPT)
 
+    def _thing_and_test(self):
+        (self.root / "tests").mkdir(exist_ok=True)
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "tests" / "test_thing.py").write_text(
+            "import unittest\n\nclass T(unittest.TestCase):\n"
+            "    def test_ok(self):\n        self.assertTrue(True)\n")
+
+    def test_test_streak_cap_refuses_until_edit(self):
+        # Run 57: 15 test executions in one no-write streak, no
+        # submit. Cap at 3 (test config); an edit re-arms.
+        self._thing_and_test()
+        run = lambda tail: {"content": "", "tool_calls": [_call(
+            "run_commands", {"commands": [
+                f"python3 -m unittest tests.test_thing 2>&1 | tail -{tail}"]})]}
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            run(3), run(4), run(5),
+            run(6),  # 4th test execution in the streak: refused
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/thing.py",
+                "old_text": "x = 1", "new_text": "x = 2"})]},
+            run(3),  # re-armed by the edit
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        result = self._runner(turns, config=ToolLoopConfig(
+            test_streak_cap=3, test_plateau_repeats=10_000,
+            streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+            endgame_turn=10_000)).run()
+        s = result.summary
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["test_streak"])
+        self.assertEqual(s["test_executions"], 4)
+        self.assertEqual(s["max_tests_since_write"], 3)
+        self.assertEqual(result.model_terminal, "submit")
+
+    def test_test_plateau_refusal(self):
+        # Run 54: byte-identical test results turns 50-60 via flag
+        # variants. Three identical results refuse the next test
+        # command until an edit; command text is excluded from the
+        # comparison so variants still plateau.
+        self._thing_and_test()
+        run = lambda pat: {"content": "", "tool_calls": [_call(
+            "run_commands", {"commands": [
+                "python3 -m unittest tests.test_thing 2>&1 "
+                f"| grep {pat}"]})]}
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            run("OK"), run("-E OK"), run("'^OK'"),
+            run("-c OK"),  # plateau: refused before executing
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/thing.py",
+                "old_text": "x = 1", "new_text": "x = 2"})]},
+            run("OK"),
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        result = self._runner(turns, config=ToolLoopConfig(
+            test_streak_cap=10_000, test_plateau_repeats=3,
+            streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+            endgame_turn=10_000)).run()
+        s = result.summary
+        self.assertEqual([r["kind"] for r in s["refusals"]],
+                         ["test_plateau"])
+        self.assertEqual(s["test_executions"], 4)
+        self.assertEqual(result.model_terminal, "submit")
+
+    def test_harness_interpreter_on_path_and_wire_prompt(self):
+        # Rotation 54-57 runs burned turns discovering system
+        # python3 lacks project dependencies. Commands inherit the
+        # harness interpreter via PATH.
+        import sys
+        runner = self._runner([])
+        out, codes = runner._tool_run({"commands": [
+            "python3 -c 'import sys; print(sys.executable)'"]})
+        self.assertEqual(codes, [0])
+        self.assertIn(str(Path(sys.executable).resolve().parent), out)
+        self.assertIn("literal format", SYSTEM_PROMPT)
+        self.assertIn("project interpreter", SYSTEM_PROMPT)
+
     def test_turn_budget_terminal(self):
         turns = [
             {"content": "", "tool_calls": [_call("search_codebase", {"pattern": f"p{i}"})]}
