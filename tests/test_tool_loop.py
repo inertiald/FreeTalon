@@ -1996,6 +1996,16 @@ def make_server(store, host="127.0.0.1", port=0):
 '''
 
 _WIDGET_SERVER_CORRECT = _WIDGET_SERVER_HEAD + '''\
+        def _wrong_method(self):
+            if self.path in ("/health", "/stats", "/widgets") or \
+                    self.path.startswith("/widgets/"):
+                self._send(405, {"error": "method not allowed"})
+            else:
+                self._send(404, {"error": "not found"})
+
+        do_DELETE = _wrong_method
+        do_PUT = _wrong_method
+
         def do_GET(self):
             if self.path == "/health":
                 self._send(200, {"status": "ok", "count": store.count()})
@@ -3667,6 +3677,316 @@ class ToolLoopRoundKTest(unittest.TestCase):
         # A sub-1000B figure is never recorded as the size estimate
         # of a truncated write_file call (J: 103B claimed).
         self.assertTrue(estimate is None or estimate >= 1000)
+
+
+_LOGSTREAM_SPEC_L = _LOGSTREAM_SPEC + (
+    "`GET /stats` accepts one query parameter, `source`; any other "
+    "query parameter is ignored.\n"
+)
+
+_LOGSTREAM_SERVER_CORRECTED = '''\\
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, status, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _not_allowed(self):
+            if urlparse(self.path).path in (
+                    "/health", "/ingest", "/stats"):
+                self._send(405, {"error": "method not allowed"})
+            else:
+                self._send(404, {"error": "not found"})
+
+        do_DELETE = _not_allowed
+        do_PUT = _not_allowed
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            if parsed.path == "/health":
+                self._send(200, {"status": "ok",
+                                 "count": store.stats()["count"]})
+            elif parsed.path == "/stats":
+                source = parse_qs(parsed.query).get(
+                    "source", [None])[0]
+                self._send(200, store.stats(source=source))
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if urlparse(self.path).path != "/ingest":
+                self._send(405, {"error": "method not allowed"})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 65536:
+                self._send(413, {"error": "too large"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            try:
+                body = json.loads(raw.decode())
+                view = store.ingest(body["record"])
+            except Exception:
+                self._send(400, {"error": "invalid record"})
+                return
+            self._send(201, view)
+
+    return ThreadingHTTPServer((host, port), Handler)
+'''
+
+
+class ToolLoopRoundLTest(unittest.TestCase):
+    """Round L mechanics (Round K report 2026-12-25, section 7):
+    L1 closed-method-set + stats-query probe closure, L2
+    machinery-forced confirmation probe, L3 post-budget final
+    probe, L4 retry-size rider.
+
+    Fail-before (at e1a1242, measured in K): the wire battery
+    never sent a non-GET/POST verb (scorer unknown-route failed
+    4/4 while P15-P22 read 8/8) and never exercised /stats?source=
+    over HTTP (scorer failed 2/4 while P2 read 4/4); arm->submit
+    latency was 14/7/never turns; budget runs carried probe
+    states up to 20 turns stale; run 112 attempt 1 recorded basis
+    "retry_request" with the retry payload size null.
+    """
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_L)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _trace(self, runner):
+        return [json.loads(line) for line in
+                Path(self._tmp.name + "-trace", "trace.jsonl")
+                .read_text().splitlines()]
+
+    def _write_impl(self, server_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(_LOGSTREAM_STORE)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER if server_source is None
+            else server_source)
+
+    def _plan(self, runner):
+        return tool_loop._compile_probes(
+            runner._spec_sources(), runner._contract_clauses())
+
+    # -- L1: probe closure ---------------------------------------
+
+    def test_l1_compiler_adds_closed_set_and_stats_query_probes(self):
+        runner = self._runner([])
+        plan = self._plan(runner)
+        probes = {(p["kind"], p["method"], p["path"]): p
+                  for p in plan["probes"]}
+        delete_health = probes[("wrong_method_closed_set",
+                                "DELETE", "/health")]
+        self.assertEqual(delete_health["expect_status"], 405)
+        self.assertEqual(delete_health["template"],
+                         {"error": "method not allowed"})
+        put_stats = probes[("wrong_method_closed_set",
+                            "PUT", "/stats")]
+        self.assertEqual(put_stats["expect_status"], 405)
+        unknown = probes[("unknown_route_closed_set", "DELETE",
+                          tool_loop._PROBE_UNKNOWN_PATH)]
+        self.assertEqual(unknown["expect_status"], 404)
+        self.assertEqual(unknown["template"], {"error": "not found"})
+        filtered = probes[("query_filter", "GET",
+                           "/stats?source=probe")]
+        self.assertEqual(filtered["expect_values"],
+                         {"count": 1, "source": "probe"})
+        ignored = probes[("query_unknown_ignored", "GET",
+                          "/stats?__contract_probe_unknown_param__=1")]
+        self.assertEqual(ignored["expect_values"],
+                         {"count": 1, "source": None})
+
+    def test_l1_new_probes_fail_on_k_buggy_server_pass_on_corrected(self):
+        runner = self._runner([])
+        plan = self._plan(runner)
+        new_ids = [p["id"] for p in plan["probes"] if p["kind"] in (
+            "wrong_method_closed_set", "unknown_route_closed_set",
+            "query_filter", "query_unknown_ignored")]
+        self.assertEqual(len(new_ids), 5)
+        # The K fixture server has no do_DELETE/do_PUT and drops
+        # the /stats query string: every new probe must fail.
+        self._write_impl()
+        runner._tool_probe({})
+        outcomes = {o["id"]: o["outcome"]
+                    for o in runner._probe_last_outcomes}
+        for pid in new_ids:
+            self.assertEqual(outcomes[pid], "fail", pid)
+        # The corrected server passes the whole new set.
+        self._write_impl(server_source=_LOGSTREAM_SERVER_CORRECTED)
+        runner._tool_probe({})
+        outcomes = {o["id"]: o["outcome"]
+                    for o in runner._probe_last_outcomes}
+        for pid in new_ids:
+            self.assertEqual(outcomes[pid], "pass", pid)
+
+    def test_l1_threshold_counts_new_probes_in_wire_total(self):
+        runner = self._runner([])
+        runner._tests_since_write = 1
+        runner._store_probe_last_passed = 16
+        runner._store_probe_last_failed = 0
+        # 27/28: within one of the L battery -- arms.
+        runner._probe_last_passed, runner._probe_last_failed = 27, 1
+        self.assertIsNotNone(runner._post_probe_hook("auto"))
+        # 26/28: two short of the full battery -- no arm.
+        runner2 = self._runner([])
+        runner2._tests_since_write = 1
+        runner2._store_probe_last_passed = 16
+        runner2._store_probe_last_failed = 0
+        runner2._probe_last_passed, runner2._probe_last_failed = 26, 2
+        self.assertIsNone(runner2._post_probe_hook("auto"))
+        self.assertEqual(runner2.submit_point_events, [])
+
+    # -- L2: confirmation probe ----------------------------------
+
+    def _stamp(self, runner, passed=22, failed=1):
+        runner._tests_since_write = 1
+        runner._probe_last_passed = passed
+        runner._probe_last_failed = failed
+        runner._store_probe_last_passed = 16
+        runner._store_probe_last_failed = 0
+
+    def test_l2_arming_schedules_confirmation_and_drop_disarms(self):
+        runner = self._runner([])
+        self._stamp(runner)
+        self.assertIsNotNone(runner._post_probe_hook("model"))
+        self.assertTrue(runner._submit_confirmation_pending)
+        self.assertEqual(runner.submit_confirmation_scheduled, 1)
+        # A drop below threshold before the confirmation disarms.
+        self._stamp(runner, passed=10, failed=13)
+        self.assertIsNone(runner._post_probe_hook("auto"))
+        self.assertFalse(runner._submit_confirmation_pending)
+
+    def test_l2_confirmation_probe_submits_next_turn(self):
+        self._write_impl(
+            server_source=_LOGSTREAM_SERVER_CORRECTED)
+        runner = self._runner([])
+
+        def confirming_auto_probe(trigger):
+            self.assertEqual(trigger, "submit_confirmation")
+            return runner._post_probe_hook("auto") or ""
+
+        runner._auto_probe = confirming_auto_probe
+
+        def chat(messages, tools, settings):
+            if not runner.submit_point_events:
+                self._stamp(runner)
+                runner._post_probe_hook("model")
+                return {"content": "", "tool_calls": [
+                    _call("read_files", {"paths": ["SPEC.md"]})]}
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "should not reach"})]}
+
+        runner.chat_fn = chat
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(result.summary["machinery_submit_count"], 1)
+        self.assertEqual(
+            result.summary["submit_confirmation_probe_count"], 1)
+        event = runner.machinery_submits[0]
+        self.assertLessEqual(
+            event["turn"] - event["armed_turn"], 2)
+
+    # -- L3: post-budget final probe ------------------------------
+
+    def test_l3_budget_run_records_fresh_post_budget_probe(self):
+        self._write_impl(
+            server_source=_LOGSTREAM_SERVER_CORRECTED)
+        turns = [
+            {"content": "", "tool_calls": [
+                _call("read_files", {"paths": ["SPEC.md"]})]},
+            {"content": "", "tool_calls": [
+                _call("read_files", {"paths": ["SPEC.md"]})]},
+        ]
+        runner = self._runner(
+            turns, config=ToolLoopConfig(max_turns=2))
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "budget")
+        final = result.summary["final_probe_state"]
+        self.assertIsNotNone(final)
+        self.assertEqual(final["label"], "post_budget")
+        self.assertFalse(final["counted_toward_submit"])
+        self.assertEqual(final["turn"], 2)
+        self.assertEqual(result.summary["final_probe_turn"], 2)
+        # The post-budget battery never submits.
+        self.assertEqual(result.summary["machinery_submit_count"], 0)
+        events = [e for e in self._trace(runner)
+                  if e["event"] == "final_probe_post_budget"]
+        self.assertEqual(len(events), 1)
+
+    # -- L4: retry size rider --------------------------------------
+
+    def test_l4_every_attempt_stamped_or_no_call_basis(self):
+        calls = {"n": 0}
+        retry_args = {"path": "freetalon/logstream/extra.py",
+                      "content": "X = 1\n"}
+
+        def flaky(messages, tools, settings):
+            calls["n"] += 1
+            if calls["n"] <= 2:
+                raise Exception(
+                    ToolLoopRoundKTest.TRUNCATED_ESCAPED)
+            if calls["n"] == 3:
+                return {"content": "", "tool_calls": [
+                    _call("write_file", retry_args)]}
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "done"})]}
+
+        runner = self._runner([], chat_fn=flaky)
+        result = runner.run()
+        self.assertNotEqual(result.model_terminal, "error")
+        retries = [e for e in self._trace(runner)
+                   if e["event"] == "transport_retry"]
+        self.assertEqual(len(retries), 2)
+        first, second = retries
+        self.assertEqual(first["attempt"], 1)
+        self.assertIsNone(first["retry_call_argument_size"])
+        self.assertIsNone(first["failed_call_argument_size_estimate"])
+        self.assertEqual(first["size_basis"], "no_call_returned")
+        self.assertEqual(second["attempt"], 2)
+        self.assertEqual(
+            second["retry_call_argument_size"],
+            len(json.dumps(retry_args, default=str)))
+        self.assertIn(second["size_basis"], (
+            "retry_payload",
+            "retry_payload_below_write_file_truncation_minimum"))
+        for event in retries:
+            self.assertTrue(
+                event["retry_call_argument_size"] is not None
+                or event["size_basis"] == "no_call_returned")
 
 if __name__ == "__main__":
     unittest.main()
