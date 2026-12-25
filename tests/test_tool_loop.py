@@ -1926,5 +1926,424 @@ class ToolLoopRoundDTest(unittest.TestCase):
             s["coverage_final_submit"], "held_not_confirmed")
 
 
+_WIDGET_STORE = '''\
+import json
+from pathlib import Path
+
+
+class WidgetStore:
+    def __init__(self, path):
+        self.path = Path(path)
+        self.records = []
+        if self.path.exists():
+            self.records = json.loads(self.path.read_text())
+
+    def add(self, record):
+        view = {
+            "id": len(self.records) + 1,
+            "name": record["name"],
+            "size": float(record["size"]),
+            "kind": record["kind"],
+        }
+        self.records.append(view)
+        self.path.write_text(json.dumps(self.records))
+        return view
+
+    def count(self):
+        return len(self.records)
+'''
+
+_WIDGET_SERVER_HEAD = '''\
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _send(self, status, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _body(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b""
+            if length > 1024:
+                self._send(413, {"error": "too large"})
+                return None
+            try:
+                return json.loads(raw.decode() or "null")
+            except ValueError:
+                self._send(400, {"error": "bad json"})
+                return None
+
+'''
+
+_WIDGET_SERVER_CORRECT = _WIDGET_SERVER_HEAD + '''\
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"status": "ok", "count": store.count()})
+            elif self.path == "/stats":
+                self._send(200, {"count": store.count(),
+                                 "total_size": 0.0, "first_name": None})
+            elif self.path == "/widgets":
+                self._send(405, {"error": "method not allowed"})
+            elif self.path.startswith("/widgets/"):
+                ident = self.path[len("/widgets/"):]
+                if not ident.isdigit():
+                    self._send(400, {"error": "bad id"})
+                else:
+                    self._send(200, {"id": int(ident), "name": "probe",
+                                     "size": 0.0, "kind": "SMALL"})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.path == "/widgets":
+                body = self._body()
+                if body is None:
+                    return
+                if not isinstance(body, dict) or "record" not in body:
+                    self._send(400, {"error": "invalid record"})
+                    return
+                record = body["record"]
+                if not isinstance(record, dict) or not record.get("name"):
+                    self._send(400, {"error": "invalid record"})
+                    return
+                self._send(201, store.add(record))
+            elif self.path in ("/health", "/stats") or \\
+                    self.path.startswith("/widgets/"):
+                self._send(405, {"error": "method not allowed"})
+            else:
+                self._send(404, {"error": "not found"})
+
+    return ThreadingHTTPServer((host, port), Handler)
+'''
+
+# The run-88 disease, transplanted: an invented {"ok": ...}
+# envelope on /health, a miscapitalized 404 body, and a 200
+# where the contract pins 201 -- while the store underneath is
+# fine. Self-written tests written against this server pass;
+# machinery probes must not.
+_WIDGET_SERVER_BUGGY = _WIDGET_SERVER_HEAD + '''\
+        def do_GET(self):
+            if self.path == "/health":
+                self._send(200, {"ok": True, "status": "ready"})
+            elif self.path == "/stats":
+                self._send(200, {"count": store.count(),
+                                 "total_size": 0.0, "first_name": None})
+            elif self.path == "/widgets":
+                self._send(405, {"error": "method not allowed"})
+            elif self.path.startswith("/widgets/"):
+                ident = self.path[len("/widgets/"):]
+                if not ident.isdigit():
+                    self._send(400, {"error": "bad id"})
+                else:
+                    self._send(200, {"id": int(ident), "name": "probe",
+                                     "size": 0.0, "kind": "SMALL"})
+            else:
+                self._send(404, {"error": "Not Found"})
+
+        def do_POST(self):
+            if self.path == "/widgets":
+                body = self._body()
+                if body is None:
+                    return
+                if not isinstance(body, dict) or "record" not in body:
+                    self._send(400, {"error": "invalid record"})
+                    return
+                record = body["record"]
+                if not isinstance(record, dict) or not record.get("name"):
+                    self._send(400, {"error": "invalid record"})
+                    return
+                self._send(200, store.add(record))
+            elif self.path in ("/health", "/stats") or \\
+                    self.path.startswith("/widgets/"):
+                self._send(405, {"error": "method not allowed"})
+            else:
+                self._send(404, {"error": "Not Found"})
+
+    return ThreadingHTTPServer((host, port), Handler)
+'''
+
+
+class ToolLoopRoundFTest(unittest.TestCase):
+    """Round F mechanics (rotations 82-89 evidence): machinery-
+    executed contract probes.
+
+    The wall, from runs 83/88: the coverage hold asks the model
+    to CLAIM coverage and the claim is written from the same
+    reading as the code -- own tests 20/20 and 18/18 green
+    against scorers at 4/22 and 13/22, every miss in the HTTP
+    layer (invented envelopes, wrong error bodies, a 400 where
+    413 is pinned). Pass-after: probe_contract compiles the
+    spec's pinned requests and expectations itself, constructs
+    the implementation fresh in a subprocess, executes real
+    HTTP, and returns per-clause actual-vs-expected detail.
+    CPU-only, stub transport, like the classes above; the probe
+    subprocess runs the fixture implementation for real.
+    """
+
+    SPEC = (
+        "# Widget service -- module contract\n"
+        "\n"
+        "## Records\n"
+        "\n"
+        "A record is a JSON object with exactly these keys:\n"
+        "\n"
+        "| field | required | rule |\n"
+        "|-------|----------|------|\n"
+        "| `name` | yes | string, non-empty |\n"
+        "| `size` | yes | an int or float (not a bool), >= 0 |\n"
+        "| `kind` | yes | exactly one of the kind strings below |\n"
+        "\n"
+        "Kind vocabulary (exact strings): `SMALL`, `MEDIUM`, `LARGE`.\n"
+        "\n"
+        "## Public view\n"
+        "\n"
+        "| field | type | notes |\n"
+        "|-------|------|-------|\n"
+        "| `id` | int | sequence number |\n"
+        "| `name` | str | as stored |\n"
+        "| `size` | float | as stored |\n"
+        "| `kind` | str | one of the kinds |\n"
+        "\n"
+        "## Aggregate shape (`stats`)\n"
+        "\n"
+        "```json\n"
+        '{"count": 0, "total_size": 0.0, "first_name": null}\n'
+        "```\n"
+        "\n"
+        "## HTTP API\n"
+        "\n"
+        "Stdlib http.server. Request bodies are capped at 1024 "
+        "bytes (`413` above that); unparseable JSON is `400`. "
+        "Responses are JSON.\n"
+        "\n"
+        "| route | success | errors |\n"
+        "|-------|---------|--------|\n"
+        '| `GET /health` | `200` `{"status": "ok", "count": <int>}` | |\n'
+        "| `POST /widgets` | `201` -> public view | `400` invalid record |\n"
+        "| `GET /stats` | `200` -> the aggregate | |\n"
+        "| `GET /widgets/<id>` | `200` -> public view | `400` id not a number |\n"
+        "\n"
+        "`POST /widgets` takes `{\"record\": {...}}`. A `400` from "
+        "`POST /widgets` carries `{\"error\": \"invalid record\"}`.\n"
+        "\n"
+        "Unknown routes -> `404 {\"error\": \"not found\"}`. A known "
+        "path with the wrong method -> `405 {\"error\": \"method "
+        "not allowed\"}`.\n"
+    )
+
+    GOAL = (
+        "Build the widget service per SPEC.md: "
+        "freetalon/widgets/store.py providing WidgetStore and "
+        "freetalon/widgets/server.py providing make_server."
+    )
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "widgets"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(self.SPEC)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self, server_source):
+        package = self.root / "freetalon" / "widgets"
+        (package / "store.py").write_text(_WIDGET_STORE)
+        (package / "server.py").write_text(server_source)
+
+    def _clause_ids(self):
+        probe = self._runner([])
+        return [c["id"] for c in probe._contract_clauses()]
+
+    def _mapping(self, ids):
+        return "; ".join(
+            f"{cid}: tests/test_widgets.py::test_surface"
+            for cid in ids
+        )
+
+    def _probe_turns(self):
+        ids = self._clause_ids()
+        return [
+            {"content": "", "tool_calls": [_call("probe_contract", {})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit", {
+                "summary": self._mapping(ids)})]},
+        ], ids
+
+    def _probe_results(self, runner):
+        return [
+            m["content"] for m in runner.messages
+            if m.get("role") == "tool"
+            and m.get("tool_name") == "probe_contract"
+        ]
+
+    # -- the compiler: executable plan from spec text -----------
+
+    def test_probe_compiler_builds_executable_plan(self):
+        self._write_impl(_WIDGET_SERVER_CORRECT)
+        runner = self._runner([])
+        plan = tool_loop._compile_probes(
+            runner._spec_sources(), runner._contract_clauses())
+        self.assertEqual(
+            plan["record"],
+            {"name": "probe", "size": 0, "kind": "SMALL"})
+        probes = {(p["kind"], p["method"], p["path"]): p
+                  for p in plan["probes"]}
+        health = probes[("route_success", "GET", "/health")]
+        self.assertEqual(health["expect_status"], 200)
+        self.assertEqual(
+            health["template"],
+            {"status": "ok", "count": {"$probe": "int"}})
+        create = probes[("route_success", "POST", "/widgets")]
+        self.assertEqual(create["expect_status"], 201)
+        self.assertEqual(
+            create["body"],
+            {"kind": "json",
+             "data": {"record": {"name": "probe", "size": 0,
+                                 "kind": "SMALL"}}})
+        self.assertEqual(
+            create["expect_values"],
+            {"name": "probe", "size": 0, "kind": "SMALL"})
+        unknown = probes[("unknown_route", "GET",
+                          tool_loop._PROBE_UNKNOWN_PATH)]
+        self.assertEqual(unknown["expect_status"], 404)
+        self.assertEqual(unknown["template"], {"error": "not found"})
+        self.assertIn(("wrong_method", "POST", "/health"), probes)
+        self.assertIn(("wrong_method", "GET", "/widgets"), probes)
+        self.assertIn(("bad_json", "POST", "/widgets"), probes)
+        self.assertIn(("envelope_missing", "POST", "/widgets"), probes)
+        invalid = probes[("invalid_record", "POST", "/widgets")]
+        self.assertEqual(
+            invalid["template"], {"error": "invalid record"})
+        oversized = probes[("oversized_body", "POST", "/widgets")]
+        self.assertEqual(oversized["expect_status"], 413)
+        self.assertGreater(
+            len(oversized["body"]["data"].encode()), 1024)
+        self.assertIn(
+            ("param_invalid", "GET", "/widgets/abc"), probes)
+        target = runner._probe_target()
+        self.assertEqual(
+            target,
+            {"server_module": "freetalon.widgets.server",
+             "factory": "make_server",
+             "store_module": "freetalon.widgets.store",
+             "store_class": "WidgetStore"})
+
+    # -- execution: a correct implementation passes -------------
+
+    def test_probe_tool_all_pass_on_correct_impl(self):
+        self._write_impl(_WIDGET_SERVER_CORRECT)
+        turns, _ids = self._probe_turns()
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(s["probe_invocations"], 1)
+        self.assertGreaterEqual(s["probe_generated_count"], 10)
+        self.assertEqual(s["probe_last_failed"], 0)
+        self.assertEqual(
+            s["probe_last_passed"], s["probe_generated_count"])
+        self.assertTrue(s["probe_construction"]["ok"])
+        results = self._probe_results(runner)
+        self.assertEqual(len(results), 1)
+        self.assertIn("probes passed", results[0])
+        self.assertNotIn("FAIL ", results[0])
+        trace = [json.loads(line) for line in
+                 Path(self._tmp.name + "-trace", "trace.jsonl")
+                 .read_text().splitlines()]
+        events = [e["event"] for e in trace]
+        self.assertEqual(events.count("probe_run"), 1)
+
+    # -- execution: the invented-envelope disease is caught -----
+
+    def test_probe_tool_reports_wire_mismatches(self):
+        self._write_impl(_WIDGET_SERVER_BUGGY)
+        turns, _ids = self._probe_turns()
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertGreaterEqual(s["probe_last_failed"], 3)
+        results = self._probe_results(runner)
+        self.assertEqual(len(results), 1)
+        text = results[0]
+        # /health: invented envelope, wrong literal, missing key.
+        self.assertIn("'ready'", text)
+        self.assertIn("missing pinned key 'count'", text)
+        self.assertIn("key 'ok' is not in the pinned shape", text)
+        # 404 body: miscapitalized error string.
+        self.assertIn("'Not Found'", text)
+        # Ingest: 200 where the contract pins 201.
+        self.assertIn("status 200 != pinned 201", text)
+        outcomes = {
+            (o["kind"], o["method"], o["path"]): o["outcome"]
+            for o in s["probe_last_outcomes"]
+        }
+        self.assertEqual(
+            outcomes[("route_success", "GET", "/health")], "fail")
+        self.assertEqual(
+            outcomes[("route_success", "POST", "/widgets")], "fail")
+        self.assertEqual(
+            outcomes[("route_success", "GET", "/stats")], "pass")
+
+    # -- probes never count as a loop failure -------------------
+
+    def test_probe_outcomes_never_count_as_failures(self):
+        self._write_impl(_WIDGET_SERVER_BUGGY)
+        turns, _ids = self._probe_turns()
+        runner = self._runner(turns)
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(runner._consecutive_failures, 0)
+        self.assertEqual(result.summary["refusal_count"], 0)
+
+    # -- construction failure is reported, not fatal ------------
+
+    def test_probe_construction_failure_is_reported(self):
+        package = self.root / "freetalon" / "widgets"
+        (package / "store.py").write_text(_WIDGET_STORE)
+        (package / "server.py").write_text(
+            "raise RuntimeError('boom at import')\n")
+        turns = [
+            {"content": "", "tool_calls": [_call("probe_contract", {})]},
+            {"content": "", "tool_calls": [_call("give_up",
+                                                  {"reason": "no impl"})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "give_up")
+        self.assertEqual(s["probe_invocations"], 1)
+        self.assertFalse(s["probe_construction"]["ok"])
+        self.assertIn("boom", s["probe_construction"]["error"])
+        results = self._probe_results(runner)
+        self.assertIn("Construction FAILED", results[0])
+
+
 if __name__ == "__main__":
     unittest.main()

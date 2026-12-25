@@ -38,6 +38,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
@@ -88,8 +89,8 @@ CONVERSION_TOOLS = ("write_file", "edit_file", *TERMINAL_TOOLS)
 
 SYSTEM_PROMPT = """\
 You are a coding agent working inside a git worktree. You have tools:
-search_codebase, read_files, write_file, edit_file, run_commands, and
-the terminal tools submit_and_exit / give_up.
+search_codebase, read_files, write_file, edit_file, run_commands,
+probe_contract, and the terminal tools submit_and_exit / give_up.
 
 Rules:
 - Look before you write, but keep orientation bounded: read the
@@ -115,6 +116,14 @@ Rules:
   named surface through the real interface in the literal format
   the specification pins, not a shape you invent. A test that
   passes against your own invented envelope proves nothing.
+- probe_contract is machinery, not your tests: it constructs
+  your implementation fresh, executes the specification's pinned
+  HTTP requests against it, and reports per-clause actual vs
+  expected status and body shape. Run it after your own tests
+  pass and before you submit. If your tests are green and the
+  probes are red, your tests encode your reading of the spec --
+  fix the implementation until both are green. Probe results
+  are information, never a gate: submitting remains your call.
 - Repeating an identical command without editing a file in between
   is refused by the machinery, as is prolonged exploration after
   your first write. The same refusal applies to every tool: an
@@ -244,6 +253,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "probe_contract",
+            "description": "Machinery-executed contract probes: the machinery constructs your implementation fresh (spec-pinned store + server factory, ephemeral port), executes the specification's pinned HTTP requests against it, and reports per-clause PASS/FAIL with actual vs expected status and body shape. Not your tests -- the requests and expectations are derived from the specification by the machinery. Takes no arguments.",
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "submit_and_exit",
             "description": "Terminal: claim the goal is complete. The machinery scorer/judge decides the verdict.",
             "parameters": {
@@ -335,6 +356,11 @@ class ToolLoopConfig:
     # than this is a refusal in disguise (run 73's gate fired at
     # turn 59 of 60 and the run died on the re-read).
     submit_gate_deadline_turns: int = 5
+    # Round F (rotation 82-89 evidence): the probe subprocess --
+    # server construction plus the full probe set -- gets one
+    # bounded window per probe_contract call; a hang in model
+    # code under probe is a timeout outcome, never a stuck loop.
+    probe_timeout_seconds: float = 90.0
 
 
 @dataclass
@@ -838,6 +864,1135 @@ def _cap_head_tail(text: str, cap: int) -> str:
     )
 
 
+# ---------------------------------------------------------------------------
+# Contract probes (Round F, rotation 82-89 evidence)
+#
+# Rotations 82-89 priced the coverage hold: it asks the MODEL to
+# claim coverage, and the claim is written from the same reading
+# that produced the code -- run 83 cited 7 of 17 clauses and
+# submitted own-tests 20/20 against a scorer at 4/22; the
+# incumbent cited 0 of 4 holds. Across 41 runs and two models the
+# scorer's misses concentrate in the server/HTTP layer (server
+# 6/8/8/6 of 7-9 misses per run in 86-89) while the store layer
+# passes: invented response envelopes, wrong error bodies, a
+# missing route, a 400 where the contract pins 413. Every one of
+# those is visible only by EXECUTING the pinned requests against
+# the implementation -- which is machinery work, not model work.
+#
+# So the probe surface executes instead of asking. The compiler
+# below turns spec text into executable probes with the same
+# generic extraction family as the clause list (route rows,
+# status codes, body templates, field tables) -- no exam
+# specifics, no scorer knowledge: every expectation is a line
+# the spec itself pins. A standalone runner (a source string,
+# executed in a subprocess against the worktree) constructs the
+# implementation through the construction the spec/goal pins
+# (store class + server factory), serves it on an ephemeral
+# port, and issues real HTTP requests. Probes report; the model
+# decides; submit stays the model's call.
+# ---------------------------------------------------------------------------
+
+_PROBE_MARKER_KEY = "$probe"
+_PROBE_TOKEN_RE = re.compile(r"@@probe:(\w+)@@")
+_PROBE_UNKNOWN_PATH = "/__contract_probe_no_such_route__"
+
+
+def _probe_marker(kind: str) -> dict[str, str]:
+    return {_PROBE_MARKER_KEY: kind}
+
+
+def _template_from_snippet(snippet: str) -> Any | None:
+    """Lenient-parse a spec body snippet into a match template.
+
+    Specs write shapes like ``{"status": "ok", "count": <int>}``
+    or ``{"record": {...}}`` -- not valid JSON. Placeholders
+    become marker dicts: ``<int>`` an integer, ``<float>`` /
+    ``<number>`` a number, ``<str>`` / ``<string>`` a string, any
+    other ``<...>`` any value, ``{...}`` the synthesized record
+    (request side), ``"..."`` synthesized text. Bare placeholder
+    values in value position (``n``, ``str``, ``int``, ``float``,
+    ``bool``) map the same way. Returns None when the snippet
+    carries no object shape.
+    """
+    start = snippet.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    end = -1
+    in_str = False
+    escaped = False
+    for i in range(start, len(snippet)):
+        ch = snippet[i]
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    if end < 0:
+        return None
+    text = snippet[start : end + 1]
+
+    def _angle(match: re.Match) -> str:
+        inner = match.group(1).strip().lower()
+        if "int" in inner:
+            kind = "int"
+        elif "float" in inner or "number" in inner:
+            kind = "number"
+        elif "str" in inner:
+            kind = "str"
+        elif "bool" in inner:
+            kind = "bool"
+        else:
+            kind = "any"
+        return f'"@@probe:{kind}@@"'
+
+    text = re.sub(r"<([^<>]*)>", _angle, text)
+    text = text.replace("{...}", '"@@probe:record@@"')
+    text = re.sub(r'"\.\.\."', '"@@probe:text@@"', text)
+    bare_kinds = {
+        "n": "int",
+        "str": "str",
+        "int": "int",
+        "float": "number",
+        "bool": "bool",
+    }
+    text = re.sub(
+        r":\s*(n|str|int|float|bool)\s*([,}\]])",
+        lambda m: f': "@@probe:{bare_kinds[m.group(1)]}@@"{m.group(2)}',
+        text,
+    )
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return None
+
+    def _convert(node: Any) -> Any:
+        if isinstance(node, str):
+            match = _PROBE_TOKEN_RE.fullmatch(node)
+            if match:
+                return _probe_marker(match.group(1))
+            return node
+        if isinstance(node, dict):
+            return {k: _convert(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [_convert(v) for v in node]
+        return node
+
+    return _convert(parsed)
+
+
+def _short_value(value: Any) -> str:
+    if isinstance(value, str):
+        text = repr(value)
+    else:
+        text = json.dumps(value, default=str)
+    return text[:80]
+
+
+def _template_mismatches(
+    template: Any, actual: Any, path: str = "body"
+) -> list[str]:
+    """Actual-vs-expected detail lines for a response body
+    against a parsed spec template. Key sets are exact (an
+    invented envelope key fails), literal values must be equal,
+    typed placeholders check the JSON type. This is the check
+    the model's own tests never ran in rotations 49-89."""
+    out: list[str] = []
+    if isinstance(template, dict) and _PROBE_MARKER_KEY in template:
+        kind = template[_PROBE_MARKER_KEY]
+        if kind == "int":
+            if not (isinstance(actual, int) and not isinstance(actual, bool)):
+                out.append(
+                    f"{path}: expected an integer, got {_short_value(actual)}"
+                )
+        elif kind == "number":
+            if not (
+                isinstance(actual, (int, float))
+                and not isinstance(actual, bool)
+            ):
+                out.append(
+                    f"{path}: expected a number, got {_short_value(actual)}"
+                )
+        elif kind == "number_or_null":
+            if actual is not None and not (
+                isinstance(actual, (int, float))
+                and not isinstance(actual, bool)
+            ):
+                out.append(
+                    f"{path}: expected a number or null, got "
+                    f"{_short_value(actual)}"
+                )
+        elif kind == "str":
+            if not isinstance(actual, str):
+                out.append(
+                    f"{path}: expected a string, got {_short_value(actual)}"
+                )
+        elif kind == "bool":
+            if not isinstance(actual, bool):
+                out.append(
+                    f"{path}: expected a boolean, got {_short_value(actual)}"
+                )
+        # "any" / "record" / "text": no assertion.
+        return out
+    if isinstance(template, dict):
+        if not isinstance(actual, dict):
+            return [
+                f"{path}: expected a JSON object, got {_short_value(actual)}"
+            ]
+        for key in template:
+            if key not in actual:
+                out.append(f"{path}: missing pinned key {key!r}")
+        for key in actual:
+            if key not in template:
+                out.append(f"{path}: key {key!r} is not in the pinned shape")
+        for key, sub in template.items():
+            if key in actual:
+                out.extend(_template_mismatches(sub, actual[key], f"{path}.{key}"))
+        return out
+    if isinstance(template, list):
+        if not isinstance(actual, list):
+            return [
+                f"{path}: expected a JSON array, got {_short_value(actual)}"
+            ]
+        if template and actual:
+            for i, item in enumerate(actual[:8]):
+                out.extend(
+                    _template_mismatches(template[0], item, f"{path}[{i}]")[:2]
+                )
+        return out
+    if isinstance(template, bool) or isinstance(actual, bool):
+        if template is not actual:
+            out.append(f"{path}: {_short_value(actual)} != pinned {template!r}")
+    elif template != actual:
+        out.append(f"{path}: {_short_value(actual)} != pinned {template!r}")
+    return out
+
+
+def _table_cells(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def _is_separator_row(cells: list[str]) -> bool:
+    return all(set(c) <= set("-: ") and c for c in cells) and bool(cells)
+
+
+def _first_json_span(text: str) -> str | None:
+    """First backticked span carrying an object shape."""
+    for span in re.findall(r"`([^`]+)`", text):
+        if "{" in span:
+            return span
+    return None
+
+
+def _record_schema(
+    sources: list[tuple[str, str]],
+) -> list[dict[str, Any]] | None:
+    """The spec's record field table (field | required | rule),
+    when one exists. Generic markdown-table shape; the rules are
+    the spec's own words, used only to synthesize one valid
+    record instance for probing."""
+    for _label, text in sources:
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if "|" not in line:
+                continue
+            cells = [
+                c.strip().strip("`").lower() for c in _table_cells(line)
+            ]
+            if "field" not in cells or "required" not in cells:
+                continue
+            rows: list[dict[str, Any]] = []
+            for row_line in lines[i + 1 :]:
+                if "|" not in row_line:
+                    break
+                rcells = _table_cells(row_line)
+                if _is_separator_row(rcells):
+                    continue
+                name = rcells[0].strip("` ").strip()
+                if not name or name.lower() == "field":
+                    continue
+                required = (
+                    len(rcells) > 1
+                    and rcells[1].strip().lower()
+                    in ("yes", "required", "true", "y")
+                )
+                rule = " ".join(rcells[2:]) if len(rcells) > 2 else ""
+                rows.append(
+                    {"name": name, "required": required, "rule": rule}
+                )
+            if rows:
+                return rows
+    return None
+
+
+def _enum_values(
+    sources: list[tuple[str, str]], field: str
+) -> list[str]:
+    """Backticked ALL-CAPS vocabulary values for an enum field:
+    the line carrying the most such tokens whose own text or the
+    three lines above it name the field or a vocabulary."""
+    best: list[str] = []
+    for _label, text in sources:
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            tokens = [
+                t
+                for t in re.findall(r"`([^`]+)`", line)
+                if re.fullmatch(r"[A-Z][A-Z0-9_]{1,}", t)
+            ]
+            if len(tokens) < 2:
+                continue
+            context = "\n".join(lines[max(0, i - 3) : i + 1]).lower()
+            if field.lower() in context or "vocabular" in context:
+                if len(tokens) > len(best):
+                    best = tokens
+    return best
+
+
+def _synthesize_record(
+    schema: list[dict[str, Any]], sources: list[tuple[str, str]]
+) -> dict[str, Any] | None:
+    """One minimal valid record from the field table: required
+    fields only, values synthesized from each field's own rule
+    text (enum -> first vocabulary value, string -> "probe",
+    numeric -> 0). None when an enum field's vocabulary cannot
+    be found -- the machinery does not guess a vocabulary."""
+    record: dict[str, Any] = {}
+    for entry in schema:
+        if not entry["required"]:
+            continue
+        rule = entry["rule"].lower()
+        name = entry["name"]
+        if "one of" in rule:
+            values = _enum_values(sources, name)
+            if not values:
+                return None
+            record[name] = values[0]
+        elif "string" in rule or re.search(r"\bstr\b", rule):
+            record[name] = "probe"
+        elif any(
+            token in rule
+            for token in (
+                "int", "float", "number", "epoch", "seconds", "numeric",
+            )
+        ):
+            # Numeric before bool: validation rules routinely
+            # mention bool only to exclude it ("an int or float
+            # (not a bool)").
+            record[name] = 0
+        elif "bool" in rule and "not a bool" not in rule:
+            record[name] = True
+        else:
+            record[name] = "probe"
+    return record or None
+
+
+def _public_view_template(
+    sources: list[tuple[str, str]],
+) -> dict[str, Any] | None:
+    """The pinned public-view shape as a template: field names
+    and types from the spec's Public view table."""
+    type_kinds = {
+        "int": "int",
+        "float": "number",
+        "str": "str",
+        "string": "str",
+        "bool": "bool",
+    }
+    for _label, text in sources:
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if "public view" not in line.lower():
+                continue
+            template: dict[str, Any] = {}
+            for row_line in lines[i + 1 :]:
+                if "|" not in row_line:
+                    if template:
+                        break
+                    continue
+                cells = _table_cells(row_line)
+                if _is_separator_row(cells):
+                    continue
+                name = cells[0].strip("` ").strip()
+                if not name or name.lower() == "field":
+                    continue
+                type_text = cells[1].strip().lower() if len(cells) > 1 else ""
+                base = type_text.split("|")[0].strip()
+                if base in type_kinds:
+                    marker: Any = _probe_marker(type_kinds[base])
+                elif "float" in type_text and "null" in type_text:
+                    marker = _probe_marker("number_or_null")
+                else:
+                    marker = _probe_marker("any")
+                template[name] = marker
+            if template:
+                return template
+    return None
+
+
+def _aggregate_template(
+    sources: list[tuple[str, str]],
+) -> dict[str, Any] | None:
+    """The pinned aggregate shape: the fenced JSON example that
+    follows the spec's aggregate-shape statement."""
+    for _label, text in sources:
+        idx = text.lower().find("aggregate shape")
+        if idx < 0:
+            continue
+        fence = text.find("```", idx)
+        if fence < 0:
+            continue
+        close = text.find("```", fence + 3)
+        if close < 0:
+            continue
+        block = text[fence + 3 : close]
+        template = _template_from_snippet(block)
+        if isinstance(template, dict):
+            return template
+    return None
+
+
+def _window_template(
+    sources: list[tuple[str, str]],
+    aggregate: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """The window aggregate: the aggregate shape minus/plus the
+    fields the spec's own delta sentence names."""
+    if aggregate is None:
+        return None
+    for _label, text in sources:
+        lowered = text.lower()
+        idx = lowered.find("minus")
+        while idx >= 0:
+            # Scope to the delta sentence itself: the removals
+            # are the names between "minus" and "plus" in THIS
+            # sentence -- a wider window sweeps in unrelated
+            # backticked fields from the aggregate prose above
+            # it (the run-89 audit's false window failures).
+            segment = text[idx : idx + 500]
+            context = lowered[max(0, idx - 300) : idx + 50]
+            if "window" in context and "plus" in segment.lower():
+                minus_part, plus_part = segment.split("plus", 1)
+                removed = re.findall(r"`([\w-]+)`", minus_part)
+                added: dict[str, Any] = {}
+                for name, hint in re.findall(
+                    r"[`\"]*([\w-]+)[`\"]*\s*\((?:a|an)\s+([\w ]+)\)",
+                    plus_part[:250],
+                ):
+                    if "int" in hint:
+                        added[name] = _probe_marker("int")
+                    elif "float" in hint:
+                        added[name] = _probe_marker("number")
+                    else:
+                        added[name] = _probe_marker("any")
+                if removed or added:
+                    template = {
+                        k: v for k, v in aggregate.items() if k not in removed
+                    }
+                    template.update(added)
+                    return template
+            idx = lowered.find("minus", idx + 1)
+    return None
+
+
+_ROUTE_RE = re.compile(
+    r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+`?(/[\w./{}<>~-]*)`?"
+)
+_NUMERIC_PARAM_NAMES = {
+    "id", "start", "n", "seq", "index", "offset", "page", "count",
+    "limit", "window", "ts",
+}
+
+
+def _parse_routes(
+    sources: list[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Route declarations from spec text: method, path template,
+    pinned success status, response template or shape reference,
+    pinned error statuses -- all from the declaration line
+    itself (a route table row, or a method+path line)."""
+    routes: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for label, text in sources:
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            match = _ROUTE_RE.search(line)
+            if not match:
+                continue
+            method = match.group(1)
+            path = match.group(2).rstrip("`|,")
+            key = (method, path)
+            if key in seen:
+                continue
+            seen.add(key)
+            rest = line[match.end() :]
+            status_match = re.search(r"\b([1-5]\d\d)\b", rest)
+            success = int(status_match.group(1)) if status_match else None
+            errors = [
+                int(s)
+                for s in re.findall(r"\b([45]\d\d)\b", rest)
+                if success is None or int(s) != success
+            ]
+            template = None
+            span = _first_json_span(line)
+            if span is not None:
+                template = _template_from_snippet(span)
+            low = line.lower()
+            shape = None
+            wrap_key = None
+            if template is None and span is not None:
+                wrapped = re.search(
+                    r'"(\w+)":\s*\[\s*public views?\s*\]', span
+                )
+                if wrapped:
+                    shape = "public_view_list"
+                    wrap_key = wrapped.group(1)
+            if template is None and shape is None:
+                if "public view" in low:
+                    shape = "public_view"
+                elif "aggregate" in low:
+                    shape = "aggregate"
+            routes.append(
+                {
+                    "method": method,
+                    "path": path,
+                    "success": success,
+                    "errors": errors,
+                    "template": template,
+                    "shape": shape,
+                    "wrap_key": wrap_key,
+                    "source": f"{label}:{lineno}",
+                    "line": line.strip(),
+                }
+            )
+    return routes
+
+
+def _route_envelope(
+    sources: list[tuple[str, str]], route: dict[str, Any]
+) -> dict[str, Any] | None:
+    """The request-body envelope a spec pins for a route:
+    a ``takes`` statement with a body template. Returns
+    {"key": ..., "inner": "record"|"text"} or {"bare": True}
+    when a template exists without an envelope key, else None."""
+    path_re = re.compile(re.escape(route["path"]) + r"(?![\w/-])")
+    for _label, text in sources:
+        for line in text.splitlines():
+            if not path_re.search(line) or "takes" not in line.lower():
+                continue
+            span = _first_json_span(line)
+            if span is None:
+                continue
+            template = _template_from_snippet(span)
+            if not isinstance(template, dict):
+                continue
+            for key, value in template.items():
+                if isinstance(value, dict) and _PROBE_MARKER_KEY in value:
+                    kind = value[_PROBE_MARKER_KEY]
+                    if kind in ("record", "text"):
+                        return {"key": key, "inner": kind}
+            return {"bare": True}
+    return None
+
+
+def _global_error_statements(
+    sources: list[tuple[str, str]],
+) -> dict[str, Any]:
+    """Spec-wide pinned error behavior: unknown-route and
+    wrong-method bodies, the request-body cap, the unparseable-
+    body status. Each expectation is the spec's own line."""
+    found: dict[str, Any] = {}
+    for _label, text in sources:
+        for line in text.splitlines():
+            low = line.lower()
+            if "unknown route" in low and "unknown" not in found:
+                # Slice from the phrase: one spec line can carry
+                # several error statements (unknown-route and
+                # wrong-method share a line in real contracts),
+                # and each owns the status/body that follow it.
+                tail = line[low.find("unknown route") :]
+                status = re.search(r"\b([1-5]\d\d)\b", tail)
+                span = _first_json_span(tail)
+                found["unknown"] = {
+                    "status": int(status.group(1)) if status else 404,
+                    "template": (
+                        _template_from_snippet(span) if span else None
+                    ),
+                }
+            if (
+                "wrong method" in low or "method not allowed" in low
+            ) and "wrong_method" not in found:
+                at = low.find("wrong method")
+                if at < 0:
+                    at = low.find("method not allowed")
+                tail = line[at:]
+                status = re.search(r"\b([1-5]\d\d)\b", tail)
+                span = _first_json_span(tail)
+                if status:
+                    found["wrong_method"] = {
+                        "status": int(status.group(1)),
+                        "template": (
+                            _template_from_snippet(span) if span else None
+                        ),
+                    }
+            if "unparseable" in low and "unparseable" not in found:
+                tail = line[low.find("unparseable") :]
+                status = re.search(r"\b([1-5]\d\d)\b", tail)
+                found["unparseable"] = (
+                    int(status.group(1)) if status else 400
+                )
+        cap = re.search(r"capped at ([\d,]+) bytes", text)
+        if cap and "body_cap" not in found:
+            after = text[cap.start() : cap.start() + 300]
+            status = re.search(r"\b(413)\b", after)
+            found["body_cap"] = {
+                "bytes": int(cap.group(1).replace(",", "")),
+                "status": int(status.group(1)) if status else 413,
+            }
+    return found
+
+
+def _route_error_template(
+    sources: list[tuple[str, str]], route: dict[str, Any]
+) -> Any | None:
+    """A pinned error body for one route: a ``carries``
+    statement naming the route ("A `400` from `POST /x` carries
+    `{...}`")."""
+    path_re = re.compile(re.escape(route["path"]) + r"(?![\w/-])")
+    for _label, text in sources:
+        for line in text.splitlines():
+            if "carries" not in line.lower():
+                continue
+            if not path_re.search(line):
+                continue
+            # Slice from "carries": a takes template for the same
+            # route can share the line, earlier.
+            span = _first_json_span(line[line.lower().find("carries") :])
+            if span is not None:
+                return _template_from_snippet(span)
+    return None
+
+
+def _compile_probes(
+    sources: list[tuple[str, str]],
+    clauses: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Compile spec text into an executable probe plan.
+
+    Returns {"probes": [...], "record": {...}|None, "skipped":
+    [...]}. Each probe: id, clause id (when its declaration line
+    is one of the extracted clauses), kind, method, concrete
+    path, body ({"kind": "json", "data": ...} | {"kind": "raw",
+    "data": str} | None), expect_status, response template,
+    expect_values (machinery-known response values, e.g. the
+    accepted count of a text ingest the machinery composed).
+    Probes are ordered so state-free reads run against the
+    fresh store before the writes that change it.
+    """
+    routes = _parse_routes(sources)
+    schema = _record_schema(sources)
+    record = _synthesize_record(schema, sources) if schema else None
+    view_template = _public_view_template(sources)
+    aggregate = _aggregate_template(sources)
+    window = _window_template(sources, aggregate)
+    globals_ = _global_error_statements(sources)
+    full_text = "\n".join(text for _label, text in sources)
+
+    def clause_for(route: dict[str, Any]) -> str | None:
+        needle = f"{route['method']} {route['path']}"
+        for clause in clauses:
+            if needle in clause["text"] or route["path"] in clause["text"]:
+                return clause["id"]
+        return None
+
+    def resolve_template(route: dict[str, Any]) -> Any | None:
+        if route["template"] is not None:
+            return route["template"]
+        if route["shape"] == "public_view":
+            return view_template
+        if route["shape"] == "public_view_list":
+            if view_template is None or not route.get("wrap_key"):
+                return None
+            return {route["wrap_key"]: [view_template]}
+        if route["shape"] == "aggregate":
+            if "<" in route["path"] and window is not None:
+                return window
+            return aggregate
+        return None
+
+    probes: list[dict[str, Any]] = []
+    skipped: list[dict[str, str]] = []
+
+    def add(probe: dict[str, Any]) -> None:
+        probe["id"] = f"P{len(probes) + 1}"
+        probes.append(probe)
+
+    def concrete_path(route: dict[str, Any], bad: bool = False) -> str:
+        def _sub(match: re.Match) -> str:
+            name = match.group(1).strip().lower()
+            if bad:
+                return "abc"
+            return "0" if name in _NUMERIC_PARAM_NAMES else "0"
+
+        return re.sub(r"<([\w-]+)>", _sub, route["path"])
+
+    def query_param(route: dict[str, Any]) -> str | None:
+        pattern = re.compile(
+            re.escape(route["path"])
+            + r".{0,60}?query parameter,?\s*`(\w+)`"
+        )
+        match = pattern.search(full_text)
+        return match.group(1) if match else None
+
+    # 1. GET success probes (fresh store: aggregate literals hold).
+    for route in routes:
+        if route["method"] != "GET" or route["success"] is None:
+            continue
+        add(
+            {
+                "clause": clause_for(route),
+                "kind": "route_success",
+                "method": "GET",
+                "path": concrete_path(route),
+                "body": None,
+                "expect_status": route["success"],
+                "template": resolve_template(route),
+                "expect_values": None,
+            }
+        )
+        param = query_param(route)
+        if param:
+            value = "10" if param in _NUMERIC_PARAM_NAMES else "probe"
+            add(
+                {
+                    "clause": clause_for(route),
+                    "kind": "query_success",
+                    "method": "GET",
+                    "path": f"{concrete_path(route)}?{param}={value}",
+                    "body": None,
+                    "expect_status": route["success"],
+                    "template": resolve_template(route),
+                    "expect_values": None,
+                }
+            )
+            if param in _NUMERIC_PARAM_NAMES and route["errors"]:
+                add(
+                    {
+                        "clause": clause_for(route),
+                        "kind": "query_invalid",
+                        "method": "GET",
+                        "path": f"{concrete_path(route)}?{param}=abc",
+                        "body": None,
+                        "expect_status": route["errors"][0],
+                        "template": None,
+                        "expect_values": None,
+                    }
+                )
+        if "<" in route["path"] and route["errors"]:
+            add(
+                {
+                    "clause": clause_for(route),
+                    "kind": "param_invalid",
+                    "method": "GET",
+                    "path": concrete_path(route, bad=True),
+                    "body": None,
+                    "expect_status": route["errors"][0],
+                    "template": None,
+                    "expect_values": None,
+                }
+            )
+
+    # 2. POST success probes (need a synthesized valid record).
+    post_routes = [r for r in routes if r["method"] == "POST"]
+    for route in post_routes:
+        if route["success"] is None:
+            continue
+        envelope = _route_envelope(sources, route)
+        body: dict[str, Any] | None = None
+        expect_values: dict[str, Any] | None = None
+        if envelope and envelope.get("inner") == "text":
+            if record is None:
+                skipped.append(
+                    {
+                        "kind": "route_success",
+                        "route": f"POST {route['path']}",
+                        "reason": "no record could be synthesized "
+                        "from the spec's field table",
+                    }
+                )
+                continue
+            ndjson = "\n".join(
+                [
+                    json.dumps(record),
+                    "this line is not json",
+                    json.dumps({}),
+                ]
+            )
+            body = {"kind": "json", "data": {envelope["key"]: ndjson}}
+            expect_values = {"accepted": 1, "rejected_lines": [2, 3]}
+        elif envelope and envelope.get("inner") == "record":
+            if record is None:
+                skipped.append(
+                    {
+                        "kind": "route_success",
+                        "route": f"POST {route['path']}",
+                        "reason": "no record could be synthesized "
+                        "from the spec's field table",
+                    }
+                )
+                continue
+            body = {"kind": "json", "data": {envelope["key"]: record}}
+        elif record is not None:
+            body = {"kind": "json", "data": record}
+        else:
+            skipped.append(
+                {
+                    "kind": "route_success",
+                    "route": f"POST {route['path']}",
+                    "reason": "no record could be synthesized "
+                    "from the spec's field table",
+                }
+            )
+            continue
+        template = resolve_template(route)
+        values = dict(expect_values) if expect_values else None
+        if (
+            route["shape"] == "public_view"
+            and record is not None
+            and not (envelope and envelope.get("inner") == "text")
+        ):
+            # The machinery knows the record it sent; the pinned
+            # public view must echo its fields.
+            values = values or {}
+            for key, sent in record.items():
+                values.setdefault(key, sent)
+        add(
+            {
+                "clause": clause_for(route),
+                "kind": "route_success",
+                "method": "POST",
+                "path": concrete_path(route),
+                "body": body,
+                "expect_status": route["success"],
+                "template": template,
+                "expect_values": values,
+            }
+        )
+
+    # 3. POST error probes: unparseable body, missing envelope,
+    # invalid record -- the wire shapes self-written tests invent.
+    for route in post_routes:
+        error_status = route["errors"][0] if route["errors"] else 400
+        if "unparseable" in globals_:
+            add(
+                {
+                    "clause": clause_for(route),
+                    "kind": "bad_json",
+                    "method": "POST",
+                    "path": concrete_path(route),
+                    "body": {"kind": "raw", "data": "{not json"},
+                    "expect_status": globals_["unparseable"],
+                    "template": None,
+                    "expect_values": None,
+                }
+            )
+        envelope = _route_envelope(sources, route)
+        if envelope and envelope.get("inner") == "record":
+            add(
+                {
+                    "clause": clause_for(route),
+                    "kind": "envelope_missing",
+                    "method": "POST",
+                    "path": concrete_path(route),
+                    "body": {"kind": "json", "data": {}},
+                    "expect_status": error_status,
+                    "template": None,
+                    "expect_values": None,
+                }
+            )
+            add(
+                {
+                    "clause": clause_for(route),
+                    "kind": "invalid_record",
+                    "method": "POST",
+                    "path": concrete_path(route),
+                    "body": {
+                        "kind": "json",
+                        "data": {envelope["key"]: {}},
+                    },
+                    "expect_status": error_status,
+                    "template": _route_error_template(sources, route),
+                    "expect_values": None,
+                }
+            )
+
+    # 4. Global error probes: unknown route, wrong method.
+    if "unknown" in globals_:
+        add(
+            {
+                "clause": None,
+                "kind": "unknown_route",
+                "method": "GET",
+                "path": _PROBE_UNKNOWN_PATH,
+                "body": None,
+                "expect_status": globals_["unknown"]["status"],
+                "template": globals_["unknown"]["template"],
+                "expect_values": None,
+            }
+        )
+    if "wrong_method" in globals_:
+        by_path: dict[str, set[str]] = {}
+        for route in routes:
+            by_path.setdefault(route["path"], set()).add(route["method"])
+        for path, allowed in by_path.items():
+            if allowed == {"GET"}:
+                probe_method = "POST"
+            elif allowed == {"POST"}:
+                probe_method = "GET"
+            elif "DELETE" not in allowed:
+                probe_method = "DELETE"
+            else:
+                continue
+            add(
+                {
+                    "clause": None,
+                    "kind": "wrong_method",
+                    "method": probe_method,
+                    "path": re.sub(r"<([\w-]+)>", "0", path),
+                    "body": None,
+                    "expect_status": globals_["wrong_method"]["status"],
+                    "template": globals_["wrong_method"]["template"],
+                    "expect_values": None,
+                }
+            )
+
+    # 5. Oversized body against the pinned cap.
+    if "body_cap" in globals_ and post_routes:
+        cap = globals_["body_cap"]["bytes"]
+        add(
+            {
+                "clause": None,
+                "kind": "oversized_body",
+                "method": "POST",
+                "path": concrete_path(post_routes[0]),
+                "body": {
+                    "kind": "raw",
+                    "data": '{"pad": "' + "x" * (cap + 64) + '"}',
+                },
+                "expect_status": globals_["body_cap"]["status"],
+                "template": None,
+                "expect_values": None,
+            }
+        )
+
+    return {"probes": probes, "record": record, "skipped": skipped}
+
+
+# The standalone probe runner: executed in a subprocess with the
+# worktree on sys.path. It imports ONLY the implementation under
+# test (never the harness package), constructs it through the
+# pinned construction, and executes the compiled probes over real
+# HTTP. Its template matcher mirrors _template_mismatches over
+# the serialized template form -- the two must agree, and the
+# mechanics tests exercise this source directly.
+_PROBE_RUNNER_SOURCE = '''\
+import http.client
+import importlib
+import inspect
+import json
+import sys
+import tempfile
+import threading
+
+
+def _short(value):
+    if isinstance(value, str):
+        text = repr(value)
+    else:
+        text = json.dumps(value, default=str)
+    return text[:80]
+
+
+def _mismatches(template, actual, path="body"):
+    out = []
+    if isinstance(template, dict) and "$probe" in template:
+        kind = template["$probe"]
+        if kind == "int":
+            if not (isinstance(actual, int) and not isinstance(actual, bool)):
+                out.append(f"{path}: expected an integer, got {_short(actual)}")
+        elif kind == "number":
+            if not (isinstance(actual, (int, float)) and not isinstance(actual, bool)):
+                out.append(f"{path}: expected a number, got {_short(actual)}")
+        elif kind == "number_or_null":
+            if actual is not None and not (
+                isinstance(actual, (int, float)) and not isinstance(actual, bool)
+            ):
+                out.append(f"{path}: expected a number or null, got {_short(actual)}")
+        elif kind == "str":
+            if not isinstance(actual, str):
+                out.append(f"{path}: expected a string, got {_short(actual)}")
+        elif kind == "bool":
+            if not isinstance(actual, bool):
+                out.append(f"{path}: expected a boolean, got {_short(actual)}")
+        return out
+    if isinstance(template, dict):
+        if not isinstance(actual, dict):
+            return [f"{path}: expected a JSON object, got {_short(actual)}"]
+        for key in template:
+            if key not in actual:
+                out.append(f"{path}: missing pinned key {key!r}")
+        for key in actual:
+            if key not in template:
+                out.append(f"{path}: key {key!r} is not in the pinned shape")
+        for key, sub in template.items():
+            if key in actual:
+                out.extend(_mismatches(sub, actual[key], f"{path}.{key}"))
+        return out
+    if isinstance(template, list):
+        if not isinstance(actual, list):
+            return [f"{path}: expected a JSON array, got {_short(actual)}"]
+        if template and actual:
+            for i, item in enumerate(actual[:8]):
+                out.extend(_mismatches(template[0], item, f"{path}[{i}]")[:2])
+        return out
+    if isinstance(template, bool) or isinstance(actual, bool):
+        if template is not actual:
+            out.append(f"{path}: {_short(actual)} != pinned {template!r}")
+    elif template != actual:
+        out.append(f"{path}: {_short(actual)} != pinned {template!r}")
+    return out
+
+
+def main():
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        cfg = json.load(handle)
+    out = {"construction": None, "results": []}
+    sys.path.insert(0, cfg["worktree"])
+    server = None
+    try:
+        store_mod = importlib.import_module(cfg["store_module"])
+        store_cls = getattr(store_mod, cfg["store_class"])
+        tmp = tempfile.mkdtemp(prefix="probe-store-")
+        store_path = tmp + "/store.json"
+        try:
+            store = store_cls(store_path)
+        except TypeError:
+            store = store_cls()
+        server_mod = importlib.import_module(cfg["server_module"])
+        factory = getattr(server_mod, cfg["factory"])
+        params = inspect.signature(factory).parameters
+        if "host" in params or "port" in params:
+            server = factory(store, host="127.0.0.1", port=0)
+        elif len(params) >= 3:
+            server = factory(store, "127.0.0.1", 0)
+        else:
+            server = factory(store)
+        if not hasattr(server, "serve_forever"):
+            out["construction"] = {
+                "ok": False,
+                "error": "the pinned factory's result has no serve_forever",
+            }
+            print(json.dumps(out))
+            return
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        out["construction"] = {
+            "ok": True,
+            "server_module": cfg["server_module"],
+            "factory": cfg["factory"],
+            "store_module": cfg["store_module"],
+            "store_class": cfg["store_class"],
+            "port": port,
+        }
+    except Exception as exc:
+        out["construction"] = {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}"[:300],
+        }
+        print(json.dumps(out))
+        return
+    for probe in cfg["probes"]:
+        result = {"id": probe["id"], "outcome": "fail", "detail": ""}
+        try:
+            body = None
+            headers = {}
+            if probe["body"] is not None:
+                if probe["body"]["kind"] == "json":
+                    body = json.dumps(probe["body"]["data"]).encode()
+                else:
+                    body = probe["body"]["data"].encode()
+                headers["Content-Type"] = "application/json"
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request(probe["method"], probe["path"], body=body, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read()
+            conn.close()
+            status = resp.status
+            try:
+                parsed = json.loads(raw.decode("utf-8", "replace")) if raw else None
+            except ValueError:
+                parsed = None
+            problems = []
+            if status != probe["expect_status"]:
+                problems.append(
+                    f"status {status} != pinned {probe['expect_status']}"
+                )
+            if probe["template"] is not None and parsed is not None:
+                problems.extend(_mismatches(probe["template"], parsed))
+            elif probe["template"] is not None and parsed is None:
+                problems.append(
+                    f"body is not JSON: {_short(raw.decode('utf-8', 'replace'))}"
+                )
+            for key, expected in (
+                (probe["expect_values"] or {}) if status == probe["expect_status"] else {}
+            ).items():
+                if key == "rejected_lines":
+                    lines = []
+                    if isinstance(parsed, dict) and isinstance(parsed.get("rejected"), list):
+                        lines = [e.get("line") for e in parsed["rejected"] if isinstance(e, dict)]
+                    if lines != expected:
+                        problems.append(
+                            f"body.rejected lines {lines} != pinned {expected}"
+                        )
+                elif not isinstance(parsed, dict) or parsed.get(key) != expected:
+                    got = parsed.get(key) if isinstance(parsed, dict) else parsed
+                    problems.append(
+                        f"body.{key}: {_short(got)} != pinned {_short(expected)}"
+                    )
+            if problems:
+                result["detail"] = "; ".join(problems)[:400]
+            else:
+                result["outcome"] = "pass"
+                result["detail"] = f"status {status} as pinned"
+                if probe["template"] is not None:
+                    result["detail"] += "; body matches the pinned shape"
+        except Exception as exc:
+            result["detail"] = f"probe execution error: {type(exc).__name__}: {exc}"[:300]
+        out["results"].append(result)
+    try:
+        server.shutdown()
+        server.server_close()
+    except Exception:
+        pass
+    print(json.dumps(out))
+
+
+main()
+'''
+
+
 class ToolLoopRunner:
     """One tool-loop run against a worktree.
 
@@ -983,6 +2138,18 @@ class ToolLoopRunner:
         # had no rung left; the valve degrades context instead.
         self.budget_escape_events: list[dict[str, Any]] = []
         self._budget_breaches: int = 0
+        # Round F state: machinery-executed contract probes --
+        # invocations, the compiled plan size, per-probe outcomes
+        # of the most recent invocation, and how the
+        # implementation was constructed for probing.
+        self.probe_invocations: int = 0
+        self.probe_history: list[dict[str, Any]] = []
+        self._probe_generated_count: int = 0
+        self._probe_total_run: int = 0
+        self._probe_last_outcomes: list[dict[str, Any]] = []
+        self._probe_last_passed: int = 0
+        self._probe_last_failed: int = 0
+        self._probe_construction: dict[str, Any] | None = None
 
     # -- transport -----------------------------------------------------
 
@@ -2697,6 +3864,358 @@ class ToolLoopRunner:
             ),
         }
 
+    # -- contract probes (Round F) ----------------------------------
+
+    def _probe_target(self) -> dict[str, str] | None:
+        """Locate the construction the spec pins: a store class
+        and a server factory, as (module, symbol) pairs.
+
+        Sources, in order: the goal text's own "path providing
+        Symbol" declarations (the exam goal's shape); spec text's
+        backticked construction calls (``factory(store, ...)``,
+        ``Store(path, ...)``) resolved by an AST scan of the
+        worktree. Returns None when neither pins a construction
+        -- probing then reports why instead of guessing.
+        """
+        pairs = re.findall(
+            r"([\w./-]+\.py)\s+providing\s+(\w+)", self.goal
+        )
+        server: tuple[str, str] | None = None
+        store: tuple[str, str] | None = None
+        for path, symbol in pairs:
+            dotted = path[: -len(".py")].replace("/", ".")
+            if Path(path).name == "server.py" and server is None:
+                server = (dotted, symbol)
+            elif Path(path).name == "store.py" and store is None:
+                store = (dotted, symbol)
+        if server is None or store is None:
+            spec_text = "\n".join(
+                text for _label, text in self._spec_sources()
+            )
+            factory_match = re.search(r"`(\w+)\(\s*store\b", spec_text)
+            store_match = re.search(r"`(\w+)\(\s*path\b", spec_text)
+            wanted: dict[str, str] = {}
+            if factory_match:
+                wanted["factory"] = factory_match.group(1)
+            if store_match:
+                wanted["store_class"] = store_match.group(1)
+            if wanted:
+                found = self._scan_symbols(wanted)
+                if server is None and "factory" in found:
+                    server = found["factory"]
+                if store is None and "store_class" in found:
+                    store = found["store_class"]
+        if server is None or store is None:
+            return None
+        for dotted, _symbol in (server, store):
+            module_path = self.worktree / (
+                dotted.replace(".", "/") + ".py"
+            )
+            package_init = self.worktree / dotted.replace(".", "/") / (
+                "__init__.py"
+            )
+            if not module_path.is_file() and not package_init.is_file():
+                return None
+        return {
+            "server_module": server[0],
+            "factory": server[1],
+            "store_module": store[0],
+            "store_class": store[1],
+        }
+
+    def _scan_symbols(
+        self, wanted: dict[str, str]
+    ) -> dict[str, tuple[str, str]]:
+        """AST-scan worktree modules for the wanted top-level
+        function/class names; first definition wins."""
+        found: dict[str, tuple[str, str]] = {}
+        names = {symbol: key for key, symbol in wanted.items()}
+        scanned = 0
+        for path in sorted(self.worktree.rglob("*.py")):
+            if scanned >= 600 or len(found) == len(wanted):
+                break
+            rel = path.relative_to(self.worktree)
+            if any(
+                part in (".git", ".venv", "__pycache__")
+                for part in rel.parts
+            ):
+                continue
+            scanned += 1
+            try:
+                tree = ast.parse(path.read_text(encoding="utf-8"))
+            except (OSError, SyntaxError, UnicodeDecodeError):
+                continue
+            dotted = str(rel)[: -len(".py")].replace("/", ".")
+            if dotted.endswith(".__init__"):
+                dotted = dotted[: -len(".__init__")]
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                    key = names.get(node.name)
+                    if key and key not in found:
+                        found[key] = (dotted, node.name)
+        return found
+
+    def _tool_probe(self, args: dict[str, Any]) -> str:
+        """probe_contract: compile the spec's probes, construct
+        the implementation in a subprocess, execute them over
+        real HTTP, and return per-clause actual-vs-expected
+        detail. A verification surface, never a gate: probe
+        outcomes are stamped and reported, and never count as a
+        tool failure for the loop's accounting."""
+        self.probe_invocations += 1
+        sources = self._spec_sources()
+        clauses = self._contract_clauses()
+        plan = _compile_probes(sources, clauses)
+        probes = plan["probes"]
+        self._probe_generated_count = len(probes)
+        header = (
+            "Machinery contract probes -- executed by the machinery "
+            "against a fresh construction of your implementation "
+            "(not your tests; the requests and expectations are "
+            "derived from the specification by the machinery)."
+        )
+        if not probes:
+            self._probe_last_outcomes = []
+            self._probe_last_passed = 0
+            self._probe_last_failed = 0
+            self._probe_construction = {
+                "ok": False,
+                "error": "no executable probes could be compiled "
+                "from the specification",
+            }
+            self.probe_history.append(
+                {
+                    "turn": self.turn,
+                    "generated": 0,
+                    "run": 0,
+                    "passed": 0,
+                    "failed": 0,
+                }
+            )
+            self._trace(
+                "probe_run", generated=0, run=0, passed=0, failed=0,
+                construction=self._probe_construction,
+            )
+            return (
+                header
+                + "\nNo executable wire probes could be compiled "
+                "from the specification (no route declarations "
+                "found), so none were executed."
+            )
+        target = self._probe_target()
+        if target is None:
+            self._probe_last_outcomes = []
+            self._probe_last_passed = 0
+            self._probe_last_failed = 0
+            self._probe_construction = {
+                "ok": False,
+                "error": "the machinery could not locate the "
+                "server construction the specification pins "
+                "(store class + server factory)",
+            }
+            self.probe_history.append(
+                {
+                    "turn": self.turn,
+                    "generated": len(probes),
+                    "run": 0,
+                    "passed": 0,
+                    "failed": 0,
+                }
+            )
+            self._trace(
+                "probe_run",
+                generated=len(probes),
+                run=0,
+                passed=0,
+                failed=0,
+                construction=self._probe_construction,
+            )
+            return (
+                header
+                + f"\n{len(probes)} probes were compiled from the "
+                "specification, but the machinery could not locate "
+                "the server construction the specification pins "
+                "(a store class and a server factory), so none "
+                "were executed."
+            )
+        tmp = Path(tempfile.mkdtemp(prefix="toolloop-probes-"))
+        try:
+            config = {
+                "worktree": str(self.worktree),
+                **target,
+                "probes": probes,
+            }
+            config_path = tmp / "probe-config.json"
+            config_path.write_text(json.dumps(config), encoding="utf-8")
+            runner_path = tmp / "probe_runner.py"
+            runner_path.write_text(_PROBE_RUNNER_SOURCE, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(runner_path), str(config_path)],
+                    cwd=self.worktree,
+                    env=self._run_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.config.probe_timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                self._probe_construction = {
+                    "ok": False,
+                    "error": f"probe execution timed out after "
+                    f"{self.config.probe_timeout_seconds:.0f}s",
+                    **target,
+                }
+                self.probe_history.append(
+                    {
+                        "turn": self.turn,
+                        "generated": len(probes),
+                        "run": 0,
+                        "passed": 0,
+                        "failed": 0,
+                    }
+                )
+                self._trace(
+                    "probe_run",
+                    generated=len(probes),
+                    run=0,
+                    passed=0,
+                    failed=0,
+                    construction=self._probe_construction,
+                )
+                return (
+                    header
+                    + "\nProbe execution timed out -- constructing "
+                    "or serving your implementation hung. That is "
+                    "itself a contract finding: the pinned "
+                    "construction must return a servable server."
+                )
+            payload: dict[str, Any] | None = None
+            for line in reversed((proc.stdout or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        payload = json.loads(line)
+                    except ValueError:
+                        payload = None
+                    break
+            if payload is None:
+                detail = (proc.stderr or proc.stdout or "")[-300:]
+                self._probe_construction = {
+                    "ok": False,
+                    "error": f"probe runner produced no result: {detail}",
+                    **target,
+                }
+                self.probe_history.append(
+                    {
+                        "turn": self.turn,
+                        "generated": len(probes),
+                        "run": 0,
+                        "passed": 0,
+                        "failed": 0,
+                    }
+                )
+                self._trace(
+                    "probe_run",
+                    generated=len(probes),
+                    run=0,
+                    passed=0,
+                    failed=0,
+                    construction=self._probe_construction,
+                )
+                return (
+                    header
+                    + "\nThe probe runner itself failed before "
+                    f"executing any probe: {detail}"
+                )
+            construction = payload.get("construction") or {}
+            self._probe_construction = construction
+            by_id = {p["id"]: p for p in probes}
+            outcomes: list[dict[str, Any]] = []
+            for entry in payload.get("results") or []:
+                probe = by_id.get(entry.get("id"), {})
+                outcomes.append(
+                    {
+                        "id": entry.get("id"),
+                        "clause": probe.get("clause"),
+                        "kind": probe.get("kind"),
+                        "method": probe.get("method"),
+                        "path": probe.get("path"),
+                        "outcome": entry.get("outcome"),
+                        "detail": entry.get("detail", ""),
+                    }
+                )
+            self._probe_last_outcomes = outcomes
+            self._probe_total_run += len(outcomes)
+            passed = sum(
+                1 for o in outcomes if o["outcome"] == "pass"
+            )
+            failed = len(outcomes) - passed
+            self._probe_last_passed = passed
+            self._probe_last_failed = failed
+            self.probe_history.append(
+                {
+                    "turn": self.turn,
+                    "generated": len(probes),
+                    "run": len(outcomes),
+                    "passed": passed,
+                    "failed": failed,
+                }
+            )
+            self._trace(
+                "probe_run",
+                generated=len(probes),
+                run=len(outcomes),
+                passed=passed,
+                failed=failed,
+                construction=construction,
+                outcomes=outcomes,
+            )
+            lines = [header]
+            if construction.get("ok"):
+                lines.append(
+                    f"Construction: {construction['server_module']}."
+                    f"{construction['factory']} over "
+                    f"{construction['store_module']}."
+                    f"{construction['store_class']} on an ephemeral "
+                    "port, fresh temporary store."
+                )
+                lines.append(
+                    f"Result: {passed}/{len(outcomes)} probes passed."
+                )
+            else:
+                lines.append(
+                    "Construction FAILED: "
+                    + str(construction.get("error", "unknown"))
+                    + " -- no probe could execute. The pinned "
+                    "construction is part of the contract."
+                )
+            for outcome in outcomes:
+                label = (
+                    f"{outcome['id']} {outcome['method']} "
+                    f"{outcome['path']}"
+                )
+                if outcome["clause"]:
+                    label += f" [{outcome['clause']}]"
+                if outcome["outcome"] == "pass":
+                    continue
+                lines.append(f"FAIL {label} -- {outcome['detail']}")
+            passed_ids = [
+                o["id"] for o in outcomes if o["outcome"] == "pass"
+            ]
+            if passed_ids:
+                lines.append("PASS: " + ", ".join(passed_ids))
+            for skip in plan["skipped"]:
+                lines.append(
+                    f"NOT PROBED {skip['route']}: {skip['reason']}."
+                )
+            lines.append(
+                "Probes are information, not a gate: fix what they "
+                "expose, or submit anyway -- the scorer decides."
+            )
+            return _cap_head_tail("\n".join(lines), RUN_OUTPUT_MAX_BYTES)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     # -- nudges -------------------------------------------------------------
 
     def _maybe_nudge(self, name: str, args: dict[str, Any], result: str) -> str | None:
@@ -3349,6 +4868,9 @@ class ToolLoopRunner:
                 elif name == "run_commands":
                     result, exit_codes = self._tool_run(args)
                     executed = True
+                elif name == "probe_contract":
+                    result = self._tool_probe(args)
+                    executed = True
                 else:
                     result = f"ERROR: unknown tool {name!r}"
                     executed = True
@@ -3378,7 +4900,15 @@ class ToolLoopRunner:
                             self._record_signature_result(
                                 signature, sig_result
                             )
-                        if _call_failed(result, exit_codes):
+                        if name == "probe_contract":
+                            # Round F: probe outcomes are
+                            # information for the model, never a
+                            # loop failure -- a red probe is the
+                            # surface working, and counting it
+                            # toward escalation would punish the
+                            # model for verifying.
+                            self._note_success()
+                        elif _call_failed(result, exit_codes):
                             self._note_failure(
                                 "tool_execution_failed"
                             )
@@ -3481,6 +5011,14 @@ class ToolLoopRunner:
                 else "held_not_confirmed"
                 if self._coverage_hold_fired else "no_hold"
             ),
+            "probe_invocations": self.probe_invocations,
+            "probe_generated_count": self._probe_generated_count,
+            "probe_total_run": self._probe_total_run,
+            "probe_last_passed": self._probe_last_passed,
+            "probe_last_failed": self._probe_last_failed,
+            "probe_last_outcomes": self._probe_last_outcomes,
+            "probe_construction": self._probe_construction,
+            "probe_history": self.probe_history,
             "cosmetic_edits": self.cosmetic_edits,
             "cosmetic_edit_count": len(self.cosmetic_edits),
             "full_suite_runs": self.full_suite_runs,
