@@ -3988,5 +3988,416 @@ class ToolLoopRoundLTest(unittest.TestCase):
                 event["retry_call_argument_size"] is not None
                 or event["size_basis"] == "no_call_returned")
 
+
+_LOGSTREAM_SPEC_M = _LOGSTREAM_SPEC + (
+    "\n"
+    "| route | success | errors |\n"
+    "|-------|---------|--------|\n"
+    "| `POST /ingest/text` | `200` `{\"accepted\": <int>, "
+    "\"rejected\": [{\"line\": n, \"error\": str}]}` | `400` body not "
+    "an object with a string `text` |\n"
+    "| `GET /windows` | `200` `{\"windows\": [<starts>]}` | |\n"
+    "| `GET /windows/<start>` | `200` -> the window aggregate | "
+    "`400` start not a number |\n"
+    "| `GET /records/recent` | `200` `{\"records\": [public views]}` "
+    "| `400` bad `limit` |\n"
+    "\n"
+    "Request bodies: `POST /ingest` takes `{\"record\": {...}}`. "
+    "`POST\n"
+    "/ingest/text` takes `{\"text\": \"...\"}`.\n"
+    "\n"
+    "`GET /stats` accepts one query\n"
+    "parameter, `source`; any other query parameter is ignored. "
+    "`GET /records/recent` accepts one query parameter, `limit` "
+    "(a decimal integer); any other query parameter is ignored.\n"
+)
+
+_LOGSTREAM_SERVER_M = '''\
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+
+def make_server(store, host="127.0.0.1", port=0):
+    KNOWN = ("/health", "/ingest", "/ingest/text", "/stats",
+             "/windows", "/records/recent")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send(self, status, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _known(self, path):
+            return path in KNOWN or path.startswith("/windows/")
+
+        def _not_allowed(self):
+            if self._known(urlparse(self.path).path):
+                self._send(405, {"error": "method not allowed"})
+            else:
+                self._send(404, {"error": "not found"})
+
+        do_DELETE = _not_allowed
+        do_PUT = _not_allowed
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/health":
+                self._send(200, {"status": "ok",
+                                 "count": store.stats()["count"]})
+            elif path == "/stats":
+                source = parse_qs(parsed.query).get(
+                    "source", [None])[0]
+                self._send(200, store.stats(source=source))
+            elif path == "/windows":
+                self._send(200, {"windows": store.windows()})
+            elif path.startswith("/windows/"):
+                try:
+                    start = float(path[len("/windows/"):])
+                    self._send(200, store.window(start))
+                except Exception:
+                    self._send(400, {"error": "invalid window"})
+            elif path == "/records/recent":
+                raw = parse_qs(parsed.query).get("limit", [None])[0]
+                try:
+                    limit = 10 if raw is None else int(raw)
+                    self._send(200, {"records": store.recent(limit)})
+                except Exception:
+                    self._send(400, {"error": "invalid limit"})
+            elif self._known(path):
+                self._send(405, {"error": "method not allowed"})
+            else:
+                self._send(404, {"error": "not found"})
+
+        def do_POST(self):
+            path = urlparse(self.path).path
+            if path not in ("/ingest", "/ingest/text"):
+                if self._known(path):
+                    self._send(405, {"error": "method not allowed"})
+                else:
+                    self._send(404, {"error": "not found"})
+                return
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 65536:
+                self._send(413, {"error": "too large"})
+                return
+            raw = self.rfile.read(length) if length else b""
+            try:
+                body = json.loads(raw.decode())
+            except Exception:
+                self._send(400, {"error": "invalid record"})
+                return
+            try:
+                if path == "/ingest":
+                    view = store.ingest(body["record"])
+                    self._send(201, view)
+                else:
+                    if not isinstance(body, dict) or not isinstance(
+                            body.get("text"), str):
+                        self._send(400, {"error": "invalid record"})
+                        return
+                    outcome = store.ingest_text(body["text"])
+                    self._send(200, {
+                        "accepted": len(outcome.accepted),
+                        "rejected": outcome.rejected})
+            except Exception:
+                self._send(400, {"error": "invalid record"})
+
+    return ThreadingHTTPServer((host, port), Handler)
+'''
+
+
+class ToolLoopRoundMTest(unittest.TestCase):
+    """Round M mechanics (Round L report 2026-12-25, section 7):
+    M1 joint-generation arming, M2 compiler honesty against the
+    live contract, M3 P10 reconciliation, M4 final-probe
+    bookkeeping on machinery submits.
+
+    Fail-before (at 304cc8d, measured in L): run 116, a 22/22
+    tree, never armed -- its t39 submit-point check composed
+    fresh wire 25/26 with store 5/16 from 8 turns earlier, and
+    the one joint fresh reading (the t60 post-budget probe) was
+    hook-excluded by design; the stats-query probes were
+    generated 0/4 live because query_param()'s literal-space
+    regex cannot match the live contract's line-broken
+    "query\\nparameter,"; P10 failed 4/4 probe-side in three
+    consecutive rotations while the scorer's text-ingest test
+    disagreed 3/4 of the time; the one submitted run (117)
+    carried final_probe_state=None.
+    """
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _trace(self, runner):
+        return [json.loads(line) for line in
+                Path(self._tmp.name + "-trace", "trace.jsonl")
+                .read_text().splitlines()]
+
+    def _write_impl(self, server_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(_LOGSTREAM_STORE)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER_M if server_source is None
+            else server_source)
+
+    def _plan(self, runner):
+        return tool_loop._compile_probes(
+            runner._spec_sources(), runner._contract_clauses())
+
+    # -- M1a: mixed-generation check re-probes the stale half ----
+
+    def test_m1_mixed_generation_check_reprobes_stale_half(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner.turn = 5
+        runner._tool_probe({})
+        # Fresh passing wire at t5; store still stamped with a
+        # stale failing reading from t2 (run 116's shape).
+        runner._probe_last_passed = 25
+        runner._probe_last_failed = 1
+        runner._wire_probe_turn = 5
+        runner._store_probe_last_passed = 5
+        runner._store_probe_last_failed = 11
+        runner._store_probe_turn = 2
+        runner._tests_since_write = 1
+        note = runner._post_probe_hook("model")
+        # The machinery re-measured the store in the same turn
+        # and armed on the joint fresh state.
+        self.assertEqual(runner.joint_reprobes, 1)
+        reprobes = [e for e in self._trace(runner)
+                    if e["event"] == "joint_generation_reprobe"]
+        self.assertEqual(len(reprobes), 1)
+        self.assertEqual(reprobes[0]["stale_half"], "store")
+        checks = [e for e in self._trace(runner)
+                  if e["event"] == "submit_point_check"]
+        self.assertNotEqual(checks[-1]["store_passed"], 5)
+        self.assertTrue(checks[-1]["at_threshold"])
+        self.assertIsNotNone(note)
+        self.assertEqual(len(runner.submit_point_events), 1)
+
+    # -- M1b: first test after a post-probe edit re-probes -------
+
+    def test_m1_first_test_after_edit_schedules_joint_reprobe(self):
+        runner = self._runner([])
+        captured = []
+        runner._auto_probe = (
+            lambda trigger: captured.append(trigger) or "")
+        runner._auto_probe_available = lambda: True
+        runner._auto_first_test_fired = True
+        runner._first_impl_write_turn = 1
+        runner._auto_failure_armed = False
+        runner._edits_since_probe = 1
+        runner._last_joint_probe_turn = 3
+        runner._last_edit_turn = 5
+        runner._maybe_auto_probe(
+            "run_commands",
+            {"commands": ["python -m unittest discover -s tests"]},
+            "ok", True, [0])
+        self.assertEqual(captured, ["first_test_after_edit"])
+        # Debounced: a second test in the same edit episode does
+        # not re-fire.
+        runner._maybe_auto_probe(
+            "run_commands",
+            {"commands": ["python -m unittest discover -s tests"]},
+            "ok", True, [0])
+        self.assertEqual(captured, ["first_test_after_edit"])
+
+    # -- M1c: the post-budget final probe can arm + submit -------
+
+    def test_m1_post_budget_final_probe_can_submit(self):
+        self._write_impl()
+        turns = [
+            {"content": "", "tool_calls": [
+                _call("run_commands", {
+                    "commands": [
+                        "python -m unittest discover -s tests"]})]},
+            {"content": "", "tool_calls": [
+                _call("read_files", {"paths": ["SPEC.md"]})]},
+        ]
+        runner = self._runner(
+            turns, config=ToolLoopConfig(max_turns=2))
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(result.summary["machinery_submit_count"], 1)
+        event = runner.machinery_submits[0]
+        self.assertEqual(event["label"], "post_budget_confirmation")
+        final = result.summary["final_probe_state"]
+        self.assertIsNotNone(final)
+        self.assertTrue(final["counted_toward_submit"])
+        self.assertEqual(final["label"], "submit_confirmation")
+
+    # -- M2: compiler honesty against the live contract ----------
+
+    def test_m2_compiler_matches_live_contract_text(self):
+        candidates = [
+            Path.home() / "freetalon-workspace" / "tools"
+            / "heldout" / "CONTRACT-C.md",
+            Path("/home/seeker/freetalon-workspace/tools/heldout"
+                 "/CONTRACT-C.md"),
+        ]
+        contract_path = next(
+            (p for p in candidates if p.is_file()), None)
+        if contract_path is None:
+            self.skipTest("live held-out CONTRACT-C.md not present")
+        sources = [("CONTRACT.md",
+                    contract_path.read_text(encoding="utf-8"))]
+        plan = tool_loop._compile_probes(sources, [])
+        kinds = [p["kind"] for p in plan["probes"]]
+        self.assertIn("query_filter", kinds)
+        self.assertIn("query_unknown_ignored", kinds)
+        self.assertTrue(any(
+            p["kind"] == "query_success"
+            and p["path"].startswith("/stats?source=")
+            for p in plan["probes"]))
+        self.assertGreaterEqual(len(plan["probes"]), 28)
+        self.assertEqual(
+            tool_loop._probe_coverage_gaps(sources, plan), [])
+
+    def test_m2_line_broken_query_param_compiles(self):
+        runner = self._runner([])
+        plan = self._plan(runner)
+        kinds = [p["kind"] for p in plan["probes"]]
+        self.assertIn("query_filter", kinds)
+        self.assertIn("query_unknown_ignored", kinds)
+
+    def test_m2_coverage_gaps_name_missing_kinds(self):
+        runner = self._runner([])
+        sources = runner._spec_sources()
+        plan = self._plan(runner)
+        stripped = {
+            "probes": [p for p in plan["probes"]
+                       if p["kind"] not in (
+                           "query_filter", "query_unknown_ignored")],
+            "record": plan["record"], "skipped": plan["skipped"],
+        }
+        gaps = tool_loop._probe_coverage_gaps(sources, stripped)
+        self.assertIn("query_filter", gaps)
+        self.assertIn("query_unknown_ignored", gaps)
+        self.assertEqual(
+            tool_loop._probe_coverage_gaps(sources, plan), [])
+
+    # -- M3: P10 reconciliation -----------------------------------
+
+    def test_m3_p10_body_is_text_envelope_from_wrapped_contract(self):
+        runner = self._runner([])
+        plan = self._plan(runner)
+        p10 = next(p for p in plan["probes"]
+                   if p["kind"] == "route_success"
+                   and p["method"] == "POST"
+                   and p["path"] == "/ingest/text")
+        self.assertEqual(set(p10["body"]["data"]), {"text"})
+        self.assertEqual(
+            p10["expect_values"],
+            {"accepted": 1, "rejected_lines": [2, 3]})
+        lines = p10["body"]["data"]["text"].split("\n")
+        self.assertEqual(len(lines), 3)
+        json.loads(lines[0])
+        with self.assertRaises(ValueError):
+            json.loads(lines[1])
+        self.assertEqual(json.loads(lines[2]), {})
+
+    def test_m3_p10_agrees_with_scorer_on_correct_and_wrong(self):
+        runner = self._runner([])
+        plan = self._plan(runner)
+        p10 = next(p for p in plan["probes"]
+                   if p["kind"] == "route_success"
+                   and p["method"] == "POST"
+                   and p["path"] == "/ingest/text")
+        # The contract-correct server: the probe passes, exactly
+        # as the scorer's test_ingest_text_over_http passes.
+        self._write_impl()
+        runner._tool_probe({})
+        outcomes = {o["id"]: o["outcome"]
+                    for o in runner._probe_last_outcomes}
+        self.assertEqual(outcomes[p10["id"]], "pass")
+        # Run 117's shape (201 for /ingest/text): both the probe
+        # and the scorer fail it -- agreement in both directions.
+        wrong = _LOGSTREAM_SERVER_M.replace(
+            'self._send(200, {\n                        '
+            '"accepted": len(outcome.accepted),',
+            'self._send(201, {\n                        '
+            '"accepted": len(outcome.accepted),')
+        self.assertNotEqual(wrong, _LOGSTREAM_SERVER_M)
+        self._write_impl(server_source=wrong)
+        runner._tool_probe({})
+        outcomes = {o["id"]: o["outcome"]
+                    for o in runner._probe_last_outcomes}
+        self.assertEqual(outcomes[p10["id"]], "fail")
+
+    # -- M4: submit records carry a final probe state -------------
+
+    def test_m4_machinery_submit_records_final_probe_state(self):
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_L)
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(_LOGSTREAM_STORE)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER_CORRECTED)
+        runner = self._runner([])
+
+        def stamp(passed=22, failed=1):
+            runner._tests_since_write = 1
+            runner._probe_last_passed = passed
+            runner._probe_last_failed = failed
+            runner._store_probe_last_passed = 16
+            runner._store_probe_last_failed = 0
+
+        def confirming_auto_probe(trigger):
+            self.assertEqual(trigger, "submit_confirmation")
+            return runner._post_probe_hook("auto") or ""
+
+        runner._auto_probe = confirming_auto_probe
+
+        def chat(messages, tools, settings):
+            if not runner.submit_point_events:
+                stamp()
+                runner._post_probe_hook("model")
+                return {"content": "", "tool_calls": [
+                    _call("read_files", {"paths": ["SPEC.md"]})]}
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "should not reach"})]}
+
+        runner.chat_fn = chat
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        final = result.summary["final_probe_state"]
+        self.assertIsNotNone(final)
+        self.assertEqual(final["label"], "submit_confirmation")
+        self.assertTrue(final["counted_toward_submit"])
+        self.assertEqual(
+            final["turn"], runner.machinery_submits[0]["turn"])
+        self.assertEqual(
+            result.summary["final_probe_turn"], final["turn"])
+
+
 if __name__ == "__main__":
     unittest.main()
