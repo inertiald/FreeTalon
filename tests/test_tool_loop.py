@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -417,6 +418,154 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self.assertIn(str(Path(sys.executable).resolve().parent), out)
         self.assertIn("literal format", SYSTEM_PROMPT)
         self.assertIn("project interpreter", SYSTEM_PROMPT)
+
+    def test_refusal_escalation_and_refused_hash_recorded(self):
+        # Run 61 re-issued one identical refused command turns
+        # 26-60 into 35 refusals: the refused call never entered
+        # the repeat tracker. Now it does (second identical call
+        # is repeat_run), and after 3 refusals since the last
+        # successful write only write/edit/submit/give_up run.
+        self._thing_and_test()
+        run = lambda tail: {"content": "", "tool_calls": [_call(
+            "run_commands", {"commands": [
+                f"python3 -m unittest tests.test_thing 2>&1 | tail -{tail}"]})]}
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            run(3),   # executes; test-streak cap (1) now spent
+            run(4),   # refused test_streak; hash recorded
+            run(4),   # identical refused call: repeat_run
+            run(5),   # third refusal: escalation latches
+            {"content": "", "tool_calls": [_call(
+                "read_files", {"paths": ["SPEC.md"]})]},  # escalated
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/thing.py",
+                "old_text": "x = 1", "new_text": "x = 2"})]},
+            run(3),   # re-armed by the edit
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        result = self._runner(turns, config=ToolLoopConfig(
+            test_streak_cap=1, test_plateau_repeats=10_000,
+            streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+            endgame_turn=10_000)).run()
+        s = result.summary
+        self.assertEqual(
+            [r["kind"] for r in s["refusals"]],
+            ["test_streak", "repeat_run", "test_streak",
+             "refusal_escalation"])
+        self.assertEqual(s["max_consecutive_refusals"], 4)
+        self.assertEqual(s["refusal_escalations"], 1)
+        self.assertFalse(s["refusal_escalation_active"])
+        self.assertGreaterEqual(s["refused_call_hash_count"], 3)
+        self.assertEqual(s["test_executions"], 2)
+        self.assertEqual(result.model_terminal, "submit")
+        trace = [json.loads(line) for line in
+                 (self.root / "trace.jsonl").read_text().splitlines()]
+        self.assertIn("refusal_escalation",
+                      [e["event"] for e in trace])
+
+    def test_work_destroying_git_denylist(self):
+        # Run 61's refused command began `git stash -u`; executed,
+        # it would have stashed the model's own work.
+        for command in (
+            "git stash -u -q && python3 -m unittest tests.test_thing",
+            "git checkout -- freetalon/thing.py",
+            "git restore freetalon/thing.py",
+            "git reset --hard HEAD",
+            "git clean -fd",
+        ):
+            runner = self._runner([])
+            out, codes = runner._tool_run({"commands": [command]})
+            self.assertEqual(codes, [126], command)
+            self.assertIn("denylist", out)
+            self.assertEqual(
+                [r["kind"] for r in runner.refusals], ["denylist"])
+
+    def test_run_timeout_kills_process_group(self):
+        # Rotation 58-61 discover timeouts orphaned grandchildren.
+        runner = self._runner([], config=ToolLoopConfig(
+            run_command_timeout=0.2))
+        out, codes = runner._tool_run({"commands": [
+            "(sleep 0.7; touch orphan-marker) & sleep 5"]})
+        self.assertEqual(codes, [124])
+        self.assertIn("process group killed", out)
+        time.sleep(1.0)
+        self.assertFalse((self.root / "orphan-marker").exists())
+
+    def test_submit_gate_holds_first_submit_once(self):
+        (self.root / "SPEC.md").write_text(
+            "# spec\n"
+            "POST /ingest/text accepts a text/plain request body.\n"
+            "The response status is 201 with a JSON payload.\n"
+            '  "id": 1\n')
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "freetalon/thing.py",
+                "old_text": "x = 1", "new_text": "x = 2"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "confirmed"})]},
+        ]
+        result = self._runner(turns).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(result.terminal_detail, "confirmed")
+        self.assertEqual(result.turns_used, 4)
+        self.assertTrue(s["submit_gate_fired"])
+        self.assertEqual(s["submit_gate_turn"], 2)
+        self.assertGreaterEqual(s["submit_gate_excerpt_lines"], 2)
+        trace = [json.loads(line) for line in
+                 (self.root / "trace.jsonl").read_text().splitlines()]
+        self.assertIn("submit_gate", [e["event"] for e in trace])
+
+    def test_submit_gate_never_holds_last_turn(self):
+        (self.root / "SPEC.md").write_text(
+            "# spec\nPOST /ingest/text, text/plain, status 201.\n")
+        turns = [
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        result = self._runner(
+            turns, config=ToolLoopConfig(max_turns=2)).run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertFalse(result.summary["submit_gate_fired"])
+
+    def test_transport_http500_retried_once(self):
+        # Run 59 died at turn 46 on a serving-layer HTTP 500.
+        calls = {"n": 0}
+
+        def flaky(messages, tools, settings):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise RuntimeError(
+                    "LLM request failed with HTTP 500: invalid tool call")
+            return {"content": "", "tool_calls": [
+                _call("submit_and_exit", {"summary": "recovered"})]}
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=flaky,
+            trace_path=self.root / "trace.jsonl")
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(len(result.summary["transport_retries"]), 1)
+
+        def down(messages, tools, settings):
+            raise RuntimeError("LLM request failed with HTTP 500: nope")
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=down,
+            trace_path=self.root / "trace2.jsonl")
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "error")
+        self.assertEqual(len(result.summary["transport_retries"]), 1)
 
     def test_turn_budget_terminal(self):
         turns = [

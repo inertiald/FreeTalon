@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -108,6 +109,13 @@ Rules:
   test executions with no edit between them, or repeated identical
   test results, further test commands are refused until you edit
   a file or submit. The productive cycle is edit, test, edit.
+  After 3 machinery refusals with no successful edit between them,
+  only write_file, edit_file, submit_and_exit, and give_up are
+  accepted until you write. Work-destroying git commands (stash,
+  checkout --, restore, reset --hard, clean) are refused. Your
+  first submit_and_exit may be held once while machinery returns
+  specification wire-format excerpts for a final check; edit if
+  they expose a mismatch, then submit again to confirm.
 - Keep commands non-interactive and inside the worktree. No network,
   no package installs, no sudo.
 - Do not restate the specification back. Act.
@@ -249,6 +257,14 @@ class ToolLoopConfig:
     # any write/edit re-arms both.
     test_streak_cap: int = 6
     test_plateau_repeats: int = 3
+    # Refusal-loop bounds (rotation 58-61 evidence): run 61 burned
+    # 35 identical test_streak refusals, run 60 burned 23, run 58
+    # ended on 9 repeat_run refusals; healthy submit runs 55/56
+    # had zero refusals. Three refusals since the last successful
+    # write is therefore already outside the healthy shape: from
+    # there only write/edit/submit/give_up are accepted.
+    refusal_escalation_threshold: int = 3
+    run_command_timeout: float = RUN_COMMAND_TIMEOUT
 
 
 @dataclass
@@ -280,6 +296,15 @@ _DENY_PATTERNS = [
     re.compile(r"\b(pip|pip3)\s+install\b"),
     re.compile(r"\b(apt|apt-get|dnf|yum|pacman|brew)\s+(install|remove|purge)\b"),
     re.compile(r"\bgit\s+push\b"),
+    # Work-destroying git (run 61's refused command began with
+    # `git stash -u`; had it executed it would have stashed the
+    # model's own work). The loop edits files directly; it never
+    # needs to move HEAD or discard worktree state.
+    re.compile(r"\bgit\s+stash\b"),
+    re.compile(r"\bgit\s+checkout\s+--(?:\s|$)"),
+    re.compile(r"\bgit\s+restore\b"),
+    re.compile(r"\bgit\s+reset\b[^|;&]*--hard\b"),
+    re.compile(r"\bgit\s+clean\b"),
     re.compile(r"\b(shutdown|reboot|poweroff|halt|mkfs\S*)\b"),
     re.compile(r"\bdd\b[^|;&]*\bof=/dev/"),
     re.compile(r"\brm\s+(-[a-zA-Z]*r[a-zA-Z]*\s+|--recursive\s+)(/|~|\.\.|\$HOME)"),
@@ -403,6 +428,17 @@ class ToolLoopRunner:
         self._tests_since_write: int = 0
         self._max_tests_since_write: int = 0
         self._test_result_hashes: list[str] = []
+        # Refusal-loop state (rotation 58-61): refusals since the
+        # last successful write, escalation latch, refused hashes.
+        self._consecutive_refusals: int = 0
+        self._max_consecutive_refusals: int = 0
+        self._refusal_escalation_active: bool = False
+        self._refusal_escalations: int = 0
+        self._refused_call_hashes: set[str] = set()
+        self._submit_gate_fired: bool = False
+        self._submit_gate_turn: int | None = None
+        self._submit_gate_excerpt_lines: int = 0
+        self._transport_retries: list[dict[str, Any]] = []
         self._activity: list[str] = []
         self._files_read: dict[str, str] = {}
         self._files_written: dict[str, dict[str, Any]] = {}
@@ -784,6 +820,8 @@ class ToolLoopRunner:
         self._write_since_run = True
         self._tests_since_write = 0
         self._test_result_hashes = []
+        self._consecutive_refusals = 0
+        self._refusal_escalation_active = False
 
     def _tool_write(self, args: dict[str, Any]) -> str:
         raw = str(args.get("path", ""))
@@ -872,9 +910,56 @@ class ToolLoopRunner:
         self._max_no_write_streak = max(self._max_no_write_streak, streak)
         return streak
 
-    def _refuse(self, kind: str, message: str) -> tuple[str, list[int]]:
-        self.refusals.append({"turn": self.turn, "kind": kind})
-        self._trace("refusal", kind=kind)
+    def _refuse(
+        self,
+        kind: str,
+        message: str,
+        *,
+        run_hash: str | None = None,
+        call_hash: str | None = None,
+    ) -> tuple[str, list[int]]:
+        # A refused run_commands call is recorded in the repeat
+        # tracker exactly like an executed one. Rotation 58-61 root
+        # defect: _last_run_hash was set only on execution, so an
+        # identical refused call (run 61, turns 26-60) never became
+        # a repeat and looped into 35 refusals.
+        if run_hash is not None:
+            self._last_run_hash = run_hash
+            self._write_since_run = False
+            self._refused_call_hashes.add(run_hash)
+        if call_hash is not None:
+            self._refused_call_hashes.add(call_hash)
+        self._consecutive_refusals += 1
+        self._max_consecutive_refusals = max(
+            self._max_consecutive_refusals, self._consecutive_refusals
+        )
+        threshold = self.config.refusal_escalation_threshold
+        if (
+            threshold > 0
+            and self._consecutive_refusals >= threshold
+            and not self._refusal_escalation_active
+        ):
+            self._refusal_escalation_active = True
+            self._refusal_escalations += 1
+            self._trace(
+                "refusal_escalation",
+                consecutive_refusals=self._consecutive_refusals,
+                threshold=threshold,
+            )
+        self.refusals.append(
+            {
+                "turn": self.turn,
+                "kind": kind,
+                "consecutive_refusals": self._consecutive_refusals,
+                "escalation_active": self._refusal_escalation_active,
+            }
+        )
+        self._trace(
+            "refusal",
+            kind=kind,
+            consecutive_refusals=self._consecutive_refusals,
+            escalation_active=self._refusal_escalation_active,
+        )
         return message, [126]
 
     def _tool_run(self, args: dict[str, Any]) -> tuple[str, list[int]]:
@@ -885,6 +970,23 @@ class ToolLoopRunner:
         run_hash = hashlib.sha256(
             json.dumps(commands).encode()
         ).hexdigest()
+        # Denylist preflight: refuse the whole call before any
+        # command executes, so a work-destroying command later in
+        # the list cannot ride behind harmless ones (and a compound
+        # `git stash && unittest` never partially runs).
+        for command in commands:
+            denied = next(
+                (p.pattern for p in _DENY_PATTERNS if p.search(command)), None
+            )
+            if denied:
+                return self._refuse(
+                    "denylist",
+                    f"[refused by machinery denylist: {denied} -- "
+                    "this command is not available in the loop. Edit "
+                    "files directly with edit_file/write_file, run "
+                    "tests, or call submit_and_exit / give_up.]",
+                    run_hash=run_hash,
+                )
         # Repetition refusal: an identical run_commands call with no
         # intervening write/edit cannot produce new information
         # (run 52: one grep issued 39 times, turns 22-60). Refusal
@@ -898,6 +1000,7 @@ class ToolLoopRunner:
                 "changed, so the result cannot change. Edit a file "
                 "(edit_file/write_file), run a different check, or call "
                 "submit_and_exit / give_up.]",
+                run_hash=run_hash,
             )
         # Test-channel refusals (rotation 54-57): with exploration
         # closed, runs 54/57 burned their streaks on test re-runs
@@ -923,6 +1026,7 @@ class ToolLoopRunner:
                     "write_file) to fix what the results show, or call "
                     "submit_and_exit -- submitting with partial checks "
                     "passing beats exhausting the turn budget.]",
+                    run_hash=run_hash,
                 )
             if self._tests_since_write >= self.config.test_streak_cap:
                 return self._refuse(
@@ -935,6 +1039,7 @@ class ToolLoopRunner:
                     "write_file change, or call submit_and_exit -- "
                     "submitting with partial checks passing beats "
                     "exhausting the turn budget.]",
+                    run_hash=run_hash,
                 )
         # Exploration refusal: after a long no-write streak (run 50:
         # ~26 turns paging unrelated source via sed/grep after its
@@ -964,6 +1069,7 @@ class ToolLoopRunner:
                 "say is wrong), a test execution, or "
                 "submit_and_exit. Submitting with partial checks "
                 "passing beats exhausting the turn budget.]",
+                run_hash=run_hash,
             )
         self._last_run_hash = run_hash
         self._write_since_run = False
@@ -981,15 +1087,6 @@ class ToolLoopRunner:
         env["PATH"] = interpreter_dir + os.pathsep + env.get("PATH", "")
         for command in commands:
             command = str(command)
-            denied = next(
-                (p.pattern for p in _DENY_PATTERNS if p.search(command)), None
-            )
-            if denied:
-                outputs.append(
-                    f"$ {command}\n[blocked by machinery denylist: {denied}]"
-                )
-                exit_codes.append(126)
-                continue
             is_test = bool(_TEST_COMMAND_RE.search(command))
             if is_test:
                 self.test_executions += 1
@@ -1006,22 +1103,34 @@ class ToolLoopRunner:
                         "invented_module", module=dotted, command=command
                     )
             remaining = self.config.wall_seconds - (time.time() - self._started)
-            timeout = max(5.0, min(RUN_COMMAND_TIMEOUT, remaining))
+            timeout = max(
+                0.05, min(self.config.run_command_timeout, remaining)
+            )
+            # Own process group per command: rotation 58-61 full-
+            # suite discover timeouts orphaned grandchildren (PPID
+            # 1, burning CPU in finished worktrees). On timeout the
+            # whole group is killed, not just the shell.
+            proc = subprocess.Popen(
+                ["bash", "-lc", command],
+                cwd=self.worktree,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
             try:
-                proc = subprocess.run(
-                    ["bash", "-lc", command],
-                    cwd=self.worktree,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                )
-                body = (proc.stdout or "") + (proc.stderr or "")
+                stdout, stderr = proc.communicate(timeout=timeout)
+                body = (stdout or "") + (stderr or "")
                 code = proc.returncode
-            except subprocess.TimeoutExpired as exc:
-                body = ((exc.stdout or b"").decode("utf-8", "replace")
-                        if isinstance(exc.stdout, bytes) else (exc.stdout or ""))
-                body += f"\n[command timed out after {timeout:.0f}s]"
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError):
+                    proc.kill()
+                stdout, stderr = proc.communicate()
+                body = (stdout or "") + (stderr or "")
+                body += f"\n[command timed out after {timeout:.0f}s; process group killed]"
                 code = 124
             if "ModuleNotFoundError" in body or "No module named" in body:
                 self._trace("module_not_found_observed", command=command)
@@ -1039,6 +1148,98 @@ class ToolLoopRunner:
             exit_codes.append(code)
             outputs.append(f"$ {command}\n[exit {code}]\n{body.rstrip()}")
         return _cap_head_tail("\n\n".join(outputs), RUN_OUTPUT_MAX_BYTES), exit_codes
+
+    # -- submit gate ------------------------------------------------------
+
+    _WIRE_LINE_RES = (
+        # METHOD /path
+        re.compile(r"\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/\S+"),
+        # content types / charsets
+        re.compile(
+            r"(content[- ]type|application/[\w.+-]+|text/plain|charset)",
+            re.IGNORECASE,
+        ),
+        # status codes in response context, either order
+        re.compile(
+            r"\b(status|responds?|response|returns?|returned)\b[^\n]*"
+            r"\b[1-5]\d\d\b",
+            re.IGNORECASE,
+        ),
+        re.compile(
+            r"\b[1-5]\d\d\b[^\n]*"
+            r"\b(status|responds?|response|returns?|returned)\b",
+            re.IGNORECASE,
+        ),
+        # named routes / endpoints / paths
+        re.compile(
+            r"\b(route|endpoint|path|url)\b[^\n]*`?/[\w./{}<>-]+",
+            re.IGNORECASE,
+        ),
+        # payload / body / header / field shape statements
+        re.compile(
+            r"\b(request body|response body|payload|header|query "
+            r"parameter|field)\b[^\n]*[:`]",
+            re.IGNORECASE,
+        ),
+        # JSON example field lines
+        re.compile(r'^\s*"[\w-]+":'),
+    )
+
+    def _spec_wire_excerpts(self) -> list[str]:
+        """Deterministic wire-format excerpts from spec text.
+
+        Sources: the goal text itself, goal-named .md files, and
+        spec-like files the model read. Generic extraction only --
+        routes, content types, status codes, payload shapes -- no
+        exam specifics. Returns [] when nothing wire-shaped is
+        found, in which case the submit gate does not fire.
+        """
+        sources: list[tuple[str, str]] = [("goal", self.goal)]
+        paths: list[str] = []
+        for match in re.finditer(
+            r"(?<![\w./-])((?:[\w.-]+/)*[\w.-]+\.md)(?![\w/-])",
+            self.goal,
+        ):
+            if match.group(1) not in paths:
+                paths.append(match.group(1))
+        for rel in sorted(self._files_read):
+            base = Path(rel).name.upper()
+            if any(
+                token in base
+                for token in ("CONTRACT", "SPEC", "REQUIREMENT", "PROTOCOL")
+            ) and rel not in paths:
+                paths.append(rel)
+        for rel in paths[:6]:
+            resolved = self._resolve_inside(rel)
+            if resolved is None or not resolved.is_file():
+                continue
+            try:
+                text = resolved.read_text(
+                    encoding="utf-8", errors="replace"
+                )[:200_000]
+            except OSError:
+                continue
+            sources.append((rel, text))
+        excerpts: list[str] = []
+        seen: set[str] = set()
+        total_chars = 0
+        for label, text in sources:
+            for lineno, raw in enumerate(text.splitlines(), start=1):
+                line = raw.strip()
+                if not line or len(line) > 400:
+                    continue
+                if not any(r.search(line) for r in self._WIRE_LINE_RES):
+                    continue
+                key = re.sub(r"\s+", " ", line.lower())
+                if key in seen:
+                    continue
+                seen.add(key)
+                excerpt = f"{label}:{lineno}: {line[:240]}"
+                excerpts.append(excerpt)
+                total_chars += len(excerpt)
+                if len(excerpts) >= 48 or total_chars >= 5_000:
+                    return excerpts
+        return excerpts
 
     # -- nudges -------------------------------------------------------------
 
@@ -1157,10 +1358,28 @@ class ToolLoopRunner:
             self.peak_request_tokens = max(self.peak_request_tokens, estimate)
             try:
                 message = self.chat_fn(self.messages, TOOL_DEFINITIONS, self.settings)
-            except Exception as exc:  # transport failure ends the run, recorded
-                terminal, detail = "error", f"transport error: {exc}"
-                self._trace("transport_error", error=str(exc))
-                break
+            except Exception as exc:
+                # One retry on a serving-layer HTTP 500 with the
+                # identical request (run 59: llama-server rejected
+                # a truncated write_file tool call at turn 46 and
+                # the run died at 20/22). A second failure is
+                # terminal, recorded as before.
+                if not re.search(r"\bHTTP 500\b", str(exc)):
+                    terminal, detail = "error", f"transport error: {exc}"
+                    self._trace("transport_error", error=str(exc))
+                    break
+                self._transport_retries.append(
+                    {"turn": self.turn, "error": str(exc)[:300]}
+                )
+                self._trace("transport_retry", error=str(exc)[:300])
+                try:
+                    message = self.chat_fn(
+                        self.messages, TOOL_DEFINITIONS, self.settings
+                    )
+                except Exception as exc2:
+                    terminal, detail = "error", f"transport error: {exc2}"
+                    self._trace("transport_error", error=str(exc2))
+                    break
             self._trace(
                 "model_turn",
                 request_tokens_estimate=estimate,
@@ -1213,10 +1432,84 @@ class ToolLoopRunner:
                     args = dict(raw_args)
                 self.tool_histogram[name] += 1
                 exit_codes: list[int] = []
-                if name == "submit_and_exit":
-                    terminal, detail = "submit", str(args.get("summary", ""))
-                    result = "terminal: submit_and_exit recorded; scorer/judge decides the verdict"
-                    stop = True
+                if self._refusal_escalation_active and name not in (
+                    "write_file",
+                    "edit_file",
+                    "submit_and_exit",
+                    "give_up",
+                ):
+                    # Refusal-loop escalation (rotation 58-61):
+                    # after K refusals with no successful write,
+                    # only conversion tools are accepted. Anything
+                    # else is refused with that directive, stamped.
+                    call_hash = hashlib.sha256(
+                        json.dumps(
+                            [name, args], sort_keys=True, default=str
+                        ).encode()
+                    ).hexdigest()
+                    run_hash = None
+                    if name == "run_commands":
+                        commands = args.get("commands") or []
+                        if isinstance(commands, str):
+                            commands = [commands]
+                        run_hash = hashlib.sha256(
+                            json.dumps(
+                                [str(c) for c in commands]
+                            ).encode()
+                        ).hexdigest()
+                    result, exit_codes = self._refuse(
+                        "refusal_escalation",
+                        "[refused by machinery: "
+                        f"{self._consecutive_refusals} refusals since "
+                        "your last successful edit. Only write_file, "
+                        "edit_file, submit_and_exit, and give_up are "
+                        "accepted until you write. Convert what the "
+                        "results already show into an edit, or submit "
+                        "-- submitting with partial checks passing "
+                        "beats exhausting the turn budget.]",
+                        run_hash=run_hash,
+                        call_hash=call_hash,
+                    )
+                elif name == "submit_and_exit":
+                    excerpts = (
+                        []
+                        if self._submit_gate_fired
+                        or self.turn >= self.config.max_turns
+                        else self._spec_wire_excerpts()
+                    )
+                    if excerpts:
+                        # Submit-time spec re-read gate: the
+                        # wire-format check failed 7 straight loaded
+                        # runs while the prompt directive sat inert.
+                        # Hold the first submit once, return the
+                        # spec's own wire-format lines, and require
+                        # a confirm-and-resubmit. Never on the last
+                        # turn -- a held submit there would convert
+                        # a submission into budget death.
+                        self._submit_gate_fired = True
+                        self._submit_gate_turn = self.turn
+                        self._submit_gate_excerpt_lines = len(excerpts)
+                        self._trace(
+                            "submit_gate", excerpt_lines=len(excerpts)
+                        )
+                        result = (
+                            "[submit held by machinery for a final "
+                            "spec check. Re-read these wire-format "
+                            "excerpts from the specification and "
+                            "verify your implementation and your own "
+                            "tests against the literal routes, body "
+                            "shapes, content types, status codes, "
+                            "and fields they pin -- not a shape you "
+                            "invented:\n"
+                            + "\n".join(excerpts)
+                            + "\nIf anything mismatches, edit it and "
+                            "re-run your tests. Then call "
+                            "submit_and_exit again to confirm.]"
+                        )
+                    else:
+                        terminal, detail = "submit", str(args.get("summary", ""))
+                        result = "terminal: submit_and_exit recorded; scorer/judge decides the verdict"
+                        stop = True
                 elif name == "give_up":
                     terminal, detail = "give_up", str(args.get("reason", ""))
                     result = "terminal: give_up recorded"
@@ -1278,6 +1571,14 @@ class ToolLoopRunner:
             "nudges_fired": self.nudges_fired,
             "refusals": self.refusals,
             "refusal_count": len(self.refusals),
+            "max_consecutive_refusals": self._max_consecutive_refusals,
+            "refusal_escalations": self._refusal_escalations,
+            "refusal_escalation_active": self._refusal_escalation_active,
+            "refused_call_hash_count": len(self._refused_call_hashes),
+            "submit_gate_fired": self._submit_gate_fired,
+            "submit_gate_turn": self._submit_gate_turn,
+            "submit_gate_excerpt_lines": self._submit_gate_excerpt_lines,
+            "transport_retries": self._transport_retries,
             "edit_file_uses": self.tool_histogram.get("edit_file", 0),
             "last_write_turn": self._last_write_turn,
             "max_no_write_streak": self._max_no_write_streak,
