@@ -1279,6 +1279,22 @@ def _public_view_template(
                 name = cells[0].strip("` ").strip()
                 if not name or name.lower() == "field":
                     continue
+                if not template and (
+                    name.lower() == "route" or " " in name
+                ):
+                    # Round N (N5): the first table after a
+                    # "public view" MENTION is not necessarily
+                    # the public-view table -- the fixture spec
+                    # carries no public-view field table at all,
+                    # and the parser scavenged the ROUTE table,
+                    # pinning keys 'route', 'GET /health', ...
+                    # as the public-view shape (reference battery
+                    # 28/29: P10 failed a contract-correct server
+                    # while live P10 passed, because the live
+                    # contract HAS a field-headed public-view
+                    # table). A non-field first row means this
+                    # mention names no table: abandon it.
+                    break
                 type_text = cells[1].strip().lower() if len(cells) > 1 else ""
                 base = type_text.split("|")[0].strip()
                 if base in type_kinds:
@@ -1978,11 +1994,14 @@ def _compile_probes(
                     {
                         "clause": clause_for(route),
                         "kind": "query_filter",
+                        # Round N (N5): shape-only template -- see
+                        # _shape_only_template.
                         "method": "GET",
                         "path": f"{base}?{param}={record[param]}",
                         "body": None,
                         "expect_status": route["success"],
-                        "template": resolve_template(route),
+                        "template": _shape_only_template(
+                            resolve_template(route)),
                         "expect_values": {
                             "count": ingested, param: record[param]},
                     }
@@ -1991,17 +2010,89 @@ def _compile_probes(
                     {
                         "clause": clause_for(route),
                         "kind": "query_unknown_ignored",
+                        # Round N (N5): shape-only template.
                         "method": "GET",
                         "path": f"{base}?__contract_probe_unknown_param__=1",
                         "body": None,
                         "expect_status": route["success"],
-                        "template": resolve_template(route),
+                        "template": _shape_only_template(
+                            resolve_template(route)),
                         "expect_values": {"count": ingested, param: None},
                     }
                 )
                 break
 
     return {"probes": probes, "record": record, "skipped": skipped}
+
+
+def _shape_only_template(template: Any) -> Any:
+    """Round N (N5): a shape-only copy of a response template --
+    every literal scalar becomes a type marker, key sets and
+    structure are kept. The aggregate example in the contract is
+    an EMPTY-store example (count 0, by_level zeros, first_ts
+    null); its literals are state-dependent values, valid only
+    on the fresh store the section-1 probes run against. The
+    section-6 query probes run AFTER the POST probes have
+    ingested, so pinning those literals there made P28/P29 fail
+    every surviving run of rotation 118-121 in inconsistent
+    directions (pinned count 0 in runs 118/120, 2 in run 119)
+    while the scorer's stats test passed the same tree. The
+    value pin for those probes is expect_values (machinery-known
+    ingested counts); the template pins shape only."""
+    if template is None:
+        return None
+    if isinstance(template, dict):
+        if _PROBE_MARKER_KEY in template:
+            return template
+        return {k: _shape_only_template(v) for k, v in template.items()}
+    if isinstance(template, list):
+        return [_shape_only_template(v) for v in template]
+    if isinstance(template, bool):
+        return _probe_marker("bool")
+    if isinstance(template, int):
+        return _probe_marker("int")
+    if isinstance(template, float):
+        return _probe_marker("number")
+    if isinstance(template, str):
+        return _probe_marker("str")
+    return _probe_marker("any")
+
+
+# Round N (N1): probe kinds whose pins are NOT yet reconciled
+# against the scorer. They execute and are reported, but are
+# excluded from the arming threshold's wire total -- machinery
+# acts on settled measurements and merely records unsettled
+# ones. A kind leaves this set only after a rotation in which
+# its probe/scorer agreement is >=3/4 (the promotion is a dated
+# edit here, never an inference). N5's reference-battery output
+# (2026-12-25) reconciled the PIN DERIVATION for these two kinds
+# (shape-only template; expect_values is the value pin), but
+# under the N1 rule they stay unreconciled until a live rotation
+# prices their agreement -- so rotation 122-125 runs with them
+# excluded from arming.
+UNRECONCILED_PROBE_KINDS = frozenset(
+    {"query_filter", "query_unknown_ignored"})
+
+
+def _split_write_payload(content: str) -> tuple[str, str]:
+    """Round N (N3): split a write_file payload at a line
+    boundary into two near-equal halves. The first half is
+    emitted as the write_file; the second is appended with an
+    edit_file anchored on the first half's last line. Splitting
+    at a line boundary keeps both halves valid text."""
+    lines = content.splitlines(keepends=True)
+    if len(lines) <= 1:
+        mid = max(1, len(content) // 2)
+        return content[:mid], content[mid:]
+    total = sum(len(line) for line in lines)
+    acc = 0
+    cut = 1
+    for i, line in enumerate(lines[:-1], start=1):
+        acc += len(line)
+        cut = i
+        if acc >= total / 2:
+            break
+    return "".join(lines[:cut]), "".join(lines[cut:])
 
 
 def _probe_coverage_gaps(
@@ -2158,8 +2249,52 @@ def main():
             print(json.dumps(out))
             return
         port = server.server_address[1]
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        # Round N (N4): the server thread's exception is captured,
+        # not lost -- run 121's server accepted construction and
+        # dropped every connection, and no record anywhere held
+        # the server-side error.
+        thread_errors = []
+
+        def _serve():
+            try:
+                server.serve_forever()
+            except Exception as exc:
+                thread_errors.append(
+                    f"{type(exc).__name__}: {exc}"[:300])
+
+        thread = threading.Thread(target=_serve, daemon=True)
         thread.start()
+        # Round N (N4): construction must answer ONE real request
+        # before the battery runs. A construction that cannot
+        # answer GET /health is a named construction failure at
+        # turn ~0, not a 0/29 battery discovered at turn 19.
+        health_error = None
+        try:
+            conn = http.client.HTTPConnection(
+                "127.0.0.1", port, timeout=10)
+            conn.request("GET", "/health")
+            resp = conn.getresponse()
+            resp.read()
+            conn.close()
+        except Exception as exc:
+            health_error = f"{type(exc).__name__}: {exc}"[:300]
+        if health_error is not None:
+            import time as _time
+            for _ in range(10):
+                if thread_errors:
+                    break
+                _time.sleep(0.1)
+            out["construction"] = {
+                "ok": False,
+                "failure": "construction_health_check",
+                "error": (
+                    "construction health check failed: GET /health "
+                    f"-> {health_error}"),
+                "server_exception": (
+                    thread_errors[0] if thread_errors else None),
+            }
+            print(json.dumps(out))
+            return
         out["construction"] = {
             "ok": True,
             "server_module": cfg["server_module"],
@@ -2978,6 +3113,19 @@ class ToolLoopRunner:
         self._probe_kind_census: dict[str, int] = {}
         self._probe_missing_kinds: list[str] = []
         self._final_probe_phase: bool = False
+        # Round N state: N1 core (reconciled-only) wire counts
+        # from the most recent probe run; N2 store-signature
+        # repetition tracking + gate events; N3 truncated
+        # write_file split/exhaustion accounting; N4 health-check
+        # construction failures ride construction_failures.
+        self._probe_core_passed: int = 0
+        self._probe_core_failed: int = 0
+        self._store_last_signature: tuple | None = None
+        self._store_gate_signature: tuple | None = None
+        self.store_signature_gates: list[dict[str, Any]] = []
+        self._store_gate_repair_pending: bool = False
+        self._gate_reason: str | None = None
+        self.truncated_split_exhaustions: list[dict[str, Any]] = []
         self.machinery_submits: list[dict[str, Any]] = []
         self._machinery_submit_requested: bool = False
         self._construction_gate_files: set[str] = set()
@@ -3753,8 +3901,15 @@ class ToolLoopRunner:
         if rel in self._construction_gate_files:
             # K2: a substantive edit to the implicated file is
             # the repair the construction gate waits for.
+            was_store_gate = self._store_gate_signature is not None
             self._construction_gate_files = set()
             self._construction_gate_missing = []
+            self._gate_reason = None
+            if was_store_gate:
+                # Round N (N2): the first test execution after
+                # this edit forces an auto-probe.
+                self._store_gate_signature = None
+                self._store_gate_repair_pending = True
             self._trace("construction_gate_cleared", path=rel)
         if not _is_test_path(rel) and self._first_impl_write_turn is None:
             self._first_impl_write_turn = self.turn
@@ -5075,6 +5230,16 @@ class ToolLoopRunner:
                     }
                 )
             self._probe_last_outcomes = outcomes
+            # Round N (N1): the reconciled core counts -- the
+            # only wire counts the arming threshold reads.
+            self._probe_core_passed = sum(
+                1 for o in outcomes
+                if o["outcome"] == "pass"
+                and o.get("kind") not in UNRECONCILED_PROBE_KINDS)
+            self._probe_core_failed = sum(
+                1 for o in outcomes
+                if o["outcome"] != "pass"
+                and o.get("kind") not in UNRECONCILED_PROBE_KINDS)
             self._probe_total_run += len(outcomes)
             passed = sum(
                 1 for o in outcomes if o["outcome"] == "pass"
@@ -5253,6 +5418,9 @@ class ToolLoopRunner:
             passed = sum(1 for o in outcomes if o["outcome"] == "pass")
             self._store_probe_last_passed = passed
             self._store_probe_last_failed = len(outcomes) - passed
+            # Round N (N2): a repeated store failure signature
+            # arms the repair gate; its note rides this result.
+            signature_note = self._note_store_signature_repeat(outcomes)
             construction = payload.get("construction") or {}
             lines = [header]
             if construction.get("ok"):
@@ -5288,10 +5456,74 @@ class ToolLoopRunner:
             ]
             if passed_ids:
                 lines.append("PASS: " + ", ".join(passed_ids))
+            if signature_note:
+                lines.append(signature_note)
             return _cap_head_tail(
                 "\n".join(lines), RUN_OUTPUT_MAX_BYTES)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+    def _note_store_signature_repeat(
+        self, outcomes: list[dict[str, Any]]
+    ) -> str | None:
+        """Round N (N2): when the SAME store-probe failure
+        signature repeats at 2 consecutive probe points, the
+        machinery acts -- it injects the failing store-probe
+        cases as a pinned test file (the K3 act) and arms the
+        repair gate: non-edit tool calls are refused until an
+        edit lands in the implicated store file. Round M's
+        exact-keys signature (`missing required key(s): value`,
+        S2/S4-S13) sat unrepaired for 41 turns in run 121 and
+        ended run 119's scoring; a note-only path was tried for
+        three rotations and did not convert either run. The gate
+        clears on the edit (see _record_write), and the first
+        test execution after it forces an auto-probe (see
+        _maybe_auto_probe)."""
+        failing = tuple(sorted(
+            (str(o.get("id")), str(o.get("detail", "")))
+            for o in outcomes if o.get("outcome") != "pass"))
+        if not failing:
+            self._store_last_signature = None
+            return None
+        previous = self._store_last_signature
+        self._store_last_signature = failing
+        if previous != failing or self._store_gate_signature == failing:
+            return None
+        files = self._implicated_files("store")
+        if not files:
+            return None
+        self._store_gate_signature = failing
+        ids = [pid for pid, _detail in failing]
+        injected = self._inject_probe_tests()
+        self._construction_gate_files = set(files)
+        self._construction_gate_missing = [
+            "repeated store-probe signature: " + ", ".join(ids)]
+        self._gate_reason = (
+            "the same store-probe failure signature repeated at "
+            "2 consecutive probe points (failing: "
+            + ", ".join(ids) + "; first failure: "
+            + (failing[0][1] if failing else "") + ")")
+        event = {
+            "turn": self.turn,
+            "signature_ids": ids,
+            "implicated_files": files,
+            "injected": bool(injected),
+        }
+        self.store_signature_gates.append(event)
+        self._trace("store_signature_gate_armed", **event)
+        lines = [
+            "Machinery store-signature gate: the identical "
+            "store-probe failure signature has now repeated at "
+            "2 consecutive probe points (failing store probes: "
+            + ", ".join(ids) + "). Non-edit tool calls are "
+            "refused until an edit lands in "
+            + ", ".join(files) + ". The gate clears on that "
+            "edit, and the next test execution forces a "
+            "machinery re-probe."
+        ]
+        if injected:
+            lines.append(injected)
+        return "\n".join(lines)
 
     def _auto_probe_available(self) -> bool:
         """An auto-probe can only fire when the machinery can
@@ -5362,6 +5594,17 @@ class ToolLoopRunner:
         """
         if not executed or name != "run_commands":
             return None
+        # Round N (N2): first test execution after a store-gate
+        # repair edit forces the re-probe.
+        if self._store_gate_repair_pending:
+            commands0 = args.get("commands") or []
+            if isinstance(commands0, str):
+                commands0 = [commands0]
+            if any(_TEST_COMMAND_RE.search(str(c)) for c in commands0):
+                if self._auto_probe_available():
+                    self._store_gate_repair_pending = False
+                    return self._auto_probe("store_gate_repair")
+                self._store_gate_repair_pending = False
         commands = args.get("commands") or []
         if isinstance(commands, str):
             commands = [commands]
@@ -5537,6 +5780,32 @@ class ToolLoopRunner:
                 missing_surface=missing_surface,
                 implicated_files=files,
             )
+        if (
+            source == "wire"
+            and construction.get("failure")
+            == "construction_health_check"
+        ):
+            # Round N (N4): a construction that cannot answer one
+            # GET /health arms the same gate, with the captured
+            # server-side exception named in the gate reason.
+            self._construction_gate_files = set(files)
+            server_exc = construction.get("server_exception")
+            self._construction_gate_missing = [
+                "construction health check: "
+                + str(construction.get("error", "unknown"))]
+            self._gate_reason = (
+                "construction health check failed -- the "
+                "constructed server could not answer GET /health: "
+                + str(construction.get("error", "unknown"))
+                + (f"; server-side exception: {server_exc}"
+                   if server_exc else "")
+            )
+            self._trace(
+                "construction_gate_armed",
+                health_check=True,
+                server_exception=server_exc,
+                implicated_files=files,
+            )
         self._construction_armed.update(files)
         self._trace(
             "construction_failure",
@@ -5567,6 +5836,14 @@ class ToolLoopRunner:
                 + (", ".join(files) or "the implicated file")
                 + "."
             )
+        if self._gate_reason:
+            lines.append(
+                "Machinery construction gate: " + self._gate_reason
+                + ". Non-edit tool calls are refused until an "
+                "edit lands in "
+                + (", ".join(files) or "the implicated file")
+                + "."
+            )
         return "\n".join(lines)
 
     def _maybe_construction_reprobe(
@@ -5587,17 +5864,31 @@ class ToolLoopRunner:
 
     # -- Round J: G6 submit conversion ---------------------------
 
+    def _core_wire_counts(self) -> tuple[int, int]:
+        """Round N (N1): the (passed, failed) wire counts over
+        the reconciled core battery only. Kinds in
+        UNRECONCILED_PROBE_KINDS execute and are reported but
+        never count toward arming. When no per-kind outcomes are
+        stamped (mechanics tests stamp totals directly), the
+        stamped totals are the core counts."""
+        if not self._probe_last_outcomes:
+            return self._probe_last_passed, self._probe_last_failed
+        return self._probe_core_passed, self._probe_core_failed
+
     def _probe_state_at_threshold(self) -> bool:
-        """The G6a passing state: wire within one of the full
-        battery (22/23 at the Round K battery; Round L's new
-        probes count in the total, so the bar moves with it)
+        """The G6a passing state, Round N (N1): wire within one
+        of the RECONCILED CORE battery (unreconciled kinds are
+        excluded from the total; run 120's scorer-21/22 state --
+        core 26/27 + store 16/16 -- arms under this bar, where
+        the full-29 bar rejected it on two unreconciled pins)
         AND store 16/16."""
-        wire_total = self._probe_last_passed + self._probe_last_failed
+        wire_passed, wire_failed = self._core_wire_counts()
+        wire_total = wire_passed + wire_failed
         store_total = (
             self._store_probe_last_passed + self._store_probe_last_failed)
         return (
             wire_total >= 23
-            and self._probe_last_passed >= wire_total - 1
+            and wire_passed >= wire_total - 1
             and store_total >= 16 and self._store_probe_last_passed >= 16
             and self._store_probe_last_failed == 0
         )
@@ -5652,8 +5943,12 @@ class ToolLoopRunner:
             if self._wire_probe_turn == self._store_probe_turn:
                 self._last_joint_probe_turn = self.turn
         self.submit_point_checks += 1
-        wire_passed = self._probe_last_passed
-        wire_failed = self._probe_last_failed
+        # Round N (N1): arming reads the reconciled CORE wire
+        # counts; the full-battery counts ride along in the trace
+        # and the notes, excluded kinds named.
+        wire_passed, wire_failed = self._core_wire_counts()
+        wire_full_passed = self._probe_last_passed
+        wire_full_failed = self._probe_last_failed
         store_passed = self._store_probe_last_passed
         store_failed = self._store_probe_last_failed
         wire_total = wire_passed + wire_failed
@@ -5668,6 +5963,9 @@ class ToolLoopRunner:
             source=source,
             wire_passed=wire_passed,
             wire_failed=wire_failed,
+            wire_full_passed=wire_full_passed,
+            wire_full_failed=wire_full_failed,
+            unreconciled_kinds=sorted(UNRECONCILED_PROBE_KINDS),
             store_passed=store_passed,
             store_failed=store_failed,
             at_threshold=at_threshold,
@@ -5692,6 +5990,8 @@ class ToolLoopRunner:
                         if self.submit_point_events else self.turn),
                     "wire_passed": wire_passed,
                     "wire_failed": wire_failed,
+                    "wire_full_passed": wire_full_passed,
+                    "wire_full_failed": wire_full_failed,
                     "store_passed": store_passed,
                     "store_failed": store_failed,
                     "plan_status": "submitted_by_machinery",
@@ -5748,7 +6048,9 @@ class ToolLoopRunner:
         self._trace("submit_point_armed", **event)
         return (
             "Machinery submit-point note: the machinery probes "
-            f"now read wire {wire_passed}/{wire_total} and store "
+            f"now read wire {wire_passed}/{wire_total} (reconciled "
+            "core battery; unreconciled kinds excluded from "
+            "arming) and store "
             f"{store_passed}/{store_total} -- the passing state. "
             "Call submit_and_exit now, or name the specific "
             "failing check you are working on. Continuing to "
@@ -6270,22 +6572,50 @@ class ToolLoopRunner:
                     ):
                         attempt += 1
                         if truncated:
-                            note_text = (
-                                "Machinery note: the serving "
-                                "layer rejected your previous "
-                                "tool call because its arguments "
-                                "were truncated JSON (unexpected "
-                                "end of JSON input) -- a "
-                                "length-shaped failure, named "
-                                "class truncated_tool_call. Do "
-                                "NOT re-send the same oversized "
-                                "call. Use a split write instead: emit "
-                                "write_file with only the first "
-                                "part of the file, then append "
-                                "the remaining parts with "
-                                "edit_file calls, each small "
-                                "enough to complete."
-                            )
+                            # Round N (N3): the first truncated
+                            # retry caps the payload at HALF the
+                            # failed call's size with a two-part
+                            # write instruction; a second
+                            # truncation of the same target gets
+                            # the machinery split directive (split
+                            # at a line boundary into two calls --
+                            # _split_write_payload's halves).
+                            if attempt <= 1:
+                                note_text = (
+                                    "Machinery note: the serving "
+                                    "layer rejected your previous "
+                                    "tool call because its arguments "
+                                    "were truncated JSON (unexpected "
+                                    "end of JSON input) -- a "
+                                    "length-shaped failure, named "
+                                    "class truncated_tool_call. Do "
+                                    "NOT re-send the same oversized "
+                                    "call. CAP: your retry payload "
+                                    "must be at most HALF the size "
+                                    "of the failed call. Use a "
+                                    "two-part write: emit write_file "
+                                    "with only the first part of "
+                                    "the file (at most half), then "
+                                    "append the remaining part with "
+                                    "an edit_file call anchored on "
+                                    "the last line of part one."
+                                )
+                            else:
+                                note_text = (
+                                    "Machinery note: this is the "
+                                    "SECOND truncation of the same "
+                                    "write_file target. The "
+                                    "machinery split directive now "
+                                    "applies: split the pending "
+                                    "payload at a line boundary "
+                                    "into exactly two calls -- "
+                                    "write_file carrying the first "
+                                    "half of the lines only, then "
+                                    "one edit_file appending the "
+                                    "second half. Do NOT emit the "
+                                    "whole file in one call again; "
+                                    "that shape has failed twice."
+                                )
                         elif error_class == "server":
                             note_text = (
                                 "Machinery note: the serving layer "
@@ -6398,6 +6728,12 @@ class ToolLoopRunner:
                             "error": str(last_exc)[:300],
                             "error_class": error_class,
                             "attempt": attempt,
+                            # Round N (N3): the payload cap and
+                            # split directive carried by this
+                            # attempt's retry note.
+                            "payload_cap_fraction": (
+                                0.5 if truncated else None),
+                            "split_directive": bool(truncated),
                             "perturbation": perturbation,
                             "retry_temperature":
                                 retry_temperature,
@@ -6447,6 +6783,37 @@ class ToolLoopRunner:
                             # turn.
                             self.messages.append(retry_note)
                 if message is None:
+                    if (
+                        error_class == "truncated_tool_call"
+                        and failed_tool == "write_file"
+                    ):
+                        # Round N (N3): transport exhaustion
+                        # after the split directive terminates
+                        # as a budget-preserving partial state,
+                        # not a run error -- the worktree keeps
+                        # every edit that landed, and the record
+                        # names the partial state. Round M lost
+                        # runs 118/119 as error terminals at
+                        # t49/t38 with 22 turns unspent in 119.
+                        event = {
+                            "turn": self.turn,
+                            "failed_tool": failed_tool,
+                            "files_written": sorted(self._files_written),
+                        }
+                        self.truncated_split_exhaustions.append(event)
+                        self._trace(
+                            "truncated_split_exhaustion", **event)
+                        terminal = "budget"
+                        detail = (
+                            "transport exhaustion after machinery "
+                            "split directive: partial state "
+                            "preserved (truncated write_file "
+                            "exhausted its retries; worktree "
+                            "snapshot files: "
+                            + (", ".join(event["files_written"])
+                               or "(none)") + ")"
+                        )
+                        break
                     terminal = "error"
                     detail = (
                         "transport error: "
@@ -6850,8 +7217,15 @@ class ToolLoopRunner:
                     # refused until an edit lands in the
                     # implicated file. The refusal carries the
                     # missing attribute names.
-                    result, exit_codes = self._refuse(
-                        "construction_gate",
+                    gate_text = (
+                        "[refused by machinery: machinery gate -- "
+                        + self._gate_reason
+                        + ". Until an edit lands in "
+                        + ", ".join(sorted(
+                            self._construction_gate_files))
+                        + ", only edit_file/write_file (and the "
+                        "terminal tools) are accepted.]"
+                        if self._gate_reason else
                         "[refused by machinery: construction "
                         "gate -- the pinned factory's result is "
                         "missing pinned surface attribute(s): "
@@ -6863,8 +7237,10 @@ class ToolLoopRunner:
                         "terminal tools) are accepted. Return the "
                         "server object itself, exposing "
                         "serve_forever, server_address and "
-                        "shutdown.]",
+                        "shutdown.]"
                     )
+                    result, exit_codes = self._refuse(
+                        "construction_gate", gate_text)
                     turn_tool_failed = True
                 elif name == "search_codebase":
                     result = self._tool_search(args)
@@ -7144,6 +7520,17 @@ class ToolLoopRunner:
                 self.submit_confirmation_probes,
             "joint_generation_reprobe_count": self.joint_reprobes,
             "probe_kind_census": self._probe_kind_census,
+            "probe_core_last_passed": self._probe_core_passed,
+            "probe_core_last_failed": self._probe_core_failed,
+            "unreconciled_probe_kinds": sorted(
+                UNRECONCILED_PROBE_KINDS),
+            "store_signature_gates": self.store_signature_gates,
+            "store_signature_gate_count": len(
+                self.store_signature_gates),
+            "truncated_split_exhaustions":
+                self.truncated_split_exhaustions,
+            "truncated_split_exhaustion_count": len(
+                self.truncated_split_exhaustions),
             "probe_missing_kinds": self._probe_missing_kinds,
             "final_probe_state": self._final_probe_state,
             "final_probe_turn": (
