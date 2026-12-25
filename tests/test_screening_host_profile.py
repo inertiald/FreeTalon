@@ -24,7 +24,7 @@ LEGACY_DEFAULTS = {
     "FREETALON_HELDOUT_DIR": "/home/seeker/freetalon-workspace/tools/heldout",
     "FREETALON_CRITIC_ENV": "/home/seeker/freetalon-workspace/critic.env",
     "FREETALON_OLLAMA_BASE_URL": "http://localhost:11434",
-    "FREETALON_OLLAMA_MODEL": "qwen3.8:27b",
+    "FREETALON_OLLAMA_MODEL": "bms2-s22",
     "FREETALON_FAN_CMD": "/home/seeker/freetalon-workspace/tools/set-gpu-fans.sh",
     "FREETALON_GPU_PROBE_CMD": "nvidia-smi",
 }

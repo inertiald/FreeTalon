@@ -60,7 +60,7 @@ DEFAULT_HOST_ID = "seeker7"
 DEFAULT_WORKSPACE = Path("/home/seeker/freetalon-workspace")
 DEFAULT_REPO_ROOT = Path("/home/seeker/projects/FreeTalon")
 DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434"
-DEFAULT_OLLAMA_MODEL = "qwen3.8:27b"
+DEFAULT_OLLAMA_MODEL = "bms2-s22"
 DEFAULT_GPU_PROBE_CMD = "nvidia-smi"
 DEFAULT_CRITIC_ENV_NAME = "critic.env"
 
