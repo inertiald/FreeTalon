@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from freetalon.orchestrator import tool_loop
-from freetalon.orchestrator.intake import LLMSettings
+from freetalon.orchestrator.intake import LLMSettings, LLMTimeoutError
 from freetalon.orchestrator.tool_loop import (
     CONVERSION_TOOLS,
     REPO_INDEX_MAX_CHARS,
@@ -25,6 +25,8 @@ from freetalon.orchestrator.tool_loop import (
     TOOL_DEFINITIONS,
     ToolLoopConfig,
     ToolLoopRunner,
+    _call_signature,
+    _classify_transport_error,
     estimate_tokens,
 )
 
@@ -249,24 +251,48 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         self.assertIn("Build the thing per SPEC.md", joined)
         self.assertIn("freetalon/thing.py", joined)
 
+    def _runner_trace_outside(self, turns, **kw):
+        # The trace must live outside the searched worktree (as it
+        # does in exam runs): inside, each search would match the
+        # trace's own recorded args and no two results would ever
+        # be identical.
+        return ToolLoopRunner(
+            self.root,
+            "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"),
+            chat_fn=_scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
     def test_nudges_no_write_and_repetition(self):
         turns = [
             {"content": "", "tool_calls": [_call("search_codebase", {"pattern": "thing"})]}
         ] * 13 + [
             {"content": "", "tool_calls": [_call("give_up", {"reason": "nudged"})]},
         ]
-        result = self._runner(turns).run()
-        notes = " ".join(n["note"] for n in result.summary["nudges_fired"])
+        result = self._runner_trace_outside(turns).run()
+        s = result.summary
+        notes = " ".join(n["note"] for n in s["nudges_fired"])
         self.assertIn("no file has been written", notes)
         self.assertIn("next tool call must be write_file or edit_file", notes)
         self.assertIn("final write nudge", notes)
-        self.assertIn("identical search_codebase call", notes)
         write_nudge_turns = [
-            n["turn"] for n in result.summary["nudges_fired"]
+            n["turn"] for n in s["nudges_fired"]
             if "no file has been written" in n["note"]
             or "still no file has been written" in n["note"]
         ]
         self.assertEqual(write_nudge_turns, [8, 12])
+        # Round A steal #3: the identical-call advisory nudge is
+        # gone -- the repeat is refused outright. Three executions
+        # build the identical-result streak, the next three calls
+        # are repeat_call refusals (the third latches escalation),
+        # and the remaining searches hit the restriction backstop.
+        self.assertNotIn("identical search_codebase call", notes)
+        self.assertEqual(
+            [r["kind"] for r in s["refusals"]],
+            ["repeat_call"] * 3 + ["refusal_escalation"] * 7)
+        self.assertEqual(result.model_terminal, "give_up")
 
     def test_repeat_run_refused_until_write(self):
         # Run 52 issued one identical grep 39 times (turns 22-60).
@@ -662,6 +688,372 @@ class ToolLoopMechanicsTest(unittest.TestCase):
         result = runner.run()
         self.assertEqual(result.model_terminal, "error")
         self.assertEqual(len(result.summary["transport_retries"]), 1)
+
+    def test_malformed_tool_arguments_never_execute(self):
+        # Round A steal #1 (Cline parseToolInput): malformed JSON
+        # arguments are never executed -- the parse error itself
+        # becomes the tool result. The old code silently
+        # substituted {} and ran the tool anyway.
+        turns = [
+            {"content": "", "tool_calls": [
+                {"function": {"name": "write_file", "arguments":
+                    '{"path": "freetalon/thing.py", "content": "x = '}}]},
+            {"content": "", "tool_calls": [
+                {"function": {"name": "write_file", "arguments":
+                    '["not", "an", "object"]'}}]},
+            {"content": "", "tool_calls": [
+                {"function": {"arguments": {"path": "x"}}}]},
+            {"content": "", "tool_calls": [
+                {"function": {"name": "write_file", "arguments":
+                    '{"path": "freetalon/thing.py", '
+                    '"content": "x = 1"}'}}]},
+            {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "done"})]},
+        ]
+        runner = self._runner(turns)
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "give_up")
+        self.assertEqual(s["malformed_tool_call_count"], 3)
+        self.assertEqual(
+            [m["reason"] for m in s["malformed_tool_calls"]],
+            ["invalid_arguments", "invalid_arguments", "missing_name"])
+        tool_results = [
+            m["content"] for m in runner.messages
+            if m.get("role") == "tool"
+        ]
+        self.assertIn("invalid JSON arguments", tool_results[0])
+        self.assertIn("NOT executed", tool_results[0])
+        self.assertIn("must be a JSON object", tool_results[1])
+        self.assertIn("did not name a tool", tool_results[2])
+        # The one valid call (arguments as a JSON string) executed.
+        self.assertTrue((self.root / "freetalon" / "thing.py").exists())
+        trace = [json.loads(line) for line in
+                 (self.root / "trace.jsonl").read_text().splitlines()]
+        self.assertEqual(
+            [e["event"] for e in trace].count("malformed_tool_call"), 3)
+
+    def test_unified_failure_counter_feeds_escalation(self):
+        # Round A steal #2 (Cline MistakeTracker): one consecutive
+        # counter over every failure class feeds the escalation
+        # latch, so alternating failure shapes cannot evade it.
+        # Refusal threshold is set out of reach to isolate the
+        # failure path.
+        (self.root / "mod.py").write_text("x = 1\n")
+        turns = [
+            {"content": "", "tool_calls": [_call("edit_file", {
+                "path": "mod.py", "old_text": "not there",
+                "new_text": "y = 2"})]},                      # failure 1
+            {"content": "", "tool_calls": [_call("run_commands", {
+                "commands": ["exit 3"]})]},                   # failure 2
+            {"content": "", "tool_calls": [
+                {"function": {"name": "write_file", "arguments":
+                    '{"path": '}}]},                          # failure 3
+            {"content": "", "tool_calls": [_call("search_codebase", {
+                "pattern": "thing"})]},                       # latched
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        chat = _scripted(turns)
+        result = self._runner(turns, chat_fn=chat, config=ToolLoopConfig(
+            failure_escalation_threshold=3,
+            refusal_escalation_threshold=10_000,
+            streak_nudge_turns=10_000, streak_refuse_turns=10_000,
+            endgame_turn=10_000, test_streak_cap=10_000,
+            test_plateau_repeats=10_000)).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(s["refusal_escalations"], 1)
+        self.assertEqual(s["max_consecutive_failures"], 4)
+        self.assertEqual(s["consecutive_failures"], 0)
+        self.assertFalse(s["refusal_escalation_active"])
+        self.assertEqual(
+            [r["kind"] for r in s["refusals"]], ["refusal_escalation"])
+        full_tools = [t["function"]["name"] for t in TOOL_DEFINITIONS]
+        self.assertEqual(
+            [call["tools"] for call in chat.calls],
+            [full_tools] * 3
+            + [list(CONVERSION_TOOLS)] * 2
+            + [full_tools],
+        )
+        trace = [json.loads(line) for line in
+                 (self.root / "trace.jsonl").read_text().splitlines()]
+        latch = [e for e in trace if e["event"] == "refusal_escalation"]
+        self.assertEqual(len(latch), 1)
+        self.assertEqual(latch[0]["source"], "failures")
+
+    def test_signature_repeat_refused_across_tools(self):
+        # Round A steal #3 (Cline loop-detection scope, OpenCode
+        # granularity): per-signature identical-result streaks
+        # over ALL tools, counted across interleaved calls; only
+        # a differing result for the same signature resets one.
+        search_a = {"content": "", "tool_calls": [
+            _call("search_codebase", {"pattern": "thing"})]}
+        search_b = {"content": "", "tool_calls": [
+            _call("search_codebase", {"pattern": "spec"})]}
+        turns = [
+            search_a, search_b, search_a, search_b,
+            search_a, search_b,
+            search_a,  # streak 3 already recorded: refused
+            search_b,  # streak 3 already recorded: refused
+            {"content": "", "tool_calls": [_call("write_file", {
+                "path": "freetalon/thing.py", "content": "x = 1\n"})]},
+            {"content": "", "tool_calls": [_call("submit_and_exit",
+                                                  {"summary": "done"})]},
+        ]
+        result = self._runner_trace_outside(turns).run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(
+            [r["kind"] for r in s["refusals"]],
+            ["repeat_call", "repeat_call"])
+        # Two search signatures plus the write's.
+        self.assertEqual(s["signature_tracked_count"], 3)
+        # A differing result resets only its own signature.
+        runner = self._runner([])
+        sig = _call_signature("read_files", {"paths": ["x"]})
+        for _ in range(3):
+            runner._record_signature_result(sig, "same")
+        self.assertEqual(runner._signature_streak(sig), 3)
+        runner._record_signature_result(sig, "different")
+        self.assertEqual(runner._signature_streak(sig), 1)
+
+    def test_edit_and_write_results_carry_diff(self):
+        # Round A steal #4 (Cline editor createLineDiff): the
+        # result of an edit / overwrite carries a bounded line
+        # diff so the change is self-verifying.
+        runner = self._runner([])
+        out = runner._tool_write(
+            {"path": "mod.py", "content": "def alpha():\n    return 1\n"})
+        self.assertNotIn("diff of the overwrite", out)
+        out = runner._tool_edit({
+            "path": "mod.py", "old_text": "return 1",
+            "new_text": "return 2"})
+        self.assertIn("diff of the change:", out)
+        self.assertIn("-    return 1", out)
+        self.assertIn("+    return 2", out)
+        out = runner._tool_write(
+            {"path": "mod.py", "content": "def alpha():\n    return 3\n"})
+        self.assertIn("diff of the overwrite:", out)
+        self.assertIn("+    return 3", out)
+        out = runner._tool_write(
+            {"path": "mod.py", "content": "def alpha():\n    return 3\n"})
+        self.assertNotIn("diff of the overwrite", out)
+
+    def test_token_estimator_calibration(self):
+        # Round A steal #5 (Cline compaction.ts): the estimator is
+        # corrected by the server's actual previous count --
+        # floored at 1 (never loosens), capped at the config max.
+        import math
+        runner = self._runner([])
+        messages = runner._opening_messages()
+        raw = estimate_tokens(messages, TOOL_DEFINITIONS)
+        self.assertEqual(
+            runner._estimate_tokens(messages, TOOL_DEFINITIONS), raw)
+        runner._calibrate_token_estimate(3_000, 1_000)
+        self.assertEqual(runner._token_calibration_factor, 3.0)
+        self.assertEqual(
+            runner._estimate_tokens(messages, TOOL_DEFINITIONS),
+            math.ceil(raw * 3.0))
+        runner._calibrate_token_estimate(10**9, 100)
+        self.assertEqual(runner._token_calibration_factor, 4.0)
+        runner._calibrate_token_estimate(500, 1_000)
+        self.assertEqual(runner._token_calibration_factor, 1.0)
+        # The calibration is stamped on the run summary.
+        runner2 = self._runner([
+            {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "x"})]}])
+        runner2._calibrate_token_estimate(3_000, 1_000)
+        s = runner2.run().summary
+        self.assertEqual(s["token_calibration_factor"], 3.0)
+        self.assertEqual(s["token_calibration_samples"], 1)
+        self.assertEqual(s["last_actual_input_tokens"], 3_000)
+
+    def test_overflow_recovery_compacts_and_retries(self):
+        # Round A steal #6 (Cline's overflow path): a provider
+        # overflow forces a hard compaction and one retry, only
+        # if the request verifiably shrank.
+        for name in ("big1.txt", "big2.txt", "big3.txt"):
+            (self.root / name).write_text("line\n" * 1_500)
+        reads = [
+            {"content": "", "tool_calls": [
+                _call("read_files", {"paths": [name]})]}
+            for name in ("big1.txt", "big2.txt", "big3.txt")
+        ]
+        state = {"i": 0}
+
+        def chat(messages, tools, settings):
+            i = state["i"]
+            state["i"] += 1
+            if i < 3:
+                return reads[i]
+            if i == 3:
+                raise RuntimeError(
+                    "LLM request failed with HTTP 400: the request "
+                    "exceeds the available context size, try "
+                    "increasing it")
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "recovered"})]}
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=chat,
+            trace_path=self.root / "trace.jsonl")
+        result = runner.run()
+        s = result.summary
+        self.assertEqual(result.model_terminal, "give_up")
+        self.assertEqual(s["overflow_recovery_count"], 1)
+        self.assertTrue(s["overflow_recoveries"][0]["shrank"])
+        self.assertGreaterEqual(s["compaction_count"], 1)
+
+        # No shrink available (opening messages only): terminal.
+        def down(messages, tools, settings):
+            raise RuntimeError(
+                "LLM request failed with HTTP 400: the request "
+                "exceeds the available context size")
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=down,
+            trace_path=self.root / "trace2.jsonl")
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "error")
+        self.assertIn("transport error", result.terminal_detail)
+        self.assertEqual(result.summary["overflow_recovery_count"], 1)
+        self.assertFalse(
+            result.summary["overflow_recoveries"][0]["shrank"])
+
+    def test_truncation_recovery_via_done_reason(self):
+        # Round A steal #7 (Cline
+        # recoverFromIncompleteMaxTokensTurn): a turn ending
+        # done_reason=length with no usable call is recovered with
+        # a conciseness nudge, not counted toward the no-tool
+        # death; the streak is bounded and resets on a tool call.
+        holder = {}
+        state = {"i": 0}
+        script = [
+            {"content": "partial prose, cut off"},
+            {"content": "partial prose, cut off"},
+            {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "recovered"})]},
+        ]
+
+        def chat(messages, tools, settings):
+            i = state["i"]
+            state["i"] += 1
+            holder["runner"]._last_done_reason = (
+                "length" if i < 2 else "stop")
+            return script[min(i, len(script) - 1)]
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=chat,
+            trace_path=self.root / "trace.jsonl")
+        holder["runner"] = runner
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "give_up")
+        self.assertEqual(result.summary["truncation_recoveries"], 2)
+
+        # Streak exhausted: further truncated turns count toward
+        # the ordinary no-tool death (3 more turns).
+        holder2 = {}
+        state2 = {"i": 0}
+
+        def chat2(messages, tools, settings):
+            state2["i"] += 1
+            holder2["runner"]._last_done_reason = "length"
+            return {"content": "partial prose, cut off"}
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=chat2,
+            trace_path=self.root / "trace2.jsonl")
+        holder2["runner"] = runner
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "error")
+        self.assertIn("no tool call", result.terminal_detail)
+        self.assertEqual(result.summary["truncation_recoveries"], 3)
+        self.assertEqual(result.turns_used, 6)
+
+    def test_submit_refused_after_failed_tool_same_turn(self):
+        # Round A steal #8 (Roo didToolFailInCurrentTurn):
+        # completion is refused when a tool already failed on the
+        # same turn; a clean later turn submits normally.
+        turns = [
+            {"content": "", "tool_calls": [
+                _call("run_commands", {"commands": ["exit 3"]}),
+                _call("submit_and_exit", {"summary": "too early"}),
+            ]},
+            {"content": "", "tool_calls": [
+                _call("submit_and_exit", {"summary": "verified now"})]},
+        ]
+        result = self._runner(turns).run()
+        s = result.summary
+        self.assertEqual(
+            [r["kind"] for r in s["refusals"]], ["submit_after_failure"])
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(result.terminal_detail, "verified now")
+        self.assertEqual(result.turns_used, 2)
+
+    def test_transport_error_classification(self):
+        # Round A steal #9: retries are classified, not matched
+        # against the literal string "HTTP 500".
+        cases = [
+            ("LLM request failed with HTTP 500: x", "server"),
+            ("LLM request failed with HTTP 503: x", "server"),
+            ("LLM request failed with HTTP 429: x", "rate_limit"),
+            ("LLM request failed with HTTP 401: x", "auth"),
+            ("LLM request failed with HTTP 403: x", "auth"),
+            ("LLM request failed with HTTP 400: bad request", "client"),
+            ("LLM request failed with HTTP 400: the request "
+             "exceeds the available context size", "overflow"),
+            ("LLM request failed: Connection refused", "network"),
+            ("something entirely different", "unknown"),
+        ]
+        for text, expected in cases:
+            self.assertEqual(
+                _classify_transport_error(RuntimeError(text)),
+                expected, text)
+        self.assertEqual(
+            _classify_transport_error(LLMTimeoutError("boom")),
+            "network")
+
+        # A 503 now earns the same perturbed retry a 500 did.
+        calls = {"i": 0}
+
+        def flaky(messages, tools, settings):
+            calls["i"] += 1
+            if calls["i"] == 1:
+                raise RuntimeError(
+                    "LLM request failed with HTTP 503: unavailable")
+            return {"content": "", "tool_calls": [
+                _call("submit_and_exit", {"summary": "recovered"})]}
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=flaky,
+            trace_path=self.root / "trace.jsonl")
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertEqual(len(result.summary["transport_retries"]), 1)
+        self.assertEqual(
+            result.summary["transport_retries"][0]["error_class"],
+            "server")
+
+        # Auth errors are never retried.
+        def denied(messages, tools, settings):
+            raise RuntimeError(
+                "LLM request failed with HTTP 401: unauthorized")
+
+        runner = ToolLoopRunner(
+            self.root, "Build the thing per SPEC.md",
+            settings=LLMSettings(model="stub"), chat_fn=denied,
+            trace_path=self.root / "trace2.jsonl")
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "error")
+        self.assertEqual(result.summary["transport_retries"], [])
 
     def test_turn_budget_terminal(self):
         turns = [

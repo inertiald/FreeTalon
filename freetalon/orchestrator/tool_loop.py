@@ -28,6 +28,7 @@ import ast
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -42,9 +43,11 @@ from typing import Any, Callable
 
 from .intake import (
     LLMSettings,
+    LLMTimeoutError,
     _normalize_base_url,
     _post_chat_json,
     _record_transport_metadata,
+    last_transport_metadata,
     preflight_model_fit,
 )
 from .repo_index import build_repo_index
@@ -107,13 +110,20 @@ Rules:
   passes against your own invented envelope proves nothing.
 - Repeating an identical command without editing a file in between
   is refused by the machinery, as is prolonged exploration after
-  your first write. Test re-runs are also bounded: after several
-  test executions with no edit between them, or repeated identical
-  test results, further test commands are refused until you edit
-  a file or submit. The productive cycle is edit, test, edit.
-  After 3 machinery refusals with no successful edit between them,
-  only write_file, edit_file, submit_and_exit, and give_up are
-  offered until you write. Work-destroying git commands (stash
+  your first write. The same refusal applies to every tool: an
+  identical call that keeps returning the identical result is
+  refused across all tools. Test re-runs are also bounded: after
+  several test executions with no edit between them, or repeated
+  identical test results, further test commands are refused until
+  you edit a file or submit. The productive cycle is edit, test,
+  edit. Machinery counts consecutive refusals and, separately,
+  consecutive failures of any kind; past either limit, only
+  write_file, edit_file, submit_and_exit, and give_up are offered
+  until you write. A tool call whose arguments are not valid JSON
+  is never executed -- the parse error comes back as the result.
+  And submit_and_exit is refused on any turn where another tool
+  call already failed: fix or re-verify first, then submit on a
+  later turn. Work-destroying git commands (stash
   except read-only list/show, checkout --, restore, reset --hard,
   clean) are refused. Your
   first submit_and_exit may be held once while machinery returns
@@ -281,6 +291,21 @@ class ToolLoopConfig:
     # burned 39 refusals when they were merely the only tools
     # accepted after the fact).
     refusal_escalation_threshold: int = 3
+    # Round A machinery (steal-list 2026-12-24, steals #2/#3/#5/#7):
+    # one consecutive-failure counter over every failure class
+    # (Cline MistakeTracker, host default 6) feeding the same
+    # escalation latch as refusals, so shape-rotation between
+    # failure classes cannot evade it the way runs 54/57 rotated
+    # between per-shape caps; per-signature identical-result
+    # streaks over all tools (Cline loop-detection) refuse the
+    # repeat at this streak; output-truncation recoveries are
+    # bounded per consecutive streak (Cline's limit 3); the token
+    # estimator's calibration factor is capped (Cline's 4x).
+    failure_escalation_threshold: int = 6
+    signature_repeat_threshold: int = 3
+    truncation_recovery_limit: int = 3
+    token_calibration_max_factor: float = 4.0
+    edit_diff_max_lines: int = 40
     run_command_timeout: float = RUN_COMMAND_TIMEOUT
 
 
@@ -302,6 +327,149 @@ def estimate_tokens(messages: list[dict[str, Any]], tools: list[dict[str, Any]])
     """
     blob = json.dumps({"messages": messages, "tools": tools}, default=str)
     return int(len(blob) / 3.0) + 256
+
+
+def _parse_tool_arguments(
+    name: str, raw_args: Any
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Parse one tool call's arguments (Round A steal #1).
+
+    Returns (args, None) on success, (None, error_result) when the
+    arguments are malformed. A malformed call is NEVER executed:
+    the parse error itself becomes the tool result, so the model
+    learns its JSON was malformed instead of watching the tool run
+    with silently substituted empty arguments (the run 58/64 hole;
+    Cline's ``parseToolInput`` records the parse error per call and
+    ``prepareToolExecution`` turns it into the skip reason).
+    """
+    if raw_args is None:
+        return {}, None
+    if isinstance(raw_args, dict):
+        return dict(raw_args), None
+    if isinstance(raw_args, str):
+        if not raw_args.strip():
+            return {}, None
+        try:
+            parsed = json.loads(raw_args)
+        except json.JSONDecodeError as exc:
+            return None, (
+                f"ERROR: tool call {name} emitted invalid JSON "
+                f"arguments: {exc}. The call was NOT executed. "
+                "Re-emit the call with valid JSON arguments."
+            )
+        if isinstance(parsed, dict):
+            return parsed, None
+        return None, (
+            f"ERROR: tool call {name} arguments must be a JSON "
+            f"object, got {type(parsed).__name__}. The call was "
+            "NOT executed. Re-emit the call with a JSON object."
+        )
+    return None, (
+        f"ERROR: tool call {name} arguments must be a JSON object, "
+        f"got {type(raw_args).__name__}. The call was NOT "
+        "executed. Re-emit the call with a JSON object."
+    )
+
+
+def _call_signature(name: str, args: dict[str, Any]) -> str:
+    """Canonical signature of a tool call: name + sorted-key args
+    (Cline's ``toolCallSignature``)."""
+    return hashlib.sha256(
+        json.dumps([name, args], sort_keys=True, default=str).encode()
+    ).hexdigest()
+
+
+def _call_failed(result: str, exit_codes: list[int]) -> bool:
+    """Whether an executed call's outcome is a failure.
+
+    The unified failure counter's per-call test (Round A steal
+    #2): an ERROR result, a syntax-error compile verdict, or any
+    nonzero exit code. Refusals never reach this test -- ``_refuse``
+    accounts for them itself.
+    """
+    if any(code != 0 for code in exit_codes):
+        return True
+    if result.startswith("ERROR"):
+        return True
+    if "\nERROR:" in result:
+        return True
+    return "py_compile: SYNTAX ERROR" in result
+
+
+def _line_diff(before: str, after: str, max_lines: int) -> str:
+    """Bounded line diff of a file change (Round A steal #4, Cline
+    editor ``createLineDiff``).
+
+    Unified diff with one line of context, so the common
+    prefix/suffix stays out; capped at ``max_lines`` diff lines.
+    An edit's result carries this so the model can verify what its
+    change actually did without spending read budget.
+    """
+    if before == after or max_lines <= 0:
+        return ""
+    diff = list(
+        difflib.unified_diff(
+            before.splitlines(), after.splitlines(), lineterm="", n=1
+        )
+    )
+    body = diff[2:] if len(diff) > 2 else []
+    if len(body) > max_lines:
+        body = body[:max_lines] + [
+            f"[... diff truncated: {len(body) - max_lines} more "
+            "diff lines ...]"
+        ]
+    return "\n".join(body)
+
+
+_HTTP_STATUS_RE = re.compile(r"\bHTTP (\d{3})\b")
+# Serving-layer wording for a request that exceeded the context
+# window (llama-server / Ollama 400 bodies).
+_OVERFLOW_MARKERS = (
+    "exceeds the available context",
+    "context size",
+    "context length",
+    "context window",
+    "input is too long",
+    "prompt is too long",
+)
+# Transport classes worth one perturbed retry (Round A steal #9,
+# Cline's provider-retry classification): transient classes only --
+# never auth, never other client errors, never overflow (overflow
+# has its own compaction recovery, steal #6).
+RETRYABLE_TRANSPORT_CLASSES = frozenset(
+    {"server", "rate_limit", "network"}
+)
+
+
+def _classify_transport_error(exc: BaseException) -> str:
+    """Classify a transport exception into a retry-policy class.
+
+    Replaces matching the literal string "HTTP 500": the intake
+    transport raises LLMBackendError with the status in its
+    message, LLMTimeoutError for timeouts, and a bare
+    "LLM request failed: ..." for connection-level failures.
+    """
+    text = str(exc)
+    lowered = text.lower()
+    match = _HTTP_STATUS_RE.search(text)
+    if match:
+        code = int(match.group(1))
+        if code == 400 and any(m in lowered for m in _OVERFLOW_MARKERS):
+            return "overflow"
+        if code in (401, 403):
+            return "auth"
+        if code == 429:
+            return "rate_limit"
+        if 500 <= code <= 599:
+            return "server"
+        return "client"
+    if isinstance(exc, LLMTimeoutError) or "timed out" in lowered:
+        return "network"
+    if text.startswith("LLM request failed:"):
+        return "network"
+    if any(m in lowered for m in _OVERFLOW_MARKERS):
+        return "overflow"
+    return "unknown"
 
 
 # Destructive / egress command denylist for the prototype (design
@@ -426,8 +594,6 @@ class ToolLoopRunner:
         self.request_token_estimates: list[int] = []
         self.compaction_count = 0
         self.nudges_fired: list[dict[str, Any]] = []
-        self._call_hash_counts: Counter[str] = Counter()
-        self._nudged_hashes: set[str] = set()
         self._failed_command_counts: Counter[str] = Counter()
         self._nudged_commands: set[str] = set()
         self._no_write_nudge_stages: set[int] = set()
@@ -460,6 +626,25 @@ class ToolLoopRunner:
         self._submit_gate_turn: int | None = None
         self._submit_gate_excerpt_lines: int = 0
         self._transport_retries: list[dict[str, Any]] = []
+        # Round A state (steal-list 2026-12-24): one consecutive-
+        # failure counter over every failure class feeding the
+        # escalation latch; per-signature identical-result streaks
+        # over all tools; malformed-call records; token-estimator
+        # calibration from the server's prompt_eval_count; the
+        # last response's done_reason; overflow recovery (once per
+        # run); output-truncation recovery streak.
+        self._consecutive_failures: int = 0
+        self._max_consecutive_failures: int = 0
+        self._signature_results: dict[str, dict[str, Any]] = {}
+        self.malformed_tool_calls: list[dict[str, Any]] = []
+        self._token_calibration_factor: float = 1.0
+        self._token_calibration_samples: int = 0
+        self._last_actual_input_tokens: int | None = None
+        self._last_done_reason: str | None = None
+        self._overflow_recovery_attempted: bool = False
+        self._overflow_recoveries: list[dict[str, Any]] = []
+        self._truncation_recovery_streak: int = 0
+        self._truncation_recoveries: int = 0
         self._activity: list[str] = []
         self._files_read: dict[str, str] = {}
         self._files_written: dict[str, dict[str, Any]] = {}
@@ -489,10 +674,47 @@ class ToolLoopRunner:
             timeout_seconds=settings.timeout_seconds,
         )
         _record_transport_metadata(response)
+        metadata = last_transport_metadata()
+        self._last_done_reason = metadata.get("done_reason")
+        actual = metadata.get("prompt_eval_count")
+        if isinstance(actual, int):
+            self._calibrate_token_estimate(
+                actual, estimate_tokens(messages, tools)
+            )
         message = response.get("message")
         if not isinstance(message, dict):
             raise RuntimeError("Ollama response did not include a message object.")
         return message
+
+    def _calibrate_token_estimate(
+        self, actual_tokens: int, sent_estimate: int
+    ) -> None:
+        """Correct the char-based estimator from the server's count.
+
+        Round A steal #5 (Cline compaction.ts): the factor is the
+        server's actual previous input-token count over our
+        estimate for that same request, floored at 1 (calibration
+        never loosens the budget) and capped so one odd sample
+        cannot collapse it. Intake already records
+        prompt_eval_count on every response; the loop now reads it.
+        """
+        if actual_tokens <= 0 or sent_estimate <= 0:
+            return
+        self._token_calibration_factor = min(
+            max(1.0, actual_tokens / sent_estimate),
+            self.config.token_calibration_max_factor,
+        )
+        self._token_calibration_samples += 1
+        self._last_actual_input_tokens = actual_tokens
+
+    def _estimate_tokens(
+        self, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> int:
+        """Calibrated pre-send estimate for this runner's requests."""
+        raw = estimate_tokens(messages, tools)
+        if self._token_calibration_factor > 1.0:
+            return math.ceil(raw * self._token_calibration_factor)
+        return raw
 
     # -- trace / audit --------------------------------------------------
 
@@ -622,10 +844,10 @@ class ToolLoopRunner:
                 f"{self._files_section()}\n\nACTIVITY SO FAR:\n{activity}"
             ),
         }
-        before = estimate_tokens(self.messages, offered_tools)
+        before = self._estimate_tokens(self.messages, offered_tools)
         self.messages = head + [summary_msg] + tail
         self.compaction_count += 1
-        after = estimate_tokens(self.messages, offered_tools)
+        after = self._estimate_tokens(self.messages, offered_tools)
         self._trace(
             "compaction", hard=hard, tokens_before=before, tokens_after=after
         )
@@ -635,13 +857,13 @@ class ToolLoopRunner:
     ) -> int | None:
         """Compact until the request fits; None = cannot fit, do not send."""
         offered_tools = TOOL_DEFINITIONS if tools is None else tools
-        est = estimate_tokens(self.messages, offered_tools)
+        est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.compact_at_tokens:
             self._compact(tools=offered_tools)
-            est = estimate_tokens(self.messages, offered_tools)
+            est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.max_request_tokens:
             self._compact(hard=True, tools=offered_tools)
-            est = estimate_tokens(self.messages, offered_tools)
+            est = self._estimate_tokens(self.messages, offered_tools)
         if est > self.config.max_request_tokens:
             self._trace("request_over_ceiling", estimate=est)
             return None
@@ -850,6 +1072,7 @@ class ToolLoopRunner:
         self._tests_since_write = 0
         self._test_result_hashes = []
         self._consecutive_refusals = 0
+        self._consecutive_failures = 0
         self._refusal_escalation_active = False
 
     def _tool_write(self, args: dict[str, Any]) -> str:
@@ -860,14 +1083,26 @@ class ToolLoopRunner:
         resolved = self._resolve_inside(raw)
         if resolved is None:
             return f"ERROR: path escapes the worktree: {raw}"
+        before = (
+            resolved.read_text(encoding="utf-8", errors="replace")
+            if resolved.is_file()
+            else None
+        )
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
         status = self._compile_check(resolved, content)
         self._record_write(resolved, content, status)
-        return (
+        result = (
             f"wrote {self._rel(resolved)} ({len(content.encode())} bytes); "
             f"py_compile: {status}"
         )
+        if before is not None:
+            diff = _line_diff(
+                before, content, self.config.edit_diff_max_lines
+            )
+            if diff:
+                result += f"\ndiff of the overwrite:\n{diff}"
+        return result
 
     def _tool_edit(self, args: dict[str, Any]) -> str:
         raw = str(args.get("path", ""))
@@ -914,7 +1149,11 @@ class ToolLoopRunner:
         resolved.write_text(updated, encoding="utf-8")
         status = self._compile_check(resolved, updated)
         self._record_write(resolved, updated, status)
-        return f"edited {self._rel(resolved)}; py_compile: {status}"
+        result = f"edited {self._rel(resolved)}; py_compile: {status}"
+        diff = _line_diff(text, updated, self.config.edit_diff_max_lines)
+        if diff:
+            result += f"\ndiff of the change:\n{diff}"
+        return result
 
     def _module_exists(self, dotted: str) -> bool:
         """Whether a dotted command target names a real module.
@@ -986,6 +1225,94 @@ class ToolLoopRunner:
         self._max_no_write_streak = max(self._max_no_write_streak, streak)
         return streak
 
+    def _latch_escalation(self) -> None:
+        """Latch tool restriction when either consecutive counter
+        reaches its threshold: refusals, or failures of any kind
+        (Round A steal #2). A successful write/edit clears the
+        latch in _record_write; nothing else does."""
+        if self._refusal_escalation_active:
+            return
+        refusal_threshold = self.config.refusal_escalation_threshold
+        failure_threshold = self.config.failure_escalation_threshold
+        refusals_hit = (
+            refusal_threshold > 0
+            and self._consecutive_refusals >= refusal_threshold
+        )
+        failures_hit = (
+            failure_threshold > 0
+            and self._consecutive_failures >= failure_threshold
+        )
+        if not (refusals_hit or failures_hit):
+            return
+        self._refusal_escalation_active = True
+        self._refusal_escalations += 1
+        self._trace(
+            "refusal_escalation",
+            source="refusals" if refusals_hit else "failures",
+            consecutive_refusals=self._consecutive_refusals,
+            consecutive_failures=self._consecutive_failures,
+        )
+
+    def _note_failure(self, kind: str) -> None:
+        """One consecutive-failure increment (Round A steal #2:
+        Cline's MistakeTracker -- any error class, one counter,
+        reset on any success, feeding the escalation latch)."""
+        self._consecutive_failures += 1
+        self._max_consecutive_failures = max(
+            self._max_consecutive_failures, self._consecutive_failures
+        )
+        self._trace(
+            "failure",
+            kind=kind,
+            consecutive_failures=self._consecutive_failures,
+        )
+        self._latch_escalation()
+
+    def _note_success(self) -> None:
+        self._consecutive_failures = 0
+
+    def _record_malformed(self, name: str, reason: str, result: str) -> None:
+        """Stamp a malformed tool call and feed the failure counter
+        (steals #1/#2: Cline records invalid_tool_call as a mistake
+        class; the call itself never executes)."""
+        self.malformed_tool_calls.append(
+            {
+                "turn": self.turn,
+                "tool": name,
+                "reason": reason,
+                "error": result[:300],
+            }
+        )
+        self._trace(
+            "malformed_tool_call",
+            tool=name,
+            reason=reason,
+            error=result[:300],
+        )
+        self._note_failure("invalid_tool_call")
+
+    def _signature_streak(self, signature: str) -> int:
+        """Identical-result streak recorded for a call signature.
+
+        Round A steal #3 (Cline loop-detection scope, OpenCode
+        granularity): per-signature across the whole run -- calls
+        with other signatures interleaved do not reset it; only a
+        differing result for the same signature does.
+        """
+        entry = self._signature_results.get(signature)
+        return int(entry["streak"]) if entry is not None else 0
+
+    def _record_signature_result(self, signature: str, result: str) -> None:
+        result_hash = hashlib.sha256(result.encode()).hexdigest()
+        entry = self._signature_results.get(signature)
+        if entry is not None and entry["result_hash"] == result_hash:
+            entry["streak"] = int(entry["streak"]) + 1
+        else:
+            self._signature_results[signature] = {
+                "streak": 1,
+                "result_hash": result_hash,
+            }
+
     def _refuse(
         self,
         kind: str,
@@ -1009,19 +1336,7 @@ class ToolLoopRunner:
         self._max_consecutive_refusals = max(
             self._max_consecutive_refusals, self._consecutive_refusals
         )
-        threshold = self.config.refusal_escalation_threshold
-        if (
-            threshold > 0
-            and self._consecutive_refusals >= threshold
-            and not self._refusal_escalation_active
-        ):
-            self._refusal_escalation_active = True
-            self._refusal_escalations += 1
-            self._trace(
-                "refusal_escalation",
-                consecutive_refusals=self._consecutive_refusals,
-                threshold=threshold,
-            )
+        self._note_failure("refusal")
         self.refusals.append(
             {
                 "turn": self.turn,
@@ -1374,17 +1689,10 @@ class ToolLoopRunner:
                 "call submit_and_exit; submitting with partial checks "
                 "passing beats exhausting the turn budget."
             )
-        call_hash = hashlib.sha256(
-            json.dumps([name, args], sort_keys=True, default=str).encode()
-        ).hexdigest()
-        self._call_hash_counts[call_hash] += 1
-        if self._call_hash_counts[call_hash] >= 3 and call_hash not in self._nudged_hashes:
-            self._nudged_hashes.add(call_hash)
-            notes.append(
-                f"Machinery note: the identical {name} call has now been made "
-                f"{self._call_hash_counts[call_hash]} times. Change approach; "
-                "repeating it will not change the result."
-            )
+        # Identical-call repetition is no longer an advisory nudge:
+        # Round A steal #3 tracks per-signature identical-result
+        # streaks over all tools and refuses the repeat outright
+        # (the repeat_call refusal in run()).
         if name == "run_commands":
             for command in args.get("commands") or []:
                 command = str(command)
@@ -1450,80 +1758,161 @@ class ToolLoopRunner:
             try:
                 message = self.chat_fn(self.messages, offered_tools, self.settings)
             except Exception as exc:
-                # One retry on a serving-layer HTTP 500, but not
-                # byte-identical: run 64 proved that at temperature
-                # 0.0 the identical request reproduces the invalid
-                # write_file tool-call JSON and the same 500. The
-                # retry deterministically appends a machinery note
-                # naming the malformed-call failure and raises this
-                # one call's temperature to at least 0.2. A second
-                # failure is terminal, recorded as before.
-                if not re.search(r"\bHTTP 500\b", str(exc)):
-                    terminal, detail = "error", f"transport error: {exc}"
-                    self._trace("transport_error", error=str(exc))
-                    break
-                retry_note = {
-                    "role": "user",
-                    "content": (
-                        "Machinery note: the serving layer rejected "
-                        "your previous response as a malformed tool "
-                        "call (HTTP 500). Re-emit one complete tool "
-                        "call with valid JSON arguments. If a "
-                        "write_file payload is too large to emit "
-                        "reliably, write a smaller complete file or "
-                        "use edit_file for a smaller anchored change."
-                    ),
-                }
-                retry_messages = [*self.messages, retry_note]
-                retry_estimate = estimate_tokens(
-                    retry_messages, offered_tools
-                )
-                note_included = (
-                    retry_estimate <= self.config.max_request_tokens
-                )
-                if not note_included:
-                    retry_messages = self.messages
-                    retry_estimate = estimate
-                retry_temperature = max(self.settings.temperature, 0.2)
-                retry_settings = replace(
-                    self.settings, temperature=retry_temperature
-                )
-                perturbation = (
-                    "machinery_note+temperature"
-                    if note_included
-                    else "temperature_only_request_ceiling"
-                )
-                self._transport_retries.append(
-                    {
-                        "turn": self.turn,
-                        "error": str(exc)[:300],
-                        "perturbation": perturbation,
-                        "retry_temperature": retry_temperature,
-                        "retry_request_tokens_estimate": retry_estimate,
-                    }
-                )
-                self._trace(
-                    "transport_retry",
-                    error=str(exc)[:300],
-                    perturbation=perturbation,
-                    retry_temperature=retry_temperature,
-                    retry_request_tokens_estimate=retry_estimate,
-                )
-                self.peak_request_tokens = max(
-                    self.peak_request_tokens, retry_estimate
-                )
-                try:
-                    message = self.chat_fn(
-                        retry_messages, offered_tools, retry_settings
+                # Transport recovery by error class (Round A steals
+                # #6/#9, Cline's provider-retry classification in
+                # place of the literal "HTTP 500" match):
+                # - overflow: force one hard compaction and retry
+                #   once, only if the request verifiably shrank;
+                #   once per run (Cline's overflow path).
+                # - transient classes (server, rate limit,
+                #   network): one perturbed retry -- never
+                #   byte-identical, since run 64 proved the
+                #   identical request at temperature 0.0 reproduces
+                #   the serving layer's malformed-call 500. The
+                #   retry appends a machinery note naming the
+                #   failure and raises this one call's temperature
+                #   to at least 0.2.
+                # - auth, other client errors, unknown classes:
+                #   terminal immediately. A second failure on any
+                #   recovery path is terminal, recorded as before.
+                error_class = _classify_transport_error(exc)
+                message = None
+                fatal: str | None = None
+                if (
+                    error_class == "overflow"
+                    and not self._overflow_recovery_attempted
+                ):
+                    self._overflow_recovery_attempted = True
+                    tokens_before = self._estimate_tokens(
+                        self.messages, offered_tools
                     )
-                except Exception as exc2:
-                    terminal, detail = "error", f"transport error: {exc2}"
-                    self._trace("transport_error", error=str(exc2))
+                    self._compact(hard=True, tools=offered_tools)
+                    tokens_after = self._estimate_tokens(
+                        self.messages, offered_tools
+                    )
+                    shrank = tokens_after < tokens_before
+                    self._overflow_recoveries.append(
+                        {
+                            "turn": self.turn,
+                            "error": str(exc)[:300],
+                            "tokens_before": tokens_before,
+                            "tokens_after": tokens_after,
+                            "shrank": shrank,
+                        }
+                    )
+                    self._trace(
+                        "overflow_recovery",
+                        error=str(exc)[:300],
+                        tokens_before=tokens_before,
+                        tokens_after=tokens_after,
+                        shrank=shrank,
+                    )
+                    if shrank:
+                        try:
+                            message = self.chat_fn(
+                                self.messages, offered_tools,
+                                self.settings,
+                            )
+                        except Exception as exc2:
+                            fatal = str(exc2)
+                        else:
+                            estimate = tokens_after
+                            self.request_token_estimates.append(
+                                tokens_after
+                            )
+                            self.peak_request_tokens = max(
+                                self.peak_request_tokens, tokens_after
+                            )
+                if (
+                    message is None
+                    and fatal is None
+                    and error_class in RETRYABLE_TRANSPORT_CLASSES
+                ):
+                    if error_class == "server":
+                        note_text = (
+                            "Machinery note: the serving layer "
+                            "rejected your previous response as a "
+                            "malformed tool call (HTTP 500). Re-emit "
+                            "one complete tool call with valid JSON "
+                            "arguments. If a write_file payload is "
+                            "too large to emit reliably, write a "
+                            "smaller complete file or use edit_file "
+                            "for a smaller anchored change."
+                        )
+                    else:
+                        note_text = (
+                            "Machinery note: the serving layer "
+                            "dropped your previous response to a "
+                            f"transient {error_class} error. Re-emit "
+                            "one complete tool call with valid JSON "
+                            "arguments."
+                        )
+                    retry_note = {"role": "user", "content": note_text}
+                    retry_messages = [*self.messages, retry_note]
+                    retry_estimate = self._estimate_tokens(
+                        retry_messages, offered_tools
+                    )
+                    note_included = (
+                        retry_estimate <= self.config.max_request_tokens
+                    )
+                    if not note_included:
+                        retry_messages = self.messages
+                        retry_estimate = estimate
+                    retry_temperature = max(
+                        self.settings.temperature, 0.2
+                    )
+                    retry_settings = replace(
+                        self.settings, temperature=retry_temperature
+                    )
+                    perturbation = (
+                        "machinery_note+temperature"
+                        if note_included
+                        else "temperature_only_request_ceiling"
+                    )
+                    self._transport_retries.append(
+                        {
+                            "turn": self.turn,
+                            "error": str(exc)[:300],
+                            "error_class": error_class,
+                            "perturbation": perturbation,
+                            "retry_temperature": retry_temperature,
+                            "retry_request_tokens_estimate": retry_estimate,
+                        }
+                    )
+                    self._trace(
+                        "transport_retry",
+                        error=str(exc)[:300],
+                        error_class=error_class,
+                        perturbation=perturbation,
+                        retry_temperature=retry_temperature,
+                        retry_request_tokens_estimate=retry_estimate,
+                    )
+                    self.peak_request_tokens = max(
+                        self.peak_request_tokens, retry_estimate
+                    )
+                    try:
+                        message = self.chat_fn(
+                            retry_messages, offered_tools, retry_settings
+                        )
+                    except Exception as exc2:
+                        fatal = str(exc2)
+                    else:
+                        if note_included:
+                            # Keep history identical to the request
+                            # that produced the recovered turn.
+                            self.messages.append(retry_note)
+                if message is None:
+                    terminal = "error"
+                    detail = (
+                        "transport error: "
+                        f"{fatal if fatal is not None else exc}"
+                    )
+                    self._trace(
+                        "transport_error",
+                        error=detail,
+                        error_class=error_class,
+                    )
                     break
-                if note_included:
-                    # Keep history identical to the request that
-                    # produced the recovered assistant turn.
-                    self.messages.append(retry_note)
             self._trace(
                 "model_turn",
                 request_tokens_estimate=estimate,
@@ -1548,41 +1937,103 @@ class ToolLoopRunner:
             self.messages.append(assistant_msg)
 
             if not tool_calls:
+                if (
+                    self._last_done_reason == "length"
+                    and self._truncation_recovery_streak
+                    < self.config.truncation_recovery_limit
+                ):
+                    # Steal #7 (Cline
+                    # recoverFromIncompleteMaxTokensTurn): the
+                    # turn hit the output limit before a usable
+                    # call landed -- recover with a conciseness
+                    # nudge instead of counting the turn toward
+                    # the no-tool death. The streak resets on any
+                    # turn that produces a tool call.
+                    self._truncation_recovery_streak += 1
+                    self._truncation_recoveries += 1
+                    self._trace(
+                        "truncation_recovery",
+                        streak=self._truncation_recovery_streak,
+                        limit=self.config.truncation_recovery_limit,
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Machinery note: your previous "
+                                "response hit the output-token limit "
+                                "before a tool call completed. Be "
+                                "concise: emit one complete tool "
+                                "call. For a large file, write a "
+                                "smaller complete file first or use "
+                                "edit_file for anchored changes."
+                            ),
+                        }
+                    )
+                    continue
                 consecutive_no_tool += 1
                 if consecutive_no_tool >= 3:
                     terminal = "error"
                     detail = "model produced no tool call 3 turns in a row"
                     break
+                # Steal #8 (Cline's completion reminder): the
+                # no-tool note names the terminal tools outright.
                 self.messages.append(
                     {
                         "role": "user",
                         "content": (
-                            "Machinery note: no tool was called. Act through "
-                            "the offered tools ("
+                            "Machinery note: no tool was called. "
+                            "This run is not complete until you "
+                            "call one of these terminal tools: "
+                            "submit_and_exit, give_up. Continue "
+                            "working through the offered tools ("
                             + ", ".join(offered_tool_names)
-                            + "); the run ends only via submit_and_exit "
-                            "or give_up."
+                            + ") if requirements are not met; if "
+                            "the task is complete, call "
+                            "submit_and_exit now."
                         ),
                     }
                 )
                 continue
             consecutive_no_tool = 0
+            self._truncation_recovery_streak = 0
 
             stop = False
+            turn_tool_failed = False
             for call in tool_calls:
                 fn = call.get("function") or {}
                 name = str(fn.get("name", ""))
-                raw_args = fn.get("arguments") or {}
-                if isinstance(raw_args, str):
-                    try:
-                        args = json.loads(raw_args)
-                    except json.JSONDecodeError:
-                        args = {}
-                else:
-                    args = dict(raw_args)
                 self.tool_histogram[name] += 1
+                args, parse_error = _parse_tool_arguments(
+                    name, fn.get("arguments")
+                )
+                signature = (
+                    _call_signature(name, args)
+                    if args is not None and name not in TERMINAL_TOOLS
+                    else None
+                )
                 exit_codes: list[int] = []
-                if (
+                executed = False
+                refusals_before = len(self.refusals)
+                if not name:
+                    # Distinct malformed classes (steal #1):
+                    # missing name / invalid arguments never
+                    # execute; the error is the tool result.
+                    result = (
+                        "ERROR: tool call did not name a tool "
+                        "(missing function name). The call was NOT "
+                        "executed. Re-emit the call naming one of "
+                        "the offered tools."
+                    )
+                    self._record_malformed(name, "missing_name", result)
+                    turn_tool_failed = True
+                elif parse_error is not None:
+                    result = parse_error
+                    self._record_malformed(
+                        name, "invalid_arguments", result
+                    )
+                    turn_tool_failed = True
+                elif (
                     self._refusal_escalation_active
                     or turn in self._tool_restriction_turns
                 ) and name not in CONVERSION_TOOLS:
@@ -1621,6 +2072,44 @@ class ToolLoopRunner:
                         run_hash=run_hash,
                         call_hash=call_hash,
                     )
+                    turn_tool_failed = True
+                elif (
+                    signature is not None
+                    and self._signature_streak(signature)
+                    >= self.config.signature_repeat_threshold
+                ):
+                    # Steal #3: an identical call (any tool) that
+                    # has already returned the identical result
+                    # this many times in a row is refused before
+                    # it executes; only a differing result for the
+                    # same signature resets the streak.
+                    result, exit_codes = self._refuse(
+                        "repeat_call",
+                        "[refused by machinery: this identical "
+                        f"{name} call has already returned the "
+                        "identical result "
+                        f"{self._signature_streak(signature)} times "
+                        "across this run, and nothing about it has "
+                        "changed. Repeating it cannot produce new "
+                        "information. Change the call, edit a file, "
+                        "or call submit_and_exit / give_up.]",
+                        call_hash=signature,
+                    )
+                    turn_tool_failed = True
+                elif name == "submit_and_exit" and turn_tool_failed:
+                    # Steal #8 (Roo's didToolFailInCurrentTurn):
+                    # completion is refused when a tool already
+                    # failed on this turn -- the submission would
+                    # rest on unverified work.
+                    result, exit_codes = self._refuse(
+                        "submit_after_failure",
+                        "[refused by machinery: a tool call "
+                        "already failed on this turn, so this "
+                        "submission rests on unverified work. Fix "
+                        "the failure or re-run the check, then "
+                        "submit on a later turn.]",
+                    )
+                    turn_tool_failed = True
                 elif name == "submit_and_exit":
                     excerpts = (
                         []
@@ -1667,18 +2156,47 @@ class ToolLoopRunner:
                     stop = True
                 elif name == "search_codebase":
                     result = self._tool_search(args)
+                    executed = True
                 elif name == "read_files":
                     result = self._tool_read(args)
+                    executed = True
                 elif name == "write_file":
                     result = self._tool_write(args)
+                    executed = True
                 elif name == "edit_file":
                     result = self._tool_edit(args)
+                    executed = True
                 elif name == "run_commands":
                     result, exit_codes = self._tool_run(args)
+                    executed = True
                 else:
                     result = f"ERROR: unknown tool {name!r}"
+                    executed = True
+                # Unified failure accounting (steal #2): refusals
+                # (including _tool_run's internal ones) and
+                # malformed calls already accounted themselves in
+                # _refuse / _record_malformed; executed calls feed
+                # the counter by outcome and record their
+                # signature's result streak (steal #3).
+                if executed:
+                    if len(self.refusals) > refusals_before:
+                        turn_tool_failed = True
+                    else:
+                        if signature is not None:
+                            self._record_signature_result(
+                                signature, result
+                            )
+                        if _call_failed(result, exit_codes):
+                            self._note_failure(
+                                "tool_execution_failed"
+                            )
+                            turn_tool_failed = True
+                        else:
+                            self._note_success()
                 args_hash = hashlib.sha256(
-                    json.dumps(args, sort_keys=True, default=str).encode()
+                    json.dumps(
+                        args or {}, sort_keys=True, default=str
+                    ).encode()
                 ).hexdigest()
                 self._activity.append(
                     f"turn {self.turn}: {name} -> {len(result.encode())} bytes"
@@ -1688,14 +2206,16 @@ class ToolLoopRunner:
                     "tool_call",
                     tool=name,
                     args_hash=args_hash,
-                    args_truncated=json.dumps(args, default=str)[:500],
+                    args_truncated=json.dumps(
+                        args or {}, default=str
+                    )[:500],
                     result_bytes=len(result.encode()),
                     exit_codes=exit_codes,
                 )
                 self.messages.append(
                     {"role": "tool", "tool_name": name, "content": result}
                 )
-                nudge = self._maybe_nudge(name, args, result)
+                nudge = self._maybe_nudge(name, args or {}, result)
                 if nudge:
                     self.messages.append({"role": "user", "content": nudge})
                 if stop:
@@ -1734,6 +2254,19 @@ class ToolLoopRunner:
             "submit_gate_turn": self._submit_gate_turn,
             "submit_gate_excerpt_lines": self._submit_gate_excerpt_lines,
             "transport_retries": self._transport_retries,
+            "consecutive_failures": self._consecutive_failures,
+            "max_consecutive_failures": self._max_consecutive_failures,
+            "malformed_tool_calls": self.malformed_tool_calls,
+            "malformed_tool_call_count": len(self.malformed_tool_calls),
+            "signature_tracked_count": len(self._signature_results),
+            "token_calibration_factor": round(
+                self._token_calibration_factor, 3
+            ),
+            "token_calibration_samples": self._token_calibration_samples,
+            "last_actual_input_tokens": self._last_actual_input_tokens,
+            "overflow_recoveries": self._overflow_recoveries,
+            "overflow_recovery_count": len(self._overflow_recoveries),
+            "truncation_recoveries": self._truncation_recoveries,
             "edit_file_uses": self.tool_histogram.get("edit_file", 0),
             "last_write_turn": self._last_write_turn,
             "max_no_write_streak": self._max_no_write_streak,
