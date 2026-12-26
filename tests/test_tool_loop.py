@@ -5190,5 +5190,403 @@ class ToolLoopRoundNPlus2Test(unittest.TestCase):
         self.assertIn("disconnect_escalation_exhausted", terminal[1])
 
 
+
+class ToolLoopRoundNplus3Test(unittest.TestCase):
+    """Round N+3 mechanics (Round N+3 design in the Round N+2
+    rotation report 2026-12-25): ACTS-only -- N+3.1 write-time
+    attribute-existence refusal/revert, N+3.2 single-cause
+    store-signature collapse, N+3.3 budget-aware escalation,
+    N+3.4 construction-repeat prohibition, N+3.5 per-id
+    signature splitting. Fail-before at a24b164 is recorded in
+    the Round N+3 build report (2026-12-25): no attr refusals,
+    no collapse, gate 2 carried no route map, no construction
+    block, no split signatures there."""
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self, server_source=None, store_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER_M if server_source is None
+            else server_source)
+
+    def _server_path(self):
+        return self.root / "freetalon" / "logstream" / "server.py"
+
+    def _store_path(self):
+        return self.root / "freetalon" / "logstream" / "store.py"
+
+    # -- N+3.1: write-time attribute-existence act ----------------
+
+    def test_nplus31_undefined_self_attr_edit_refused_and_reverted(self):
+        self._write_impl()
+        runner = self._runner([])
+        before = self._server_path().read_text()
+        result = runner._tool_edit({
+            "path": "freetalon/logstream/server.py",
+            "old_text": "        def log_message(self, fmt, *args):\n            pass",
+            "new_text": "        def log_message(self, fmt, *args):\n            self._log(fmt)",
+        })
+        self.assertIn("refused and reverted by machinery", result)
+        self.assertIn("_log", result)
+        # Reverted: the file on disk is byte-identical.
+        self.assertEqual(self._server_path().read_text(), before)
+        self.assertEqual(len(runner.attr_write_refusals), 1)
+        ev = runner.attr_write_refusals[0]
+        self.assertEqual(ev["attrs"], ["_log"])
+        self.assertEqual(ev["edit_only_target"], "_log")
+        self.assertEqual(runner._attr_edit_only_target["attr"], "_log")
+
+    def test_nplus31_server_attr_edit_refused(self):
+        # Run 130's shape: handler delegating to self.server.<attr>
+        # the stdlib server does not carry.
+        self._write_impl()
+        runner = self._runner([])
+        before = self._server_path().read_text()
+        result = runner._tool_edit({
+            "path": "freetalon/logstream/server.py",
+            "old_text": "        def log_message(self, fmt, *args):\n            pass",
+            "new_text": "        def log_message(self, fmt, *args):\n            self.server.log_message(fmt)",
+        })
+        self.assertIn("refused and reverted by machinery", result)
+        self.assertIn("server.log_message", result)
+        self.assertEqual(self._server_path().read_text(), before)
+
+    def test_nplus31_defined_and_stdlib_attrs_allowed(self):
+        self._write_impl()
+        runner = self._runner([])
+        # self._send is defined on the class; self.log_message is
+        # defined on the class itself. Both edits land.
+        r1 = runner._tool_edit({
+            "path": "freetalon/logstream/server.py",
+            "old_text": "        def log_message(self, fmt, *args):\n            pass",
+            "new_text": "        def log_message(self, fmt, *args):\n            self._send(200, {})",
+        })
+        self.assertNotIn("refused", r1)
+        self.assertEqual(runner.attr_write_refusals, [])
+        # A full write of the clean reference server also lands.
+        r2 = runner._tool_write({
+            "path": "freetalon/logstream/server.py",
+            "content": _LOGSTREAM_SERVER_M,
+        })
+        self.assertNotIn("refused", r2)
+        self.assertEqual(runner.attr_write_refusals, [])
+
+    def test_nplus31_fix_defining_attr_lands(self):
+        self._write_impl()
+        runner = self._runner([])
+        result = runner._tool_edit({
+            "path": "freetalon/logstream/server.py",
+            "old_text": "        def log_message(self, fmt, *args):\n            pass",
+            "new_text": ("        def _log(self, fmt, *args):\n"
+                         "            pass\n\n"
+                         "        def log_message(self, fmt, *args):\n"
+                         "            self._log(fmt)"),
+        })
+        self.assertNotIn("refused", result)
+        self.assertIn("def _log", self._server_path().read_text())
+        self.assertEqual(runner.attr_write_refusals, [])
+
+    # -- N+3.2: single-cause store-signature collapse -------------
+
+    def _keyerror_outcomes(self, n=11):
+        return [{"id": f"S{i}", "kind": "store", "outcome": "fail",
+                 "detail": "ingest_text probe raised KeyError: 'value'"}
+                for i in range(2, 2 + n)]
+
+    def test_nplus32_collapse_on_four_plus_identical(self):
+        self._write_impl()
+        runner = self._runner([])
+        note = runner._note_store_signature_repeat(
+            self._keyerror_outcomes())
+        self.assertIsNotNone(note)
+        self.assertIn("collapse", note)
+        collapsed = runner._collapsed_store_signature
+        self.assertIsNotNone(collapsed)
+        self.assertEqual(collapsed["exception"], "KeyError: 'value'")
+        self.assertEqual(collapsed["file"],
+                         "freetalon/logstream/store.py")
+        self.assertEqual(collapsed["expires_turn"], runner.turn + 6)
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/store.py")
+        self.assertTrue(runner._store_gate_repair_pending)
+        self.assertEqual(len(runner.store_collapse_events), 1)
+
+    def test_nplus32_three_identical_do_not_collapse(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._note_store_signature_repeat(self._keyerror_outcomes(3))
+        self.assertIsNone(runner._collapsed_store_signature)
+        self.assertEqual(runner.store_collapse_events, [])
+
+    def test_nplus32_other_file_edit_refused_store_edit_lands(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._note_store_signature_repeat(self._keyerror_outcomes())
+        refused = runner._tool_write({
+            "path": "freetalon/logstream/server.py",
+            "content": _LOGSTREAM_SERVER_M + "\n# elsewhere\n",
+        })
+        self.assertIn("collapsed store signature", refused)
+        landed = runner._tool_write({
+            "path": "freetalon/logstream/store.py",
+            "content": _LOGSTREAM_STORE + "\n# repair\n",
+        })
+        self.assertNotIn("refused", landed)
+
+    def test_nplus32_collapse_clears_on_passing_probes(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._note_store_signature_repeat(self._keyerror_outcomes())
+        self.assertIsNotNone(runner._collapsed_store_signature)
+        runner._note_store_signature_repeat(
+            [{"id": "S2", "kind": "store", "outcome": "pass",
+              "detail": ""}])
+        # A passing (non-failing) probe set clears the collapse
+        # only via the empty-failing path; feed an all-pass set.
+        runner._note_store_signature_repeat(
+            [{"id": "S2", "kind": "store", "outcome": "pass",
+              "detail": ""},
+             {"id": "S3", "kind": "store", "outcome": "pass",
+              "detail": ""}])
+        self.assertIsNone(runner._collapsed_store_signature)
+
+    def test_nplus32_wire_displacement_refused(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._note_store_signature_repeat(self._keyerror_outcomes())
+        failing = [
+            {"id": "P17", "kind": "wrong_method", "outcome": "fail",
+             "detail": "status 404 != pinned 405"},
+            {"id": "P18", "kind": "wrong_method", "outcome": "fail",
+             "detail": "status 404 != pinned 405"},
+        ]
+        runner._note_wire_signature_repeat(failing)
+        note = runner._note_wire_signature_repeat(failing)
+        self.assertIsNotNone(note)
+        self.assertIn("displacement", note)
+        self.assertIn("refused", note)
+        self.assertEqual(runner.wire_signature_gates, [])
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/store.py")
+        self.assertTrue(any(
+            e.get("action") == "wire_displacement_refused"
+            for e in runner.store_collapse_events))
+
+    def test_nplus32_ladder_displacement_refused(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._note_store_signature_repeat(self._keyerror_outcomes())
+        disc = [{"id": "P24", "kind": "route_success",
+                 "outcome": "fail",
+                 "detail": "probe execution error: "
+                           "RemoteDisconnected: Remote end closed"}]
+        first = runner._note_mid_battery_disconnect(disc)
+        self.assertEqual(first[0], "reprobe")
+        runner._mid_battery_reprobe_done = True
+        runner._note_mid_battery_disconnect(disc)
+        runner._note_mid_battery_disconnect(disc)
+        self.assertEqual(runner._mid_battery_gate_count, 2)
+        # The ladder did NOT take edit-only away from the store.
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/store.py")
+        self.assertTrue(any(
+            e.get("action") == "ladder_displacement_refused"
+            for e in runner.store_collapse_events))
+
+    # -- N+3.3: budget-aware escalation ---------------------------
+
+    def _disc(self, ids=("P24", "P25", "P26")):
+        return [{"id": pid, "kind": "route_success",
+                 "outcome": "fail",
+                 "detail": "probe execution error: "
+                           "RemoteDisconnected: Remote end closed"}
+                for pid in ids]
+
+    def _gated_runner(self):
+        self._write_impl()
+        runner = self._runner([])
+        first = runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(first[0], "reprobe")
+        runner._mid_battery_reprobe_done = True
+        return runner
+
+    def test_nplus33_gate2_delivers_route_map_with_edit_only(self):
+        runner = self._gated_runner()
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertIsNone(runner._disconnect_route_map)
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(runner._mid_battery_gate_count, 2)
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/server.py")
+        route_map = runner._disconnect_route_map
+        self.assertTrue(route_map)
+        esc = [e for e in runner.mid_battery_escalations
+               if e["level"] == "edit_only"][-1]
+        self.assertEqual(esc["route_map"], route_map)
+        self.assertTrue(all(
+            v.get("outcome") == "ok" for v in route_map.values()))
+
+    def test_nplus33_late_gate2_terminates_banking_state(self):
+        runner = self._gated_runner()
+        runner.turn = 50
+        runner._note_mid_battery_disconnect(self._disc())
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(runner._mid_battery_gate_count, 2)
+        terminal = runner._disconnect_terminal()
+        self.assertIsNotNone(terminal)
+        self.assertEqual(terminal[0], "budget")
+        self.assertTrue(any(
+            e["level"] == "terminal_late_gate"
+            for e in runner.mid_battery_escalations))
+
+    def test_nplus33_early_gate2_does_not_terminate(self):
+        runner = self._gated_runner()
+        runner.turn = 20
+        runner._note_mid_battery_disconnect(self._disc())
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(runner._mid_battery_gate_count, 2)
+        self.assertIsNone(runner._disconnect_terminal())
+        self.assertFalse(any(
+            e["level"] == "terminal_late_gate"
+            for e in runner.mid_battery_escalations))
+
+    # -- N+3.4: construction-repeat prohibition -------------------
+
+    def _crash_server(self):
+        src = _LOGSTREAM_SERVER_M.replace(
+            "def log_message(self, fmt, *args):\n            pass",
+            "def log_message(self, fmt, *args):\n"
+            "            self.log_info(\"%s\", self.command)")
+        self.assertNotEqual(src, _LOGSTREAM_SERVER_M)
+        return src
+
+    def test_nplus34_second_identical_construction_failure_blocks(self):
+        self._write_impl(server_source=self._crash_server())
+        runner = self._runner([])
+        runner._tool_probe({})
+        self.assertIsNone(runner._construction_blocked)
+        runner._tool_probe({})
+        blocked = runner._construction_blocked
+        self.assertIsNotNone(blocked)
+        self.assertEqual(blocked["file"],
+                         "freetalon/logstream/server.py")
+        self.assertIn("AttributeError", blocked["exception"])
+        self.assertIn("log_info", blocked["exception"])
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/server.py")
+        self.assertEqual(len(runner.construction_repeat_events), 1)
+
+    def test_nplus34_reprobe_without_edit_executes_zero_times(self):
+        self._write_impl(server_source=self._crash_server())
+        runner = self._runner([])
+        runner._tool_probe({})
+        runner._tool_probe({})
+        self.assertIsNotNone(runner._construction_blocked)
+        runner._construction_reprobe_pending.add(
+            "freetalon/logstream/server.py")
+        before = runner.probe_auto_invocations
+        result = runner._maybe_construction_reprobe(True)
+        self.assertIsNone(result)
+        self.assertEqual(runner.probe_auto_invocations, before)
+        self.assertEqual(
+            runner._construction_blocked["blocked_reprobes"], 1)
+
+    def test_nplus34_edit_to_implicated_file_lifts_block(self):
+        self._write_impl(server_source=self._crash_server())
+        runner = self._runner([])
+        runner._tool_probe({})
+        runner._tool_probe({})
+        self.assertIsNotNone(runner._construction_blocked)
+        runner._record_write(
+            self._server_path(),
+            self._crash_server() + "\n# repair\n", "ok",
+            before=self._crash_server())
+        self.assertIsNone(runner._construction_blocked)
+
+    def test_nplus34_single_failure_does_not_block(self):
+        self._write_impl(server_source=self._crash_server())
+        runner = self._runner([])
+        runner._tool_probe({})
+        self.assertIsNone(runner._construction_blocked)
+        self.assertEqual(runner.construction_repeat_events, [])
+
+    # -- N+3.5: per-id signature splitting ------------------------
+
+    def _bundle(self):
+        return [{"id": pid, "kind": "store", "outcome": "fail",
+                 "detail": "missing required key(s): value"}
+                for pid in ("S2", "S4", "S5", "S6")]
+
+    def test_nplus35_second_bundle_repeat_splits_per_id(self):
+        self._write_impl()
+        runner = self._runner([])
+        bundle = self._bundle()
+        runner._note_store_signature_repeat(bundle)
+        runner._note_store_signature_repeat(bundle)
+        self.assertEqual(runner.split_signatures, [])
+        runner._note_store_signature_repeat(bundle)
+        self.assertEqual(len(runner.split_signatures), 4)
+        ids = sorted(e["id"] for e in runner.split_signatures)
+        self.assertEqual(ids, ["S2", "S4", "S5", "S6"])
+        for entry in runner.split_signatures:
+            self.assertEqual(entry["edit_only_file"],
+                             "freetalon/logstream/store.py")
+            self.assertEqual(entry["pinned_test"], entry["id"])
+            self.assertEqual(entry["kind"], "store")
+
+    def test_nplus35_first_occurrence_does_not_split(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._note_store_signature_repeat(self._bundle())
+        self.assertEqual(runner.split_signatures, [])
+
+    def test_nplus35_wire_bundle_splits_too(self):
+        self._write_impl()
+        runner = self._runner([])
+        failing = [
+            {"id": "P17", "kind": "wrong_method", "outcome": "fail",
+             "detail": "status 404 != pinned 405"},
+            {"id": "P18", "kind": "wrong_method", "outcome": "fail",
+             "detail": "status 404 != pinned 405"},
+            {"id": "P19", "kind": "wrong_method", "outcome": "fail",
+             "detail": "status 404 != pinned 405"},
+        ]
+        for _ in range(3):
+            runner._note_wire_signature_repeat(failing)
+        # Three occurrences of the same bundle = first sighting
+        # plus two repeats: the split fires on the second repeat.
+        self.assertEqual(len(runner.split_signatures), 3)
+        self.assertTrue(all(
+            e["kind"] == "wire" for e in runner.split_signatures))
+        self.assertTrue(all(
+            e["edit_only_file"] == "freetalon/logstream/server.py"
+            for e in runner.split_signatures))
+
 if __name__ == "__main__":
     unittest.main()
