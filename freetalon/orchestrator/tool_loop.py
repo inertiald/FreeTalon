@@ -3101,6 +3101,137 @@ class TestProbePinnedS13Types(unittest.TestCase):
 """
 
 
+
+# -- Round N+3 helpers -------------------------------------------------
+
+_RAISED_EXC_RE = re.compile(
+    r"raised\s+([A-Za-z_][\w.]*)\s*:\s*'([^']+)'")
+_BARE_EXC_RE = re.compile(
+    r"\b(KeyError|ValueError|TypeError|AttributeError|IndexError)\s*:\s*'([^']+)'")
+
+
+def _raised_exception_key(detail):
+    """Round N+3 (N+3.2/N+3.5): the (exception class, key) a probe
+    detail raises, or None. Two details share a cause exactly when
+    their keys are equal."""
+    text = str(detail or "")
+    m = _RAISED_EXC_RE.search(text) or _BARE_EXC_RE.search(text)
+    if not m:
+        return None
+    return (m.group(1).split(".")[-1], m.group(2))
+
+
+def _stdlib_base_attrs(base_name):
+    """Attribute names a stdlib base class actually carries
+    (introspected, never guessed). Empty when unresolvable."""
+    import http.server as _hs
+    cls = getattr(_hs, base_name, None)
+    if cls is None:
+        return set()
+    return set(dir(cls))
+
+
+def _class_defined_names(class_node, module_classes):
+    """Names defined on a class: its methods, its class-level
+    assignments, every ``self.<name> =`` assignment in its methods,
+    and (recursively) the same for in-file bases."""
+    names = set()
+    for item in class_node.body:
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            names.add(item.name)
+            for sub in ast.walk(item):
+                if (isinstance(sub, ast.Attribute)
+                        and isinstance(sub.value, ast.Name)
+                        and sub.value.id == "self"
+                        and isinstance(sub.ctx, ast.Store)):
+                    names.add(sub.attr)
+        elif isinstance(item, ast.Assign):
+            for t in item.targets:
+                if isinstance(t, ast.Name):
+                    names.add(t.id)
+        elif isinstance(item, ast.AnnAssign) and isinstance(
+                item.target, ast.Name):
+            names.add(item.target.id)
+    for base in class_node.bases:
+        base_name = None
+        if isinstance(base, ast.Name):
+            base_name = base.id
+        elif isinstance(base, ast.Attribute):
+            base_name = base.attr
+        if base_name and base_name in module_classes:
+            names |= _class_defined_names(
+                module_classes[base_name], module_classes)
+    return names
+
+
+def _handler_attr_violations(source_text):
+    """Round N+3 (N+3.1): ``self.<attr>(...)`` calls inside a
+    handler class whose attribute is defined neither on the class
+    (or its in-file bases) nor on the stdlib base it subclasses;
+    plus ``self.server.<attr>(...)`` calls the stdlib server
+    classes do not carry. Returns the sorted violating names
+    (server calls are reported as ``server.<attr>``)."""
+    try:
+        tree = ast.parse(source_text)
+    except SyntaxError:
+        return []
+    module_classes = {
+        node.name: node for node in ast.walk(tree)
+        if isinstance(node, ast.ClassDef)}
+    server_names = set()
+    for name in ("ThreadingHTTPServer", "HTTPServer",
+                 "ThreadingMixIn", "TCPServer"):
+        server_names |= _stdlib_base_attrs(name)
+    for cname, cnode in module_classes.items():
+        if "Server" in cname:
+            server_names |= _class_defined_names(cnode, module_classes)
+    violations = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ClassDef):
+            continue
+        base_names = []
+        for base in node.bases:
+            if isinstance(base, ast.Name):
+                base_names.append(base.id)
+            elif isinstance(base, ast.Attribute):
+                base_names.append(base.attr)
+        if "Handler" not in node.name and not any(
+                "Handler" in b for b in base_names):
+            continue
+        defined = _class_defined_names(node, module_classes)
+        for b in base_names:
+            defined |= _stdlib_base_attrs(b)
+        for sub in ast.walk(node):
+            if not isinstance(sub, ast.Call):
+                continue
+            func = sub.func
+            if (isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "self"):
+                if func.attr not in defined:
+                    violations.add(func.attr)
+            elif (isinstance(func, ast.Attribute)
+                    and isinstance(func.value, ast.Attribute)
+                    and isinstance(func.value.value, ast.Name)
+                    and func.value.value.id == "self"
+                    and func.value.attr == "server"):
+                if func.attr not in server_names:
+                    violations.add("server." + func.attr)
+    return sorted(violations)
+
+
+def _construction_exception_key(construction):
+    """Round N+3 (N+3.4): the repeat key of a construction
+    failure -- captured exception summary when N+2.1 captured one,
+    else the runner error string."""
+    exc = construction.get("server_exception")
+    summary = _captured_exception_summary(
+        exc if isinstance(exc, str) else None)
+    if summary:
+        return summary
+    return str(construction.get("error", "unknown"))
+
+
 class ToolLoopRunner:
     """One tool-loop run against a worktree.
 
@@ -3350,6 +3481,20 @@ class ToolLoopRunner:
         self._disconnect_route_map: dict[str, Any] | None = None
         self._disconnect_terminated: bool = False
         self._representation_defect: str | None = None
+        # Round N+3 state: N+3.1 write-time attribute refusals;
+        # N+3.2 collapsed store signature (+ expiry turn);
+        # N+3.4 construction-repeat block; N+3.5 bundle-split
+        # bookkeeping (per-kind occurrence counts + split sigs).
+        self.attr_write_refusals: list[dict[str, Any]] = []
+        self._attr_edit_only_target: dict[str, Any] | None = None
+        self.store_collapse_events: list[dict[str, Any]] = []
+        self._collapsed_store_signature: dict[str, Any] | None = None
+        self.construction_repeat_events: list[dict[str, Any]] = []
+        self._construction_exc_counts: dict[str, int] = {}
+        self._construction_blocked: dict[str, Any] | None = None
+        self._bundle_signature_counts: dict[str, int] = {}
+        self.split_signatures: list[dict[str, Any]] = []
+        self._split_bundle_keys: set[str] = set()
         self.ingest_text_gates: list[dict[str, Any]] = []
         self._ingest_text_gate_active: bool = False
         self._core_count_history: list[dict[str, Any]] = []
@@ -4130,6 +4275,15 @@ class ToolLoopRunner:
         # at this turn's trigger evaluation.
         if rel in self._construction_armed:
             self._construction_reprobe_pending.add(rel)
+        if (self._construction_blocked is not None
+                and rel == self._construction_blocked["file"]):
+            # Round N+3 (N+3.4): an edit in the implicated file
+            # is exactly what the construction-repeat prohibition
+            # waits for; the block lifts.
+            self._trace(
+                "construction_repeat_block_cleared", path=rel,
+                exception=self._construction_blocked["exception"])
+            self._construction_blocked = None
         if self._edit_only_file is not None and rel == self._edit_only_file:
             # Round N+1 (N+1.4): the edit the edit-only
             # restriction waits for has landed; restriction lifts.
@@ -4160,6 +4314,67 @@ class ToolLoopRunner:
             # accepts.
             self._submit_gate_verified = True
 
+    def _attr_write_refusal(
+        self, rel: str, before: str | None, after: str
+    ) -> str | None:
+        """Round N+3 (N+3.1): write-time attribute-existence act.
+        An edit/write to a handler class that INTRODUCES a call
+        to an attribute defined nowhere on the class, its in-file
+        bases, or its stdlib base is refused and never lands
+        (reverted by construction); the refusal is banked and the
+        implicated name stamped as the edit-only target for the
+        next edit."""
+        if not rel.endswith(".py"):
+            return None
+        after_v = set(_handler_attr_violations(after))
+        if not after_v:
+            return None
+        before_v = (
+            set(_handler_attr_violations(before))
+            if before is not None else set())
+        new_v = sorted(after_v - before_v)
+        if not new_v:
+            return None
+        event = {
+            "turn": self.turn, "path": rel,
+            "attrs": new_v, "edit_only_target": new_v[0],
+        }
+        self.attr_write_refusals.append(event)
+        self._attr_edit_only_target = {
+            "path": rel, "attr": new_v[0]}
+        self._trace("attr_write_refused", **event)
+        return (
+            "[refused and reverted by machinery: this edit "
+            "introduces handler call(s) to attribute(s) that do "
+            "not exist on the class, its in-file bases, or its "
+            "stdlib base: " + ", ".join(new_v) + " in " + rel
+            + ". The file was NOT changed. The implicated name "
+            + new_v[0] + " is stamped as the edit-only target: "
+            "define that attribute on the class (or call an "
+            "attribute that exists) in your next edit.]")
+
+    def _collapse_write_refusal(self, rel: str) -> str | None:
+        """Round N+3 (N+3.2): while a collapsed store signature
+        stands (until it clears or its 6-turn window passes), no
+        file other than the implicated store file may be edited."""
+        collapsed = self._collapsed_store_signature
+        if collapsed is None:
+            return None
+        if self.turn > collapsed["expires_turn"]:
+            self._collapsed_store_signature = None
+            self._trace(
+                "store_collapse_expired", turn=self.turn,
+                exception=collapsed["exception"])
+            return None
+        if rel == collapsed["file"]:
+            return None
+        return (
+            "[refused by machinery: a collapsed store signature "
+            "(" + collapsed["exception"] + ") is in force -- "
+            "edit-only is " + collapsed["file"] + " until the "
+            "collapsed signature clears or 6 turns pass. This "
+            "edit to " + rel + " was NOT applied.]")
+
     def _tool_write(self, args: dict[str, Any]) -> str:
         raw = str(args.get("path", ""))
         content = args.get("content")
@@ -4173,6 +4388,12 @@ class ToolLoopRunner:
             if resolved.is_file()
             else None
         )
+        rel_w = self._rel(resolved)
+        refusal = self._collapse_write_refusal(rel_w)
+        if refusal is None:
+            refusal = self._attr_write_refusal(rel_w, before, content)
+        if refusal is not None:
+            return refusal
         resolved.parent.mkdir(parents=True, exist_ok=True)
         resolved.write_text(content, encoding="utf-8")
         status = self._compile_check(resolved, content)
@@ -4231,6 +4452,12 @@ class ToolLoopRunner:
                 f"{self._rel(resolved)}; include more context to anchor uniquely."
             )
         updated = text.replace(old, new, 1)
+        rel_e = self._rel(resolved)
+        refusal = self._collapse_write_refusal(rel_e)
+        if refusal is None:
+            refusal = self._attr_write_refusal(rel_e, text, updated)
+        if refusal is not None:
+            return refusal
         resolved.write_text(updated, encoding="utf-8")
         status = self._compile_check(resolved, updated)
         self._record_write(resolved, updated, status, text)
@@ -5726,6 +5953,61 @@ class ToolLoopRunner:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def _collapse_active(self) -> dict[str, Any] | None:
+        """The standing N+3.2 collapsed store signature, or None
+        once its 6-turn window has passed (expiry is an act: the
+        suspension lifts and the lapse is traced)."""
+        collapsed = self._collapsed_store_signature
+        if collapsed is None:
+            return None
+        if self.turn > collapsed["expires_turn"]:
+            self._collapsed_store_signature = None
+            self._trace(
+                "store_collapse_expired", turn=self.turn,
+                exception=collapsed["exception"])
+            return None
+        return collapsed
+
+    def _split_bundle(
+        self, kind: str, failing: tuple, files: list[str]
+    ) -> str | None:
+        """Round N+3 (N+3.5): a bundled multi-id signature that
+        has repeated twice is split at machinery initiative: the
+        bundle is replaced by per-cause signatures, each with its
+        own edit-only target and pinned test id. The per-id
+        outcomes of the repeated bundle ARE the individual
+        re-probes (each id was executed on its own probe); the
+        bundle may inform, it may no longer gate as a bundle."""
+        bkey = kind + ":" + repr(failing)
+        if bkey in self._split_bundle_keys or len(failing) < 2:
+            return None
+        self._split_bundle_keys.add(bkey)
+        entries = []
+        for pid, detail in failing:
+            key = _raised_exception_key(detail)
+            entries.append({
+                "kind": kind, "id": pid,
+                "detail": detail,
+                "exception": (
+                    f"{key[0]}: '{key[1]}'" if key else None),
+                "edit_only_file": files[0] if files else None,
+                "pinned_test": pid,
+                "turn": self.turn,
+            })
+        self.split_signatures.extend(entries)
+        self._trace(
+            "bundle_signature_split", kind=kind,
+            signature_ids=[e["id"] for e in entries],
+            turn=self.turn)
+        return (
+            "Machinery signature split (N+3.5): the bundled "
+            + kind + " signature repeated twice and is replaced "
+            "by per-cause signatures (" + ", ".join(
+                e["id"] + " -> " + str(e["edit_only_file"])
+                for e in entries)
+            + "); each cause gates on its own edit-only target "
+            "and pinned test. The bundle no longer gates.")
+
     def _note_store_signature_repeat(
         self, outcomes: list[dict[str, Any]]
     ) -> str | None:
@@ -5747,14 +6029,87 @@ class ToolLoopRunner:
             for o in outcomes if o.get("outcome") != "pass"))
         if not failing:
             self._store_last_signature = None
+            if self._collapsed_store_signature is not None:
+                # N+3.2: the collapsed signature cleared -- the
+                # collapse and its edit-only suspension lift.
+                self._trace(
+                    "store_collapse_cleared", turn=self.turn,
+                    exception=self._collapsed_store_signature[
+                        "exception"])
+                self._collapsed_store_signature = None
+                if self._edit_only_file is not None and any(
+                        e["file"] == self._edit_only_file
+                        for e in self.store_collapse_events):
+                    self._edit_only_file = None
             return None
+        # Round N+3 (N+3.5): bundle occurrence counting (the
+        # split fires on the second repeat of the same bundle).
+        bkey = "store:" + repr(failing)
+        self._bundle_signature_counts[bkey] = (
+            self._bundle_signature_counts.get(bkey, 0) + 1)
+        # Round N+3 (N+3.2): single-cause collapse. >=4 store
+        # probes failing with the identical raised exception are
+        # ONE cause: collapse the signature to it, edit-only the
+        # implicated store file, and arm the auto-re-probe that
+        # fires on the next store edit (the repair-pending flag
+        # _maybe_auto_probe already honours).
+        collapse_note = None
+        by_key: dict[tuple, list[str]] = {}
+        for pid, detail in failing:
+            key = _raised_exception_key(detail)
+            if key is not None:
+                by_key.setdefault(key, []).append(pid)
+        for key, ids in by_key.items():
+            if len(ids) < 4:
+                continue
+            files_c = self._implicated_files("store")
+            if not files_c:
+                break
+            exc_label = f"{key[0]}: '{key[1]}'"
+            if (self._collapsed_store_signature is not None
+                    and self._collapsed_store_signature[
+                        "exception"] == exc_label):
+                break
+            self._collapsed_store_signature = {
+                "exception": exc_label, "ids": sorted(ids),
+                "file": files_c[0], "turn": self.turn,
+                "expires_turn": self.turn + 6,
+            }
+            self._edit_only_file = files_c[0]
+            self._store_gate_repair_pending = True
+            event = {
+                "turn": self.turn, "exception": exc_label,
+                "ids": sorted(ids), "file": files_c[0],
+                "expires_turn": self.turn + 6,
+            }
+            self.store_collapse_events.append(event)
+            self._trace("store_signature_collapsed", **event)
+            collapse_note = (
+                "Machinery store-signature collapse (N+3.2): "
+                + str(len(ids)) + " store probes fail with the "
+                "identical raised exception " + exc_label
+                + " -- the signature is collapsed to that single "
+                "cause. Edit-only is " + files_c[0] + " until the "
+                "collapsed signature clears or 6 turns pass; the "
+                "next store edit auto-re-probes the store "
+                "battery. Wire-gate displacement of this "
+                "restriction is refused while it stands.")
+            break
+        split_note = None
+        if self._bundle_signature_counts.get(bkey, 0) >= 3:
+            files_sp = self._implicated_files("store")
+            if files_sp:
+                split_note = self._split_bundle(
+                    "store", failing, files_sp)
         previous = self._store_last_signature
         self._store_last_signature = failing
         if previous != failing or self._store_gate_signature == failing:
-            return None
+            return "\n".join(
+                n for n in (collapse_note, split_note) if n) or None
         files = self._implicated_files("store")
         if not files:
-            return None
+            return "\n".join(
+                n for n in (collapse_note, split_note) if n) or None
         self._store_gate_signature = failing
         self._store_gate_fire_count += 1
         if self._store_gate_fire_count >= 2 and files:
@@ -5821,6 +6176,10 @@ class ToolLoopRunner:
                 + " (the pinned tests now assert the types).")
         if injected:
             lines.append(injected)
+        if collapse_note:
+            lines.append(collapse_note)
+        if split_note:
+            lines.append(split_note)
         return "\n".join(lines)
 
     def _note_wire_signature_repeat(
@@ -5841,10 +6200,39 @@ class ToolLoopRunner:
         if not failing:
             self._wire_last_signature = None
             return None
+        bkey_w = "wire:" + repr(failing)
+        self._bundle_signature_counts[bkey_w] = (
+            self._bundle_signature_counts.get(bkey_w, 0) + 1)
+        split_note_w = None
+        if self._bundle_signature_counts.get(bkey_w, 0) >= 3:
+            files_sw = self._implicated_files("wire")
+            if files_sw:
+                split_note_w = self._split_bundle(
+                    "wire", failing, files_sw)
         previous = self._wire_last_signature
         self._wire_last_signature = failing
         if previous != failing or self._wire_gate_signature == failing:
-            return None
+            return split_note_w
+        collapsed = self._collapse_active()
+        if collapsed is not None:
+            # Round N+3 (N+3.2): wire-gate displacement of a
+            # standing collapsed store signature is REFUSED, not
+            # recorded -- the wire gate does not arm.
+            event = {
+                "turn": self.turn,
+                "action": "wire_displacement_refused",
+                "exception": collapsed["exception"],
+                "file": collapsed["file"],
+            }
+            self.store_collapse_events.append(event)
+            self._trace("store_collapse_displacement_refused",
+                        **event)
+            return (
+                "Machinery: wire-signature gate displacement "
+                "refused -- a collapsed store signature ("
+                + collapsed["exception"] + ") holds edit-only on "
+                + collapsed["file"] + " until it clears or 6 "
+                "turns pass.")
         files = self._implicated_files("wire")
         if not files:
             return None
@@ -5876,6 +6264,8 @@ class ToolLoopRunner:
             + ", ".join(files) + "."]
         if injected:
             lines.append(injected)
+        if split_note_w:
+            lines.append(split_note_w)
         return "\n".join(lines)
 
     def _note_ingest_text_shape(
@@ -6024,31 +6414,82 @@ class ToolLoopRunner:
             # cannot be observed through a disconnecting server
             # (run 126's lesson); the displaced restriction is
             # recorded on the escalation event.
-            displaced = None
-            if (
-                self._edit_only_file is not None
-                and self._edit_only_file != files[0]
-            ):
-                displaced = self._edit_only_file
-            self._edit_only_file = files[0]
-            esc = {
-                "turn": self.turn, "level": "edit_only",
-                "gate_count": gate_count,
-                "edit_only_file": files[0],
-                "displaced_edit_only_file": displaced,
-            }
-            self.mid_battery_escalations.append(esc)
-            self._trace("mid_battery_escalation", **esc)
-            note += (
-                " Escalation L2 (gate 2): edit-only restriction "
-                "on " + files[0] + " -- every other tool call is "
-                "refused until a server edit lands.")
-            if displaced:
+            # Round N+3 (N+3.2): a standing COLLAPSED store
+            # signature is the one restriction the ladder may NOT
+            # displace -- displacement is refused, not recorded.
+            collapsed = self._collapse_active()
+            if collapsed is not None and collapsed["file"] != files[0]:
+                cev = {
+                    "turn": self.turn,
+                    "action": "ladder_displacement_refused",
+                    "exception": collapsed["exception"],
+                    "file": collapsed["file"],
+                }
+                self.store_collapse_events.append(cev)
+                self._trace(
+                    "store_collapse_displacement_refused", **cev)
                 note += (
-                    " The standing edit-only restriction on "
-                    + displaced + " is displaced by the server "
-                    "restriction (recorded on the escalation "
-                    "event).")
+                    " Escalation L2 displacement refused (N+3.2): "
+                    "a collapsed store signature ("
+                    + collapsed["exception"] + ") holds edit-only "
+                    "on " + collapsed["file"] + "; the ladder does "
+                    "not displace it.")
+            else:
+                displaced = None
+                if (
+                    self._edit_only_file is not None
+                    and self._edit_only_file != files[0]
+                ):
+                    displaced = self._edit_only_file
+                self._edit_only_file = files[0]
+                # Round N+3 (N+3.3): gate 2 delivers edit-only
+                # AND the machinery-executed route-isolation map
+                # in the SAME gate -- isolation costs the model
+                # no turns, so it no longer waits for gate 3.
+                route_map = self._run_route_isolation()
+                self._disconnect_route_map = route_map
+                esc = {
+                    "turn": self.turn, "level": "edit_only",
+                    "gate_count": gate_count,
+                    "edit_only_file": files[0],
+                    "displaced_edit_only_file": displaced,
+                    "route_map": route_map,
+                }
+                self.mid_battery_escalations.append(esc)
+                self._trace("mid_battery_escalation", **esc)
+                note += (
+                    " Escalation L2 (gate 2): edit-only restriction "
+                    "on " + files[0] + " -- every other tool call is "
+                    "refused until a server edit lands. Route-"
+                    "isolation map delivered with this gate "
+                    "(N+3.3): "
+                    + json.dumps(route_map, default=str)[:600]
+                    + ".")
+                if displaced:
+                    note += (
+                        " The standing edit-only restriction on "
+                        + displaced + " is displaced by the server "
+                        "restriction (recorded on the escalation "
+                        "event).")
+                if self.turn > 45 and not self._disconnect_terminated:
+                    # Round N+3 (N+3.3): gate >=2 first firing
+                    # after turn 45 terminates the run AT that
+                    # gate, banking partial state -- a map no one
+                    # can use is not worth the remaining turns.
+                    self._disconnect_terminated = True
+                    tesc = {
+                        "turn": self.turn,
+                        "level": "terminal_late_gate",
+                        "gate_count": gate_count,
+                        "route_map": route_map,
+                    }
+                    self.mid_battery_escalations.append(tesc)
+                    self._trace("mid_battery_escalation", **tesc)
+                    note += (
+                        " Escalation (N+3.3): gate 2 first fired "
+                        "after turn 45 -- the run terminates at "
+                        "this gate with partial state banked "
+                        "instead of burning the remaining turns.")
         if gate_count == 3:
             # L3: machinery route-isolation repro -- the
             # machinery itself re-runs the construction in
@@ -6511,6 +6952,39 @@ class ToolLoopRunner:
                 server_exception=server_exc,
                 implicated_files=files,
             )
+        # Round N+3 (N+3.4): construction-repeat prohibition.
+        # The SECOND construction failure carrying the identical
+        # captured exception (class + implicated frame) prohibits
+        # further machinery construction re-probes until an edit
+        # lands in the implicated file, and sets edit-only to
+        # that file. In run 133, failures 3 and 4 re-confirmed an
+        # unchanged crash; under this act they execute zero times.
+        exc_key = _construction_exception_key(construction)
+        self._construction_exc_counts[exc_key] = (
+            self._construction_exc_counts.get(exc_key, 0) + 1)
+        repeat_note = None
+        if (self._construction_exc_counts[exc_key] >= 2
+                and self._construction_blocked is None and files):
+            self._construction_blocked = {
+                "exception": exc_key, "file": files[0],
+                "turn": self.turn, "blocked_reprobes": 0,
+            }
+            self._edit_only_file = files[0]
+            rev = {
+                "turn": self.turn, "exception": exc_key,
+                "file": files[0],
+                "count": self._construction_exc_counts[exc_key],
+            }
+            self.construction_repeat_events.append(rev)
+            self._trace("construction_repeat_blocked", **rev)
+            repeat_note = (
+                "Machinery construction-repeat prohibition "
+                "(N+3.4): this captured exception (" + exc_key
+                + ") has now failed construction twice with no "
+                "intervening edit. Further machinery construction "
+                "re-probes are prohibited (executed zero times) "
+                "until an edit lands in " + files[0]
+                + ", which is now edit-only.")
         self._construction_armed.update(files)
         self._trace(
             "construction_failure",
@@ -6551,6 +7025,8 @@ class ToolLoopRunner:
             )
         if construction_injected:
             lines.append(construction_injected)
+        if repeat_note:
+            lines.append(repeat_note)
         return "\n".join(lines)
 
     def _maybe_construction_reprobe(
@@ -6561,6 +7037,18 @@ class ToolLoopRunner:
         Independent of the G1 one-shot flags; counts against
         the shared auto-probe cap."""
         if not executed or not self._construction_reprobe_pending:
+            return None
+        if self._construction_blocked is not None:
+            # Round N+3 (N+3.4): a re-probe with no intervening
+            # edit to the implicated function is executed zero
+            # times while the prohibition stands.
+            self._construction_blocked["blocked_reprobes"] += 1
+            self._trace(
+                "construction_reprobe_blocked",
+                exception=self._construction_blocked["exception"],
+                file=self._construction_blocked["file"],
+                blocked_reprobes=self._construction_blocked[
+                    "blocked_reprobes"])
             return None
         if not self._auto_probe_available():
             return None
@@ -8297,6 +8785,18 @@ class ToolLoopRunner:
                 self.mid_battery_escalations),
             "disconnect_route_map": self._disconnect_route_map,
             "representation_defect": self._representation_defect,
+            "attr_write_refusals": self.attr_write_refusals,
+            "attr_write_refusal_count": len(
+                self.attr_write_refusals),
+            "attr_edit_only_target": self._attr_edit_only_target,
+            "store_collapse_events": self.store_collapse_events,
+            "collapsed_store_signature":
+                self._collapsed_store_signature,
+            "construction_repeat_events":
+                self.construction_repeat_events,
+            "construction_blocked": self._construction_blocked,
+            "split_signatures": self.split_signatures,
+            "split_signature_count": len(self.split_signatures),
             "ingest_text_gates": self.ingest_text_gates,
             "ingest_text_gate_count": len(self.ingest_text_gates),
             "stagnation_events": self.stagnation_events,
