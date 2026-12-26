@@ -2080,6 +2080,14 @@ def _shape_only_template(template: Any, _nested: bool = False) -> Any:
 UNRECONCILED_PROBE_KINDS = frozenset(
     {"query_filter", "query_unknown_ignored"})
 
+# Round N+4 (N+4.3): the wrong-method / unknown-route probe
+# kinds. All of them pin ONE scorer test
+# (test_unknown_route_and_wrong_method); for arming accounting
+# they count as that single failing test, not per-probe.
+WRONG_METHOD_ARMING_KINDS = frozenset(
+    {"wrong_method", "wrong_method_closed_set",
+     "unknown_route", "unknown_route_closed_set"})
+
 # Round N+1 (N+1.5) DETERMINISTIC ADJUDICATION, 2026-12-25 (CPU,
 # before rotation 126-129): the expected post-ingest stats
 # semantics were derived from the contract fixture and the
@@ -3495,6 +3503,22 @@ class ToolLoopRunner:
         self._bundle_signature_counts: dict[str, int] = {}
         self.split_signatures: list[dict[str, Any]] = []
         self._split_bundle_keys: set[str] = set()
+        # Round N+4 state: N+4.1 collapse execution watch +
+        # termination latch; N+4.2 refusal-loop breaker (per-key
+        # refusal streaks, machinery re-probe events, restricted
+        # surface window); N+4.3 wrong-method arming accounting;
+        # N+4.5 bundle-gate removals.
+        self.collapse_execution_events: list[dict[str, Any]] = []
+        self._collapse_watch: dict[str, Any] | None = None
+        self._collapse_terminated: bool = False
+        self.refusal_breaker_events: list[dict[str, Any]] = []
+        self._last_refusal_key: str | None = None
+        self._refusal_key_streak: int = 0
+        self._breaker_file: str | None = None
+        self._breaker_until_turn: int = 0
+        self._wrong_method_failed_probes: int = 0
+        self.bundle_gate_removals: list[dict[str, Any]] = []
+        self._bundle_gate_removed_signature: tuple | None = None
         self.ingest_text_gates: list[dict[str, Any]] = []
         self._ingest_text_gate_active: bool = False
         self._core_count_history: list[dict[str, Any]] = []
@@ -4284,6 +4308,22 @@ class ToolLoopRunner:
                 "construction_repeat_block_cleared", path=rel,
                 exception=self._construction_blocked["exception"])
             self._construction_blocked = None
+        if (self._collapse_watch is not None
+                and rel == self._collapse_watch["file"]):
+            # Round N+4 (N+4.1): the repair edit the collapse
+            # window waits for has landed inside the window.
+            self._trace(
+                "store_collapse_repair_landed", path=rel,
+                turn=self.turn)
+            self._collapse_watch = None
+        if (self._breaker_file is not None
+                and rel == self._breaker_file):
+            # Round N+4 (N+4.2): an edit on the implicated file
+            # ends the breaker-restricted surface early.
+            self._breaker_file = None
+            self._breaker_until_turn = 0
+            self._trace(
+                "refusal_breaker_cleared", path=rel, turn=self.turn)
         if self._edit_only_file is not None and rel == self._edit_only_file:
             # Round N+1 (N+1.4): the edit the edit-only
             # restriction waits for has landed; restriction lifts.
@@ -4292,7 +4332,15 @@ class ToolLoopRunner:
         if rel in self._construction_gate_files:
             # K2: a substantive edit to the implicated file is
             # the repair the construction gate waits for.
-            was_store_gate = self._store_gate_signature is not None
+            # Round N+4 (N+4.5): a collapsed signature (incl.
+            # one auto-invoked from a removed bundle) is the
+            # store gate's successor -- an edit to its file arms
+            # the same repair re-probe the gate armed.
+            was_store_gate = (
+                self._store_gate_signature is not None
+                or (self._collapsed_store_signature is not None
+                    and rel
+                    == self._collapsed_store_signature["file"]))
             self._construction_gate_files = set()
             self._construction_gate_missing = []
             self._gate_reason = None
@@ -4625,6 +4673,78 @@ class ToolLoopRunner:
                 "result_hash": result_hash,
             }
 
+    def _fire_refusal_breaker(self, key: str) -> None:
+        """Round N+4 (N+4.2): refusal-loop breaker. On the 3rd
+        consecutive refusal of the IDENTICAL call, the machinery
+        substitutes the one permitted act itself: it re-issues
+        the implicated file's store + wire re-probes (executed
+        here, not offered) and restricts the model's tool
+        surface for the next 3 turns to write/edit on the
+        implicated file only (enforced in run()'s dispatch).
+        136 burned 36 consecutive repeat_call refusals; a loop
+        now becomes machinery-executed re-probes at refusal 3."""
+        if self._refusal_key_streak != 3:
+            return
+        implicated = self._edit_only_file
+        if implicated is None and self._collapsed_store_signature:
+            implicated = self._collapsed_store_signature["file"]
+        if implicated is None:
+            return
+        self._refusal_key_streak = 0
+        self._last_refusal_key = None
+        reprobes = []
+        try:
+            self._tool_store_probe()
+            reprobes.append("store")
+        except Exception:
+            pass
+        try:
+            self._tool_probe({})
+            reprobes.append("wire")
+        except Exception:
+            pass
+        self._breaker_file = implicated
+        self._breaker_until_turn = self.turn + 3
+        event = {
+            "turn": self.turn, "file": implicated,
+            "reprobes": reprobes,
+            "restricted_until_turn": self._breaker_until_turn,
+            "key": str(key)[:16],
+        }
+        self.refusal_breaker_events.append(event)
+        self._trace("refusal_loop_breaker", **event)
+
+    def _collapse_terminal(self) -> tuple[str, str] | None:
+        """Round N+4 (N+4.1): the (terminal, detail) for a
+        collapse window that closed with no repair edit -- the
+        run ends banking partial state instead of expiring the
+        collapse unused or burning to budget."""
+        if self._collapse_watch is None or self._collapse_terminated:
+            return None
+        if self.turn - self._collapse_watch["turn"] < 3:
+            return None
+        self._collapse_terminated = True
+        watch = self._collapse_watch
+        self._collapse_watch = None
+        event = {
+            "turn": self.turn, "exception": watch["exception"],
+            "file": watch["file"],
+            "collapse_turn": watch["turn"],
+            "action": "collapse_window_terminated",
+        }
+        self.collapse_execution_events.append(event)
+        self._trace("store_collapse_window_terminated", **event)
+        detail = (
+            "[machinery collapse-window termination (N+4.1): "
+            "the collapsed store signature (" + watch["exception"]
+            + ") fired at turn " + str(watch["turn"]) + " and no "
+            "edit landed in " + watch["file"] + " within 3 turns; "
+            "the collapse does not expire unused -- the run ends "
+            "here with partial state banked -- files written: "
+            + (", ".join(sorted(self._files_written)) or "(none)")
+            + "]")
+        return "budget", detail
+
     def _refuse(
         self,
         kind: str,
@@ -4644,6 +4764,15 @@ class ToolLoopRunner:
             self._refused_call_hashes.add(run_hash)
         if call_hash is not None:
             self._refused_call_hashes.add(call_hash)
+        # Round N+4 (N+4.2): per-identical-call refusal streak.
+        _rkey = call_hash or run_hash or kind
+        if _rkey == self._last_refusal_key:
+            self._refusal_key_streak += 1
+        else:
+            self._last_refusal_key = _rkey
+            self._refusal_key_streak = 1
+        if self._refusal_key_streak >= 3:
+            self._fire_refusal_breaker(_rkey)
         self._consecutive_refusals += 1
         self._max_consecutive_refusals = max(
             self._max_consecutive_refusals, self._consecutive_refusals
@@ -6037,6 +6166,7 @@ class ToolLoopRunner:
                     exception=self._collapsed_store_signature[
                         "exception"])
                 self._collapsed_store_signature = None
+                self._collapse_watch = None
                 if self._edit_only_file is not None and any(
                         e["file"] == self._edit_only_file
                         for e in self.store_collapse_events):
@@ -6070,11 +6200,39 @@ class ToolLoopRunner:
                     and self._collapsed_store_signature[
                         "exception"] == exc_label):
                 break
+            _detail0 = next(
+                (d for pid, d in failing if pid in ids), "")
+            _m = re.search(r"line\s+(\d+)", str(_detail0))
+            line_range = (
+                [int(_m.group(1)), int(_m.group(1))]
+                if _m else None)
             self._collapsed_store_signature = {
                 "exception": exc_label, "ids": sorted(ids),
                 "file": files_c[0], "turn": self.turn,
                 "expires_turn": self.turn + 6,
+                "line_range": line_range,
             }
+            # Round N+4 (N+4.1): the collapse EXECUTES. The
+            # store battery that produced these outcomes is the
+            # machinery's own re-probe of record; the implicated
+            # line range is stamped from the raised exception's
+            # detail when it carries a frame line; and a watch
+            # is armed -- if no edit to the implicated file
+            # lands within 3 turns, _collapse_terminal ends the
+            # run banking partial state. The collapse may no
+            # longer expire unused.
+            self._collapse_watch = {
+                "turn": self.turn, "file": files_c[0],
+                "exception": exc_label,
+            }
+            exec_event = {
+                "turn": self.turn, "exception": exc_label,
+                "file": files_c[0], "line_range": line_range,
+                "action": "collapse_executed",
+                "window_turns": 3,
+            }
+            self.collapse_execution_events.append(exec_event)
+            self._trace("store_collapse_executed", **exec_event)
             self._edit_only_file = files_c[0]
             self._store_gate_repair_pending = True
             event = {
@@ -6108,6 +6266,11 @@ class ToolLoopRunner:
                 n for n in (collapse_note, split_note) if n) or None
         files = self._implicated_files("store")
         if not files:
+            return "\n".join(
+                n for n in (collapse_note, split_note) if n) or None
+        if self._bundle_gate_removed_signature == failing:
+            # Round N+4 (N+4.5): the bundle was removed from
+            # the gate set this run; it does not re-arm.
             return "\n".join(
                 n for n in (collapse_note, split_note) if n) or None
         self._store_gate_signature = failing
@@ -6180,6 +6343,80 @@ class ToolLoopRunner:
             lines.append(collapse_note)
         if split_note:
             lines.append(split_note)
+        # Round N+4 (N+4.5): split executes on the store bundle.
+        # The gate above armed on this repeat (injection and the
+        # gate event stand), but the BUNDLE form is removed from
+        # the gate set in this same turn and replaced by the
+        # single-cause collapse, auto-invoked by the repeat
+        # itself rather than by >=4 raised exceptions. The
+        # _bundle_gate_removed_signature guard keeps the bundle
+        # from re-arming on later probe points.
+        if (self._bundle_signature_counts.get(bkey, 0) >= 2
+                and len(failing) >= 2
+                and self._bundle_gate_removed_signature != failing
+                and self._store_gate_signature == failing):
+            self._store_gate_signature = None
+            self._bundle_gate_removed_signature = failing
+            removal = {
+                "turn": self.turn,
+                "signature_ids": [pid for pid, _ in failing],
+                "replaced_by": "single_cause_collapse",
+            }
+            self.bundle_gate_removals.append(removal)
+            self._trace("store_bundle_gate_removed", **removal)
+            lines.append(
+                "Machinery bundle replacement (N+4.5): the "
+                "repeated store bundle is removed from the gate "
+                "set this turn and replaced by the single-cause "
+                "collapse; the bundle no longer gates.")
+            if self._collapsed_store_signature is None:
+                # Cause grouping: identical raised-exception
+                # key when the detail carries one, else the
+                # raised exception CLASS (real store-probe
+                # details prefix per-probe text before the same
+                # raised class -- grouping by the full detail
+                # string would splinter one cause into
+                # singletons), else the identical detail.
+                def _cause_label(detail: str) -> str:
+                    key_b = _raised_exception_key(detail)
+                    if key_b:
+                        return f"{key_b[0]}: '{key_b[1]}'"
+                    m_b = re.search(
+                        r"raised\s+([A-Za-z_][\w.]*)", detail)
+                    if m_b:
+                        return m_b.group(1)
+                    return "signature: " + detail[:80]
+
+                by_cause: dict[str, list[str]] = {}
+                for pid, detail in failing:
+                    by_cause.setdefault(
+                        _cause_label(detail), []).append(pid)
+                exc_b, cause_ids = max(
+                    by_cause.items(), key=lambda kv: len(kv[1]))
+                if len(cause_ids) >= 2:
+                    self._collapsed_store_signature = {
+                        "exception": exc_b,
+                        "ids": sorted(cause_ids),
+                        "file": files[0], "turn": self.turn,
+                        "expires_turn": self.turn + 6,
+                        "line_range": None,
+                        "auto_from_bundle": True,
+                    }
+                    self._edit_only_file = files[0]
+                    self._store_gate_repair_pending = True
+                    self._collapse_watch = {
+                        "turn": self.turn, "file": files[0],
+                        "exception": exc_b,
+                    }
+                    cev = {
+                        "turn": self.turn, "exception": exc_b,
+                        "ids": sorted(cause_ids),
+                        "file": files[0],
+                        "expires_turn": self.turn + 6,
+                        "action": "bundle_repeat_auto_collapse",
+                    }
+                    self.store_collapse_events.append(cev)
+                    self._trace("store_signature_collapsed", **cev)
         return "\n".join(lines)
 
     def _note_wire_signature_repeat(
@@ -6406,6 +6643,25 @@ class ToolLoopRunner:
             "re-probe (probes: " + ", ".join(ids)
             + "). The server file is edit-gated with the "
             "exception named: RemoteDisconnected.")
+        if self.turn > 45 and not self._disconnect_terminated:
+            # Round N+4 (N+4.4): the gate CLOCK, not the gate
+            # count, terminates late runs -- the FIRST
+            # mid-battery disconnect gate after turn 45 ends
+            # the run at that gate, banking partial state,
+            # whatever the count. (136: gate 2 arrived at t60
+            # because the count was late; N+3.3 saved 0 turns.)
+            self._disconnect_terminated = True
+            esc = {
+                "turn": self.turn,
+                "level": "terminal_first_late_gate",
+                "gate_count": gate_count,
+            }
+            self.mid_battery_escalations.append(esc)
+            self._trace("mid_battery_escalation", **esc)
+            note += (
+                " Escalation (N+4.4): first disconnect gate "
+                "after turn 45 -- the run terminates at this "
+                "gate with partial state banked.")
         if gate_count == 2 and files:
             # L2: edit-only on server.py, reusing N+1.4's exact
             # machinery (the _edit_only_file slot + the run()
@@ -7068,6 +7324,24 @@ class ToolLoopRunner:
         stamped totals are the core counts."""
         if not self._probe_last_outcomes:
             return self._probe_last_passed, self._probe_last_failed
+        # Round N+4 (N+4.3): per-TEST arming for the
+        # wrong-method class. Every failing probe of a
+        # WRONG_METHOD_ARMING_KINDS kind pins the same single
+        # scorer test, so the class counts as ONE failing test
+        # in the arming leg (137 missed arming by one probe
+        # while carrying one failing test; 135 carried 7 probes
+        # for the same test). Other kinds keep probe counting;
+        # a second failing wire test of any kind still blocks,
+        # because the effective failed count rises past 1.
+        wm_failed = sum(
+            1 for o in self._probe_last_outcomes
+            if o.get("outcome") != "pass"
+            and o.get("kind") in WRONG_METHOD_ARMING_KINDS
+            and o.get("kind") not in UNRECONCILED_PROBE_KINDS)
+        self._wrong_method_failed_probes = wm_failed
+        if wm_failed > 1:
+            return (self._probe_core_passed,
+                    self._probe_core_failed - (wm_failed - 1))
         return self._probe_core_passed, self._probe_core_failed
 
     def _probe_state_at_threshold(self) -> bool:
@@ -7686,6 +7960,10 @@ class ToolLoopRunner:
             disconnect_terminal = self._disconnect_terminal()
             if disconnect_terminal is not None:
                 terminal, detail = disconnect_terminal
+                break
+            collapse_terminal = self._collapse_terminal()
+            if collapse_terminal is not None:
+                terminal, detail = collapse_terminal
                 break
             estimate = self._budgeted_messages(offered_tools)
             self.request_token_estimates.append(estimate)
@@ -8433,6 +8711,28 @@ class ToolLoopRunner:
                     result = "terminal: give_up recorded"
                     stop = True
                 elif (
+                    self._breaker_file is not None
+                    and self.turn <= self._breaker_until_turn
+                    and not (
+                        name in ("write_file", "edit_file")
+                        and self._breaker_file
+                        in str(args.get("path", ""))
+                    )
+                ):
+                    # Round N+4 (N+4.2): breaker-restricted
+                    # surface -- for 3 turns after the breaker
+                    # fires, only write/edit on the implicated
+                    # file is callable.
+                    result, exit_codes = self._refuse(
+                        "refusal_loop_breaker",
+                        "[refused by machinery: refusal-loop "
+                        "breaker (N+4.2) -- the machinery has "
+                        "re-probed the store and wire batteries; "
+                        "for the next 3 turns only write_file / "
+                        "edit_file on " + self._breaker_file
+                        + " is accepted.]")
+                    turn_tool_failed = True
+                elif (
                     self._edit_only_file is not None
                     and not (
                         name == "edit_file"
@@ -8790,6 +9090,16 @@ class ToolLoopRunner:
                 self.attr_write_refusals),
             "attr_edit_only_target": self._attr_edit_only_target,
             "store_collapse_events": self.store_collapse_events,
+            "collapse_execution_events":
+                self.collapse_execution_events,
+            "collapse_terminated": self._collapse_terminated,
+            "refusal_breaker_events": self.refusal_breaker_events,
+            "refusal_breaker_count": len(
+                self.refusal_breaker_events),
+            "breaker_file": self._breaker_file,
+            "bundle_gate_removals": self.bundle_gate_removals,
+            "wrong_method_failed_probes":
+                self._wrong_method_failed_probes,
             "collapsed_store_signature":
                 self._collapsed_store_signature,
             "construction_repeat_events":
