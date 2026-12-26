@@ -5720,12 +5720,26 @@ class ToolLoopRoundNplus4Test(unittest.TestCase):
         self.assertEqual(runner._breaker_until_turn, runner.turn + 3)
 
     def test_nplus42_differing_calls_do_not_fire_breaker(self):
+        # SUPERSEDED in part by Round N+6 (N+6.1), 2026-12-25:
+        # the N+4.2 premise "differing calls never fire the
+        # breaker" is exactly the run-142 residual N+6.1 prices
+        # -- the GLOBAL consecutive-refusal streak now attempts
+        # the breaker at >= 3 regardless of key identity. What
+        # survives of the original premise: the PER-KEY path
+        # does not fire on differing calls. The single event
+        # below is the global attempt (trigger stamped), aimed
+        # at the standing edit-only file.
         runner, calls = self._breaker_runner()
         runner._refuse("repeat_call", "x", call_hash="a")
         runner._refuse("repeat_call", "x", call_hash="b")
         runner._refuse("repeat_call", "x", call_hash="a")
-        self.assertEqual(runner.refusal_breaker_events, [])
-        self.assertEqual(calls, [])
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        event = runner.refusal_breaker_events[0]
+        self.assertEqual(
+            event["trigger"], "global_consecutive_streak")
+        self.assertEqual(
+            event["file"], "freetalon/logstream/store.py")
+        self.assertEqual(calls, ["store", "wire"])
 
     def test_nplus42_no_restriction_no_breaker(self):
         self._write_impl()
@@ -6167,3 +6181,225 @@ class ToolLoopRoundNplus5Test(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+_LOGSTREAM_SERVER_NPLUS6_BROKEN = _LOGSTREAM_SERVER_M.replace(
+    "        def log_message(self, fmt, *args):\n"
+    "            pass",
+    "        def log_message(self, fmt, *args):\n"
+    "            sys.stderr.write(fmt % args)")
+
+
+class ToolLoopRoundNplus6Test(unittest.TestCase):
+    """Round N+6 (N+6.1-N+6.3): priced residuals of rotation
+    142-145 only. Fail-before at 89984e8 is recorded in the
+    Round N+6 build report (2026-12-25): the breaker keyed
+    per identical call stayed silent while run 142's global
+    refusal streak hit 3; run 143's breaker restricted
+    server.py while its standing collapse demanded store.py;
+    run 145's wire probes ran 0 tests at consecutive probe
+    points and the machinery priced the state as wire 0/0."""
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self, server=_LOGSTREAM_SERVER_M):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(_LOGSTREAM_STORE)
+        (package / "server.py").write_text(server)
+
+    def _probed_runner(self):
+        self._write_impl()
+        runner = self._runner([])
+        calls = []
+        runner._tool_store_probe = lambda: calls.append("store") or "ok"
+        runner._tool_probe = lambda args: calls.append("wire") or "ok"
+        return runner, calls
+
+    def _keyerror_outcomes(self, n=11):
+        return [{"id": f"S{i}", "kind": "store", "outcome": "fail",
+                 "detail": "ingest_text probe raised KeyError: 'value'"}
+                for i in range(2, 2 + n)]
+
+    # -- N+6.1: breaker attempts on the global streak -----------
+
+    def test_nplus61_global_streak_fires_on_distinct_calls(self):
+        runner, calls = self._probed_runner()
+        runner.ingest_text_gates.append({
+            "turn": 23, "probe_id": "P11",
+            "implicated_files": ["freetalon/logstream/server.py"],
+            "injected": False})
+        runner._refuse("repeat_run", "x", call_hash="h1")
+        runner._refuse("repeat_run", "x", call_hash="h2")
+        self.assertEqual(runner.refusal_breaker_events, [])
+        # Run 142 t34 shape: the third DISTINCT refused call
+        # takes the global consecutive count to 3. At 89984e8
+        # the per-key streak never reached 3 and the breaker
+        # stayed silent.
+        runner._refuse("repeat_run", "x", call_hash="h3")
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        event = runner.refusal_breaker_events[0]
+        self.assertEqual(
+            event["trigger"], "global_consecutive_streak")
+        self.assertEqual(
+            event["file"], "freetalon/logstream/server.py")
+        self.assertEqual(event["derived_from"], "ingest_text_gate")
+        self.assertEqual(
+            runner._breaker_file, "freetalon/logstream/server.py")
+        self.assertEqual(calls, ["store", "wire"])
+
+    def test_nplus61_global_no_file_attempt_recorded_and_rearms(self):
+        runner, calls = self._probed_runner()
+        for i in range(3):
+            runner._refuse("repeat_run", "x", call_hash=f"g{i}")
+        # No gate ever stood: the attempt is a no-file attempt,
+        # stamped with the global trigger, and the global streak
+        # restarts so the next 3 distinct refusals attempt again.
+        self.assertEqual(runner.refusal_breaker_events, [])
+        self.assertEqual(
+            len(runner.refusal_breaker_no_file_attempts), 1)
+        attempt = runner.refusal_breaker_no_file_attempts[0]
+        self.assertEqual(
+            attempt["trigger"], "global_consecutive_streak")
+        self.assertEqual(runner._global_refusal_streak, 0)
+        for i in range(3, 6):
+            runner._refuse("repeat_run", "x", call_hash=f"g{i}")
+        self.assertEqual(
+            len(runner.refusal_breaker_no_file_attempts), 2)
+        self.assertEqual(calls, [])
+
+    def test_nplus61_per_key_attempt_restarts_global_streak(self):
+        runner, calls = self._probed_runner()
+        runner._edit_only_file = "freetalon/logstream/store.py"
+        for _ in range(3):
+            runner._refuse("repeat_call", "x", call_hash="abc")
+        # The identical-call attempt consumed the streak: no
+        # second (global) attempt on the same refusal.
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        self.assertEqual(
+            runner.refusal_breaker_events[0]["trigger"],
+            "identical_call")
+        self.assertEqual(runner._global_refusal_streak, 0)
+        runner._refuse("repeat_call", "x", call_hash="abc")
+        runner._refuse("repeat_call", "x", call_hash="abc")
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        # The third refusal since the per-key attempt is a
+        # distinct call: the global streak reaches 3 and the
+        # breaker attempts again, on the global trigger.
+        runner._refuse("repeat_call", "x", call_hash="xyz")
+        self.assertEqual(len(runner.refusal_breaker_events), 2)
+        self.assertEqual(
+            runner.refusal_breaker_events[1]["trigger"],
+            "global_consecutive_streak")
+
+    # -- N+6.2: breaker / collapse file coherence ---------------
+
+    def test_nplus62_breaker_coheres_with_standing_collapse_watch(self):
+        runner, calls = self._probed_runner()
+        runner.ingest_text_gates.append({
+            "turn": 23, "probe_id": "P11",
+            "implicated_files": ["freetalon/logstream/server.py"],
+            "injected": False})
+        # Run 143 shape: the collapse watch stands (created the
+        # same turn) while the signature slot the old breaker
+        # read does not carry it; gate derivation alone would
+        # aim the breaker at server.py.
+        runner._collapse_watch = {
+            "turn": runner.turn,
+            "file": "freetalon/logstream/store.py",
+            "exception": "KeyError: 'value'",
+        }
+        for _ in range(3):
+            runner._refuse("repeat_call", "x", call_hash="abc")
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        event = runner.refusal_breaker_events[0]
+        self.assertEqual(
+            event["file"], "freetalon/logstream/store.py")
+        self.assertEqual(
+            event["derived_from"], "collapsed_signature")
+        self.assertEqual(
+            runner._breaker_file, "freetalon/logstream/store.py")
+
+    def test_nplus62_collapse_created_same_turn_repoints_breaker(self):
+        runner, calls = self._probed_runner()
+        runner.ingest_text_gates.append({
+            "turn": 23, "probe_id": "P11",
+            "implicated_files": ["freetalon/logstream/server.py"],
+            "injected": False})
+        for _ in range(3):
+            runner._refuse("repeat_call", "x", call_hash="abc")
+        self.assertEqual(
+            runner._breaker_file, "freetalon/logstream/server.py")
+        # The collapse is created later in the same turn; the
+        # standing breaker restriction re-points at the
+        # collapsed file instead of expiring aimed elsewhere.
+        runner._note_store_signature_repeat(self._keyerror_outcomes())
+        self.assertEqual(
+            runner._breaker_file, "freetalon/logstream/store.py")
+        self.assertEqual(len(runner.breaker_coherence_events), 1)
+        coherence = runner.breaker_coherence_events[0]
+        self.assertEqual(
+            coherence["breaker_file"],
+            "freetalon/logstream/server.py")
+        self.assertEqual(
+            coherence["collapse_file"],
+            "freetalon/logstream/store.py")
+        event = runner.refusal_breaker_events[0]
+        self.assertEqual(
+            event["file"], "freetalon/logstream/store.py")
+        self.assertEqual(
+            event["cohered_from_file"],
+            "freetalon/logstream/server.py")
+
+    # -- N+6.3: probe starvation is a defect ---------------------
+
+    def test_nplus63_second_starved_probe_point_fires_defect(self):
+        # Run 145 shape: server.py's handler references sys
+        # without importing it -- every request raises, the
+        # construction cannot answer, and the wire probes run
+        # zero of the generated tests.
+        self._write_impl(server=_LOGSTREAM_SERVER_NPLUS6_BROKEN)
+        runner = self._runner([])
+        runner._tool_probe({})
+        self.assertEqual(runner.probe_history[-1]["run"], 0)
+        self.assertGreater(runner.probe_history[-1]["generated"], 0)
+        self.assertEqual(runner.probe_starvation_events, [])
+        text = runner._tool_probe({})
+        self.assertEqual(runner.probe_history[-1]["run"], 0)
+        self.assertEqual(len(runner.probe_starvation_events), 1)
+        event = runner.probe_starvation_events[0]
+        self.assertEqual(event["defect"], "probe_starvation")
+        self.assertEqual(
+            event["file"], "freetalon/logstream/server.py")
+        self.assertEqual(event["consecutive_starved_points"], 2)
+        self.assertEqual(
+            runner._edit_only_file, "freetalon/logstream/server.py")
+        self.assertIn("probe-starvation defect", text)
+
+    def test_nplus63_healthy_probes_never_starve(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._tool_probe({})
+        runner._tool_probe({})
+        self.assertGreater(runner.probe_history[-1]["run"], 0)
+        self.assertEqual(runner.probe_starvation_events, [])
