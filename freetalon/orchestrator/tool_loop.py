@@ -3534,6 +3534,17 @@ class ToolLoopRunner:
         self.machinery_second_executed: int = 0
         self.late_act_events: list[dict[str, Any]] = []
         self._late_terminal_result: tuple[str, str] | None = None
+        # Round N+6 state: N+6.1 global consecutive-refusal
+        # breaker streak (refusals counted toward a global
+        # attempt since the last breaker attempt of either path
+        # or the last write reset); N+6.2 breaker / collapse
+        # file-coherence events; N+6.3 probe-starvation defect
+        # (consecutive run=0 probe points + fired latch).
+        self._global_refusal_streak: int = 0
+        self.breaker_coherence_events: list[dict[str, Any]] = []
+        self.probe_starvation_events: list[dict[str, Any]] = []
+        self._probe_starvation_streak: int = 0
+        self._probe_starvation_fired: bool = False
         self.ingest_text_gates: list[dict[str, Any]] = []
         self._ingest_text_gate_active: bool = False
         self._core_count_history: list[dict[str, Any]] = []
@@ -4370,6 +4381,7 @@ class ToolLoopRunner:
             self._first_impl_write_turn = self.turn
         self._test_result_hashes = []
         self._consecutive_refusals = 0
+        self._global_refusal_streak = 0
         self._consecutive_failures = 0
         self._refusal_escalation_active = False
         if self._submit_gate_fired:
@@ -4751,7 +4763,57 @@ class ToolLoopRunner:
             return list(self._files_written)[-1], "most_edited_file"
         return None, None
 
-    def _fire_refusal_breaker(self, key: str) -> None:
+    def _standing_collapse_file(self) -> str | None:
+        """Round N+6 (N+6.2): the file implicated by a standing
+        collapsed store signature, in either of its live forms --
+        the signature record itself (subject to its expiry act
+        in _collapse_active) or the collapse watch armed the
+        same turn the collapse was created. Run 143's breaker
+        derived server.py from a gate while the collapse that
+        terminated the run implicated store.py: the two windows
+        ran concurrently (both t23->t26) aimed at different
+        files, so neither act could convert."""
+        collapsed = self._collapse_active()
+        if collapsed is not None:
+            return collapsed["file"]
+        if self._collapse_watch is not None:
+            return self._collapse_watch["file"]
+        return None
+
+    def _cohere_breaker_with_collapse(self, collapse_file: str) -> None:
+        """Round N+6 (N+6.2): a collapse created while a breaker
+        restriction stands on a DIFFERENT file re-points the
+        restriction at the collapsed file in the same turn (the
+        143 shape when the collapse is created after the breaker
+        fired within the turn). The re-point is recorded, and
+        the standing breaker event's file is amended with its
+        original file stamped as cohered_from_file, so the run
+        record never shows a breaker aimed away from the
+        collapse that terminated the run."""
+        if self._breaker_file is None:
+            return
+        if self.turn > self._breaker_until_turn:
+            return
+        if self._breaker_file == collapse_file:
+            return
+        event = {
+            "turn": self.turn,
+            "breaker_file": self._breaker_file,
+            "collapse_file": collapse_file,
+            "action": "breaker_file_cohered_to_collapse",
+        }
+        self._breaker_file = collapse_file
+        if self.refusal_breaker_events:
+            last = self.refusal_breaker_events[-1]
+            if last.get("file") == event["breaker_file"]:
+                last["file"] = collapse_file
+                last["cohered_from_file"] = event["breaker_file"]
+        self.breaker_coherence_events.append(event)
+        self._trace("refusal_breaker_file_cohered", **event)
+
+    def _fire_refusal_breaker(
+        self, key: str, *, global_trigger: bool = False
+    ) -> bool:
         """Round N+4 (N+4.2): refusal-loop breaker. On the 3rd
         consecutive refusal of the IDENTICAL call, the machinery
         substitutes the one permitted act itself: it re-issues
@@ -4772,18 +4834,36 @@ class ToolLoopRunner:
         no-implicated-file attempt -- and when no restriction
         stands the implicated file is DERIVED (most recent
         gate's implicated files, else the most-edited written
-        file), so the priced loop shape always has a file."""
-        if self._refusal_key_streak < 3:
-            return
-        # Reset on every attempt, before any return path: a
-        # missed attempt re-arms the breaker for the next 3.
-        self._refusal_key_streak = 0
-        self._last_refusal_key = None
-        implicated = self._edit_only_file
-        derived_from = "edit_only_file" if implicated else None
-        if implicated is None and self._collapsed_store_signature:
-            implicated = self._collapsed_store_signature["file"]
-            derived_from = "collapsed_signature"
+        file), so the priced loop shape always has a file.
+
+        Round N+6 (N+6.1): the breaker ALSO attempts on the
+        GLOBAL consecutive-refusal streak (global_trigger=True,
+        driven from _refuse): run 142 reached global consecutive
+        3 on three DISTINCT repeat_run calls and the
+        per-identical-call keying left the breaker silent. The
+        global path does not touch the per-key streak. Returns
+        True when an attempt was made (event or no-file).
+
+        Round N+6 (N+6.2): when a collapsed store signature
+        stands, its file IS the breaker's implicated file --
+        ahead of a standing edit-only restriction and ahead of
+        gate derivation -- so the breaker window and the
+        collapse window never aim at different files."""
+        if not global_trigger and self._refusal_key_streak < 3:
+            return False
+        if not global_trigger:
+            # Reset on every attempt, before any return path: a
+            # missed attempt re-arms the breaker for the next 3.
+            self._refusal_key_streak = 0
+            self._last_refusal_key = None
+        trigger = (
+            "global_consecutive_streak" if global_trigger
+            else "identical_call")
+        implicated = self._standing_collapse_file()
+        derived_from = "collapsed_signature" if implicated else None
+        if implicated is None and self._edit_only_file:
+            implicated = self._edit_only_file
+            derived_from = "edit_only_file"
         if implicated is None:
             implicated, derived_from = self._derive_breaker_file()
         if implicated is None:
@@ -4791,10 +4871,11 @@ class ToolLoopRunner:
                 "turn": self.turn, "file": None,
                 "action": "breaker_attempt_no_implicated_file",
                 "key": str(key)[:16],
+                "trigger": trigger,
             }
             self.refusal_breaker_no_file_attempts.append(event)
             self._trace("refusal_breaker_no_implicated_file", **event)
-            return
+            return True
         reprobes = []
         try:
             self._tool_store_probe()
@@ -4814,9 +4895,11 @@ class ToolLoopRunner:
             "restricted_until_turn": self._breaker_until_turn,
             "key": str(key)[:16],
             "derived_from": derived_from,
+            "trigger": trigger,
         }
         self.refusal_breaker_events.append(event)
         self._trace("refusal_loop_breaker", **event)
+        return True
 
     def _remaining_turns(self) -> int:
         return self.config.max_turns - self.turn
@@ -4920,9 +5003,25 @@ class ToolLoopRunner:
         else:
             self._last_refusal_key = _rkey
             self._refusal_key_streak = 1
+        attempted = False
         if self._refusal_key_streak >= 3:
-            self._fire_refusal_breaker(_rkey)
+            attempted = self._fire_refusal_breaker(_rkey)
         self._consecutive_refusals += 1
+        # Round N+6 (N+6.1): the breaker also attempts on the
+        # GLOBAL consecutive-refusal streak, regardless of key
+        # identity. Run 142 reached global consecutive 3 (t34) on
+        # three DISTINCT repeat_run calls and the per-key keying
+        # left the breaker silent. Any attempt on either path
+        # restarts the global streak; a write resets it with the
+        # consecutive counter (see _record_write).
+        if attempted:
+            self._global_refusal_streak = 0
+        else:
+            self._global_refusal_streak += 1
+            if self._global_refusal_streak >= 3:
+                self._global_refusal_streak = 0
+                self._fire_refusal_breaker(
+                    _rkey, global_trigger=True)
         self._max_consecutive_refusals = max(
             self._max_consecutive_refusals, self._consecutive_refusals
         )
@@ -5810,7 +5909,7 @@ class ToolLoopRunner:
                 "error": "no executable probes could be compiled "
                 "from the specification",
             }
-            self.probe_history.append(
+            self._append_probe_history(
                 {
                     "turn": self.turn,
                     "generated": 0,
@@ -5840,7 +5939,7 @@ class ToolLoopRunner:
                 "server construction the specification pins "
                 "(store class + server factory)",
             }
-            self.probe_history.append(
+            starvation_note = self._append_probe_history(
                 {
                     "turn": self.turn,
                     "generated": len(probes),
@@ -5864,6 +5963,7 @@ class ToolLoopRunner:
                 "the server construction the specification pins "
                 "(a store class and a server factory), so none "
                 "were executed."
+                + ("\n" + starvation_note if starvation_note else "")
             )
         tmp = Path(tempfile.mkdtemp(prefix="toolloop-probes-"))
         try:
@@ -5892,7 +5992,7 @@ class ToolLoopRunner:
                     f"{self.config.probe_timeout_seconds:.0f}s",
                     **target,
                 }
-                self.probe_history.append(
+                self._append_probe_history(
                     {
                         "turn": self.turn,
                         "generated": len(probes),
@@ -5932,7 +6032,7 @@ class ToolLoopRunner:
                     "error": f"probe runner produced no result: {detail}",
                     **target,
                 }
-                self.probe_history.append(
+                self._append_probe_history(
                     {
                         "turn": self.turn,
                         "generated": len(probes),
@@ -5997,7 +6097,7 @@ class ToolLoopRunner:
             failed = len(outcomes) - passed
             self._probe_last_passed = passed
             self._probe_last_failed = failed
-            self.probe_history.append(
+            starvation_note = self._append_probe_history(
                 {
                     "turn": self.turn,
                     "generated": len(probes),
@@ -6075,6 +6175,8 @@ class ToolLoopRunner:
                     + reprobe_text, RUN_OUTPUT_MAX_BYTES)
             if disc is not None:
                 lines.append(disc[1])
+            if starvation_note:
+                lines.append(starvation_note)
             lines.append(
                 "Probes are information, not a gate: fix what they "
                 "expose, or submit anyway -- the scorer decides."
@@ -6083,6 +6185,85 @@ class ToolLoopRunner:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+
+    def _append_probe_history(
+        self, entry: dict[str, Any]
+    ) -> str | None:
+        """Append one wire probe point and run the N+6.3
+        starvation check on it; returns the defect note when
+        the check fires, else None."""
+        self.probe_history.append(entry)
+        return self._check_probe_starvation()
+
+    def _check_probe_starvation(self) -> str | None:
+        """Round N+6 (N+6.3): probe starvation is a defect, not
+        a 0/0. A probe point that runs 0 of >0 generated probes
+        means the machinery priced a dead construction as an
+        empty result; at 2 CONSECUTIVE such points the machinery
+        acts: it surfaces the standing construction failure as a
+        named defect and restricts edits to that failure's
+        implicated file. Run 145's wire probes ran 0 of 29
+        generated tests at three consecutive probe points while
+        server.py raised NameError per request, and the loop
+        priced the state as wire 0/0 to the end of the run."""
+        if not self.probe_history:
+            return None
+        last = self.probe_history[-1]
+        if (int(last.get("run", 0)) > 0
+                or int(last.get("generated", 0)) <= 0):
+            self._probe_starvation_streak = 0
+            self._probe_starvation_fired = False
+            return None
+        self._probe_starvation_streak += 1
+        if (self._probe_starvation_streak < 2
+                or self._probe_starvation_fired):
+            return None
+        self._probe_starvation_fired = True
+        failure = None
+        for entry in reversed(self.construction_failures):
+            if entry.get("source") == "wire":
+                failure = entry
+                break
+        files: list[str] = []
+        error = None
+        server_exception = None
+        if failure is not None:
+            files = list(failure.get("implicated_files") or [])
+            error = failure.get("error")
+            server_exception = failure.get("server_exception")
+        if not files:
+            files = self._implicated_files("wire")
+        if error is None and isinstance(self._probe_construction, dict):
+            error = self._probe_construction.get("error")
+        implicated = files[0] if files else None
+        if implicated is not None:
+            self._edit_only_file = implicated
+        event = {
+            "turn": self.turn,
+            "defect": "probe_starvation",
+            "generated": int(last.get("generated", 0)),
+            "consecutive_starved_points":
+                self._probe_starvation_streak,
+            "file": implicated,
+            "construction_error": error,
+            "server_exception": server_exception,
+            "action": "construction_failure_surfaced_edit_only",
+        }
+        self.probe_starvation_events.append(event)
+        self._trace("probe_starvation_defect", **event)
+        note = (
+            "Machinery probe-starvation defect (N+6.3): wire "
+            "probes have now run 0 of " + str(event["generated"])
+            + " generated probes at "
+            + str(self._probe_starvation_streak)
+            + " consecutive probe points -- that is a named "
+            "defect, not a 0/0 result. The standing construction "
+            "failure is: " + str(error))
+        if implicated is not None:
+            note += (
+                ". Edits are restricted to " + implicated
+                + " until an edit lands there.")
+        return note
 
     def _tool_store_probe(self) -> str:
         """G3: machinery-executed direct-store probes (no HTTP).
@@ -6383,6 +6564,7 @@ class ToolLoopRunner:
             self.collapse_execution_events.append(exec_event)
             self._trace("store_collapse_executed", **exec_event)
             self._edit_only_file = files_c[0]
+            self._cohere_breaker_with_collapse(files_c[0])
             self._store_gate_repair_pending = True
             event = {
                 "turn": self.turn, "exception": exc_label,
@@ -6556,6 +6738,7 @@ class ToolLoopRunner:
                         "auto_from_bundle": True,
                     }
                     self._edit_only_file = files[0]
+                    self._cohere_breaker_with_collapse(files[0])
                     self._store_gate_repair_pending = True
                     self._collapse_watch = {
                         "turn": self.turn, "file": files[0],
@@ -9353,6 +9536,13 @@ class ToolLoopRunner:
             "refusal_breaker_events": self.refusal_breaker_events,
             "refusal_breaker_count": len(
                 self.refusal_breaker_events),
+            "breaker_coherence_events":
+                self.breaker_coherence_events,
+            "breaker_coherence_count": len(
+                self.breaker_coherence_events),
+            "probe_starvation_events": self.probe_starvation_events,
+            "probe_starvation_count": len(
+                self.probe_starvation_events),
             "breaker_file": self._breaker_file,
             "bundle_gate_removals": self.bundle_gate_removals,
             "wrong_method_failed_probes":
