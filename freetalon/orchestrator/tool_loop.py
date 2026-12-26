@@ -2180,6 +2180,7 @@ import json
 import sys
 import tempfile
 import threading
+import traceback
 
 
 def _short(value):
@@ -2288,13 +2289,40 @@ def main():
         # dropped every connection, and no record anywhere held
         # the server-side error.
         thread_errors = []
+        # Round N+2 (N+2.1): handler exceptions never reach
+        # serve_forever -- ThreadingHTTPServer routes them to
+        # Server.handle_error(). Capture at that seam, with a
+        # threading.excepthook backstop, so a handler that kills
+        # every connection (run 126: log_message calling a
+        # nonexistent log_info) is NAMED, not a bare disconnect.
+        handler_errors = []
+
+        def _capture(request, client_address):
+            try:
+                handler_errors.append(traceback.format_exc()[:4000])
+            except Exception:
+                pass
+
+        def _thread_hook(args):
+            try:
+                handler_errors.append(
+                    "".join(traceback.format_exception(
+                        args.exc_type, args.exc_value,
+                        args.exc_traceback))[:4000])
+            except Exception:
+                pass
+
+        threading.excepthook = _thread_hook
+        try:
+            server.handle_error = _capture
+        except Exception:
+            pass
 
         def _serve():
             try:
                 server.serve_forever()
-            except Exception as exc:
-                thread_errors.append(
-                    f"{type(exc).__name__}: {exc}"[:300])
+            except Exception:
+                thread_errors.append(traceback.format_exc()[:4000])
 
         thread = threading.Thread(target=_serve, daemon=True)
         thread.start()
@@ -2315,9 +2343,10 @@ def main():
         if health_error is not None:
             import time as _time
             for _ in range(10):
-                if thread_errors:
+                if thread_errors or handler_errors:
                     break
                 _time.sleep(0.1)
+            captured = handler_errors or thread_errors
             out["construction"] = {
                 "ok": False,
                 "failure": "construction_health_check",
@@ -2325,7 +2354,9 @@ def main():
                     "construction health check failed: GET /health "
                     f"-> {health_error}"),
                 "server_exception": (
-                    thread_errors[0] if thread_errors else None),
+                    captured[0] if captured else None),
+                "handler_exceptions": list(handler_errors),
+                "handler_exception_count": len(handler_errors),
             }
             print(json.dumps(out))
             return
@@ -2337,6 +2368,58 @@ def main():
             "store_class": cfg["store_class"],
             "port": port,
         }
+        if handler_errors:
+            out["construction"]["server_exception"] = handler_errors[0]
+            out["construction"]["handler_exceptions"] = list(
+                handler_errors)
+            out["construction"]["handler_exception_count"] = len(
+                handler_errors)
+        if cfg.get("isolate_routes"):
+            # Round N+2 (N+2.2 L3): one request per pinned route,
+            # sequentially, recording the per-route outcome and
+            # any captured handler exception per route.
+            route_map = {}
+            for probe in cfg["probes"]:
+                key = probe["id"]
+                try:
+                    rbody = None
+                    rheaders = {}
+                    if probe["body"] is not None:
+                        if probe["body"]["kind"] == "json":
+                            rbody = json.dumps(
+                                probe["body"]["data"]).encode()
+                        else:
+                            rbody = probe["body"]["data"].encode()
+                        rheaders["Content-Type"] = "application/json"
+                    before = len(handler_errors)
+                    conn = http.client.HTTPConnection(
+                        "127.0.0.1", port, timeout=10)
+                    conn.request(probe["method"], probe["path"],
+                                 body=rbody, headers=rheaders)
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
+                    exc_name = None
+                    if len(handler_errors) > before:
+                        tail = handler_errors[before].strip().splitlines()
+                        exc_name = tail[-1] if tail else None
+                    route_map[key] = {
+                        "outcome": "ok", "status": resp.status,
+                        "path": probe["path"],
+                        "exception": exc_name}
+                except Exception as exc:
+                    route_map[key] = {
+                        "outcome": "disconnect",
+                        "path": probe["path"],
+                        "exception": f"{type(exc).__name__}: {exc}"}
+            out["route_map"] = route_map
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:
+                pass
+            print(json.dumps(out))
+            return
     except Exception as exc:
         out["construction"] = {
             "ok": False,
@@ -2708,8 +2791,20 @@ def main():
             ok = (acc == [1, 2] and rej == [
                 {"line": 3, "error": "invalid json"},
                 {"line": 5, "error": "invalid record"}])
-            record("S13", bool(ok),
-                   f"ingest_text accepted seqs {acc}, rejected {rej}")
+            detail = f"ingest_text accepted seqs {acc}, rejected {rej}"
+            if not ok and (
+                    not isinstance(rej, list)
+                    or not isinstance(outcome.accepted, list)):
+                # Round N+2 (N+2.3): name the representation
+                # defect in the first failing record -- run 124 /
+                # run 127's tuple-vs-list S13 was legible only by
+                # a human reading repr punctuation across runs.
+                detail += (
+                    f"; rejected type={type(rej).__name__} "
+                    "(expected list); accepted type="
+                    f"{type(outcome.accepted).__name__} "
+                    "(expected list)")
+            record("S13", bool(ok), detail)
         except Exception as exc:
             record("S13", False,
                    f"ingest_text probe raised {type(exc).__name__}: {exc}")
@@ -2925,6 +3020,85 @@ def _probe_pinned_test_source(
     parts.append(
         '\n\nif __name__ == "__main__":\n    unittest.main()\n')
     return "".join(parts)
+
+
+def _captured_exception_summary(text):
+    """Round N+2 (N+2.1): parse a captured traceback into a
+    one-line summary naming the exception class and the last
+    implicated frame ('AttributeError: ... (at server.py:34)').
+    Returns None when nothing parseable is present."""
+    if not text:
+        return None
+    lines = [ln.strip() for ln in str(text).splitlines() if ln.strip()]
+    if not lines:
+        return None
+    exc_line = None
+    for ln in reversed(lines):
+        if re.match(r"^[A-Za-z_][\w.]*(\.[A-Za-z_][\w.]*)*:\s", ln):
+            exc_line = ln
+            break
+    if exc_line is None:
+        exc_line = lines[-1]
+    frame = None
+    for ln in reversed(lines):
+        m = re.match(r'File "([^"]+)", line (\d+)', ln)
+        if m:
+            frame = f"{m.group(1)}:{m.group(2)}"
+            break
+    if frame and frame not in exc_line:
+        return f"{exc_line} (at {frame})"
+    return exc_line
+
+
+_CONSTRUCTION_REPRO_TEST_SOURCE = """
+
+class TestProbePinnedConstruction(unittest.TestCase):
+    def test_wire_construction_health(self):
+        # Machinery construction-repro (Round N+2, N+2.1): the
+        # wire runner performs one real GET /health against the
+        # pinned construction before its battery; a construction
+        # whose handler kills every connection (run 126) yields
+        # no outcomes at all.
+        outcomes = _run('wire')
+        self.assertTrue(
+            outcomes,
+            'wire construction produced no probe outcomes: the '
+            'construction health check (GET /health) failed')
+"""
+
+
+_S13_TYPE_TEST_SOURCE = """
+
+class TestProbePinnedS13Types(unittest.TestCase):
+    def test_store_S13_outcome_types(self):
+        # Machinery type pin (Round N+2, N+2.3): the S13 defect
+        # class is a representation defect -- tuple where the
+        # contract pins a list. Assert the TYPES, not the values.
+        import importlib
+        sys.path.insert(0, str(ROOT))
+        mod = importlib.import_module(STORE_CFG['store_module'])
+        cls = getattr(mod, STORE_CFG['store_class'])
+        plan = STORE_CFG['plan']
+        base = dict(plan['record'])
+
+        def rec(ts=None):
+            r = dict(base)
+            if ts is not None and 'ts' in r:
+                r['ts'] = ts
+            return r
+
+        tmp = tempfile.mkdtemp(prefix='s13-types-')
+        store = cls(tmp + '/s13.json', now_fn=lambda: 1700000000.0)
+        bad_rec = rec(ts=1)
+        if 'ts' in bad_rec:
+            bad_rec['ts'] = 'bad'
+        text = "\\n".join([json.dumps(rec(ts=0)), '', '{not json',
+                           json.dumps(rec(ts=70)),
+                           json.dumps(bad_rec), '   '])
+        outcome = store.ingest_text(text)
+        self.assertIsInstance(outcome.rejected, list)
+        self.assertIsInstance(outcome.accepted, list)
+"""
 
 
 class ToolLoopRunner:
@@ -3168,6 +3342,14 @@ class ToolLoopRunner:
         self._edit_only_file: str | None = None
         self.mid_battery_disconnects: list[dict[str, Any]] = []
         self._mid_battery_reprobe_done: bool = False
+        # Round N+2 state: N+2.2 disconnect escalation ladder
+        # (monotonic gate counter, escalation events, route map,
+        # terminal latch); N+2.3 representation-defect naming.
+        self._mid_battery_gate_count: int = 0
+        self.mid_battery_escalations: list[dict[str, Any]] = []
+        self._disconnect_route_map: dict[str, Any] | None = None
+        self._disconnect_terminated: bool = False
+        self._representation_defect: str | None = None
         self.ingest_text_gates: list[dict[str, Any]] = []
         self._ingest_text_gate_active: bool = False
         self._core_count_history: list[dict[str, Any]] = []
@@ -5268,6 +5450,14 @@ class ToolLoopRunner:
                     f"executing any probe: {detail}"
                 )
             construction = payload.get("construction") or {}
+            if not construction.get("ok"):
+                # Round N+2 (N+2.1): never discard the runner's
+                # stderr on a construction failure -- run 126's
+                # naming traceback lived there and was thrown
+                # away on all 4 attempts because a valid payload
+                # parsed from stdout.
+                construction["runner_stderr_tail"] = (
+                    proc.stderr or "")[-4000:]
             self._probe_construction = construction
             by_id = {p["id"]: p for p in probes}
             outcomes: list[dict[str, Any]] = []
@@ -5585,6 +5775,23 @@ class ToolLoopRunner:
             "2 consecutive probe points (failing: "
             + ", ".join(ids) + "; first failure: "
             + (failing[0][1] if failing else "") + ")")
+        representation = None
+        if len(failing) == 1 and failing[0][0] == "S13":
+            # Round N+2 (N+2.3): a single-id S13 signature whose
+            # detail carries a type diff (or the tuple-repr
+            # pattern) is a representation defect; name it in
+            # the gate reason so the repair targets the type.
+            detail0 = failing[0][1]
+            if "rejected type=" in detail0:
+                representation = detail0[
+                    detail0.index("rejected type="):]
+            elif "rejected (" in detail0:
+                representation = (
+                    "rejected type=tuple (expected list)")
+            if representation:
+                self._representation_defect = representation
+                self._gate_reason += (
+                    "; representation defect: " + representation)
         event = {
             "turn": self.turn,
             "signature_ids": ids,
@@ -5592,6 +5799,7 @@ class ToolLoopRunner:
             "injected": bool(injected),
             "fire_count": self._store_gate_fire_count,
             "edit_only_file": self._edit_only_file,
+            "representation_defect": representation,
         }
         self.store_signature_gates.append(event)
         self._trace("store_signature_gate_armed", **event)
@@ -5605,10 +5813,15 @@ class ToolLoopRunner:
             "edit, and the next test execution forces a "
             "machinery re-probe."
         ]
+        if representation:
+            lines.append(
+                "Representation defect named by the machinery: "
+                + representation + " -- repair the TYPE in "
+                + ", ".join(files)
+                + " (the pinned tests now assert the types).")
         if injected:
             lines.append(injected)
         return "\n".join(lines)
-
 
     def _note_wire_signature_repeat(
         self, outcomes: list[dict[str, Any]]
@@ -5771,11 +5984,18 @@ class ToolLoopRunner:
                 "machinery rebuilds the construction and "
                 "re-probes once, now.")
         files = self._implicated_files("wire")
+        # Round N+2 (N+2.2): the gate counter is monotonic per
+        # run and never reset by wire-gate or store-gate
+        # activity -- in run 127 the gates interleaved and a
+        # shared reset would defeat the ladder.
+        self._mid_battery_gate_count += 1
+        gate_count = self._mid_battery_gate_count
         event = {
             "turn": self.turn, "probe_ids": ids,
             "action": "gate_server",
             "exception": "RemoteDisconnected",
             "implicated_files": files,
+            "gate_count": gate_count,
         }
         self.mid_battery_disconnects.append(event)
         self._trace("mid_battery_disconnect_gated", **event)
@@ -5790,13 +6010,164 @@ class ToolLoopRunner:
                 + ", ".join(ids)
                 + "); exception named: RemoteDisconnected: "
                 "Remote end closed connection without response")
-        return (
-            "gated",
+        note = (
             "Machinery mid-battery containment: "
             "RemoteDisconnected persisted after one rebuild/"
             "re-probe (probes: " + ", ".join(ids)
             + "). The server file is edit-gated with the "
             "exception named: RemoteDisconnected.")
+        if gate_count == 2 and files:
+            # L2: edit-only on server.py, reusing N+1.4's exact
+            # machinery (the _edit_only_file slot + the run()
+            # dispatch refusal). The server restriction WINS
+            # over a standing store restriction -- a store edit
+            # cannot be observed through a disconnecting server
+            # (run 126's lesson); the displaced restriction is
+            # recorded on the escalation event.
+            displaced = None
+            if (
+                self._edit_only_file is not None
+                and self._edit_only_file != files[0]
+            ):
+                displaced = self._edit_only_file
+            self._edit_only_file = files[0]
+            esc = {
+                "turn": self.turn, "level": "edit_only",
+                "gate_count": gate_count,
+                "edit_only_file": files[0],
+                "displaced_edit_only_file": displaced,
+            }
+            self.mid_battery_escalations.append(esc)
+            self._trace("mid_battery_escalation", **esc)
+            note += (
+                " Escalation L2 (gate 2): edit-only restriction "
+                "on " + files[0] + " -- every other tool call is "
+                "refused until a server edit lands.")
+            if displaced:
+                note += (
+                    " The standing edit-only restriction on "
+                    + displaced + " is displaced by the server "
+                    "restriction (recorded on the escalation "
+                    "event).")
+        if gate_count == 3:
+            # L3: machinery route-isolation repro -- the
+            # machinery itself re-runs the construction in
+            # isolation mode (one request per pinned route) and
+            # injects the route map + captured exceptions.
+            route_map = self._run_route_isolation()
+            self._disconnect_route_map = route_map
+            esc = {
+                "turn": self.turn, "level": "route_isolation",
+                "gate_count": gate_count,
+                "route_map": route_map,
+            }
+            self.mid_battery_escalations.append(esc)
+            self._trace("mid_battery_escalation", **esc)
+            injected = self._inject_probe_tests()
+            note += (
+                " Escalation L3 (gate 3): machinery "
+                "route-isolation repro -- per-route outcomes: "
+                + json.dumps(route_map, default=str)[:600]
+                + ". Edit-only on the server file stays in "
+                "force; repair the disconnecting routes named "
+                "in the map.")
+            if injected:
+                note += " " + injected
+        if gate_count >= 6 and not self._disconnect_terminated:
+            # L4: budget terminal backstop -- caps the burn in
+            # longer budgets and converts an unexplained budget
+            # exhaustion into a named terminal (in run 127 it
+            # would have fired at t60, the budget turn itself:
+            # zero turns saved there, priced honestly).
+            self._disconnect_terminated = True
+            esc = {
+                "turn": self.turn, "level": "terminal",
+                "gate_count": gate_count,
+                "route_map": self._disconnect_route_map,
+            }
+            self.mid_battery_escalations.append(esc)
+            self._trace("mid_battery_escalation", **esc)
+            note += (
+                " Escalation L4 (gate 6): disconnect escalation "
+                "exhausted -- the run terminates at the next "
+                "terminal check with the route map and partial "
+                "state banked.")
+        return ("gated", note)
+
+    def _run_route_isolation(self) -> dict[str, Any]:
+        '''Round N+2 (N+2.2 L3): machinery-executed route
+        isolation. Re-runs the pinned construction in the probe
+        runner's isolation mode -- one request per pinned route,
+        sequentially -- and returns the per-route map
+        {probe_id: {outcome, status, path, exception}}. An empty
+        map means the machinery could not isolate (no locatable
+        construction or no compiled probes).'''
+        target = self._probe_target()
+        if target is None:
+            return {}
+        sources = self._spec_sources()
+        plan = _compile_probes(sources, self._contract_clauses())
+        probes = plan["probes"]
+        if not probes:
+            return {}
+        tmp = Path(tempfile.mkdtemp(prefix="toolloop-isolation-"))
+        try:
+            config = {
+                "worktree": str(self.worktree),
+                **target,
+                "probes": probes,
+                "isolate_routes": True,
+            }
+            config_path = tmp / "probe-config.json"
+            config_path.write_text(
+                json.dumps(config), encoding="utf-8")
+            runner_path = tmp / "probe_runner.py"
+            runner_path.write_text(
+                _PROBE_RUNNER_SOURCE, encoding="utf-8")
+            try:
+                proc = subprocess.run(
+                    [sys.executable, str(runner_path),
+                     str(config_path)],
+                    cwd=self.worktree,
+                    env=self._run_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=self.config.probe_timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                return {"error": "route isolation timed out"}
+            payload: dict[str, Any] | None = None
+            for line in reversed((proc.stdout or "").splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    try:
+                        payload = json.loads(line)
+                    except ValueError:
+                        payload = None
+                    break
+            if payload is None:
+                return {"error": "route isolation produced no result"}
+            return payload.get("route_map") or {}
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _disconnect_terminal(self) -> tuple[str, str] | None:
+        '''The (terminal, detail) for an N+2.2 L4 disconnect
+        escalation termination: budget terminal, route map and
+        partial state banked, named disconnect_escalation_exhausted.'''
+        if not self._disconnect_terminated:
+            return None
+        detail = (
+            "[machinery disconnect escalation termination: "
+            "disconnect_escalation_exhausted after "
+            f"{self._mid_battery_gate_count} gate_server events; "
+            "route map: "
+            + json.dumps(
+                self._disconnect_route_map or {}, default=str)[:800]
+            + "; partial state banked -- files written: "
+            + (", ".join(sorted(self._files_written)) or "(none)")
+            + "]")
+        return "budget", detail
 
     def _note_stagnation(self, core_total: int, at_threshold: bool) -> bool:
         """Round N+1 (N+1.6): stagnation termination. The core
@@ -6081,6 +6452,7 @@ class ToolLoopRunner:
             mismatch = self._return_shape_mismatch(
                 source, construction)
         missing_surface = list(construction.get("missing_surface") or [])
+        construction_injected: str | None = None
         self.construction_failures.append({
             "turn": self.turn,
             "source": source,
@@ -6088,6 +6460,11 @@ class ToolLoopRunner:
             "mismatch": mismatch,
             "implicated_files": files,
             "missing_surface": missing_surface,
+            "server_exception": construction.get("server_exception"),
+            "handler_exception_count": construction.get(
+                "handler_exception_count"),
+            "runner_stderr_tail": construction.get(
+                "runner_stderr_tail"),
         })
         if source == "wire" and missing_surface:
             # K2: a pinned-surface failure arms the construction
@@ -6113,13 +6490,21 @@ class ToolLoopRunner:
             self._construction_gate_missing = [
                 "construction health check: "
                 + str(construction.get("error", "unknown"))]
+            summary = _captured_exception_summary(
+                server_exc if isinstance(server_exc, str) else None)
             self._gate_reason = (
                 "construction health check failed -- the "
                 "constructed server could not answer GET /health: "
                 + str(construction.get("error", "unknown"))
+                + (f"; captured exception: {summary}"
+                   if summary else "")
                 + (f"; server-side exception: {server_exc}"
                    if server_exc else "")
             )
+            # Round N+2 (N+2.1): the construction-repro pinned
+            # case rides the injection, so the model's own next
+            # test run reproduces this failure by name.
+            construction_injected = self._inject_probe_tests()
             self._trace(
                 "construction_gate_armed",
                 health_check=True,
@@ -6164,6 +6549,8 @@ class ToolLoopRunner:
                 + (", ".join(files) or "the implicated file")
                 + "."
             )
+        if construction_injected:
+            lines.append(construction_injected)
         return "\n".join(lines)
 
     def _maybe_construction_reprobe(
@@ -6506,14 +6893,23 @@ class ToolLoopRunner:
             o["id"] for o in self._store_probe_last_outcomes
             if o.get("outcome") != "pass" and o.get("id")
         ]
-        if not wire_fail and not store_fail:
+        # Round N+2 (N+2.1): a construction health-check failure
+        # injects even with no failing probe outcomes -- the
+        # battery never ran (run 126), so there are no outcomes
+        # to inject; the repro case IS the injection.
+        construction_repro = bool(
+            self._probe_construction
+            and not self._probe_construction.get("ok")
+            and self._probe_construction.get("failure")
+            == "construction_health_check")
+        if not wire_fail and not store_fail and not construction_repro:
             return None
         target = self._probe_target()
         if target is None:
             return None
         sources = self._spec_sources()
         wire_cfg: dict[str, Any] = {}
-        if wire_fail:
+        if wire_fail or construction_repro:
             plan = _compile_probes(sources, self._contract_clauses())
             wire_cfg = {**target, "probes": plan["probes"]}
         store_cfg: dict[str, Any] = {}
@@ -6527,13 +6923,19 @@ class ToolLoopRunner:
                     "store_class": target["store_class"],
                     "plan": store_plan,
                 }
-        if not wire_fail and not store_fail:
+        if not wire_fail and not store_fail and not construction_repro:
             return None
         try:
             content = _probe_pinned_test_source(
                 wire_cfg, store_cfg, wire_fail, store_fail)
         except (TypeError, ValueError):
             return None
+        if construction_repro:
+            content += _CONSTRUCTION_REPRO_TEST_SOURCE
+        if "S13" in store_fail:
+            # Round N+2 (N+2.3): S13's pinned case carries
+            # explicit type assertions on the outcome fields.
+            content += _S13_TYPE_TEST_SOURCE
         path = self.worktree / "tests" / "test_probe_pinned.py"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
@@ -6544,10 +6946,13 @@ class ToolLoopRunner:
             "path": rel,
             "wire_ids": wire_fail,
             "store_ids": store_fail,
+            "construction_repro": construction_repro,
         }
         self.probe_test_injections.append(event)
         self._trace("probe_test_injection", **event)
-        ids = ", ".join(wire_fail + store_fail)
+        ids = ", ".join(
+            wire_fail + store_fail
+            + (["construction_health"] if construction_repro else []))
         return (
             "Machinery probe-test injection: your own tests have "
             "read clean against failing machinery probes twice, "
@@ -6789,6 +7194,10 @@ class ToolLoopRunner:
             stagnation_terminal = self._stagnation_terminal()
             if stagnation_terminal is not None:
                 terminal, detail = stagnation_terminal
+                break
+            disconnect_terminal = self._disconnect_terminal()
+            if disconnect_terminal is not None:
+                terminal, detail = disconnect_terminal
                 break
             estimate = self._budgeted_messages(offered_tools)
             self.request_token_estimates.append(estimate)
@@ -7882,6 +8291,12 @@ class ToolLoopRunner:
             "mid_battery_disconnects": self.mid_battery_disconnects,
             "mid_battery_disconnect_count": len(
                 self.mid_battery_disconnects),
+            "mid_battery_gate_count": self._mid_battery_gate_count,
+            "mid_battery_escalations": self.mid_battery_escalations,
+            "mid_battery_escalation_count": len(
+                self.mid_battery_escalations),
+            "disconnect_route_map": self._disconnect_route_map,
+            "representation_defect": self._representation_defect,
             "ingest_text_gates": self.ingest_text_gates,
             "ingest_text_gate_count": len(self.ingest_text_gates),
             "stagnation_events": self.stagnation_events,
