@@ -3542,6 +3542,13 @@ class ToolLoopRunner:
         # (consecutive run=0 probe points + fired latch).
         self._global_refusal_streak: int = 0
         self.breaker_coherence_events: list[dict[str, Any]] = []
+        # Round N+7 state: N+7.1 restriction/collapse coherence
+        # at fire time for EVERY restriction source (events +
+        # the file a standing probe-starvation restriction is
+        # currently aimed at, so a later collapse can re-point
+        # it the turn it is created).
+        self.restriction_coherence_events: list[dict[str, Any]] = []
+        self._starvation_restriction_file: str | None = None
         self.probe_starvation_events: list[dict[str, Any]] = []
         self._probe_starvation_streak: int = 0
         self._probe_starvation_fired: bool = False
@@ -4811,6 +4818,54 @@ class ToolLoopRunner:
         self.breaker_coherence_events.append(event)
         self._trace("refusal_breaker_file_cohered", **event)
 
+    def _record_restriction_coherence(
+        self, source: str, from_file: str, collapse_file: str,
+        action: str,
+    ) -> None:
+        """Round N+7 (N+7.1): one coherence record for any
+        restriction source re-pointed at a standing collapse.
+        Run 147's breaker and run 149's starvation restriction
+        each held a target that conflicted with the collapse
+        that terminated the run; every re-point, whichever
+        source fired it, lands in this one ledger (the N+6
+        breaker ledger is kept alongside for the breaker)."""
+        event = {
+            "turn": self.turn,
+            "source": source,
+            "from_file": from_file,
+            "collapse_file": collapse_file,
+            "action": action,
+        }
+        self.restriction_coherence_events.append(event)
+        self._trace("restriction_file_cohered", **event)
+
+    def _cohere_restrictions_with_collapse(
+        self, collapse_file: str
+    ) -> None:
+        """Round N+7 (N+7.1): a collapse created while ANY
+        restriction stands on a different file re-points that
+        restriction the same turn -- the breaker (N+6.2, kept)
+        and the probe-starvation restriction (run 149: the
+        starvation defect pinned server.py at t15, the t15
+        collapse demanded store.py, and only the breaker's
+        coherence path existed, so the starvation restriction
+        was never re-pointed and the run died at t18)."""
+        self._cohere_breaker_with_collapse(collapse_file)
+        starved = self._starvation_restriction_file
+        if starved is None or starved == collapse_file:
+            return
+        self._starvation_restriction_file = collapse_file
+        if self._edit_only_file == starved:
+            self._edit_only_file = collapse_file
+        if self.probe_starvation_events:
+            last = self.probe_starvation_events[-1]
+            if last.get("file") == starved:
+                last["file"] = collapse_file
+                last["cohered_from_file"] = starved
+        self._record_restriction_coherence(
+            "probe_starvation", starved, collapse_file,
+            "restriction_cohered_to_collapse_at_collapse_creation")
+
     def _fire_refusal_breaker(
         self, key: str, *, global_trigger: bool = False
     ) -> bool:
@@ -4887,6 +4942,28 @@ class ToolLoopRunner:
             reprobes.append("wire")
         except Exception:
             pass
+        # Round N+7 (N+7.1): re-resolve at FIRE time, after the
+        # reprobes. Run 147's collapse was created BY this
+        # breaker's own store reprobe (trace lines 90-93) after
+        # the pre-reprobe resolution had already derived
+        # server.py from the ingest-text gate, so the stamped
+        # event (line 96) aimed the restriction at server.py
+        # while the standing collapse demanded store.py. The
+        # resolution that governs the fire is the one taken
+        # when the restriction actually lands.
+        collapse_now = self._standing_collapse_file()
+        if collapse_now is not None and collapse_now != implicated:
+            self.breaker_coherence_events.append({
+                "turn": self.turn,
+                "breaker_file": implicated,
+                "collapse_file": collapse_now,
+                "action": "breaker_file_cohered_to_collapse",
+            })
+            self._record_restriction_coherence(
+                "refusal_breaker", implicated, collapse_now,
+                "restriction_cohered_to_collapse_at_fire_time")
+            implicated = collapse_now
+            derived_from = "collapsed_signature"
         self._breaker_file = implicated
         self._breaker_until_turn = self.turn + 3
         event = {
@@ -6236,8 +6313,22 @@ class ToolLoopRunner:
         if error is None and isinstance(self._probe_construction, dict):
             error = self._probe_construction.get("error")
         implicated = files[0] if files else None
+        cohered_from = None
         if implicated is not None:
+            # Round N+7 (N+7.1): fire-time coherence -- if a
+            # collapse stands on a different file, the
+            # starvation restriction lands on the collapsed
+            # file, never beside it (the mirror of run 149,
+            # where the collapse landed after the restriction).
+            collapse_now = self._standing_collapse_file()
+            if collapse_now is not None and collapse_now != implicated:
+                cohered_from = implicated
+                self._record_restriction_coherence(
+                    "probe_starvation", implicated, collapse_now,
+                    "restriction_cohered_to_collapse_at_fire_time")
+                implicated = collapse_now
             self._edit_only_file = implicated
+            self._starvation_restriction_file = implicated
         event = {
             "turn": self.turn,
             "defect": "probe_starvation",
@@ -6248,6 +6339,7 @@ class ToolLoopRunner:
             "construction_error": error,
             "server_exception": server_exception,
             "action": "construction_failure_surfaced_edit_only",
+            "cohered_from_file": cohered_from,
         }
         self.probe_starvation_events.append(event)
         self._trace("probe_starvation_defect", **event)
@@ -6564,7 +6656,7 @@ class ToolLoopRunner:
             self.collapse_execution_events.append(exec_event)
             self._trace("store_collapse_executed", **exec_event)
             self._edit_only_file = files_c[0]
-            self._cohere_breaker_with_collapse(files_c[0])
+            self._cohere_restrictions_with_collapse(files_c[0])
             self._store_gate_repair_pending = True
             event = {
                 "turn": self.turn, "exception": exc_label,
@@ -6738,7 +6830,7 @@ class ToolLoopRunner:
                         "auto_from_bundle": True,
                     }
                     self._edit_only_file = files[0]
-                    self._cohere_breaker_with_collapse(files[0])
+                    self._cohere_restrictions_with_collapse(files[0])
                     self._store_gate_repair_pending = True
                     self._collapse_watch = {
                         "turn": self.turn, "file": files[0],
@@ -9543,6 +9635,10 @@ class ToolLoopRunner:
             "probe_starvation_events": self.probe_starvation_events,
             "probe_starvation_count": len(
                 self.probe_starvation_events),
+            "restriction_coherence_events":
+                self.restriction_coherence_events,
+            "restriction_coherence_count": len(
+                self.restriction_coherence_events),
             "breaker_file": self._breaker_file,
             "bundle_gate_removals": self.bundle_gate_removals,
             "wrong_method_failed_probes":
