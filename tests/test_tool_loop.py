@@ -4897,5 +4897,298 @@ class ToolLoopRoundNPlus1Test(unittest.TestCase):
         self.assertIsNone(runner._stagnation_terminal())
 
 
+
+class ToolLoopRoundNPlus2Test(unittest.TestCase):
+    """Round N+2 mechanics (Round N+2 design 2026-12-25):
+    N+2.1 handler-exception capture (run 126's log_message ->
+    log_info AttributeError, reproduced in the design), N+2.3
+    S13 tuple-vs-list type naming, N+2.2 disconnect escalation
+    ladder (L2 edit-only / L3 route isolation / L4 terminal),
+    priced against run 127's recorded 7-event sequence.
+
+    Fail-before at b9fe314 is recorded in the Round N+2 build
+    report (2026-12-25): every test here fails or errors there
+    (server_exception null by construction, S13 detail values
+    only, no gate counter / escalations / route map / terminal).
+    """
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self, server_source=None, store_source=None):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(
+            _LOGSTREAM_STORE if store_source is None else store_source)
+        (package / "server.py").write_text(
+            _LOGSTREAM_SERVER_M if server_source is None
+            else server_source)
+
+    def _crash_server(self):
+        src = _LOGSTREAM_SERVER_M.replace(
+            "def log_message(self, fmt, *args):\n            pass",
+            "def log_message(self, fmt, *args):\n"
+            "            self.log_info(\"%s %s %s\", self.command, "
+            "self.path, self._status)")
+        self.assertNotEqual(src, _LOGSTREAM_SERVER_M)
+        return src
+
+    def _tuple_store(self):
+        src = _LOGSTREAM_STORE.replace(
+            "return TextIngestOutcome(accepted=accepted, "
+            "rejected=rejected)",
+            "return TextIngestOutcome(accepted=tuple(accepted), "
+            "rejected=tuple(rejected))")
+        self.assertNotEqual(src, _LOGSTREAM_STORE)
+        return src
+
+    # -- N+2.1: handler-exception capture -------------------------
+
+    def test_nplus21_handler_crash_named_in_construction(self):
+        self._write_impl(server_source=self._crash_server())
+        runner = self._runner([])
+        runner._tool_probe({})
+        construction = runner._probe_construction
+        self.assertFalse(construction["ok"])
+        self.assertEqual(construction["failure"],
+                         "construction_health_check")
+        exc = construction["server_exception"]
+        self.assertIsNotNone(exc)
+        self.assertIn("AttributeError", exc)
+        self.assertIn("log_info", exc)
+        self.assertGreaterEqual(
+            construction["handler_exception_count"], 1)
+        self.assertEqual(
+            len(construction["handler_exceptions"]),
+            construction["handler_exception_count"])
+        self.assertLessEqual(len(exc), 4000)
+        self.assertIn("runner_stderr_tail", construction)
+        # The gate reason names the class + the implicated frame.
+        self.assertIn("AttributeError", runner._gate_reason)
+        self.assertIn("server.py", runner._gate_reason)
+        self.assertEqual(runner._construction_gate_files,
+                         {"freetalon/logstream/server.py"})
+
+    def test_nplus21_construction_repro_pinned_case_injected(self):
+        self._write_impl(server_source=self._crash_server())
+        runner = self._runner([])
+        runner._tool_probe({})
+        pinned = self.root / "tests" / "test_probe_pinned.py"
+        self.assertTrue(pinned.is_file())
+        content = pinned.read_text()
+        self.assertIn("test_wire_construction_health", content)
+        self.assertIn("GET /health", content)
+        self.assertTrue(any(
+            e.get("construction_repro")
+            for e in runner.probe_test_injections))
+
+    def test_nplus21_clean_handler_guard(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._tool_probe({})
+        construction = runner._probe_construction
+        self.assertTrue(construction["ok"])
+        self.assertIsNone(construction.get("server_exception"))
+
+    def test_nplus21_serve_forever_crash_still_captured(self):
+        self._write_impl(server_source=_DEAD_SERVER_N)
+        runner = self._runner([])
+        runner._tool_probe({})
+        construction = runner._probe_construction
+        self.assertFalse(construction["ok"])
+        self.assertIn("serve_forever died",
+                      construction["server_exception"])
+
+    # -- N+2.3: S13 type naming ------------------------------------
+
+    def test_nplus23_tuple_store_s13_detail_names_type(self):
+        self._write_impl(store_source=self._tuple_store())
+        runner = self._runner([])
+        runner._tool_store_probe()
+        s13 = next(o for o in runner._store_probe_last_outcomes
+                   if o["id"] == "S13")
+        self.assertEqual(s13["outcome"], "fail")
+        self.assertIn("type=tuple (expected list)", s13["detail"])
+
+    def test_nplus23_gate_names_representation_and_pins_types(self):
+        self._write_impl(store_source=self._tuple_store())
+        runner = self._runner([])
+        runner._tool_store_probe()
+        runner._tool_store_probe()
+        self.assertEqual(len(runner.store_signature_gates), 1)
+        gate = runner.store_signature_gates[0]
+        self.assertIn("tuple", gate["representation_defect"])
+        self.assertIn("representation defect", runner._gate_reason)
+        self.assertIn("type=tuple", runner._gate_reason)
+        pinned = self.root / "tests" / "test_probe_pinned.py"
+        content = pinned.read_text()
+        self.assertIn(
+            "assertIsInstance(outcome.rejected, list)", content)
+        self.assertIn(
+            "assertIsInstance(outcome.accepted, list)", content)
+
+    def test_nplus23_list_store_s13_passes_guard(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._tool_store_probe()
+        s13 = next(o for o in runner._store_probe_last_outcomes
+                   if o["id"] == "S13")
+        self.assertEqual(s13["outcome"], "pass")
+
+    def test_nplus23_keyerror_store_reports_exception_not_type(self):
+        src = _LOGSTREAM_STORE.replace(
+            "return TextIngestOutcome(accepted=accepted, "
+            "rejected=rejected)",
+            "raise KeyError('value')")
+        self.assertNotEqual(src, _LOGSTREAM_STORE)
+        self._write_impl(store_source=src)
+        runner = self._runner([])
+        runner._tool_store_probe()
+        s13 = next(o for o in runner._store_probe_last_outcomes
+                   if o["id"] == "S13")
+        self.assertEqual(s13["outcome"], "fail")
+        self.assertIn("KeyError", s13["detail"])
+        self.assertNotIn("type=tuple", s13["detail"])
+
+    # -- N+2.2: disconnect escalation ladder ------------------------
+
+    def _disc(self, ids=("P24", "P25", "P26")):
+        return [{"id": pid, "kind": "route_success",
+                 "outcome": "fail",
+                 "detail": "probe execution error: "
+                           "RemoteDisconnected: Remote end closed"}
+                for pid in ids]
+
+    def _gated_runner(self):
+        self._write_impl()
+        runner = self._runner([])
+        first = runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(first[0], "reprobe")
+        runner._mid_battery_reprobe_done = True
+        return runner
+
+    def test_nplus22_l2_second_gate_is_edit_only_on_server(self):
+        runner = self._gated_runner()
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(runner._mid_battery_gate_count, 1)
+        self.assertIsNone(runner._edit_only_file)
+        self.assertEqual(runner.mid_battery_escalations, [])
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(runner._mid_battery_gate_count, 2)
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/server.py")
+        esc = runner.mid_battery_escalations[-1]
+        self.assertEqual(esc["level"], "edit_only")
+        self.assertEqual(esc["gate_count"], 2)
+        self.assertIsNone(esc["displaced_edit_only_file"])
+        # The server edit the restriction waits for lifts it.
+        runner._record_write(
+            self.root / "freetalon" / "logstream" / "server.py",
+            _LOGSTREAM_SERVER_M + "\n# repair\n", "ok",
+            before=_LOGSTREAM_SERVER_M)
+        self.assertIsNone(runner._edit_only_file)
+
+    def test_nplus22_l3_third_gate_route_isolation(self):
+        runner = self._gated_runner()
+        for _ in range(3):
+            runner._note_mid_battery_disconnect(self._disc())
+        esc = runner.mid_battery_escalations[-1]
+        self.assertEqual(esc["level"], "route_isolation")
+        self.assertEqual(esc["gate_count"], 3)
+        route_map = runner._disconnect_route_map
+        self.assertTrue(route_map)
+        self.assertEqual(esc["route_map"], route_map)
+        # The reference server answers every pinned route.
+        self.assertTrue(all(
+            v.get("outcome") == "ok" for v in route_map.values()))
+
+    def test_nplus22_l4_sixth_gate_terminal(self):
+        runner = self._gated_runner()
+        for _ in range(5):
+            runner._note_mid_battery_disconnect(self._disc())
+        self.assertIsNone(runner._disconnect_terminal())
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(runner._mid_battery_gate_count, 6)
+        terminal = runner._disconnect_terminal()
+        self.assertIsNotNone(terminal)
+        self.assertEqual(terminal[0], "budget")
+        self.assertIn("disconnect_escalation_exhausted", terminal[1])
+
+    def test_nplus22_single_disconnect_negative_control(self):
+        self._write_impl()
+        runner = self._runner([])
+        first = runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(first[0], "reprobe")
+        self.assertEqual(runner._mid_battery_gate_count, 0)
+        self.assertEqual(runner.mid_battery_escalations, [])
+        self.assertIsNone(runner._disconnect_terminal())
+
+    def test_nplus22_store_edit_only_displaced_is_recorded(self):
+        runner = self._gated_runner()
+        runner._edit_only_file = "freetalon/logstream/store.py"
+        runner._note_mid_battery_disconnect(self._disc())
+        runner._note_mid_battery_disconnect(self._disc())
+        esc = runner.mid_battery_escalations[-1]
+        self.assertEqual(esc["level"], "edit_only")
+        self.assertEqual(esc["displaced_edit_only_file"],
+                         "freetalon/logstream/store.py")
+        self.assertEqual(runner._edit_only_file,
+                         "freetalon/logstream/server.py")
+
+    def test_nplus22_replay_run127_sequence(self):
+        # Run 127's recorded mid_battery_disconnects (result JSON
+        # c-13ffb97-run127): 1 rebuild_reprobe_once + 6 gate_server
+        # events at turns 21/21/30/36/48/51/60.
+        recorded = [
+            (21, ["P24", "P25", "P26"]),
+            (21, ["P24", "P25", "P26"]),
+            (30, ["P24", "P25", "P26"]),
+            (36, ["P10", "P11", "P14", "P24", "P25", "P26"]),
+            (48, ["P10", "P11", "P14", "P24", "P25", "P26"]),
+            (51, ["P24", "P25", "P26"]),
+            (60, ["P24", "P25", "P26"]),
+        ]
+        self._write_impl()
+        runner = self._runner([])
+        for turn, ids in recorded:
+            runner.turn = turn
+            result = runner._note_mid_battery_disconnect(
+                self._disc(tuple(ids)))
+            if result is not None and result[0] == "reprobe":
+                # The caller performs the rebuild re-probe; the
+                # disconnect survived it in run 127.
+                runner._mid_battery_reprobe_done = True
+        self.assertEqual(runner._mid_battery_gate_count, 6)
+        levels = [(e["gate_count"], e["level"])
+                  for e in runner.mid_battery_escalations]
+        self.assertEqual(levels, [(2, "edit_only"),
+                                  (3, "route_isolation"),
+                                  (6, "terminal")])
+        terminal = runner._disconnect_terminal()
+        self.assertIsNotNone(terminal)
+        self.assertIn("disconnect_escalation_exhausted", terminal[1])
+
+
 if __name__ == "__main__":
     unittest.main()
