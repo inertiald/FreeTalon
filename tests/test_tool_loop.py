@@ -6403,3 +6403,149 @@ class ToolLoopRoundNplus6Test(unittest.TestCase):
         runner._tool_probe({})
         self.assertGreater(runner.probe_history[-1]["run"], 0)
         self.assertEqual(runner.probe_starvation_events, [])
+class ToolLoopRoundNplus7Test(unittest.TestCase):
+    """Round N+7 (N+7.1): priced residuals of rotation 146-149
+    only. Run 147's collapse was created FIRST (store.py) and
+    the per-key breaker fired ~0.7s later on server.py
+    (derived_from="ingest_text_gate") -- the fire-time
+    resolution in _fire_refusal_breaker ran BEFORE the
+    breaker's own store reprobe created the collapse, so the
+    stamped event never saw it. Run 149's probe-starvation
+    restriction pinned server.py at t15 and the t15 collapse
+    demanding store.py never re-pointed it, because the only
+    collapse-creation coherence path covered the breaker."""
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(_LOGSTREAM_STORE)
+        (package / "server.py").write_text(_LOGSTREAM_SERVER_M)
+
+    def _keyerror_outcomes(self, n=11):
+        return [{"id": f"S{i}", "kind": "store", "outcome": "fail",
+                 "detail": "ingest_text probe raised KeyError: 'value'"}
+                for i in range(2, 2 + n)]
+
+    def _starve(self, runner):
+        runner.construction_failures.append({
+            "source": "wire",
+            "implicated_files": ["freetalon/logstream/server.py"],
+            "error": "construction health check failed",
+            "server_exception": "boom",
+        })
+        runner._append_probe_history(
+            {"run": 0, "generated": 29, "turn": runner.turn})
+        return runner._append_probe_history(
+            {"run": 0, "generated": 29, "turn": runner.turn})
+
+    # -- N+7.1 (a): run 147 ordering ----------------------------
+
+    def test_nplus71_breaker_reprobe_created_collapse_governs_fire(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner.ingest_text_gates.append({
+            "turn": 23, "probe_id": "P11",
+            "implicated_files": ["freetalon/logstream/server.py"],
+            "injected": False})
+
+        def store_probe():
+            # Run 147 trace lines 90-93: the collapse is created
+            # DURING the breaker's own store reprobe, after the
+            # pre-reprobe file resolution has already run.
+            runner._note_store_signature_repeat(
+                self._keyerror_outcomes())
+            return "ok"
+
+        runner._tool_store_probe = store_probe
+        runner._tool_probe = lambda args: "ok"
+        for _ in range(3):
+            runner._refuse("construction_gate", "x", call_hash="abc")
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        event = runner.refusal_breaker_events[0]
+        self.assertEqual(
+            event["file"], "freetalon/logstream/store.py")
+        self.assertEqual(
+            event["derived_from"], "collapsed_signature")
+        self.assertEqual(
+            runner._breaker_file, "freetalon/logstream/store.py")
+        self.assertEqual(len(runner.restriction_coherence_events), 1)
+        coherence = runner.restriction_coherence_events[0]
+        self.assertEqual(coherence["source"], "refusal_breaker")
+        self.assertEqual(
+            coherence["from_file"], "freetalon/logstream/server.py")
+        self.assertEqual(
+            coherence["collapse_file"], "freetalon/logstream/store.py")
+
+    # -- N+7.1 (b): run 149 ordering ----------------------------
+
+    def test_nplus71_collapse_repoints_standing_starvation_restriction(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._tool_store_probe = lambda: "ok"
+        runner._tool_probe = lambda args: "ok"
+        self._starve(runner)
+        self.assertEqual(len(runner.probe_starvation_events), 1)
+        self.assertEqual(
+            runner._edit_only_file, "freetalon/logstream/server.py")
+        # The collapse is created later in the same turn (run
+        # 149: starvation line 50, collapse line 58); the
+        # standing starvation restriction re-points with it.
+        runner._note_store_signature_repeat(self._keyerror_outcomes())
+        self.assertEqual(
+            runner._edit_only_file, "freetalon/logstream/store.py")
+        event = runner.probe_starvation_events[0]
+        self.assertEqual(
+            event["file"], "freetalon/logstream/store.py")
+        self.assertEqual(
+            event["cohered_from_file"],
+            "freetalon/logstream/server.py")
+        self.assertEqual(len(runner.restriction_coherence_events), 1)
+        coherence = runner.restriction_coherence_events[0]
+        self.assertEqual(coherence["source"], "probe_starvation")
+        self.assertEqual(
+            coherence["collapse_file"], "freetalon/logstream/store.py")
+
+    def test_nplus71_starvation_fires_onto_standing_collapse(self):
+        self._write_impl()
+        runner = self._runner([])
+        runner._tool_store_probe = lambda: "ok"
+        runner._tool_probe = lambda args: "ok"
+        runner._note_store_signature_repeat(self._keyerror_outcomes())
+        self.assertEqual(
+            runner._standing_collapse_file(),
+            "freetalon/logstream/store.py")
+        self._starve(runner)
+        self.assertEqual(len(runner.probe_starvation_events), 1)
+        event = runner.probe_starvation_events[0]
+        self.assertEqual(
+            event["file"], "freetalon/logstream/store.py")
+        self.assertEqual(
+            event["cohered_from_file"],
+            "freetalon/logstream/server.py")
+        self.assertEqual(
+            runner._edit_only_file, "freetalon/logstream/store.py")
+        self.assertEqual(len(runner.restriction_coherence_events), 1)
