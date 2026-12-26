@@ -5871,5 +5871,299 @@ class ToolLoopRoundNplus4Test(unittest.TestCase):
         self.assertEqual(runner.bundle_gate_removals, [])
 
 
+class ToolLoopRoundNplus5Test(unittest.TestCase):
+    """Round N+5 (N+5.1-N+5.3): priced residuals of rotation
+    138-141 only. Fail-before at 13e3e86 is recorded in the
+    Round N+5 build report (2026-12-25): the breaker disarmed
+    itself after its first no-file miss, a counted completion
+    with no model test execution never scheduled a second, and
+    late acts expired past the budget."""
+
+    GOAL = ToolLoopRoundJTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC_M)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    def _write_impl(self):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(_LOGSTREAM_STORE)
+        (package / "server.py").write_text(_LOGSTREAM_SERVER_M)
+
+    def _store_path(self):
+        return self.root / "freetalon" / "logstream" / "store.py"
+
+    def _server_path(self):
+        return self.root / "freetalon" / "logstream" / "server.py"
+
+    def _probed_runner(self):
+        self._write_impl()
+        runner = self._runner([])
+        calls = []
+        runner._tool_store_probe = lambda: calls.append("store") or "ok"
+        runner._tool_probe = lambda args: calls.append("wire") or "ok"
+        return runner, calls
+
+    # -- N+5.1: breaker fires on >=3, cannot disarm itself ------
+
+    def test_nplus51_breaker_fires_above_three(self):
+        runner, calls = self._probed_runner()
+        runner._edit_only_file = "freetalon/logstream/store.py"
+        runner._refusal_key_streak = 5
+        runner._last_refusal_key = "abc"
+        runner._fire_refusal_breaker("abc")
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        self.assertEqual(calls, ["store", "wire"])
+        self.assertEqual(runner._refusal_key_streak, 0)
+
+    def test_nplus51_no_file_attempt_resets_streak_and_rearms(self):
+        runner, calls = self._probed_runner()
+        for _ in range(3):
+            runner._refuse("repeat_call", "x", call_hash="abc")
+        # No gate ever stood, nothing written: no file can be
+        # derived, but the attempt itself resets the streak --
+        # at 13e3e86 the streak climbed past 3 and the == 3
+        # guard could never fire again.
+        self.assertEqual(runner.refusal_breaker_events, [])
+        self.assertEqual(
+            len(runner.refusal_breaker_no_file_attempts), 1)
+        self.assertEqual(runner._refusal_key_streak, 0)
+        for _ in range(3):
+            runner._refuse("repeat_call", "x", call_hash="abc")
+        self.assertEqual(
+            len(runner.refusal_breaker_no_file_attempts), 2)
+        self.assertEqual(runner._refusal_key_streak, 0)
+        self.assertEqual(calls, [])
+
+    def test_nplus51_breaker_derives_file_from_most_recent_gate(self):
+        runner, calls = self._probed_runner()
+        runner.wire_signature_gates.append({
+            "turn": 10, "signature_ids": ["P24"],
+            "implicated_files": ["freetalon/logstream/store.py"],
+            "injected": False})
+        runner.ingest_text_gates.append({
+            "turn": 23, "probe_id": "P11",
+            "implicated_files": ["freetalon/logstream/server.py"],
+            "injected": False})
+        for _ in range(3):
+            runner._refuse("repeat_call", "x", call_hash="abc")
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        event = runner.refusal_breaker_events[0]
+        self.assertEqual(event["file"],
+                         "freetalon/logstream/server.py")
+        self.assertEqual(event["derived_from"], "ingest_text_gate")
+        self.assertEqual(runner._breaker_file,
+                         "freetalon/logstream/server.py")
+        self.assertEqual(calls, ["store", "wire"])
+
+    def test_nplus51_breaker_falls_back_to_most_edited_file(self):
+        runner, calls = self._probed_runner()
+        # A gate stood but carried no implicated files.
+        runner.store_signature_gates.append({
+            "turn": 3, "signature_ids": ["S2"],
+            "implicated_files": [], "injected": False})
+        runner._record_write(
+            self._store_path(), _LOGSTREAM_STORE, "ok")
+        runner._record_write(
+            self._server_path(), _LOGSTREAM_SERVER_M, "ok")
+        runner._record_write(
+            self._store_path(), _LOGSTREAM_STORE + "\n# x\n", "ok",
+            before=_LOGSTREAM_STORE)
+        for _ in range(3):
+            runner._refuse("repeat_call", "x", call_hash="abc")
+        self.assertEqual(len(runner.refusal_breaker_events), 1)
+        event = runner.refusal_breaker_events[0]
+        self.assertEqual(event["file"],
+                         "freetalon/logstream/store.py")
+        self.assertEqual(event["derived_from"], "most_edited_file")
+
+    # -- N+5.2: machinery runs its own second completion --------
+
+    def _stamp_threshold(self, runner, tests=0):
+        runner._tests_since_write = tests
+        runner._probe_last_passed, runner._probe_last_failed = 26, 1
+        runner._store_probe_last_passed = 16
+        runner._store_probe_last_failed = 0
+
+    def test_nplus52_first_completion_schedules_machinery_second(self):
+        runner = self._runner([])
+        self._stamp_threshold(runner, tests=0)
+        # Run 141 t19 shape: counted check at the passing state,
+        # no model test execution since the last write. At
+        # 13e3e86 the hook returned silently and nothing was
+        # scheduled; the second completion arrived post-budget.
+        self.assertIsNone(runner._post_probe_hook("auto"))
+        self.assertTrue(runner._machinery_second_pending)
+        self.assertEqual(runner.machinery_second_scheduled, 1)
+        self.assertEqual(runner._submit_point_consecutive, 1)
+        self.assertEqual(runner.submit_point_events, [])
+        self.assertFalse(runner._machinery_submit_requested)
+
+    def test_nplus52_machinery_executes_second_and_submits(self):
+        runner = self._runner([])
+        self._stamp_threshold(runner, tests=0)
+        runner._post_probe_hook("auto")
+
+        def wire(args):
+            runner._probe_last_passed = 26
+            runner._probe_last_failed = 1
+            return "ok"
+
+        def store():
+            runner._store_probe_last_passed = 16
+            runner._store_probe_last_failed = 0
+            return "ok"
+
+        runner._tool_probe = wire
+        runner._tool_store_probe = store
+        runner.turn = 20
+        runner._execute_machinery_second_completion()
+        self.assertEqual(runner.machinery_second_executed, 1)
+        self.assertFalse(runner._machinery_second_pending)
+        self.assertTrue(runner._machinery_submit_requested)
+        self.assertEqual(len(runner.machinery_submits), 1)
+
+    def test_nplus52_second_completion_submits_in_run_loop(self):
+        self._write_impl()
+        runner = self._runner([])
+
+        def fake_auto_probe(trigger):
+            self.assertEqual(trigger, "machinery_second_completion")
+            return runner._post_probe_hook("auto") or ""
+
+        runner._auto_probe = fake_auto_probe
+
+        def chat(messages, tools, settings):
+            if not runner.machinery_second_completion_events:
+                self._stamp_threshold(runner, tests=0)
+                runner._post_probe_hook("auto")
+                return {"content": "", "tool_calls": [
+                    _call("read_files", {"paths": ["SPEC.md"]})]}
+            return {"content": "", "tool_calls": [
+                _call("give_up", {"reason": "should not reach"})]}
+
+        runner.chat_fn = chat
+        result = runner.run()
+        self.assertEqual(result.model_terminal, "submit")
+        self.assertIn("submitted_by_machinery",
+                      result.terminal_detail)
+        self.assertEqual(runner.machinery_second_executed, 1)
+
+    def test_nplus52_drop_below_threshold_cancels_second(self):
+        runner = self._runner([])
+        self._stamp_threshold(runner, tests=0)
+        runner._post_probe_hook("auto")
+        self.assertTrue(runner._machinery_second_pending)
+        self._stamp_threshold(runner, tests=0)
+        runner._probe_last_passed, runner._probe_last_failed = 20, 7
+        runner._post_probe_hook("auto")
+        self.assertFalse(runner._machinery_second_pending)
+        self.assertEqual(runner._submit_point_consecutive, 0)
+
+    # -- N+5.3: late acts land inside the budget ----------------
+
+    def _late_runner(self):
+        return self._runner(
+            [], config=ToolLoopConfig(max_turns=60))
+
+    def _keyerror_outcomes(self, n=11):
+        return [{"id": f"S{i}", "kind": "store", "outcome": "fail",
+                 "detail": "ingest_text probe raised KeyError: 'value'"}
+                for i in range(2, 2 + n)]
+
+    def test_nplus53_late_collapse_executes_at_fire_time(self):
+        self._write_impl()
+        runner = self._late_runner()
+        runner.turn = 58  # collapse window would expire at t64
+        runner._note_store_signature_repeat(
+            self._keyerror_outcomes())
+        self.assertIsNotNone(runner._collapsed_store_signature)
+        self.assertEqual(len(runner.late_act_events), 1)
+        self.assertEqual(runner.late_act_events[0]["act"],
+                         "collapse_watch")
+        self.assertIsNotNone(runner._late_terminal_result)
+        self.assertTrue(runner._collapse_terminated)
+
+    def test_nplus53_mid_budget_collapse_does_not_execute_early(self):
+        self._write_impl()
+        runner = self._late_runner()
+        runner.turn = 10
+        runner._note_store_signature_repeat(
+            self._keyerror_outcomes())
+        self.assertEqual(runner.late_act_events, [])
+        self.assertIsNone(runner._late_terminal_result)
+        self.assertIsNotNone(runner._collapse_watch)
+
+    def test_nplus53_late_bundle_collapse_executes_at_fire_time(self):
+        self._write_impl()
+        runner = self._late_runner()
+        runner.turn = 58
+        bundle = [{"id": pid, "kind": "store", "outcome": "fail",
+                   "detail": "missing required key(s): value"}
+                  for pid in ("S2", "S4", "S5", "S6")]
+        runner._note_store_signature_repeat(bundle)
+        runner._note_store_signature_repeat(bundle)
+        self.assertEqual(len(runner.bundle_gate_removals), 1)
+        self.assertIsNotNone(runner._collapsed_store_signature)
+        self.assertTrue(any(
+            e["act"] == "bundle_auto_collapse"
+            for e in runner.late_act_events))
+        self.assertIsNotNone(runner._late_terminal_result)
+
+    def _disc(self, ids=("P24", "P25", "P26")):
+        return [{"id": pid, "kind": "route_success",
+                 "outcome": "fail",
+                 "detail": "probe execution error: "
+                           "RemoteDisconnected: Remote end closed"}
+                for pid in ids]
+
+    def test_nplus53_late_gate_executes_at_fire_time(self):
+        self._write_impl()
+        runner = self._late_runner()
+        first = runner._note_mid_battery_disconnect(self._disc())
+        self.assertEqual(first[0], "reprobe")
+        runner._mid_battery_reprobe_done = True
+        runner.turn = 58  # first post-t45 gate, 2 turns remain
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertTrue(runner._disconnect_terminated)
+        self.assertTrue(any(
+            e["act"] == "late_gate_termination"
+            for e in runner.late_act_events))
+        self.assertIsNotNone(runner._late_terminal_result)
+        self.assertEqual(runner._late_terminal_result,
+                         runner._disconnect_terminal())
+
+    def test_nplus53_gate_with_budget_remaining_not_immediate(self):
+        self._write_impl()
+        runner = self._late_runner()
+        runner._note_mid_battery_disconnect(self._disc())
+        runner._mid_battery_reprobe_done = True
+        runner.turn = 50  # post-t45 gate, 10 turns remain
+        runner._note_mid_battery_disconnect(self._disc())
+        self.assertTrue(runner._disconnect_terminated)
+        self.assertEqual(runner.late_act_events, [])
+        self.assertIsNone(runner._late_terminal_result)
+
+
+
 if __name__ == "__main__":
     unittest.main()
