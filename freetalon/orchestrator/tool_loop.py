@@ -3355,6 +3355,7 @@ class ToolLoopRunner:
         self._activity: list[str] = []
         self._files_read: dict[str, str] = {}
         self._files_written: dict[str, dict[str, Any]] = {}
+        self._write_counts: Counter[str] = Counter()
         # Round B state (diagnosis 2026-12-24): cosmetic-edit
         # stamps (B1); the full-suite streak and its one-shot
         # baseline (B2); the submit gate's verification contract
@@ -3519,6 +3520,20 @@ class ToolLoopRunner:
         self._wrong_method_failed_probes: int = 0
         self.bundle_gate_removals: list[dict[str, Any]] = []
         self._bundle_gate_removed_signature: tuple | None = None
+        # Round N+5 state: N+5.1 breaker file derivation source
+        # stamp; N+5.2 machinery-executed second completion
+        # (pending flag, first-completion turn, events, counters);
+        # N+5.3 late-act immediate execution (events + the
+        # terminal result executed at fire time).
+        self.refusal_breaker_no_file_attempts: list[dict[str, Any]] = []
+        self.machinery_second_completion_events: list[dict[str, Any]] = []
+        self._machinery_second_pending: bool = False
+        self._machinery_second_first_turn: int | None = None
+        self._machinery_second_inflight: bool = False
+        self.machinery_second_scheduled: int = 0
+        self.machinery_second_executed: int = 0
+        self.late_act_events: list[dict[str, Any]] = []
+        self._late_terminal_result: tuple[str, str] | None = None
         self.ingest_text_gates: list[dict[str, Any]] = []
         self._ingest_text_gate_active: bool = False
         self._core_count_history: list[dict[str, Any]] = []
@@ -4259,6 +4274,7 @@ class ToolLoopRunner:
         before: str | None = None,
     ) -> None:
         rel = self._rel(resolved)
+        self._write_counts[rel] += 1
         self._files_written[rel] = {
             "sha256": hashlib.sha256(content.encode()).hexdigest(),
             "compile": compile_status,
@@ -4673,6 +4689,68 @@ class ToolLoopRunner:
                 "result_hash": result_hash,
             }
 
+    def _derive_breaker_file(self) -> tuple[str | None, str | None]:
+        """Round N+5 (N+5.1): derive the implicated file when
+        neither an edit-only restriction nor a collapsed
+        signature stands. Sources, in order: the most recent
+        gate's implicated files (store / wire / ingest-text /
+        mid-battery disconnect gates, latest turn wins; a
+        standing construction gate counts as the current gate),
+        then the most-edited written file. Returns
+        (file, source) or (None, None)."""
+        candidates: list[tuple[int, list[str], str]] = []
+        for event in self.store_signature_gates:
+            files = event.get("implicated_files") or []
+            if files:
+                candidates.append(
+                    (int(event.get("turn", 0)), list(files),
+                     "store_gate"))
+        for event in self.wire_signature_gates:
+            files = event.get("implicated_files") or []
+            if files:
+                candidates.append(
+                    (int(event.get("turn", 0)), list(files),
+                     "wire_gate"))
+        for event in self.ingest_text_gates:
+            files = event.get("implicated_files") or []
+            if files:
+                candidates.append(
+                    (int(event.get("turn", 0)), list(files),
+                     "ingest_text_gate"))
+        for event in self.mid_battery_disconnects:
+            files = event.get("implicated_files") or []
+            if files:
+                candidates.append(
+                    (int(event.get("turn", 0)), list(files),
+                     "disconnect_gate"))
+        if candidates:
+            candidates.sort(key=lambda c: c[0])
+            _turn, files, source = candidates[-1]
+            return files[0], source
+        if self._construction_gate_files:
+            return sorted(self._construction_gate_files)[0], \
+                "construction_gate"
+        # The most-edited fallback applies only once a gate has
+        # stood this run (the priced shapes, 138/141, both had
+        # gates whose files the chain above reads first). A
+        # refusal loop in a run where no gate ever stood has no
+        # implicated file to derive: the attempt is recorded as
+        # a no-file attempt and the streak resets (N+5.1), but
+        # the breaker does not invent a restriction from raw
+        # write counts alone.
+        gate_stood = bool(
+            self.store_signature_gates or self.wire_signature_gates
+            or self.ingest_text_gates or self.mid_battery_disconnects
+            or self.store_collapse_events or self.bundle_gate_removals)
+        if not gate_stood:
+            return None, None
+        if self._write_counts:
+            return self._write_counts.most_common(1)[0][0], \
+                "most_edited_file"
+        if self._files_written:
+            return list(self._files_written)[-1], "most_edited_file"
+        return None, None
+
     def _fire_refusal_breaker(self, key: str) -> None:
         """Round N+4 (N+4.2): refusal-loop breaker. On the 3rd
         consecutive refusal of the IDENTICAL call, the machinery
@@ -4682,16 +4760,41 @@ class ToolLoopRunner:
         surface for the next 3 turns to write/edit on the
         implicated file only (enforced in run()'s dispatch).
         136 burned 36 consecutive repeat_call refusals; a loop
-        now becomes machinery-executed re-probes at refusal 3."""
-        if self._refusal_key_streak != 3:
+        now becomes machinery-executed re-probes at refusal 3.
+
+        Round N+5 (N+5.1): the breaker fires on >= 3, and it
+        cannot disarm itself. At 13e3e86 the guard was == 3 and
+        the no-implicated-file return left the streak standing,
+        so after its first miss the streak climbed 4, 5, ... 31
+        and the guard could never be satisfied again (runs 138
+        and 141: 65 loop turns, breaker 0). Now the streak is
+        reset on EVERY fire attempt -- including a
+        no-implicated-file attempt -- and when no restriction
+        stands the implicated file is DERIVED (most recent
+        gate's implicated files, else the most-edited written
+        file), so the priced loop shape always has a file."""
+        if self._refusal_key_streak < 3:
             return
-        implicated = self._edit_only_file
-        if implicated is None and self._collapsed_store_signature:
-            implicated = self._collapsed_store_signature["file"]
-        if implicated is None:
-            return
+        # Reset on every attempt, before any return path: a
+        # missed attempt re-arms the breaker for the next 3.
         self._refusal_key_streak = 0
         self._last_refusal_key = None
+        implicated = self._edit_only_file
+        derived_from = "edit_only_file" if implicated else None
+        if implicated is None and self._collapsed_store_signature:
+            implicated = self._collapsed_store_signature["file"]
+            derived_from = "collapsed_signature"
+        if implicated is None:
+            implicated, derived_from = self._derive_breaker_file()
+        if implicated is None:
+            event = {
+                "turn": self.turn, "file": None,
+                "action": "breaker_attempt_no_implicated_file",
+                "key": str(key)[:16],
+            }
+            self.refusal_breaker_no_file_attempts.append(event)
+            self._trace("refusal_breaker_no_implicated_file", **event)
+            return
         reprobes = []
         try:
             self._tool_store_probe()
@@ -4710,18 +4813,63 @@ class ToolLoopRunner:
             "reprobes": reprobes,
             "restricted_until_turn": self._breaker_until_turn,
             "key": str(key)[:16],
+            "derived_from": derived_from,
         }
         self.refusal_breaker_events.append(event)
         self._trace("refusal_loop_breaker", **event)
 
-    def _collapse_terminal(self) -> tuple[str, str] | None:
+    def _remaining_turns(self) -> int:
+        return self.config.max_turns - self.turn
+
+    def _execute_late_act(
+        self, act: str, expires_turn: int,
+        terminal_fn,
+    ) -> bool:
+        """Round N+5 (N+5.3): late acts land inside the budget
+        or not at all. A collapse watch, bundle auto-collapse,
+        or late-gate termination whose window would expire PAST
+        the turn budget executes its terminal act immediately
+        at fire time when <= 3 turns remain, instead of expiring
+        unused beyond the budget (run 138: the N+4.5 collapse
+        expired at t66 of a 60-turn budget and the N+4.4
+        terminal gate fired on the final turn; both converted
+        nothing). The executed result is stored and picked up
+        by run()'s terminal chain in the same turn."""
+        if self._late_terminal_result is not None:
+            return False
+        if self._remaining_turns() > 3:
+            return False
+        if expires_turn <= self.config.max_turns:
+            return False
+        # The terminal act is executed only now, at fire time:
+        # terminal_fn is a callable precisely so a non-late
+        # firing never consumes the act it merely names.
+        terminal = terminal_fn()
+        if terminal is None:
+            return False
+        self._late_terminal_result = terminal
+        event = {
+            "turn": self.turn, "act": act,
+            "expires_turn": expires_turn,
+            "max_turns": self.config.max_turns,
+            "action": "late_act_executed_immediately_at_fire",
+        }
+        self.late_act_events.append(event)
+        self._trace("late_act_executed_immediately", **event)
+        return True
+
+    def _collapse_terminal(
+        self, force: bool = False
+    ) -> tuple[str, str] | None:
         """Round N+4 (N+4.1): the (terminal, detail) for a
         collapse window that closed with no repair edit -- the
         run ends banking partial state instead of expiring the
-        collapse unused or burning to budget."""
+        collapse unused or burning to budget. Round N+5
+        (N+5.3): force=True executes the termination at fire
+        time when the window would expire past the budget."""
         if self._collapse_watch is None or self._collapse_terminated:
             return None
-        if self.turn - self._collapse_watch["turn"] < 3:
+        if not force and self.turn - self._collapse_watch["turn"] < 3:
             return None
         self._collapse_terminated = True
         watch = self._collapse_watch
@@ -4731,6 +4879,7 @@ class ToolLoopRunner:
             "file": watch["file"],
             "collapse_turn": watch["turn"],
             "action": "collapse_window_terminated",
+            "immediate_late_act": bool(force),
         }
         self.collapse_execution_events.append(event)
         self._trace("store_collapse_window_terminated", **event)
@@ -6242,6 +6391,10 @@ class ToolLoopRunner:
             }
             self.store_collapse_events.append(event)
             self._trace("store_signature_collapsed", **event)
+            self._execute_late_act(
+                "collapse_watch",
+                self._collapsed_store_signature["expires_turn"],
+                lambda: self._collapse_terminal(force=True))
             collapse_note = (
                 "Machinery store-signature collapse (N+3.2): "
                 + str(len(ids)) + " store probes fail with the "
@@ -6417,6 +6570,9 @@ class ToolLoopRunner:
                     }
                     self.store_collapse_events.append(cev)
                     self._trace("store_signature_collapsed", **cev)
+                    self._execute_late_act(
+                        "bundle_auto_collapse", self.turn + 6,
+                        lambda: self._collapse_terminal(force=True))
         return "\n".join(lines)
 
     def _note_wire_signature_repeat(
@@ -6658,6 +6814,9 @@ class ToolLoopRunner:
             }
             self.mid_battery_escalations.append(esc)
             self._trace("mid_battery_escalation", **esc)
+            self._execute_late_act(
+                "late_gate_termination", self.config.max_turns + 1,
+                self._disconnect_terminal)
             note += (
                 " Escalation (N+4.4): first disconnect gate "
                 "after turn 45 -- the run terminates at this "
@@ -7362,6 +7521,32 @@ class ToolLoopRunner:
             and self._store_probe_last_failed == 0
         )
 
+    def _execute_machinery_second_completion(self) -> str | None:
+        """Round N+5 (N+5.2): the machinery executes the
+        confirmation completion ITSELF. Called by run() at the
+        top of the turn after the first counted completion
+        scheduled it, and by the final-probe phase if the budget
+        ends first. The execution is a machinery auto-probe; the
+        hook it runs is stamped in-flight so the confirmation
+        counts as the second consecutive completion even though
+        no model test execution intervened."""
+        if not self._machinery_second_pending:
+            return None
+        self._machinery_second_pending = False
+        self.machinery_second_executed += 1
+        event = {
+            "turn": self.turn,
+            "first_turn": self._machinery_second_first_turn,
+            "action": "machinery_second_completion_executed",
+        }
+        self.machinery_second_completion_events.append(event)
+        self._trace("machinery_second_completion_executed", **event)
+        self._machinery_second_inflight = True
+        try:
+            return self._auto_probe("machinery_second_completion")
+        finally:
+            self._machinery_second_inflight = False
+
     def _post_probe_hook(self, source: str) -> str | None:
         """K1: the shared post-probe hook. EVERY probe completion
         runs it -- machinery auto-probes (source "auto") and
@@ -7447,12 +7632,47 @@ class ToolLoopRunner:
             self._submit_point_consecutive = 0
             self._submit_point_armed = False
             self._submit_confirmation_pending = False
+            self._machinery_second_pending = False
+            self._machinery_second_first_turn = None
             return None
-        if self._tests_since_write < 1:
+        if self._tests_since_write < 1 \
+                and not self._machinery_second_inflight:
+            # Round N+5 (N+5.2): a COUNTED submit-point
+            # completion at the passing state (store 16/16,
+            # effective wire failures <= 1 test) that does not
+            # arm because no model test execution has run since
+            # the last write is the FIRST of the two required
+            # completions -- run 141 read exactly this state at
+            # t19 (idle-streak auto-probe, test_executions 0)
+            # and the hook returned silently, so the second
+            # completion arrived only as the uncounted
+            # post-budget probe at t60. The machinery now
+            # schedules its OWN confirmation completion for the
+            # next turn and executes it itself (see
+            # _execute_machinery_second_completion); the model
+            # triggering a probe is no longer in the path.
+            if not self._final_probe_phase \
+                    and not self._machinery_second_pending:
+                self._machinery_second_pending = True
+                self._machinery_second_first_turn = self.turn
+                self._submit_point_consecutive = 1
+                self.machinery_second_scheduled += 1
+                sevent = {
+                    "turn": self.turn,
+                    "action": "machinery_second_completion_scheduled",
+                    "wire_passed": wire_passed,
+                    "wire_failed": wire_failed,
+                    "store_passed": store_passed,
+                    "store_failed": store_failed,
+                }
+                self.machinery_second_completion_events.append(sevent)
+                self._trace(
+                    "machinery_second_completion_scheduled", **sevent)
             return None
         self._submit_point_consecutive += 1
         if self._submit_point_consecutive >= 2:
             self._submit_confirmation_pending = False
+            self._machinery_second_pending = False
             if not self._machinery_submit_requested:
                 self._machinery_submit_requested = True
                 event = {
@@ -7924,6 +8144,17 @@ class ToolLoopRunner:
             # is called. If the state holds it is the second
             # consecutive crossing and the hook submits; if it
             # dropped, the hook has already disarmed.
+            if self._machinery_second_pending:
+                # Round N+5 (N+5.2): the machinery executes its
+                # own confirmation completion FIRST this turn,
+                # before the model is called -- whether the
+                # model would have triggered a probe is no
+                # longer in the conversion path.
+                second_text = \
+                    self._execute_machinery_second_completion()
+                if second_text:
+                    self.messages.append(
+                        {"role": "user", "content": second_text})
             if self._submit_confirmation_pending:
                 self._submit_confirmation_pending = False
                 self.submit_confirmation_probes += 1
@@ -7964,6 +8195,12 @@ class ToolLoopRunner:
             collapse_terminal = self._collapse_terminal()
             if collapse_terminal is not None:
                 terminal, detail = collapse_terminal
+                break
+            if self._late_terminal_result is not None:
+                # Round N+5 (N+5.3): a late act executed its
+                # terminal at fire time; it lands here, in the
+                # same turn it fired, not past the budget.
+                terminal, detail = self._late_terminal_result
                 break
             estimate = self._budgeted_messages(offered_tools)
             self.request_token_estimates.append(estimate)
@@ -8909,6 +9146,9 @@ class ToolLoopRunner:
                     if machinery_terminal is not None:
                         terminal, detail = machinery_terminal
                         stop = True
+                    elif self._late_terminal_result is not None:
+                        terminal, detail = self._late_terminal_result
+                        stop = True
                 if stop:
                     break
             if stop:
@@ -8947,6 +9187,11 @@ class ToolLoopRunner:
                     self._tool_probe({})
                     self._tool_store_probe()
                     self._post_probe_hook("final")
+                if (
+                    self._machinery_second_pending
+                    and not self._machinery_submit_requested
+                ):
+                    self._execute_machinery_second_completion()
                 machinery_terminal = self._machinery_submit_terminal()
                 if machinery_terminal is not None:
                     terminal, detail = machinery_terminal
@@ -9062,6 +9307,18 @@ class ToolLoopRunner:
                 self.submit_confirmation_scheduled,
             "submit_confirmation_probe_count":
                 self.submit_confirmation_probes,
+            "machinery_second_completion_events":
+                self.machinery_second_completion_events,
+            "machinery_second_completion_scheduled_count":
+                self.machinery_second_scheduled,
+            "machinery_second_completion_executed_count":
+                self.machinery_second_executed,
+            "refusal_breaker_no_file_attempts":
+                self.refusal_breaker_no_file_attempts,
+            "refusal_breaker_no_file_attempt_count": len(
+                self.refusal_breaker_no_file_attempts),
+            "late_act_events": self.late_act_events,
+            "late_act_count": len(self.late_act_events),
             "joint_generation_reprobe_count": self.joint_reprobes,
             "probe_kind_census": self._probe_kind_census,
             "probe_core_last_passed": self._probe_core_passed,
