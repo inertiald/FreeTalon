@@ -3329,24 +3329,26 @@ class LoopRunner:
         # hid: four measured runs carried no reconciled event
         # because the executor status already equalled the
         # mapped verdict status.
+        _reconcile_applies = (
+            reconciled is not None
+            and plan.status != reconciled
+            and plan.status != PlanStatus.AWAITING_APPROVAL
+        )
         self._log(
             "loop.plan_status.reconciled",
             run_id=run_id,
             plan_id=plan.plan_id,
             from_status=plan.status.value,
             to_status=(
-                reconciled.value if reconciled is not None else plan.status.value
+                reconciled.value if _reconcile_applies else plan.status.value
             ),
+            applied=_reconcile_applies,
             goal_verdict=goal_verdict,
             shipped_version=(
                 shipping.get("shipped_version") if shipping else None
             ),
         )
-        if (
-            reconciled is not None
-            and plan.status != reconciled
-            and plan.status != PlanStatus.AWAITING_APPROVAL
-        ):
+        if _reconcile_applies:
             plan.status = reconciled
             plan.touch()
             self._store.save(plan)
@@ -5014,7 +5016,8 @@ class LoopRunner:
         # behavioural node completed successfully in that version
         # or later -- the behaviour was never checked, so a PASS
         # is not available no matter what presence checks say.
-        # INCONCLUSIVE maps to FAILED under #90 reconciliation.
+        # (Verdict layer 2026-12-27: INCONCLUSIVE now maps to its
+        # own terminal status, never FAILED.)
         if verdict == VERDICT_PASS and unresolved_behavioural_timeouts:
             return (
                 VERDICT_INCONCLUSIVE,
@@ -5301,6 +5304,12 @@ class LoopRunner:
             return VERDICT_FAIL, f"plan failed; failed nodes: {failed}", "plan_failed"
         if plan.status == PlanStatus.NEEDS_TOOL:
             return VERDICT_FAIL, "plan needs a tool that does not exist yet", "needs_tool"
+        if plan.status == PlanStatus.INCONCLUSIVE:
+            return (
+                VERDICT_INCONCLUSIVE,
+                "plan ended inconclusive; no deterministic evidence either way",
+                "plan_failed",
+            )
         if plan.status == PlanStatus.AWAITING_APPROVAL:
             return VERDICT_UNMEASURABLE, "plan paused awaiting approval", "awaiting"
         if not contract.success_measures:

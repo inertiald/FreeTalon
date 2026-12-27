@@ -247,3 +247,57 @@ class SeamAndFlagTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewPinTests(unittest.TestCase):
+    """Pins from agy's independent review of 32f3b9b."""
+
+    def test_explicit_timed_out_false_beats_detail_text(self):
+        measurement = {
+            "results": [
+                {
+                    "passed": False,
+                    "measured": True,
+                    "detail": "AssertionError: request timed out",
+                    "timed_out": False,
+                }
+            ]
+        }
+        self.assertFalse(measurement_timed_out_only(measurement))
+
+    def test_bool_counts_are_not_full_score(self):
+        self.assertIsNone(
+            label_flag_for_record(
+                "PlanStatus.FAILED", {"passed": True, "total": True}
+            )
+        )
+
+    def test_derive_plan_status_never_completed_over_inconclusive(self):
+        from freetalon.orchestrator.executor import _derive_plan_status
+
+        node = PlanNode(
+            id="node-1", objective="work", assigned_claw="bash",
+            inputs={"command": "true"},
+        )
+        node.status = PlanStatus.INCONCLUSIVE
+        plan = _plan([node], CLAUSES)
+        self.assertEqual(
+            _derive_plan_status(plan), PlanStatus.INCONCLUSIVE
+        )
+
+    def test_blocked_seam_invokes_verification_pass(self):
+        from freetalon.screening.failure_visibility import (
+            verdict_seam_resolution,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = verdict_seam_resolution(
+                {"passed": 17, "total": 17},
+                criteria_verdict="FAIL",
+                failure_classification="blocked",
+                plan_status="PlanStatus.FAILED",
+                shipped_tree_root=tmp,
+                verification_pass=lambda root: "PASS",
+            )
+        self.assertTrue(result["verification_invoked"])
+        self.assertEqual(result["verdict"], "COMPLETED")

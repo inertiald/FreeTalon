@@ -64,6 +64,7 @@ SETTLED_STATES = frozenset(
         PlanStatus.NEEDS_TOOL,
         PlanStatus.PARKED,
         PlanStatus.SKIPPED,
+        PlanStatus.INCONCLUSIVE,
     }
 )
 
@@ -329,6 +330,8 @@ def branch_verdicts(plan: ExecutionPlan, key_fn=None) -> dict[str, dict]:
             verdict = "waiting"
         elif PlanStatus.CANCELLED in statuses:
             verdict = "cancelled"
+        elif PlanStatus.INCONCLUSIVE in statuses:
+            verdict = "inconclusive"
         elif PlanStatus.SKIPPED in statuses:
             # The branch's remainder was closed out by the sweep:
             # it did not complete, and the skipped nodes' errors

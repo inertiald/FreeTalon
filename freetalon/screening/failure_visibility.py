@@ -173,7 +173,9 @@ def failure_record_fragment(
             "classification_notes": notes,
         }
 
-    failed_plan = status == "FAILED" or verdict == "INCONCLUSIVE"
+    failed_plan = (
+        status in ("FAILED", "INCONCLUSIVE") or verdict == "INCONCLUSIVE"
+    )
     if not failed_plan:
         return {"failure_classification": None, "classification_notes": None}
 
@@ -242,7 +244,9 @@ def label_flag_for_record(
     passed = score.get("passed")
     full = (
         isinstance(total, int)
+        and not isinstance(total, bool)
         and isinstance(passed, int)
+        and not isinstance(passed, bool)
         and total > 0
         and passed == total
         and not score.get("failed_tests")
@@ -256,7 +260,9 @@ def label_flag_for_record(
         return LABEL_FLAG_MISLABELLED
     if (
         isinstance(total, int)
+        and not isinstance(total, bool)
         and isinstance(passed, int)
+        and not isinstance(passed, bool)
         and total > 0
         and passed < total
     ):

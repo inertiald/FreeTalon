@@ -139,10 +139,12 @@ def measurement_timed_out_only(measurement: dict[str, Any] | None) -> bool:
     ]
     if not failures:
         return False
-    return all(
-        r.get("timed_out") or "timed out" in str(r.get("detail") or "")
-        for r in failures
-    )
+    def _timed_out(result: dict[str, Any]) -> bool:
+        if "timed_out" in result:
+            return bool(result["timed_out"])
+        return "timed out" in str(result.get("detail") or "")
+
+    return all(_timed_out(r) for r in failures)
 
 
 def _eval_exit_code(

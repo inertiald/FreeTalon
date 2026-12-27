@@ -1124,9 +1124,6 @@ def _is_terminal(status: PlanStatus) -> bool:
         # BACKLOG #167: a skipped node is terminal — its branch
         # closed before it could run; it never executes.
         PlanStatus.SKIPPED,
-        # Verdict layer (2026-12-27): a plan reconciled to
-        # INCONCLUSIVE has ended; it never executes again.
-        PlanStatus.INCONCLUSIVE,
     }
 
 
@@ -1180,6 +1177,13 @@ def _failures_are_out_of_scope_suite_only(plan: ExecutionPlan) -> bool:
 
 def _derive_plan_status(plan: ExecutionPlan) -> PlanStatus:
     statuses = {node.status for node in plan.nodes}
+    # Verdict layer (2026-12-27): INCONCLUSIVE is a terminal
+    # plan-level status set only by verdict reconciliation; a
+    # node carrying it (defensively — nothing assigns it to
+    # nodes) must never let the derivation fall through to
+    # COMPLETED.
+    if PlanStatus.INCONCLUSIVE in statuses:
+        return PlanStatus.INCONCLUSIVE
     if PlanStatus.NEEDS_TOOL in statuses:
         return PlanStatus.FAILED
     if PlanStatus.FAILED in statuses and not (
