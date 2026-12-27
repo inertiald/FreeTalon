@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.24"
+CONSOLE_VERSION = "3.25"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -2206,115 +2206,64 @@ FLOWS = {
         },
     },
 }
-
-
-
-
-
 # --------------------------------------------------------------------------
-# Ambient screensaver: THE DERIVED FLEET VIEW (Pat, 2026-12-22).
+# Ambient screensaver: THE FIELD VIEW (QUEUE T, Pat 2026-12-24 design;
+# shipped 2026-12-26 on his order — "stop waiting, ship it and find
+# out"). This section replaces the derived-forms view (3.24), which
+# replaced the creature view (3.23): both drew a *picture* of each
+# node — a form grown from its properties, labelled, with an HP bar.
+# Pat's verdict on the line, twice over, was that a picture of the
+# fleet is not the fleet. The field view draws no pictures:
 #
-# The fourth word on what this screen is; the first three are part
-# of the record. v1/v2 (the myco field) drew this node's telemetry
-# as weather. The formula portrait drew this node alone by
-# closed-form arithmetic; Pat rejected it on sight. The creature
-# view (3.23) drew the fleet as literal animals — and Pat's
-# correction, verbatim substance, is the spec for THIS build:
+#   * Identity is morphology. Each node's body plan comes from what
+#     it IS (design §1): the switch is a 48-tooth comb, compute nodes
+#     are colonies whose satellite count is threads/2, GPU hosts grow
+#     a second thermal heart, a harvested node wears its empty-socket
+#     notch. Vendor is surface hue; a hash of the stable identity is
+#     the individual variation. Layout IS the measured topology:
+#     nodes ring the switch, DAC links are drawn as tendrils, spokes
+#     land on the switch's tooth row.
+#   * Signal is a Life layer (B3/S23) seeded ONLY by measured bands
+#     (design §3): net-out emits gliders toward the switch, net-in
+#     absorbs them, disk writes churn a node's interior, disk reads
+#     shimmer its outline, load is metabolism. The anti-animation
+#     rule is mechanical, not a promise: a birth requires a signal
+#     neighbour, so identity cells alone never create motion, and a
+#     zero band is zero births — a quiet fleet is a quiet field.
+#   * Energy reads on the impact scale (design §4.3): events/s =
+#     0.2+(log2(mbps)-1)*0.331 clamped [0.2, 3.5], so 5->600 mbps is
+#     a leap and 700->1000 a nudge.
+#   * Degradation is by word age (§5): past 30 s a node's hue warms
+#     toward red, at 300 s it is steady red and hollow — a gap in
+#     the field, never a frozen lie painted fresh. Stale nodes seed
+#     nothing from frozen metrics.
+#   * The default face is all graphical. [L] overlays the raw
+#     numbers, the chirp strings and the key; [T] hides the name
+#     tags. Any other key wakes the console.
 #
-#   "The animals were not literal — just a way to show that three
-#   animals made three shapes because of what they were — just
-#   like three machines should make their vectors on the screen.
-#   Organic, membrane, fractal, nearly live, true, derived."
-#   "Two versions back was closer to what I want, but you are
-#   making ground."
+# Data, honestly sourced (the slice-1 prototype's discipline):
+# this node is live /proc counters at 1 Hz, banded host-side by
+# _FieldSampler; peers are the jobs server's /fleet telemetry doc
+# (the same _fleet_endpoint/_fleet_fetch read the previous views
+# used) — identity, freshness, coarse bands. seeker7, seeker88 and
+# the switch have no telemetry source yet and render identity-only,
+# dim, labelled as such in the overlay. Per-port switch measurement
+# is a later slice; the overlay says so.
 #
-# So this screen is the FLEET, drawn as derived forms on a
-# membrane:
+# The renderer core below (_field_* / _Field) is the slice-1
+# prototype (field renderer, first run on 9c00 2026-12-24) ported
+# into the console unchanged in behaviour; the prototype's own
+# selftest assertions live in tests/test_node_console_field.py.
+# Colours are xterm-256 indices; on terminals without 256 colours
+# (tty1 is TERM=linux, 8 colours) _field_base_colour folds them to
+# the base palette so the field still reads — hues approximate,
+# the red degradation stays red.
 #
-#   THE MAP. A star, because the fleet is one. The hub (the
-#   switch, with the fleet relay on seeker7) sits at the centre;
-#   every node is a form on a ring around it, placed by
-#   _map_order — the topology-derived order, so the same topology
-#   draws the same map on every node's screen. The viewer is one
-#   form of the fleet, standing on a plinth as itself (below).
-#
-#   THE FORMS. _form_spec grows each node's outline from its
-#   measured properties and its identity seed: a radial function
-#   whose harmonics are hashed from what the node IS — scale from
-#   RAM, lobe richness from cores, a crystalline facet fan for a
-#   discrete GPU, a thickened basal band for a fabric link, an
-#   echo outline for a second disk, hue from the fastest link.
-#   No animal glyphs. Same properties in, same form out, on every
-#   node, forever. The outline BREATHES with the node's measured
-#   load, and each gossip word actually received from a peer
-#   fires one pulse ring on that peer's form — motion keyed to
-#   arrivals, never to a redraw timer. Nearly live, and true.
-#
-#   AGE, LEGIBLE. Colour is a continuous function of word age:
-#   full hue while fresh, warming through amber (20-90 s) and
-#   ember (90-300 s), full steady RED when silent — and a silent
-#   form collapses to a hollow husk, so death reads across the
-#   room within a stage change (Pat's plug test, 2026-12-22: the
-#   old screen "went stale eventually, but that is all"). The
-#   stage WORDS and thresholds stay GOSSIP.md's exactly; only the
-#   display stopped waiting for them. Nothing flashes, nothing
-#   inverts — Pat's eyes rule.
-#
-#   THE SELF-MARKER. The home form stands on a double-ring
-#   plinth, its label leads "THIS NODE", and the footer names the
-#   viewer ("you are <name>"). The pre-creature view's literal
-#   "you are here" was, in Pat's words, "obviously useful"; this
-#   is its graceful form, restored as a first-class element.
-#
-#   TRUE, OR A GAP. Forms carry their props' provenance. A node
-#   known from census (or self) draws solid; a node known only
-#   from gossip draws a HOLLOW silhouette — outline only, no
-#   asserted hardware facts. When the relay doc dies or ages past
-#   trust, doc-fed forms decay to silhouettes and its links fade:
-#   the board shows the gap, never paints defaults as facts
-#   (2026-12-22: with the jobs server down, the creature view
-#   drew ten identical minimum creatures and called it a fleet).
-#
-#   LABELS + HIT POINTS. Under each form: its name and gossip
-#   stage, an HP bar and number (_creature_hp: real signals only;
-#   an unknown signal deducts nothing), and one metrics line
-#   whose age is printed when it is not fresh. A peer heard only
-#   second-hand is labelled "heard via <reporter>". Ages are
-#   honest or absent, never dressed up.
-#
-#   THE LINKS. One spoke per form, hub to ring, dotted at rest
-#   and solid when the node is gossip-fresh. Direct fabric links
-#   from a TRUSTED relay doc draw THICK in the link hue over the
-#   spoke, tagged with their rate at the midpoint, pulses riding.
-#   BOUNDARY (GOSSIP.md): the peer table is hearsay for displays;
-#   nothing on this screen feeds a control decision.
-#
-#   THE MEMBRANE. Two mote layers (deep blue far, teal near)
-#   drift on slow phases at different rates — parallax — and
-#   every form stands on a soft shadow. Depth by layering and
-#   shade; nothing strobes, nothing inverts.
-#
-#   CADENCE. The frame runs ~5 fps; the local sampler ticks every
-#   0.5 s; the gossip view is re-read every ~1 s (peers move at
-#   gossip's 5 s cadence and their ages tick from stored
-#   timestamps); the /fleet doc is re-fetched every 20 s in a
-#   background thread. [L] overlays the same truth in plain
-#   words, including this fleet's own form table. Any other key
-#   returns to the menu.
-#
-#   THE DEFECTS THIS BUILD CLOSES (QUEUE N, 2026-12-22, all
-#   reproduced live before they were fixed): D1 — the peer
-#   table's view minted a digest-only doppelganger of the viewer
-#   ("?69c7c - PARTITIONED" on 9c2c's own screen), fixed in
-#   gossip.py; D2 — a gossip service could sit bound-but-silent
-#   forever with no surface showing it (77fa after a power
-#   cycle), fixed with service health counters, broadcast-target
-#   re-derivation and a supervised gossip thread; D3 — above,
-#   the truthfulness rule.
-# --------------------------------------------------------------------------
-
+# The sampler helpers and the check-in stage helper below predate
+# the field view and are shared with the rest of the console; they
+# are kept verbatim.
 import math
-
+import random
 
 
 def _saver_idle_seconds():
@@ -2431,93 +2380,6 @@ def _fmt_rate(bytes_per_s):
     return "%.1f MB/s" % (bytes_per_s / float(1024 ** 2))
 
 
-def _shape_params():
-    """This node's measured hardware, as a property dict.
-
-    Every value comes from the same probes the fleet report uses
-    (per-core jiffies, meminfo, the PCI inventory, sysfs net/block),
-    so the creature derivation and the fleet view can never disagree
-    about what the machine IS. A few dozen small file reads; callers
-    re-probe at most once a minute."""
-    cores = len(_cpu_times()) or (os.cpu_count() or 1)
-    ram_gib = 0.0
-    try:
-        with open("/proc/meminfo") as fh:
-            for line in fh:
-                if line.startswith("MemTotal:"):
-                    ram_gib = int(line.split()[1]) / 1048576.0
-                    break
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        gpu_count = len(_hardware_inventory().get("gpus") or [])
-    except Exception:
-        gpu_count = 0
-    nic_count = 0
-    nic_speed = 0
-    try:
-        for name in sorted(os.listdir("/sys/class/net")):
-            if name == "lo":
-                continue
-            nic_count += 1
-            try:
-                with open("/sys/class/net/%s/speed" % name) as fh:
-                    speed = int(fh.read().strip())
-                if speed > nic_speed:
-                    nic_speed = speed
-            except (OSError, ValueError):
-                pass
-    except OSError:
-        pass
-    disk_count = 0
-    disk_gib = 0.0
-    try:
-        for name in sorted(os.listdir("/sys/block")):
-            if name.startswith(("loop", "ram", "dm-")):
-                continue
-            try:
-                with open("/sys/block/%s/size" % name) as fh:
-                    sectors = int(fh.read().strip())
-            except (OSError, ValueError):
-                continue
-            if sectors <= 0:
-                continue
-            disk_count += 1
-            disk_gib += sectors * 512 / (1024.0 ** 3)
-    except OSError:
-        pass
-    if disk_count == 0:
-        try:
-            use = shutil.disk_usage("/")
-            disk_count = 1
-            disk_gib = use.total / (1024.0 ** 3)
-        except OSError:
-            disk_count = 1
-            disk_gib = 0.0
-    return {
-        "cores": int(cores),
-        "ram_gib": round(ram_gib * 4) / 4.0,
-        "gpu_count": int(gpu_count),
-        "nic_count": int(nic_count),
-        "nic_speed_mbps": int(nic_speed),
-        "disk_count": int(disk_count),
-        "disk_gib": int(round(disk_gib)),
-    }
-
-
-def _discrete_gpu_count():
-    """GPUs that are not the chipset's own display block: a display
-    device whose vendor is not Intel's. Every fleet NUC carries an
-    Intel iGPU; the node with a real card (today 9c42's AMD) is the
-    one the creature derivation calls GPU-bearing."""
-    try:
-        gpus = _hardware_inventory().get("gpus") or []
-    except Exception:
-        return 0
-    return sum(1 for g in gpus
-               if str(g.get("vendor") or "").lower() != "0x8086")
-
-
 _CHECKIN_STAGES = ("fresh", "stale", "degraded", "dark")
 
 
@@ -2595,800 +2457,738 @@ def _ip_key(ip):
         return (999, 999, 999, 999)
 
 
-def _map_order(nodes, links):
-    """Ring order for the star's spokes, derived from the topology
-    itself — a pure function of (nodes, links):
-
-    - nodes joined by a direct link form one component and are
-      walked neighbour-first, so linked nodes always land in
-      ADJACENT ring slots and their chord draws short;
-    - components carrying a direct link come first (they are the
-      map's structure), then the star-only nodes;
-    - inside each group, order is the node's fleet address
-      ascending — the lease the hub actually assigned it, the most
-      factual ordering the census offers.
-
-    nodes: {name: ip}; links: [{a, b, ...}] from the topology doc.
-    The same topology yields the same order whatever order the
-    inputs arrive in; a join, a leave or a new link re-derives it.
-    """
-    names = set(nodes)
-    adj = {n: set() for n in names}
-    for link in links:
-        a, b = link.get("a"), link.get("b")
-        if a in names and b in names:
-            adj[a].add(b)
-            adj[b].add(a)
-
-    def by_addr(n):
-        return (_ip_key(nodes[n]), n)
-
-    seen = set()
-    comps = []
-    for start in sorted(names, key=by_addr):
-        if start in seen:
-            continue
-        comp = []
-        queue = [start]
-        seen.add(start)
-        while queue:
-            cur = queue.pop(0)
-            comp.append(cur)
-            for nb in sorted(adj[cur], key=by_addr):
-                if nb not in seen:
-                    seen.add(nb)
-                    queue.append(nb)
-        comps.append(comp)
-    comps.sort(key=lambda c: (0 if any(adj[n] for n in c) else 1,
-                              min(_ip_key(nodes[n]) for n in c)))
-    return [n for comp in comps for n in comp]
-
-
-def _link_tag(link):
-    """The short factual tag drawn at a link's midpoint: its
-    negotiated rate class, from the topology probe."""
-    mbps = link.get("mbps")
-    if mbps and mbps >= 1000:
-        return "%dG" % (mbps // 1000)
-    if mbps:
-        return "%dM" % mbps
-    return link.get("kind") or "link"
-
-
-# --------------------------------------------------------------------------
-# The derivation: measured properties -> form.
-#
-# SCALE says how much machine (RAM), LOBES say how articulated
-# the outline is (cores), HUE says how fast it talks (fastest
-# link). The facts worn structurally: FACET = a discrete GPU's
-# crystalline spokes, BAND = a fabric link's thickened base,
-# ECHO = a second disk's inner outline. The harmonics themselves
-# are hashed from the node's identity seed, so three machines
-# make three shapes because of what they are — Pat's sentence,
-# implemented literally.
-# --------------------------------------------------------------------------
-
-def _seed_floats(seed, count):
-    """Deterministic floats in [0, 1) from a seed string: SHA-256
-    digest bytes. Identical on every node and every run — never
-    Python's hash(), which is salted per process and would give
-    the same node a different shape on every screen."""
-    digest = hashlib.sha256(
-        ("form:" + str(seed)).encode("utf-8")).digest()
-    return [digest[i] / 255.0 for i in range(min(count, 32))]
-
-
-def _form_spec(props, seed):
-    """A node's derived form, as a pure function of its properties
-    and its identity seed (machine-id when known, else hostname).
-
-    props: cores, ram_gib, discrete_gpu, fastest_link_mbps,
-    dac_linked, disk_count — the property dict the creature
-    derivation used to eat. Same props + seed in -> same form out,
-    on every node, forever."""
-    cores = max(1, int(props.get("cores") or 1))
-    ram = max(0.0, float(props.get("ram_gib") or 0.0))
-    gpu = bool(props.get("discrete_gpu"))
-    dac = bool(props.get("dac_linked"))
-    speed = max(0, int(props.get("fastest_link_mbps") or 0))
-    disks = max(1, int(props.get("disk_count") or 1))
-    f = _seed_floats(seed, 8)
-    ks = (2, 3, 5) if cores >= 16 else ((2, 3) if cores >= 8
-                                        else (2,))
-    harmonics = []
-    for i, k in enumerate(ks):
-        harmonics.append((k, 0.05 + 0.13 * f[2 * i],
-                          6.283185307179586 * f[2 * i + 1]))
-    radius = 3.1 + min(3.1, ram / 20.0)
-    if ram >= 48.0:
-        size = "large"
-    elif ram >= 24.0:
-        size = "medium"
-    else:
-        size = "small"
-    if speed >= 25000:
-        hue = "gold"
-    elif speed >= 10000:
-        hue = "cyan"
-    elif speed >= 1000:
-        hue = "green"
-    else:
-        hue = "steel"
-    return {
-        "seed": str(seed), "harmonics": harmonics,
-        "radius": radius, "size": size, "hue": hue,
-        "facet": gpu, "band": dac, "echo": disks > 1,
-    }
-
-
-def _form_outline(spec, breath=1.0):
-    """The form's outline as ordered (x, y) cells around its
-    centre: r(theta) = radius * (1 + sum a_k cos(k*theta + p_k)),
-    sampled finely and rasterised onto the character grid (y
-    squashed by the cell aspect). breath scales the outline —
-    the renderer's load term, never part of the spec."""
-    radius = spec["radius"] * breath
-    pts = []
-    seen = set()
-    for i in range(96):
-        th = 2 * math.pi * i / 96.0
-        w = 1.0
-        for k, amp, phase in spec["harmonics"]:
-            w += amp * math.cos(k * th + phase)
-        r = radius * w
-        cell = (int(round(r * math.cos(th))),
-                int(round(r * math.sin(th) * 0.52)))
-        if cell not in seen:
-            seen.add(cell)
-            pts.append(cell)
-    return pts
-
-
-def _form_cells(spec, breath=1.0):
-    """The form rasterised: {(x, y): class} with class in
-    rim / fill / tex / band / facet. Pure — the renderer assigns
-    glyphs and styles, so tests and captures draw the identical
-    picture. Texture is a function of place (two sine octaves,
-    thresholded): the same blotches on every screen."""
-    outline = _form_outline(spec, breath)
-    rim = set(outline)
-    cells = {}
-    rows = {}
-    for (x, y) in rim:
-        rows.setdefault(y, []).append(x)
-    for y, xs in rows.items():
-        for x in range(min(xs), max(xs) + 1):
-            if (x, y) in rim:
-                cells[(x, y)] = "rim"
-            else:
-                v = (math.sin(x * 1.7 + y * 0.6)
-                     + math.sin(y * 2.3 - x * 0.4))
-                cells[(x, y)] = "tex" if v > 0.9 else "fill"
-    if spec["band"]:
-        ymax = max(y for _, y in rim)
-        for (x, y) in list(cells):
-            if y == ymax:
-                cells[(x, y)] = "band"
-    if spec["echo"]:
-        inner_spec = dict(spec, radius=spec["radius"] * 0.62)
-        for cell in _form_outline(inner_spec, breath):
-            if cell not in cells:
-                cells[cell] = "tex"
-    if spec["facet"]:
-        for i in range(0, len(outline), 16):
-            x1, y1 = outline[i]
-            steps = max(abs(x1), abs(y1), 1)
-            for s in range(1, steps):
-                cell = (int(round(x1 * s / float(steps))),
-                        int(round(y1 * s / float(steps))))
-                if cells.get(cell) == "fill":
-                    cells[cell] = "facet"
-    return cells
-
-
-# How long a relay doc stays trusted for derivation. The doc is
-# re-fetched every 20 s; past this age its census and links are
-# treated as absent and the board decays to gossip provenance —
-# the gap shown, never defaults painted as facts (QUEUE N D3).
-_DOC_TRUST_S = 120.0
-
-
-def _age_tone(hue, age_s, stage):
-    """Colour as a continuous function of word age (QUEUE N
-    legibility): the hue while the word is fresh, warming through
-    amber (20-90 s) and ember (90-300 s) as it ages, full red when
-    silent. GOSSIP.md's stage thresholds do not move; the display
-    no longer waits for them — a pulled plug starts turning
-    within seconds. Steady colours only."""
-    if stage == "silent" or (age_s is not None and age_s > 300.0):
-        return "dead"
-    if age_s is None:
-        return hue
-    if age_s > 90.0:
-        return "ember"
-    if age_s > 20.0:
-        return "amber"
-    return hue
-
-
-# --------------------------------------------------------------------------
-# Hit points: a health number from real signals only. An unknown
-# signal deducts nothing — ignorance is not damage; the stage term
-# already prices not hearing from a node.
-# --------------------------------------------------------------------------
-
-_STAGE_HP_COST = {
-    "fresh": 0, "stale": 15, "partitioned": 35, "silent": 70,
-    "degraded": 35, "dark": 70,
+_FIELD_IDENTITY = {
+    "306e":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
+    "77fa":    dict(cls="compute",  vendor="intel",    gpu_gib=0,
+                    dongle=True),
+    "792b":    dict(cls="gpu-host", vendor="intel",    gpu_gib=5),
+    "8abf":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
+    "9c00":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
+    "9c2c":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
+    "9c42":    dict(cls="gpu-host", vendor="intel",    gpu_gib=4),
+    "9e06":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
+    "ccb0":    dict(cls="compute",  vendor="intel",    gpu_gib=0,
+                    empty_socket=True),
+    "cdb1":    dict(cls="compute",  vendor="intel",    gpu_gib=0,
+                    empty_socket=True),
+    "seeker7": dict(cls="host",     vendor="host",     gpu_gib=24,
+                    cores=32, ram_gib=128),
+    "seeker88": dict(cls="host",    vendor="host",     gpu_gib=8,
+                     cores=16, ram_gib=64, outside=True),
+    "switch":  dict(cls="switch",   vendor="ubiquiti", gpu_gib=0, ports=48),
 }
 
 
-def _creature_hp(stage, temp_c, load_ratio, ram_pct, disk_pct):
-    hp = 100 - _STAGE_HP_COST.get(stage, 15)
-    if temp_c is not None:
-        t = float(temp_c)
-        if t > 85.0:
-            hp -= 40
-        elif t > 75.0:
-            hp -= 15 + 2 * int(t - 75.0)
-        elif t > 60.0:
-            hp -= int(t - 60.0)
-    if load_ratio is not None and load_ratio > 1.0:
-        hp -= min(20, int(10.0 * (load_ratio - 1.0)))
-    if ram_pct is not None and ram_pct > 90:
-        hp -= 10
-    if disk_pct is not None and disk_pct > 90:
-        hp -= 10
-    return max(0, min(100, hp))
+_FIELD_VENDOR_HUE = {"intel": 39, "ubiquiti": 110, "host": 141, "unknown": 245}
 
 
-def _hp_bar(hp, cells=10):
-    filled = int(round(cells * max(0, min(100, hp)) / 100.0))
-    return "█" * filled + "░" * (cells - filled)
+def _field_hash01(text, salt=""):
+    h = hashlib.sha256((salt + "|" + text).encode()).digest()
+    return int.from_bytes(h[:4], "big") / 2**32
 
 
-# --------------------------------------------------------------------------
-# The board: roster + gossip + self, merged into form entries.
-# A pure function of its inputs (the tests drive it with fixtures);
-# the saver class below owns the live inputs.
-#
-# Entry: {name, short, is_self, stage, age_s, via, metrics, props,
-#         form, solid, pulse_age_s, gossip, hp}
-# metrics: {cpu_load, ram_pct, disk_pct, net_bps, temp_c} or None.
-# solid: the entry's props are FACTS (census, or self-measured).
-# A gossip-only entry is a silhouette: its form asserts nothing
-# about hardware it cannot know. pulse_age_s: for a directly-heard
-# peer, the age of its latest word — the renderer fires a pulse
-# ring off it, so motion is keyed to arrivals.
-# --------------------------------------------------------------------------
+def _field_node_rng(stable_id, seq):
+    seed = int.from_bytes(
+        hashlib.sha256(("%s|%d" % (stable_id, seq)).encode()).digest()[:8],
+        "big")
+    return random.Random(seed)
 
-def _board_entries(now, doc, view, self_snap):
-    """Merge the three sources into the board's entries + links.
 
-    doc:  the /fleet doc (or None) — census, telemetry, links, hub.
-    view: the gossip peer table's view() (or []).
-    self_snap: {name, machine_id, props, metrics, stage, gossip}
-    for this node, built by the saver's local sampler; stage is a
-    _CHECKIN_STAGES word.
+def _field_net_band(mbps):
+    """12 one-hot bands, doubling edges from 1 mbps (design 4.3)."""
+    if mbps < 1:
+        return 0
+    return min(11, int(math.floor(math.log2(mbps))) + 1)
 
-    A doc older than _DOC_TRUST_S is treated as absent for
-    derivation (QUEUE N D3): its census stops asserting props and
-    its links stop drawing, and the board decays to what gossip
-    alone can honestly say."""
-    doc = doc or {}
-    hub = (doc.get("hub") or {}).get("name") or "seeker7"
-    doc_age = max(0.0, now - float(doc.get("_fetched_at") or now)) \
-        if doc else None
-    doc_live = bool(doc) and doc_age is not None \
-        and doc_age <= _DOC_TRUST_S
-    census = (doc.get("nodes") or {}) if doc_live else {}
-    telem = (doc.get("telemetry") or {}) if doc_live else {}
-    links = [l for l in ((doc.get("links") or []) if doc_live
-                         else [])
-             if isinstance(l, dict)]
 
-    dac_mbps = {}
-    for link in links:
-        for end in (link.get("a"), link.get("b")):
-            if end and end != hub:
-                dac_mbps[end] = max(dac_mbps.get(end, 0),
-                                    int(link.get("mbps") or 0))
+def _field_net_events_per_s(mbps):
+    """Impact scale: 5->600 mbps is a leap, 700->1000 a nudge."""
+    if mbps < 1:
+        return 0.0            # band 0: zero band, zero births
+    return max(0.2, min(3.5, 0.2 + (math.log2(mbps) - 1) * 0.331))
 
-    entries = {}
-    order_names = {}
 
-    def props_for(name, is_self=False):
-        info = census.get(name) or {}
-        tel = telem.get(name) or {}
-        if is_self:
-            p = self_snap.get("props") or {}
-            return {
-                "cores": p.get("cores") or info.get("cores") or 1,
-                "ram_gib": p.get("ram_gib")
-                or ((info.get("ram_mib") or 0) / 1024.0),
-                "discrete_gpu": bool(p.get("discrete_gpu")),
-                "fastest_link_mbps": p.get("nic_speed_mbps")
-                or (1000 if info else 0),
-                "dac_linked": name in dac_mbps,
-                "disk_count": p.get("disk_count") or 1,
-            }
-        return {
-            "cores": info.get("cores") or 1,
-            "ram_gib": (info.get("ram_mib") or 0) / 1024.0,
-            "discrete_gpu": tel.get("gpu_pct") is not None,
-            "fastest_link_mbps": dac_mbps.get(name)
-            or (1000 if info else 0),
-            "dac_linked": name in dac_mbps,
-            "disk_count": 1,
-        }
+def _field_disk_band(mb_s):
+    if mb_s < 0.5:
+        return 0
+    return min(7, int(math.floor(math.log2(mb_s / 0.5))) + 1)
 
-    def add(name, stage, age_s, metrics, via=None, is_self=False,
-            seed=None, solid=False, pulse_age_s=None):
-        props = props_for(name, is_self)
-        form = _form_spec(props, seed or name)
-        m = metrics or {}
-        cores = props.get("cores") or 1
-        load = m.get("cpu_load")
-        ratio = (float(load) / float(cores)) \
-            if load is not None and cores else None
-        hp = _creature_hp(stage, m.get("temp_c"), ratio,
-                          m.get("ram_pct"), m.get("disk_pct"))
-        entries[name] = {
-            "name": name, "short": _short_name(name),
-            "is_self": is_self, "stage": stage, "age_s": age_s,
-            "via": via, "metrics": metrics if metrics else None,
-            "props": props, "form": form, "solid": solid,
-            "pulse_age_s": pulse_age_s,
-            "gossip": self_snap.get("gossip") if is_self else None,
-            "hp": hp,
-        }
-        info = census.get(name) or {}
-        if info.get("ip"):
-            order_names[name] = info["ip"]
 
-    # Self first — the board always carries the viewer, solid by
-    # its own measurement, marked as itself.
-    add(self_snap["name"], self_snap.get("stage") or "fresh",
-        0.0, self_snap.get("metrics"), is_self=True,
-        seed=self_snap.get("machine_id"), solid=True)
+def _field_disk_events_per_s(mb_s):
+    if mb_s < 0.5:
+        return 0.0
+    return max(0.2, min(3.0, 0.2 + math.log2(mb_s / 0.5) * 0.35))
 
-    # Gossip: the live word. Direct peers carry metrics; a peer
-    # heard only second-hand is existence + age, never state.
-    by_id = {}
-    for e in view or []:
-        if e.get("machine_id") and e.get("hostname"):
-            by_id[e["machine_id"]] = e["hostname"]
-    for e in view or []:
-        name = e.get("hostname")
-        if not name:
-            via_name = None
-            for rid in e.get("via") or []:
-                if rid in by_id:
-                    via_name = _short_name(by_id[rid])
-                    break
-            label = "?%s" % (e.get("id_prefix") or "?")[:5]
-            entries[label] = {
-                "name": label, "short": label, "is_self": False,
-                "stage": e.get("stage") or "silent",
-                "age_s": e.get("best_age_s"), "via": via_name,
-                "metrics": None,
-                "props": {"cores": 1, "ram_gib": 0.0,
-                          "discrete_gpu": False,
-                          "fastest_link_mbps": 0,
-                          "dac_linked": False, "disk_count": 1},
-                "form": _form_spec({"cores": 1},
-                                   e.get("id_prefix") or label),
-                "solid": False, "pulse_age_s": None,
-                "gossip": None,
-                "hp": _creature_hp(e.get("stage") or "silent",
-                                   None, None, None, None),
-            }
-            continue
-        if name == self_snap["name"] or name in entries:
-            continue
-        add(name, e.get("stage") or "silent", e.get("best_age_s"),
-            e.get("metrics"), seed=e.get("machine_id"),
-            solid=name in census,
-            pulse_age_s=None if e.get("second_hand")
-            else e.get("direct_age_s"))
 
-    # Census nodes nobody has heard of: drawn silent, "no word" —
-    # solid, because the census facts are facts; the husk comes
-    # from the stage, not from doubt about the hardware.
-    for name in census:
-        if name not in entries and name != self_snap["name"]:
-            add(name, "silent", None, None, solid=True)
+def _field_chirp_string(n):
+    b = n["bands"]
+    gpu = "G%d" % b["gpu"] if b["gpu"] is not None else "G-"
+    return ("%s i%d o%d dR%d dW%d L%d M%d T%s %s age%s src=%s" % (
+        n["name"], b["net_in"], b["net_out"], b["disk_r"], b["disk_w"],
+        b["load"], b["mem"],
+        b["temp"] if b["temp"] is not None else "-",
+        gpu,
+        ("%.0fs" % n["age_s"]) if n["age_s"] is not None else "?",
+        n["source"]))
 
-    # Ring order: the topology's own walk, hub included so the
-    # fabric component leads; the hub itself is the centre and
-    # leaves the ring.
-    order_src = dict(order_names)
-    hub_ip = (doc.get("hub") or {}).get("ip")
-    if hub_ip:
-        order_src[hub] = hub_ip
-    for name in entries:
-        order_src.setdefault(name, "")
-    ordered = [n for n in _map_order(order_src, links) if n != hub]
-    for name in entries:  # anything the walk missed keeps a place
-        if name not in ordered:
-            ordered.append(name)
+
+def _field_make_bands(net_in_mbps, net_out_mbps, disk_r_mb, disk_w_mb,
+               load_ratio, mem_used_pct, temp_c, gpu_pct):
     return {
-        "entries": [entries[n] for n in ordered],
-        "links": links, "hub": hub, "doc_age": doc_age,
-        "doc_live": doc_live,
+        "net_in": _field_net_band(net_in_mbps), "net_out": _field_net_band(net_out_mbps),
+        "disk_r": _field_disk_band(disk_r_mb), "disk_w": _field_disk_band(disk_w_mb),
+        "load": min(7, int(load_ratio * 4)) if load_ratio is not None else 0,
+        "mem": min(7, int(mem_used_pct / 14)) if mem_used_pct is not None else 0,
+        "temp": (min(7, max(0, int((temp_c - 30) / 8)))
+                 if temp_c is not None else None),
+        "gpu": (min(7, int(gpu_pct / 14)) if gpu_pct is not None else None),
     }
 
 
-# --------------------------------------------------------------------------
-# Rendering: the board as a grid of (glyph, style) cells. Pure —
-# the curses layer below only translates styles to attributes, so
-# tests and captures render the identical picture.
-# --------------------------------------------------------------------------
+class _FieldSampler:
+    """This node's own counters from /proc, banded host-side (chirp v2 shape)."""
 
-def _hash01(n):
-    """Deterministic 0..1 hash of an integer (for mote seeds)."""
-    x = math.sin(n * 12.9898) * 43758.5453
-    return x - math.floor(x)
+    def __init__(self):
+        self.prev = None
+        self.prev_t = None
+        self.rates = dict(net_in=0.0, net_out=0.0, fabric_in=0.0,
+                          fabric_out=0.0, disk_r=0.0, disk_w=0.0)
 
+    @staticmethod
+    def _net():
+        out = {}
+        with open("/proc/net/dev") as fh:
+            for line in fh.readlines()[2:]:
+                name, rest = line.split(":", 1)
+                f = rest.split()
+                out[name.strip()] = (int(f[0]), int(f[8]))  # rx, tx bytes
+        return out
 
-def _ring_positions(n, rows, cols):
-    """Anchor points for n creatures on a rounded-rectangle ring
-    around the hub, evenly spaced by perimeter arc length,
-    starting at top-centre and walking clockwise. A racetrack,
-    not an ellipse: the perimeter gives every creature the same
-    elbow room, so a sprite plus its three label lines never has
-    to fight a neighbour the way ellipse sides crowd. The same
-    (n, rows, cols) always yields the same ring."""
-    x0, y0 = 15, 6
-    x1, y1 = max(x0 + 8, cols - 16), max(y0 + 8, rows - 7)
-    per = []
-    for x in range(x0, x1 + 1):
-        per.append((x, y0))
-    for y in range(y0 + 1, y1 + 1):
-        per.append((x1, y))
-    for x in range(x1 - 1, x0 - 1, -1):
-        per.append((x, y1))
-    for y in range(y1 - 1, y0, -1):
-        per.append((x0, y))
-    if not per:
-        return [(cols // 2, rows // 2)] * n
-    start = min(range(len(per)),
-                key=lambda i: (abs(per[i][0] - cols // 2)
-                               + 4 * abs(per[i][1] - y0)))
-    pts = []
-    for k in range(n):
-        idx = (start + int(k * len(per) / float(max(1, n)))) % len(per)
-        pts.append(per[idx])
-    return pts
+    @staticmethod
+    def _disk():
+        r = w = 0
+        with open("/proc/diskstats") as fh:
+            for line in fh:
+                f = line.split()
+                if len(f) < 14:
+                    continue
+                name = f[2]
+                if name.startswith(("loop", "ram")) or \
+                        any(c.isdigit() for c in name[-1:]) and \
+                        ("nvme" in name and "p" in name[4:] or
+                         name.startswith("sd") and len(name) > 3):
+                    continue
+                r += int(f[5]) * 512
+                w += int(f[9]) * 512
+        return r, w
 
-
-_FORM_GLYPHS = {"rim": "▓", "fill": "░", "tex": "▒",
-                "band": "═", "facet": "·"}
-
-
-def _render_board(board, rows, cols, t):
-    """Draw the board into a rows x cols grid of (glyph, style).
-
-    t is seconds since the saver opened (the animation clock).
-    Styles are palette keys; _DerivedView maps them to curses."""
-    grid = [[(" ", "bg")] * cols for _ in range(rows)]
-    prio = [[-1.0] * cols for _ in range(rows)]
-
-    def stamp(y, x, ch, style, w):
-        if 0 <= y < rows and 0 <= x < cols and w > prio[y][x]:
-            prio[y][x] = w
-            grid[y][x] = (ch, style)
-
-    cx, cy = cols // 2, (rows - 1) // 2
-
-    # The membrane: two mote layers adrift on slow phases, far
-    # deep and dim, near brighter — parallax depth, no strobe.
-    for layer, count, glyph, style, speed in (
-            (0, 46, "░", "membrane_far", 0.35),
-            (1, 22, "▒", "membrane_near", 0.8)):
-        for i in range(count):
-            seed = layer * 1000 + i
-            x = int((_hash01(seed) * cols + t * speed
-                     * (0.5 + _hash01(seed + 7))) % cols)
-            y = int((_hash01(seed + 31) * rows
-                     + math.sin(t * 0.23 + seed) * 1.2) % rows)
-            stamp(y, x, glyph, style, 0.5)
-    # The hub's soft glow: a breathing ring of shade.
-    glow_r = 0.5 + 0.5 * math.sin(t * 0.8)
-    for k in range(28):
-        a = k * 2 * math.pi / 28.0
-        gx = int(cx + math.cos(a) * 11)
-        gy = int(cy + math.sin(a) * 5)
-        stamp(gy, gx, "░" if glow_r < 0.7 else "▒",
-              "membrane_near", 0.6)
-
-    entries = board["entries"]
-    hub = board["hub"]
-    anchors = {}
-    for e, pos in zip(entries, _ring_positions(len(entries),
-                                               rows, cols)):
-        anchors[e["name"]] = pos
-
-    def line(x0, y0, x1, y1, glyph, style, w, u0=0.0, u1=1.0):
-        dist = max(1.0, math.hypot(x1 - x0, y1 - y0))
-        steps = int(dist)
-        for s in range(steps + 1):
-            u = s / float(steps)
-            if u < u0 or u > u1:
+    @staticmethod
+    def _temp_c():
+        """Package temperature by sensor type, never a blind max:
+        a stray zone must not paint the node red-hot."""
+        base = "/sys/class/thermal"
+        fallback = None
+        try:
+            zones = sorted(os.listdir(base))
+        except OSError:
+            return None
+        for d in zones:
+            if not d.startswith("thermal_zone"):
                 continue
-            stamp(int(y0 + (y1 - y0) * u), int(x0 + (x1 - x0) * u),
-                  glyph, style, w)
+            try:
+                with open(os.path.join(base, d, "type")) as fh:
+                    kind = fh.read().strip()
+                with open(os.path.join(base, d, "temp")) as fh:
+                    v = int(fh.read()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            if not (5 < v < 120):
+                continue
+            if kind == "x86_pkg_temp":
+                return v
+            if kind == "acpitz":
+                fallback = v
+        return fallback
 
-    # Spokes: one per form, dotted at rest, solid when fresh,
-    # trimmed at both ends so they touch neither the hub disc nor
-    # the form.
-    for e in entries:
-        ax, ay = anchors[e["name"]]
-        fresh = e["stage"] == "fresh"
-        line(cx, cy, ax, ay, "-" if fresh else ":",
-             "spoke_fresh" if fresh else "spoke", 1.2,
-             u0=0.10, u1=0.88)
+    def sample(self):
+        now = time.time()
+        net, disk = self._net(), self._disk()
+        if self.prev is not None and now > self.prev_t:
+            dt = now - self.prev_t
+            pnet, pdisk = self.prev
+            def delta(iface):
+                if iface not in net or iface not in pnet:
+                    return 0.0, 0.0
+                return ((net[iface][0] - pnet[iface][0]) * 8 / dt / 1e6,
+                        (net[iface][1] - pnet[iface][1]) * 8 / dt / 1e6)
+            fleet = [i for i in net if i not in ("lo",)
+                     and not i.startswith(("enp1s0", "wlp"))]
+            fabric = [i for i in net if i.startswith("enp1s0")]
+            fi = sum(delta(i)[0] for i in fleet)
+            fo = sum(delta(i)[1] for i in fleet)
+            fai = sum(delta(i)[0] for i in fabric)
+            fao = sum(delta(i)[1] for i in fabric)
+            self.rates = dict(
+                net_in=fi + fai, net_out=fo + fao,
+                fabric_in=fai, fabric_out=fao,
+                disk_r=max(0.0, (disk[0] - pdisk[0]) / dt / 1e6),
+                disk_w=max(0.0, (disk[1] - pdisk[1]) / dt / 1e6))
+        self.prev, self.prev_t = (net, disk), now
+        with open("/proc/loadavg") as fh:
+            load1 = float(fh.read().split()[0])
+        mem_used = None
+        try:
+            info = {}
+            with open("/proc/meminfo") as fh:
+                for line in fh:
+                    k, v = line.split(":", 1)
+                    info[k] = int(v.split()[0])
+            mem_used = 100.0 * (1 - info["MemAvailable"] / info["MemTotal"])
+        except Exception:
+            pass
+        return dict(rates=dict(self.rates), load1=load1,
+                    mem_used_pct=mem_used, temp_c=self._temp_c())
 
-    # Direct links: thick, in the link hue, tagged at the
-    # midpoint, pulses riding. Hub links ride the spoke; a
-    # node<->node link chords between the two forms. (The board
-    # only carries links from a trusted doc — see _board_entries.)
-    for link in board["links"]:
-        a_name, b_name = link.get("a"), link.get("b")
-        pa = (cx, cy) if a_name == hub else anchors.get(a_name)
-        pb = (cx, cy) if b_name == hub else anchors.get(b_name)
-        if pa is None or pb is None:
+
+def _field_build_nodes(doc, doc_fetched_at, local, self_name, now):
+    """Node records: identity + bands + age + source. Honest sources."""
+    nodes = {}
+    census = (doc or {}).get("nodes") or {}
+    telem = (doc or {}).get("telemetry") or {}
+    doc_age = now - doc_fetched_at if doc else None
+
+    for full, info in census.items():
+        name = full[len("freetalon-"):] if full.startswith("freetalon-") \
+            else full
+        ident = dict(_FIELD_IDENTITY.get(name, dict(cls="compute", vendor="intel",
+                                             gpu_gib=0)))
+        cores = info.get("cores") or 8
+        ram_gib = (info.get("ram_mib") or 16384) / 1024.0
+        tel = telem.get(full) or {}
+        if name == self_name and local:
+            r = local["rates"]
+            bands = _field_make_bands(r["net_in"], r["net_out"], r["disk_r"],
+                               r["disk_w"], local["load1"] / max(1, cores),
+                               local["mem_used_pct"], local["temp_c"], None)
+            nodes[name] = dict(
+                name=name, ident=ident, cores=cores, ram_gib=ram_gib,
+                bands=bands, age_s=0.0, source="live-proc",
+                raw=dict(net_in=r["net_in"], net_out=r["net_out"],
+                         fabric_in=r["fabric_in"], fabric_out=r["fabric_out"],
+                         disk_r=r["disk_r"], disk_w=r["disk_w"],
+                         load1=local["load1"], temp_c=local["temp_c"]))
             continue
-        line(pa[0], pa[1], pb[0], pb[1], "═", "chord", 2.6)
-        line(pa[0], pa[1] + 1, pb[0], pb[1] + 1, "═", "chord", 2.4)
-        tag = _link_tag(link)
-        tx = int((pa[0] + pb[0]) / 2 - len(tag) / 2.0)
-        ty = int((pa[1] + pb[1]) / 2)
-        for j, ch in enumerate(tag):
-            stamp(ty, tx + j, ch, "chord", 8.6)
-        dist = max(1.0, math.hypot(pb[0] - pa[0], pb[1] - pa[1]))
-        for k in range(3):
-            u = (t * 0.22 + k / 3.0) % 1.0
-            stamp(int(pa[1] + (pb[1] - pa[1]) * u),
-                  int(pa[0] + (pb[0] - pa[0]) * u),
-                  "O", "chord", 4.6)
+        rx = tx = 0.0
+        for pair in (tel.get("ifaces") or {}).values():
+            if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                rx += pair[0] or 0
+                tx += pair[1] or 0
+        age = None
+        if tel.get("age_s") is not None and doc_age is not None:
+            age = tel["age_s"] + doc_age
+        bands = _field_make_bands(rx / 1e6, tx / 1e6,
+                           (tel.get("disk_r_bps") or 0) / 1e6,
+                           (tel.get("disk_w_bps") or 0) / 1e6,
+                           (tel.get("load1") or 0) / max(1, cores),
+                           (100 - tel["mem_avail_pct"])
+                           if tel.get("mem_avail_pct") is not None else None,
+                           None, tel.get("gpu_pct"))
+        nodes[name] = dict(
+            name=name, ident=ident, cores=cores, ram_gib=ram_gib,
+            bands=bands, age_s=age,
+            source="fleet-telemetry" if tel else "census-only",
+            raw=dict(net_in=rx / 1e6, net_out=tx / 1e6,
+                     disk_r=(tel.get("disk_r_bps") or 0) / 1e6,
+                     disk_w=(tel.get("disk_w_bps") or 0) / 1e6,
+                     load1=tel.get("load1"), temp_c=None))
 
-    # Forms, then their labels (labels outrank everything but the
-    # hub, so a name is never lost in the weather).
-    for e in entries:
-        ax, ay = anchors[e["name"]]
-        spec = e["form"]
-        tone = _age_tone(spec["hue"], e["age_s"], e["stage"])
-        husk = e["stage"] == "silent"
-        solid = e["solid"] and not husk
-        # Breathing: the outline swells with the node's measured
-        # load ratio — activity in the shape, not in a needle.
-        m = e["metrics"] or {}
-        load = m.get("cpu_load")
-        cores = (e["props"] or {}).get("cores") or 1
-        ratio = (float(load) / float(cores)) if load is not None \
-            else 0.0
-        breath = 1.0 + 0.05 * math.sin(
-            t * (0.6 + 0.8 * min(ratio, 1.5))) * (0.4 + 0.6 * min(
-                ratio, 1.0))
-        if husk:
-            breath *= 0.82  # the collapsed husk of a silent node
-        cells = _form_cells(spec, breath)
-        max_y = max((y for _, y in cells), default=3)
-        # The shadow first: a soft ellipse the form stands on.
-        shadow_y = ay + max_y + 1
-        for dx in range(-5, 6):
-            stamp(shadow_y, ax + dx, "░", "shadow", 0.8)
-        if e["is_self"]:
-            # The plinth: a steady double ring of equals under the
-            # home form — the graceful "you are here".
-            for dx in range(-7, 8):
-                stamp(shadow_y, ax + dx, "═", "plinth", 5.2)
-                stamp(shadow_y + 1, ax + dx, "═", "plinth", 5.2)
-        # Arrival pulse: a ring expanding off the form while the
-        # peer's latest word is still young. Keyed to the word's
-        # own age, so a quiet peer's form is still and a chatty
-        # peer's form rings at gossip's cadence — arrivals, not
-        # a redraw timer.
-        pulse = e.get("pulse_age_s")
-        if pulse is not None and pulse < 2.5 and not husk:
-            pr = 1.5 + pulse * 3.4
-            for k in range(36):
-                a = k * 2 * math.pi / 36.0
-                stamp(int(ay + math.sin(a) * pr * 0.52),
-                      int(ax + math.cos(a) * pr),
-                      "·", "pulse:%s" % tone, 3.0)
-        body_style = "form:%s" % tone if solid else \
-            "formdim:%s" % tone
-        for (x, y), cls in cells.items():
-            if not solid and cls not in ("rim", "band"):
-                continue  # silhouette/husk: the outline only
-            glyph = _FORM_GLYPHS[cls]
-            style = "chord" if cls == "band" else body_style
-            stamp(ay + y, ax + x, glyph, style, 5.0)
-        label_y = shadow_y + (2 if e["is_self"] else 1)
-        if e["is_self"]:
-            name_line = "THIS NODE · %s · %s" % (
-                e["short"], e["stage"].upper())
-        else:
-            name_line = "%s · %s" % (e["short"],
-                                     e["stage"].upper())
-        stamp_text(grid, prio, label_y, ax, name_line,
-                   "label_self" if e["is_self"] else "label", 8.0)
-        hp_style = "hp_hi" if e["hp"] >= 70 else (
-            "hp_mid" if e["hp"] >= 40 else "hp_lo")
-        hp_line = "HP %s %d" % (_hp_bar(e["hp"]), e["hp"])
-        stamp_text(grid, prio, label_y + 1, ax, hp_line, hp_style,
-                   8.0)
-        line_style = "label_dim"
-        if m:
-            bits = []
-            if m.get("cpu_load") is not None:
-                bits.append("cpu %s" % m["cpu_load"])
-            if m.get("ram_pct") is not None:
-                bits.append("ram %s%%" % m["ram_pct"])
-            if m.get("temp_c") is not None:
-                bits.append("%sC" % m["temp_c"])
-            line_txt = " · ".join(bits)
-            if e["age_s"] is not None and e["age_s"] > 20:
-                line_txt += " · %ds" % int(e["age_s"])
-        elif e["via"]:
-            line_txt = "heard via %s" % e["via"]
-        elif e["is_self"] and e.get("gossip") \
-                and not e["gossip"]["ok"]:
-            # Our own gossip trouble is said out loud, on our own
-            # screen, in the warning colour (QUEUE N D2).
-            line_txt = e["gossip"]["note"]
-            line_style = "hp_lo"
-        elif not e["solid"]:
-            line_txt = "silhouette - no census"
-        elif e["is_self"]:
-            line_txt = ""
-        else:
-            line_txt = "no word"
-        if line_txt:
-            stamp_text(grid, prio, label_y + 2, ax, line_txt,
-                       line_style, 8.0)
-
-    # The hub: a raised disc at the centre of the star.
-    hub_rows = ("╔═══════╗", "║ SWITCH ║", "╚═══════╝")
-    for r, row in enumerate(hub_rows):
-        for j, ch in enumerate(row):
-            stamp(cy - 1 + r, cx - 4 + j, ch, "hub", 9.0)
-    stamp_text(grid, prio, cy + 2, cx, hub, "hub_dim", 9.0)
-    return grid
+    for name in ("seeker7", "seeker88", "switch"):
+        ident = dict(_FIELD_IDENTITY[name])
+        nodes[name] = dict(
+            name=name, ident=ident, cores=ident.get("cores", 0),
+            ram_gib=ident.get("ram_gib", 0),
+            bands=_field_make_bands(0, 0, 0, 0, 0, None, None, None),
+            age_s=None, source="identity-only",
+            raw=dict(net_in=0, net_out=0, disk_r=0, disk_w=0,
+                     load1=None, temp_c=None))
+    links = []
+    for link in (doc or {}).get("links") or []:
+        a, b = link.get("a", ""), link.get("b", "")
+        a = a[len("freetalon-"):] if a.startswith("freetalon-") else a
+        links.append((a, b, link.get("kind", "")))
+    return nodes, links
 
 
-def stamp_text(grid, prio, y, cx, text, style, w):
-    """Centre `text` on column cx at row y, at stamp weight w."""
-    rows = len(grid)
-    cols = len(grid[0]) if rows else 0
-    x0 = int(cx - len(text) / 2.0)
-    for j, ch in enumerate(text):
-        x = x0 + j
-        if 0 <= y < rows and 0 <= x < cols and w > prio[y][x]:
-            prio[y][x] = w
-            grid[y][x] = (ch, style)
+def _field_morphology(node):
+    """Identity cells relative to node centre: {(dx,dy): kind}.
+
+    kind: core / satellite / thermal / tooth / spine / stalk / notch.
+    Deterministic in stable identity; individual variation from hash.
+    """
+    name, ident = node["name"], node["ident"]
+    cells = {}
+    if ident["cls"] == "switch":
+        ports = ident.get("ports", 48)
+        half = ports // 4                      # 24 rows, teeth both sides
+        for dy in range(-half, half):
+            cells[(0, dy)] = "spine"
+            cells[(-2, dy)] = "tooth"
+            cells[(2, dy)] = "tooth"
+            cells[(-1, dy)] = "spine"
+            cells[(1, dy)] = "spine"
+        return cells
+    ram = node.get("ram_gib") or 16
+    r = 2 if ram <= 17 else 3 if ram <= 40 else 4
+    if ident["cls"] == "host":
+        r = 4 if name == "seeker7" else 3
+    # still-life nucleus: ring + sparse inner pattern, so interior
+    # disk-write churn is visible inside the body, not hidden by it
+    for dy in range(-r, r + 1):
+        for dx in range(-r, r + 1):
+            d2 = dx * dx + dy * dy
+            if d2 > r * r + 1:
+                continue
+            if d2 >= (r - 1) * (r - 1):
+                cells[(dx, dy)] = "core"
+            elif (dx + dy) % 2 == 0 and _field_hash01(name, "mark%d,%d" % (dx, dy)) > 0.35:
+                cells[(dx, dy)] = "core"
+    cells[(0, 0)] = "core"
+    # satellite clusters: count scales with threads (9c00: 16t -> 8)
+    sats = max(2, min(10, (node.get("cores") or 8) // 2))
+    for i in range(sats):
+        ang = 2 * math.pi * (i / sats + 0.13 * _field_hash01(name, "sat%d" % i))
+        dist = r + 2 + int(2 * _field_hash01(name, "satd%d" % i))
+        cx, cy = int(round(dist * math.cos(ang))), \
+            int(round(dist * math.sin(ang) * 0.85))
+        cells.setdefault((cx, cy), "satellite")
+        cells.setdefault((cx + 1, cy), "satellite")
+    if ident.get("gpu_gib"):
+        tr = 1 if ident["gpu_gib"] <= 8 else 2
+        ox, oy = r + 2, -(r - 1)
+        for dy in range(-tr, tr + 1):
+            for dx in range(-tr, tr + 1):
+                if dx * dx + dy * dy <= tr * tr + 1:
+                    cells[(ox + dx, oy + dy)] = "thermal"
+    if ident.get("dongle"):
+        for i in range(1, 6):                  # thin improvised stalk
+            cells[(r + i, r - i // 2)] = "stalk"
+    if ident.get("empty_socket"):
+        for dy in (-1, 0, 1):                  # harvested-card notch
+            cells.pop((r, dy), None)
+            cells[(r + 1, dy)] = "notch"
+    return cells
 
 
-# --------------------------------------------------------------------------
-# The live view: samplers + gossip + the /fleet doc, on the
-# cadences the header promises. Weather rules: nothing here raises
-# into the UI; a failed source degrades the board honestly (older
-# ages, silhouettes, a footer note), never a traceback.
-# --------------------------------------------------------------------------
+_FIELD_GLIDER = [(1, 0), (2, 1), (0, 2), (1, 2), (2, 2)]  # travels (+1,+1)
 
-class _DerivedView:
+
+def _field_glider_cells(dx, dy):
+    """Glider oriented to travel in direction (dx,dy) signs."""
+    sx = 1 if dx >= 0 else -1
+    sy = 1 if dy >= 0 else -1
+    if abs(dx) >= abs(dy):
+        return [(sx * x, sy * y) for x, y in _FIELD_GLIDER]
+    return [(sx * y, sy * x) for x, y in _FIELD_GLIDER]
+
+
+class _Field:
+    def __init__(self, width, height):
+        self.w, self.h = width, height
+        self.signal = {}          # (x,y) -> node name (owner hue)
+        self.identity = {}        # (x,y) -> (node name, kind)
+        self.centres = {}
+        self.outlines = {}        # node -> list[(x,y)] boundary cells
+        self.interiors = {}
+        self.acc = {}             # (node, channel) -> fractional events
+        self.seq = 0
+        self.births = {}          # node -> seeded birth count (evidence)
+        self.links = []
+        self.nodes = {}
+
+    # layout: measured topology — switch spine centre, seeker7 hub above,
+    # fleet nodes around the membrane by stable-hash order, seeker88 out.
+    def layout(self, nodes, links):
+        self.nodes, self.links = nodes, links
+        self.identity, self.centres = {}, {}
+        self.outlines, self.interiors = {}, {}
+        W, H = self.w, self.h
+        fleet = [n for n in nodes
+                 if n not in ("seeker7", "seeker88", "switch")]
+        fleet.sort(key=lambda n: _field_hash01(n, "ring"))
+        cx, cy = W * 0.50, H * 0.55
+        rx, ry = W * 0.43, H * 0.38
+        pos = {"switch": (cx, cy), "seeker7": (cx, H * 0.10),
+               "seeker88": (W * 0.94, H * 0.08)}
+        # fleet ring leaves the top sector to the hub
+        span = 2 * math.pi * 0.86
+        start = -math.pi / 2 + (2 * math.pi - span) / 2
+        for i, name in enumerate(fleet):
+            ang = start + span * (i + 0.5) / max(1, len(fleet))
+            pos[name] = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
+        for name, node in nodes.items():
+            px, py = pos[name]
+            self.centres[name] = (int(px), int(py))
+            cells = _field_morphology(node)
+            placed = {}
+            for (dx, dy), kind in cells.items():
+                x, y = int(px) + dx, int(py) + dy
+                if 0 <= x < W and 0 <= y < H:
+                    placed[(x, y)] = kind
+                    self.identity[(x, y)] = (name, kind)
+            self.interiors[name] = [p for p, k in placed.items()
+                                    if k == "core"]
+            outline = []
+            for (x, y) in placed:
+                for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+                    q = (x + ddx, y + ddy)
+                    if q not in placed:
+                        outline.append(q)
+            self.outlines[name] = outline
+        self.membrane = (cx, cy, rx + W * 0.055, ry + H * 0.075)
+
+    # ------------------------------------------------------------ dynamics
+    def _seed(self, x, y, owner):
+        if 0 <= x < self.w and 0 <= y < self.h and \
+                (x, y) not in self.identity:
+            if (x, y) not in self.signal:
+                self.births[owner] = self.births.get(owner, 0) + 1
+            self.signal[(x, y)] = owner
+
+    def seed_from_bands(self, dt):
+        """Every birth is caused by a band; zero band => zero births."""
+        self.seq += 1
+        switch_c = self.centres.get("switch", (self.w // 2, self.h // 2))
+        hub_c = self.centres.get("seeker7", switch_c)
+        for name, node in self.nodes.items():
+            if name in ("switch", "seeker88"):
+                continue
+            if node["age_s"] is not None and node["age_s"] > 60:
+                continue      # stale word: frozen metrics seed nothing
+            raw, bands = node["raw"], node["bands"]
+            rng = _field_node_rng(name, self.seq)
+            cx, cy = self.centres[name]
+            # network out: gliders emitted toward the switch
+            for channel, mbps, origin, target in (
+                    ("net_out", raw["net_out"], (cx, cy), switch_c),
+                    ("net_in", raw["net_in"], switch_c, (cx, cy))):
+                key = (name, channel)
+                self.acc[key] = self.acc.get(key, 0.0) + \
+                    _field_net_events_per_s(mbps) * dt
+                while self.acc[key] >= 1.0:
+                    self.acc[key] -= 1.0
+                    dx, dy = target[0] - origin[0], target[1] - origin[1]
+                    dist = max(1.0, math.hypot(dx, dy))
+                    ux, uy = dx / dist, dy / dist
+                    start = 9 if channel == "net_out" else 4
+                    gx = int(origin[0] + ux * start + rng.randint(-2, 2))
+                    gy = int(origin[1] + uy * start + rng.randint(-2, 2))
+                    for ox, oy in _field_glider_cells(dx, dy):
+                        self._seed(gx + ox, gy + oy, name)
+            # fabric traffic (this node only, measured): tendril gliders
+            if raw.get("fabric_out"):
+                key = (name, "fabric_out")
+                self.acc[key] = self.acc.get(key, 0.0) + \
+                    _field_net_events_per_s(raw["fabric_out"]) * dt
+                while self.acc[key] >= 1.0:
+                    self.acc[key] -= 1.0
+                    dx, dy = hub_c[0] - cx, hub_c[1] - cy
+                    dist = max(1.0, math.hypot(dx, dy))
+                    gx = int(cx + dx / dist * 9 + rng.randint(-2, 2))
+                    gy = int(cy + dy / dist * 9 + rng.randint(-2, 2))
+                    for ox, oy in _field_glider_cells(dx, dy):
+                        self._seed(gx + ox, gy + oy, name)
+            # disk write: interior churn; disk read: outline shimmer
+            for channel, mb, pool in (
+                    ("disk_w", raw["disk_w"], self.interiors.get(name)),
+                    ("disk_r", raw["disk_r"], self.outlines.get(name))):
+                if not pool:
+                    continue
+                key = (name, channel)
+                self.acc[key] = self.acc.get(key, 0.0) + \
+                    _field_disk_events_per_s(mb) * dt * 3
+                while self.acc[key] >= 1.0:
+                    self.acc[key] -= 1.0
+                    x, y = pool[rng.randrange(len(pool))]
+                    # interior births land just outside core cells so the
+                    # churn is visible against the body, not hidden in it
+                    self._seed(x + rng.randint(-1, 1),
+                               y + rng.randint(-1, 1), name)
+            # load metabolism: loaded nodes seed oscillator sparks faster
+            load_ratio = (raw["load1"] or 0) / max(1, node["cores"] or 1)
+            if load_ratio > 0.10:
+                key = (name, "load")
+                self.acc[key] = self.acc.get(key, 0.0) + \
+                    min(1.5, load_ratio * 3) * dt
+                while self.acc[key] >= 1.0:
+                    self.acc[key] -= 1.0
+                    pool = self.outlines.get(name) or [(cx, cy)]
+                    x, y = pool[rng.randrange(len(pool))]
+                    self._seed(x, y, name)
+
+    def step_life(self):
+        """B3/S23 on signal cells. Identity counts as neighbour mass but
+        never creates signal alone: a birth needs >=1 signal neighbour
+        (the anti-animation rule made mechanical)."""
+        counts = {}
+        for (x, y) in self.signal:
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx or dy:
+                        counts[(x + dx, y + dy)] = \
+                            counts.get((x + dx, y + dy), 0) + 1
+        ident_counts = {}
+        for (x, y) in self.identity:
+            for dy in (-1, 0, 1):
+                for dx in (-1, 0, 1):
+                    if dx or dy:
+                        ident_counts[(x + dx, y + dy)] = \
+                            ident_counts.get((x + dx, y + dy), 0) + 1
+        new = {}
+        for pos, sig_n in counts.items():
+            total = sig_n + ident_counts.get(pos, 0)
+            if pos in self.identity:
+                continue
+            if not (0 <= pos[0] < self.w and 0 <= pos[1] < self.h):
+                continue
+            if pos in self.signal:
+                if total in (2, 3):
+                    new[pos] = self.signal[pos]
+            elif total == 3 and sig_n >= 1:
+                # owner: majority of signal neighbours
+                owners = [self.signal[(pos[0] + dx, pos[1] + dy)]
+                          for dy in (-1, 0, 1) for dx in (-1, 0, 1)
+                          if (pos[0] + dx, pos[1] + dy) in self.signal]
+                new[pos] = max(set(owners), key=owners.count) \
+                    if owners else "switch"
+        self.signal = new
+
+    # ------------------------------------------------------------ rendering
+    def node_colour(self, name, kind, now):
+        node = self.nodes[name]
+        hue = _FIELD_VENDOR_HUE.get(node["ident"]["vendor"], 245)
+        age = node["age_s"]
+        if node["source"] == "identity-only":
+            return 240 if kind != "thermal" else 244
+        if age is not None and age > 30:
+            # warming gradient 30s -> steady red at 300s, never flashing
+            frac = min(1.0, (age - 30) / 270.0)
+            return [hue, 178, 214, 208, 202, 196][min(5, int(frac * 6))]
+        temp = node["raw"].get("temp_c")
+        if temp is not None and temp > 65:
+            return 208 if temp < 80 else 196
+        if kind == "thermal":
+            gpu = node["bands"]["gpu"]
+            return 220 if gpu else 178
+        if kind == "satellite":
+            return hue
+        return hue
+
+    def render_grid(self, now, tags=True, self_name=None):
+        """Returns {(x,y): colour} cell map + tag list [(x,y,text,colour)]."""
+        cells = {}
+        # membrane
+        cx, cy, rx, ry = self.membrane
+        for i in range(0, 240, 3):
+            ang = 2 * math.pi * i / 240
+            x, y = int(cx + rx * math.cos(ang)), int(cy + ry * math.sin(ang))
+            if 0 <= x < self.w and 0 <= y < self.h:
+                cells[(x, y)] = 238
+        # spokes node -> switch tooth row (port unmeasured in slice 1)
+        sx, sy = self.centres.get("switch", (self.w // 2, self.h // 2))
+        for name in self.nodes:
+            if name in ("switch", "seeker88"):
+                continue
+            x0, y0 = self.centres[name]
+            tooth_y = max(sy - 23, min(sy + 23, y0))
+            steps = max(abs(sx - x0), abs(tooth_y - y0), 1)
+            for i in range(0, steps + 1, 3):
+                x = int(x0 + (sx - x0) * i / steps)
+                y = int(y0 + (tooth_y - y0) * i / steps)
+                if (x, y) not in self.identity:
+                    cells.setdefault((x, y), 236)
+        # DAC tendrils (measured links only)
+        for a, b, kind in self.links:
+            if a not in self.centres or b not in self.centres:
+                continue
+            x0, y0 = self.centres[a]
+            x1, y1 = self.centres[b]
+            steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+            for i in range(0, steps + 1, 2):
+                x = int(x0 + (x1 - x0) * i / steps)
+                y = int(y0 + (y1 - y0) * i / steps)
+                if (x, y) not in self.identity:
+                    cells[(x, y)] = 220
+        # identity (hollow when stale past silent threshold)
+        for (x, y), (name, kind) in self.identity.items():
+            node = self.nodes[name]
+            age = node["age_s"]
+            if age is not None and age > 300 and kind == "core":
+                if (x + 1, y) in self.identity and (x - 1, y) in \
+                        self.identity and (x, y + 1) in self.identity and \
+                        (x, y - 1) in self.identity:
+                    continue                      # hollow gap
+            cells[(x, y)] = self.node_colour(name, kind, now)
+        # signal on top, brighter
+        for (x, y), owner in self.signal.items():
+            cells[(x, y)] = self.node_colour(owner, "signal", now)
+        tag_list = []
+        if tags:
+            for name, (x, y) in self.centres.items():
+                label = name
+                if name == self_name:
+                    label = "THIS NODE · " + name
+                tag_list.append((x - len(label) // 2, y + 8, label,
+                                 255 if name == self_name else 250))
+        return cells, tag_list
+
+
+def _field_cells_to_rows(cells, tags, width, height):
+    """Half-block rows: each char cell = upper fg / lower bg."""
+    rows = []
+    tag_map = {}
+    for x, y, text, colour in tags:
+        for i, ch in enumerate(text):
+            tag_map[(x + i, y // 2)] = (ch, colour)
+    for ry in range(height // 2):
+        row = []
+        for x in range(width):
+            if (x, ry) in tag_map:
+                ch, colour = tag_map[(x, ry)]
+                row.append((ch, colour, None))
+                continue
+            top = cells.get((x, ry * 2))
+            bot = cells.get((x, ry * 2 + 1))
+            if top is None and bot is None:
+                row.append((" ", None, None))
+            elif top is not None and bot is not None:
+                row.append(("▀", top, bot))
+            elif top is not None:
+                row.append(("▀", top, None))
+            else:
+                row.append(("▄", bot, None))
+        rows.append(row)
+    return rows
+
+
+def _field_overlay_lines(nodes, links, self_name):
+    lines = ["L — raw numbers + key (slice 1 sources labelled)",
+             "bands: net 12 doubling from 1mbps; events/s = "
+             "0.2+(log2(mbps)-1)*0.331 clamp[0.2,3.5]; band0 = no births",
+             "disk 8 doubling from 0.5MB/s; write=interior churn, "
+             "read=outline shimmer; load=metabolism; age>30s warms, "
+             "300s steady red/hollow",
+             "_field_morphology: class=body plan (switch comb / compute colony / "
+             "gpu-host two-hearted / host), vendor=surface hue, "
+             "hash=individual; satellites=threads/2",
+             ""]
+    for name in sorted(nodes):
+        n = nodes[name]
+        raw = n["raw"]
+        lines.append("%-9s %s" % (name, _field_chirp_string(n)))
+        lines.append("          net %.2f/%.2f mbps disk %.2f/%.2f MB/s "
+                     "load %s temp %s cores %s ram %.0fGiB cls %s" % (
+                         raw["net_in"], raw["net_out"], raw["disk_r"],
+                         raw["disk_w"],
+                         ("%.2f" % raw["load1"]) if raw["load1"] is not None
+                         else "-",
+                         ("%.0fC" % raw["temp_c"]) if raw["temp_c"]
+                         else "-",
+                         n["cores"], n["ram_gib"], n["ident"]["cls"]))
+    lines.append("measured DAC links: %s" %
+                 (", ".join("%s-%s" % (a, b) for a, b, _ in links)
+                  or "none"))
+    lines.append("switch spoke teeth: hash-ordered, port unmeasured "
+                 "(slice 3 = switch chirps)")
+    return lines
+
+
+def _field_self_name():
+    host = socket.gethostname()
+    return host[len("freetalon-"):] if host.startswith("freetalon-") \
+        else host
+
+
+def _field_base_colour(idx):
+    """Fold an xterm-256 colour index to the base 8-colour palette,
+    for terminals that cannot show 256 colours (tty1: TERM=linux).
+    Cube indices convert through RGB to the nearest base colour;
+    the grey ramp folds dark -> blue (drawn dim by _FieldView._attr,
+    so membrane and spokes stay visible as texture), mid -> white,
+    bright -> white."""
+    import curses
+    if idx is None:
+        return -1
+    if idx < 8:
+        return idx
+    if idx < 16:
+        return idx - 8
+    if idx >= 232:
+        return curses.COLOR_BLUE if idx <= 239 else curses.COLOR_WHITE
+    idx -= 16
+    r, g, b = idx // 36, (idx // 6) % 6, idx % 6
+    base = ((0, 0, 0), (5, 0, 0), (0, 5, 0), (5, 5, 0),
+            (0, 0, 5), (5, 0, 5), (0, 5, 5), (5, 5, 5))
+    names = (curses.COLOR_BLACK, curses.COLOR_RED, curses.COLOR_GREEN,
+             curses.COLOR_YELLOW, curses.COLOR_BLUE,
+             curses.COLOR_MAGENTA, curses.COLOR_CYAN,
+             curses.COLOR_WHITE)
+    best, best_d = 0, None
+    for i, (br, bg, bb) in enumerate(base):
+        d = (r - br) ** 2 + (g - bg) ** 2 + (b - bb) ** 2
+        if best_d is None or d < best_d:
+            best, best_d = i, d
+    return names[best]
+
+
+class _FieldView:
+    """The field view's live driver: the jobs-server /fleet doc
+    (the same fetch the views before this one used) for peers,
+    _FieldSampler for this node, _Field for the world. Start/stop
+    own the doc thread; refresh() rebuilds the node records at
+    1 Hz and re-lays-out when the terminal size or the fleet's
+    membership changes — the slice-1 prototype laid out once, but
+    a console runs for days and must not trip over a node that
+    joins the census later."""
+
     def __init__(self, win):
         import curses
         self.win = win
         self.curses = curses
-        self.colours = self._init_colours()
-        self.t0 = time.time()
-        self.frame = 0
-        self.prev_cpu = _cpu_times()
-        self.prev_t = time.time()
-        self.cpu_pct = []
-        self.params = None
-        self._params_at = 0.0
-        self.board = {"entries": [], "links": [], "hub": "seeker7",
-                      "doc_age": None, "doc_live": False}
-        self._board_at = 0.0
+        self.me = _field_self_name()
+        self.sampler = _FieldSampler()
         self.doc = None
         self._doc_stop = False
         self._doc_thread = None
-        self.checkin_anchor = self.t0
+        self.field = None
+        self._size = None
+        self._names = None
+        self.nodes = {}
+        self.links = []
+        self.tags = True
+        self._pairs = {}
+        self._colours_ready = False
 
-    # -- palette ---------------------------------------------------
+    # -- inputs (the fetch discipline of the views before this) -----
 
-    def _init_colours(self):
-        curses = self.curses
-        pairs = {}
-        if not curses.has_colors():
-            return pairs
-        try:
-            curses.start_color()
-            try:
-                curses.use_default_colors()
-                bg = -1
-            except Exception:
-                bg = curses.COLOR_BLACK
-            base = {
-                1: curses.COLOR_BLUE, 2: curses.COLOR_CYAN,
-                3: curses.COLOR_GREEN, 4: curses.COLOR_YELLOW,
-                5: curses.COLOR_RED, 6: curses.COLOR_MAGENTA,
-                7: curses.COLOR_WHITE, 8: curses.COLOR_CYAN,
-                9: curses.COLOR_YELLOW, 10: curses.COLOR_GREEN,
-                11: curses.COLOR_RED, 12: curses.COLOR_MAGENTA,
-            }
-            if curses.COLORS >= 256:
-                base.update({
-                    1: 24, 2: 31, 3: 46, 4: 220, 5: 196, 6: 141,
-                    7: 147, 8: 51, 9: 208, 10: 82, 11: 160, 12: 164,
-                    13: 68, 14: 238,
-                })
-            for num, fg in base.items():
-                try:
-                    curses.init_pair(num, fg, bg)
-                    pairs[num] = curses.color_pair(num)
-                except Exception:
-                    continue
-        except Exception:
-            return {}
-        return pairs
-
-    def _attr(self, style):
-        curses = self.curses
-        table = {
-            "bg": (0, 0), "membrane_far": (1, curses.A_DIM),
-            "membrane_near": (2, curses.A_DIM), "shadow": (14, 0),
-            "spoke": (2, curses.A_DIM), "spoke_fresh": (2, 0),
-            "chord": (9, curses.A_BOLD), "plinth": (8, curses.A_BOLD),
-            "hub": (6, curses.A_BOLD), "hub_dim": (6, curses.A_DIM),
-            "label": (7, 0), "label_self": (7, curses.A_BOLD),
-            "label_dim": (7, curses.A_DIM),
-            "hp_hi": (10, 0), "hp_mid": (4, 0), "hp_lo": (11, 0),
-        }
-        if style.startswith(("form:", "formdim:", "pulse:")):
-            kind, tone = style.split(":", 1)
-            num = {"gold": 4, "cyan": 8, "green": 3, "steel": 13,
-                   "amber": 9, "ember": 11, "dead": 5}.get(tone, 7)
-            extra = 0
-            if kind == "formdim" or kind == "pulse":
-                extra = curses.A_DIM
-            elif tone in ("gold", "dead"):
-                extra = curses.A_BOLD
-            return self.colours.get(num, 0) | extra
-        num, extra = table.get(style, (7, 0))
-        return self.colours.get(num, 0) | extra
-
-    def _put(self, y, x, text, attr=0):
-        height, width = self.win.getmaxyx()
-        if y < 0 or y >= height or x >= width or not text:
-            return
-        x = max(0, x)
-        try:
-            self.win.addnstr(y, x, text, max(1, width - x - 1), attr)
-        except Exception:
-            pass
-
-    # -- inputs ------------------------------------------------------
-
-    def _doc_loop(self):
+    def _fetch_doc(self):
         url, token = _fleet_endpoint()
         if not url:
             return
+        doc = _fleet_fetch(url, token, node_name())
+        if doc is not None:
+            doc["_fetched_at"] = time.time()
+            self.doc = doc
+
+    def _doc_loop(self):
         while not self._doc_stop:
-            doc = _fleet_fetch(url, token, node_name())
-            if doc is not None:
-                doc["_fetched_at"] = time.time()
-                self.doc = doc
+            self._fetch_doc()
             for _ in range(40):
                 if self._doc_stop:
                     return
                 time.sleep(0.5)
 
     def start(self):
+        self._fetch_doc()          # the first frame already has a fleet
         self._doc_thread = threading.Thread(target=self._doc_loop,
                                             daemon=True)
         self._doc_thread.start()
@@ -3396,167 +3196,146 @@ class _DerivedView:
     def stop(self):
         self._doc_stop = True
 
-    def _self_snapshot(self, now):
-        if self.params is None or now - self._params_at >= 60.0:
-            self._params_at = now
-            self.params = _shape_params()
-        p = self.params
-        props = {
-            "cores": p["cores"], "ram_gib": p["ram_gib"],
-            "discrete_gpu": _discrete_gpu_count() > 0,
-            "nic_speed_mbps": p["nic_speed_mbps"],
-            "disk_count": p["disk_count"],
-        }
-        self.checkin_anchor = _LAST_CHECKIN["ok_at"] or max(
-            _LAST_UPDATE_POLL["at"], self.t0)
-        stage = _CHECKIN_STAGES[_checkin_stage(
-            now, _LAST_CHECKIN["ok_at"], self.checkin_anchor,
-            _update_interval_seconds())]
-        load = _load1()
-        metrics = {
-            "cpu_load": None if load is None else round(load, 2),
-            "ram_pct": _mem_pct(), "disk_pct": _disk_pct(),
-            "net_bps": None, "temp_c": _temp_c(),
-        }
-        return {"name": node_name(), "machine_id": _machine_id(),
-                "props": props, "metrics": metrics, "stage": stage,
-                "gossip": _gossip_health()}
+    # -- palette ------------------------------------------------------
 
-    def sample(self):
-        now = time.time()
-        cpu = _cpu_times()
-        pct = []
-        for (t1, i1), (t0, i0) in zip(cpu, self.prev_cpu):
-            total = t1 - t0
-            if total > 0:
-                pct.append(max(0.0, min(1.0,
-                                        1.0 - (i1 - i0) / float(total))))
-        if pct:
-            self.cpu_pct = pct
-        self.prev_cpu = cpu
-        self.prev_t = now
-
-    def refresh_board(self):
-        now = time.time()
-        view = []
-        table = _GOSSIP_TABLE
-        if table is not None:
+    def _init_colours(self):
+        curses = self.curses
+        if self._colours_ready:
+            return
+        self._colours_ready = True
+        if not curses.has_colors():
+            return
+        try:
+            curses.start_color()
             try:
-                view = table.view()
+                curses.use_default_colors()
             except Exception:
-                view = []
-        self.board = _board_entries(now, self.doc, view,
-                                    self._self_snapshot(now))
-        self._board_at = now
+                pass
+        except Exception:
+            pass
 
-    # -- outputs -----------------------------------------------------
+    def _attr(self, fg, bg):
+        curses = self.curses
+        key = (fg, bg)
+        if key in self._pairs:
+            return self._pairs[key]
+        attr = 0
+        try:
+            self._init_colours()
+            num = len(self._pairs) + 1
+            if num < curses.COLOR_PAIRS:
+                if curses.COLORS >= 256:
+                    curses.init_pair(num,
+                                     fg if fg is not None else -1,
+                                     bg if bg is not None else -1)
+                    attr = curses.color_pair(num)
+                else:
+                    extra = curses.A_DIM if isinstance(fg, int) \
+                        and 232 <= fg <= 249 else 0
+                    curses.init_pair(
+                        num, _field_base_colour(fg),
+                        _field_base_colour(bg)
+                        if bg is not None else -1)
+                    attr = curses.color_pair(num) | extra
+        except Exception:
+            attr = 0
+        self._pairs[key] = attr
+        return attr
 
-    def draw(self, show_key):
-        win = self.win
-        win.erase()
-        height, width = win.getmaxyx()
-        self.frame += 1
-        t = time.time() - self.t0
-        grid = _render_board(self.board, max(1, height - 1), width, t)
-        for y, row in enumerate(grid):
+    # -- model ----------------------------------------------------------
+
+    def refresh(self, now):
+        local = self.sampler.sample()
+        doc = self.doc
+        fetched = doc.get("_fetched_at") if doc else None
+        nodes, links = _field_build_nodes(doc, fetched, local,
+                                          self.me, now)
+        rows, cols = self.win.getmaxyx()
+        if self.field is None or (rows, cols) != self._size \
+                or set(nodes) != self._names:
+            self.field = _Field(cols, max(4, (rows - 1) * 2))
+            self.field.layout(nodes, links)
+            self._size = (rows, cols)
+            self._names = set(nodes)
+        self.field.nodes, self.field.links = nodes, links
+        self.nodes, self.links = nodes, links
+
+    def step(self, dt):
+        if self.field is not None:
+            self.field.seed_from_bands(dt)
+            self.field.step_life()
+
+    # -- drawing ------------------------------------------------------
+
+    def _put(self, y, x, text, attr=0):
+        height, width = self.win.getmaxyx()
+        if y < 0 or y >= height or x >= width or not text:
+            return
+        try:
+            self.win.addnstr(y, max(0, x), text,
+                             max(1, width - x - 1), attr)
+        except Exception:
+            pass
+
+    def draw_field(self):
+        rows_n, cols = self.win.getmaxyx()
+        now = time.time()
+        cells, tag_list = self.field.render_grid(
+            now, tags=self.tags, self_name=self.me)
+        self.win.erase()
+        for ry, row in enumerate(_field_cells_to_rows(
+                cells, tag_list, self.field.w, self.field.h)):
+            if ry >= rows_n - 1:
+                break
             x = 0
-            while x < width:
-                ch, style = row[x]
-                attr = self._attr(style)
-                x2 = x + 1
-                while x2 < width and row[x2][0] != " " \
-                        and self._attr(row[x2][1]) == attr:
-                    x2 += 1
-                text = "".join(c for c, _ in row[x:x2])
-                if text.strip():
-                    self._put(y, x, text, attr)
-                x = x2
-        doc_age = self.board.get("doc_age")
-        if self.doc is None:
-            src = "gossip only (no relay doc)"
-        elif not self.board.get("doc_live"):
-            src = "gossip + relay doc STALE %ds (forms decayed)" \
-                % int(doc_age or 0)
-        else:
-            src = "gossip + relay doc %ds old" % int(doc_age or 0)
-        self_name = next(
-            (e["short"] for e in self.board["entries"]
-             if e["is_self"]), "?")
-        footer = "L = key, any other key = menu  ·  %s  ·  %d nodes" \
-            "  ·  you are %s" \
-            % (src, len(self.board["entries"]), self_name)
-        self._put(height - 1, 2, footer,
-                  self._attr("label_dim"))
-        if show_key:
-            self._legend(height, width)
-        win.refresh()
+            for ch, fg, bg in row:
+                if ch != " " and x < cols - 1:
+                    try:
+                        self.win.addstr(ry, x, ch, self._attr(fg, bg))
+                    except Exception:
+                        pass
+                x += 1
+        self._put(rows_n - 1, 0,
+                  "field · l=numbers+key t=tags · any other key wakes"
+                  " · signal cells %d" % len(self.field.signal))
+        self.win.refresh()
 
-    def _legend(self, height, width):
-        lines = ["KEY — what the forms mean", ""]
-        lines.append("Every form is one fleet node, GROWN from what")
-        lines.append("it is: SCALE = its RAM, LOBES = its cores,")
-        lines.append("HUE = its fastest link, FACETS = a discrete")
-        lines.append("GPU, thick BASE = a fabric link, echo ring =")
-        lines.append("a second disk. Same machine, same shape, on")
-        lines.append("every screen. The form breathes with the")
-        lines.append("node's load; a pulse ring is a gossip word")
-        lines.append("actually received from that node.")
-        lines.append("")
-        for e in self.board["entries"]:
-            f = e["form"]
-            lines.append("  %-6s %-7s %-6s %-6s HP %d%s%s" % (
-                e["short"], f["size"], f["hue"],
-                "solid" if e["solid"] else "silh.",
-                e["hp"], "  <- THIS NODE" if e["is_self"] else "",
-                "  (facets)" if f["facet"] else ""))
-        lines += [
-            "",
-            "HP  hit points from real signals: gossip stage,",
-            "    temperature, load, memory, disk. Unknown = no",
-            "    deduction. A bar in the red is a sick node.",
-            "COLOUR  the word's age, graded: full hue while",
-            "    fresh, amber past 20 s, ember past 90 s, RED",
-            "    when silent — a dead node is a red husk.",
-            "STAGE  fresh / stale / partitioned / silent — the",
-            "    gossip words, as heard from THIS node.",
-            "SILH.  silhouette: known only by gossip — the",
-            "    outline is drawn, no hardware is claimed.",
-            "LINKS  thin spoke = the switch path; the thick gold",
-            "    line is a direct fabric link (DAC), tagged with",
-            "    its rate, pulses riding it. Links draw only",
-            "    from a relay doc fresh enough to trust.",
-            "",
-            "[L] hide key — any other key = back to the menu",
-        ]
-        top = max(0, (height - len(lines)) // 2)
-        for i, line in enumerate(lines):
-            extra = self.curses.A_BOLD if i == 0 else 0
-            self._put(top + i, 2, line[:max(10, width - 4)],
-                      self._attr("label") | extra)
+    def draw_overlay(self):
+        rows_n, _cols = self.win.getmaxyx()
+        self.win.erase()
+        for i, line in enumerate(_field_overlay_lines(
+                self.nodes, self.links, self.me)):
+            if i >= rows_n - 1:
+                break
+            self._put(i, 0, line)
+        self._put(rows_n - 1, 0, "l=back · any other key wakes")
+        self.win.refresh()
 
 
 def screensaver(win):
-    """Run the derived fleet view until a key is pressed: [L]
-    toggles the legend overlay; any other key returns to the menu.
-    ~5 fps. Entry is intentional — [5] in the menu — or by leaving
-    the menu idle; both land here."""
+    """Run the field view until a key is pressed: [L] toggles the
+    numbers+key overlay, [T] toggles the node tags; any other key
+    returns to the menu. The field steps at the prototype's 8 fps.
+    Entry is intentional — [5] in the menu — or by leaving the
+    menu idle; both land here."""
     import curses
-    view = _DerivedView(win)
+    view = _FieldView(win)
     view.start()
     show_key = False
     last_sample = 0.0
-    last_board = 0.0
     win.nodelay(True)
     try:
         while True:
             now = time.time()
-            if now - last_sample >= 0.5:
-                view.sample()
+            if now - last_sample >= 1.0:
+                view.refresh(now)
                 last_sample = now
-            if now - last_board >= 1.0:
-                view.refresh_board()
-                last_board = now
-            view.draw(show_key)
+            view.step(0.125)
+            if view.field is not None:
+                if show_key:
+                    view.draw_overlay()
+                else:
+                    view.draw_field()
             try:
                 key = win.getkey()
             except curses.error:
@@ -3566,11 +3345,14 @@ def screensaver(win):
             if key:
                 if key == "KEY_RESIZE":
                     continue
-                if key.lower() == "l":
+                lowered = key.lower() if isinstance(key, str) else ""
+                if lowered == "l":
                     show_key = not show_key
+                elif lowered == "t" and not show_key:
+                    view.tags = not view.tags
                 else:
                     return
-            time.sleep(0.2)
+            time.sleep(0.125)
     finally:
         view.stop()
         win.nodelay(False)
