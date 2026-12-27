@@ -392,7 +392,10 @@ class TestFinishRunShippedGate161(unittest.TestCase):
                 runner, plan, shipping,
                 {1: _shipped_states({c: "unverified" for c in ALL_CLAUSES})})
             self.assertEqual(result.goal_verdict, "INCONCLUSIVE")
-            self.assertEqual(result.plan.status, PlanStatus.FAILED)
+            # Verdict layer (2026-12-27): INCONCLUSIVE is its own
+            # terminal status — not COMPLETED (the #161 point),
+            # and no longer stamped FAILED either.
+            self.assertEqual(result.plan.status, PlanStatus.INCONCLUSIVE)
 
     def test_finish_run_restored_verified_tree_completes(self):
         with tempfile.TemporaryDirectory() as tmp:

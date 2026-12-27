@@ -210,13 +210,23 @@ def _version_rank_key(outcome: dict[str, Any]) -> tuple[int, int, int, int]:
 
 # BACKLOG #90: the terminal PlanStatus a goal verdict implies.
 # PASS means the run's checks (measures, contract probes, clause
-# verification) all stand green; PARTIAL / INCONCLUSIVE / FAIL mean
-# they do not, whatever the last executor pass left on the plan.
-# UNMEASURABLE is deliberately absent: it is not a check outcome.
+# verification) all stand green; PARTIAL / FAIL mean deterministic
+# evidence stands against the tree, whatever the last executor
+# pass left on the plan. UNMEASURABLE is deliberately absent: it
+# is not a check outcome.
+#
+# Verdict layer (2026-12-27): INCONCLUSIVE maps to its own
+# terminal status, never FAILED. The H3 holdout measured the
+# old mapping stamping FAILED over trees the deterministic
+# scorer passed in full (17/17, 22/22) whenever verification
+# ended process-terminal — auxiliary 900s timeouts, repair
+# stalls, escalation — with no clause failed. Absence of
+# evidence is not evidence of failure; completions still count
+# COMPLETED only, so nothing is promoted by this.
 _STATUS_FOR_VERDICT: dict[str, PlanStatus] = {
     VERDICT_PASS: PlanStatus.COMPLETED,
     VERDICT_PARTIAL: PlanStatus.FAILED,
-    VERDICT_INCONCLUSIVE: PlanStatus.FAILED,
+    VERDICT_INCONCLUSIVE: PlanStatus.INCONCLUSIVE,
     VERDICT_FAIL: PlanStatus.FAILED,
 }
 
@@ -2344,6 +2354,24 @@ class LoopRunner:
                     or judge.branch_remaining(_bd.branch_id) <= 0
                 ):
                     continue
+                # Verdict layer (2026-12-27): converting a timeout
+                # escalation into a re-plan spends repair budget
+                # inventing a fix for a check that produced no
+                # evidence. Build #6's case had deterministic
+                # evidence the tree was wrong — contract probes
+                # failing. When the probes stand green, the
+                # timeout is auxiliary: the branch closes
+                # timeout_retries_exhausted, the verdict reads
+                # INCONCLUSIVE, and no re-plan is burned chasing
+                # an invented test module (h3-t1 draw 1 burned
+                # 9 re-plans across three timed-out branches
+                # over a 22/22 tree). Clause-less plans keep the
+                # historical conversion: no probe evidence exists
+                # to stand green.
+                if not probe_failures_now and clauses_from_metadata(
+                    plan.metadata
+                ):
+                    continue
                 if _diagnostics is None:
                     _diagnostics = timeout_diagnostics(plan, judge)
                 _bd_diagnostics = [
@@ -2566,8 +2594,18 @@ class LoopRunner:
                     f"{_key} ({_rec['escalation']})"
                     for _key, _rec in sorted(closed_branches.items())
                 )
-            elif run_decision is not None:
+            elif (
+                run_decision is not None
+                and run_decision.decision == Decision.ESCALATE
+            ):
                 escalation = run_decision.reason
+            elif run_decision is not None:
+                # Verdict layer (2026-12-27): a parked-only judge
+                # CONTINUE is not an escalation. Minting one from
+                # its reason manufactured an escalation-kind FAIL
+                # over a run that merely waited on external
+                # input.
+                escalation = None
             else:
                 escalation = aggregate.reason
             break
@@ -3285,19 +3323,30 @@ class LoopRunner:
         # not a check outcome (a gate pause, a missing measure), so
         # it leaves the status exactly as it was.
         reconciled = _STATUS_FOR_VERDICT.get(goal_verdict)
+        # Verdict layer (2026-12-27): the reconciliation is
+        # emitted on EVERY finish, including no-change. The
+        # silent copy is how FAILED-at-full-score divergences
+        # hid: four measured runs carried no reconciled event
+        # because the executor status already equalled the
+        # mapped verdict status.
+        self._log(
+            "loop.plan_status.reconciled",
+            run_id=run_id,
+            plan_id=plan.plan_id,
+            from_status=plan.status.value,
+            to_status=(
+                reconciled.value if reconciled is not None else plan.status.value
+            ),
+            goal_verdict=goal_verdict,
+            shipped_version=(
+                shipping.get("shipped_version") if shipping else None
+            ),
+        )
         if (
             reconciled is not None
             and plan.status != reconciled
             and plan.status != PlanStatus.AWAITING_APPROVAL
         ):
-            self._log(
-                "loop.plan_status.reconciled",
-                run_id=run_id,
-                plan_id=plan.plan_id,
-                from_status=plan.status.value,
-                to_status=reconciled.value,
-                goal_verdict=goal_verdict,
-            )
             plan.status = reconciled
             plan.touch()
             self._store.save(plan)
@@ -5198,13 +5247,26 @@ class LoopRunner:
                     "the terminal escalation does not override the "
                     "completed verification",
                 )
-            if kind == "escalation" and not failed and unverified:
+            if not failed and unverified:
+                # Verdict layer (2026-12-27): a process ending —
+                # escalation, repair stall, blocked ledger,
+                # auxiliary timeout — with NO clause failed is
+                # inconclusive, whatever the verified count. The
+                # old ladder returned PARTIAL (hence FAILED)
+                # when some clauses verified and the rest were
+                # merely unverified, and FAIL when none had
+                # verified yet: execution history held veto
+                # power over the tree. FAIL/PARTIAL now require
+                # failed-clause evidence; unverified caps the
+                # run at INCONCLUSIVE and blocks PASS exactly
+                # as before.
                 return (
                     VERDICT_INCONCLUSIVE,
                     detail
-                    + " — the run ended before verification completed",
+                    + " — the run ended before verification completed; "
+                    "no clause failed",
                 )
-            if (verified or waived) and (failed or unverified):
+            if (verified or waived) and failed:
                 return VERDICT_PARTIAL, detail
         return verdict, detail
 

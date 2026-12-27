@@ -4143,16 +4143,39 @@ _NOTES_CLAUSE_NUMBERS = {
 def _notes_clause_key(clause: dict[str, Any]) -> str | None:
     """The notes-probe key for a clause, or None.
 
-    A clause is a notes change-request clause when its spec is
-    the notes CHANGE_REQUEST.md, or its id carries one of that
-    document's section slugs / numbers (C01 tags, C02 filtered
-    listing, C03 bulk create, C04 what-does-not-change).
+    A clause is a notes change-request clause only when its
+    IDENTITY says so: its spec is the notes CHANGE_REQUEST.md,
+    or its declared files live in the notes package. The
+    section slug in the id (C01 tags, C02 filtered listing, C03
+    bulk create, C04 what-does-not-change) then selects which
+    flow probes it.
+
+    Verdict layer (2026-12-27): the slug alone used to engage
+    the probe. A foreign task whose clause id happened to end
+    with a notes slug (the parcel-locker holdout) imported the
+    notes behavioural probe against a tree with no notes
+    package; the probe failed by construction, marked the
+    clause failed, and drove eleven repair versions chasing a
+    file that was never part of the task, while the shipped
+    tree scored 17/17. Evidence is keyed to the task's own
+    spec/package identity, never to an id suffix.
     """
+    spec = str(clause.get("spec") or "")
+    declared = clause.get("declared_files") or []
+    notes_declared = any(
+        str(path).startswith("freetalon/notes/")
+        for path in declared
+        if isinstance(path, str)
+    )
+    if spec and spec != _NOTES_CHANGE_SPEC and not notes_declared:
+        return None
+    if not spec and not notes_declared:
+        return None
     clause_id = str(clause.get("id") or "")
     for key, slug in _NOTES_CLAUSE_SLUGS.items():
         if clause_id.endswith("-" + slug):
             return key
-    if str(clause.get("spec") or "") == _NOTES_CHANGE_SPEC:
+    if spec == _NOTES_CHANGE_SPEC:
         match = _CLAUSE_NUMBER_RE.search(clause_id)
         if match:
             return _NOTES_CLAUSE_NUMBERS.get(f"C{int(match.group(1)):02d}")
@@ -4776,7 +4799,19 @@ def clause_states(
 
     def node_failed(node_id: str) -> bool:
         node = by_id.get(node_id)
-        return node is not None and node.status == PlanStatus.FAILED
+        if node is None or node.status != PlanStatus.FAILED:
+            return False
+        # Verdict layer (2026-12-27): a verifier whose every
+        # measured failure is a timeout produced no evidence
+        # about the tree. It cannot fail the clause, veto a
+        # sibling pass, or count toward all-verifiers-failed —
+        # the clause stays unverified (PASS still blocked, the
+        # #96 rule stands), but a 900s auxiliary suite timeout
+        # no longer manufactures a failed clause over a passing
+        # tree (h3-t1 draw 1: probes 4/4, tree 22/22, FAILED).
+        from .measure import measurement_timed_out_only
+
+        return not measurement_timed_out_only(node.measurement)
 
     # BACKLOG #162: how many clauses each verify node serves --
     # the attribution fact #147's shared-partial rule and A2's

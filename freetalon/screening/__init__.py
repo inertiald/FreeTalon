@@ -39,11 +39,16 @@ from .results_collection import (
     write_results_bundle,
 )
 from .failure_visibility import (
+    FAILURE_CLASSIFICATION_BLOCKED,
     FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE,
     FAILURE_CLASSIFICATION_PLAN_FAILED,
     FAILURE_CLASSIFICATION_TEST_FAILURE,
     FAILURE_CLASSIFICATION_TIMEOUT,
+    completion_gate,
+    completion_verdict_for_record,
     failure_record_fragment,
+    label_flag_for_record,
+    verdict_seam_resolution,
 )
 from .heldout_distribution import (
     MANIFEST_FORMAT,
@@ -76,7 +81,12 @@ __all__ = [
     "FAILURE_CLASSIFICATION_PLAN_FAILED",
     "FAILURE_CLASSIFICATION_TEST_FAILURE",
     "FAILURE_CLASSIFICATION_TIMEOUT",
+    "FAILURE_CLASSIFICATION_BLOCKED",
+    "completion_gate",
+    "completion_verdict_for_record",
     "failure_record_fragment",
+    "label_flag_for_record",
+    "verdict_seam_resolution",
     "verify_power_limit",
     "MANIFEST_FORMAT",
     "PROFILE_ENV_KEYS",

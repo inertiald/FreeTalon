@@ -34,6 +34,7 @@ class PlanStatus(str, Enum):
     PARKED = "parked"  # Parked: waiting on external input (OTP/approval); spends no re-plan budget (BACKLOG #167)
     WAITING = "waiting"  # Waiting: an upstream node is parked; this node waits, it does not fail (BACKLOG #167)
     SKIPPED = "skipped"  # Skipped: never ran because its branch closed for good (an ancestor failed terminally or was cancelled); terminal, the error names the ancestor and the cause (BACKLOG #167)
+    INCONCLUSIVE = "inconclusive"  # Terminal: the run ended without deterministic evidence either way (auxiliary timeout, repair stall, escalation with no failed clause); never a synonym for FAILED (verdict layer, 2026-12-27)
 
 
 class RiskClass(str, Enum):

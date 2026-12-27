@@ -1124,6 +1124,9 @@ def _is_terminal(status: PlanStatus) -> bool:
         # BACKLOG #167: a skipped node is terminal — its branch
         # closed before it could run; it never executes.
         PlanStatus.SKIPPED,
+        # Verdict layer (2026-12-27): a plan reconciled to
+        # INCONCLUSIVE has ended; it never executes again.
+        PlanStatus.INCONCLUSIVE,
     }
 
 

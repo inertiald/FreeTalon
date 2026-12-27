@@ -217,22 +217,43 @@ def label_flag_for_record(
     plan_status: Any,
     score: Optional[dict[str, Any]] = None,
 ) -> Optional[str]:
-    """Report-layer flag (BACKLOG #96, fix C).
+    """Report-layer flag (BACKLOG #96, fix C; symmetric 2026-12-27).
 
-    Returns ``"MISLABELLED"`` when a record's plan label says
-    COMPLETED while its external score is below full (any failed
-    or errored test, or passed < total when both are reported);
-    ``None`` otherwise. Report generators print this flag on the
-    record's row so aggregates never silently absorb a sub-full
-    COMPLETED.
+    Returns ``"MISLABELLED"`` for either divergence between the
+    plan label and the deterministic external score:
+
+    - COMPLETED while the score is below full (any failed or
+      errored test, or passed < total when both are reported);
+    - FAILED while the score is full (passed == total > 0, no
+      failed or errored tests).
+
+    The second direction was unflagged by construction while
+    the H3 holdout measured it four times (17/17 and 22/22
+    trees stamped FAILED); the design requires both directions
+    counted. INCONCLUSIVE at full score is not a divergence:
+    it claims no verdict. Report generators print this flag on
+    the record's row so aggregates never silently absorb
+    either shape. The three numbers — completions, checks,
+    verdict — stay separate; this flag only names discordance.
     """
-    if _status_name(plan_status) != "COMPLETED":
-        return None
+    status = _status_name(plan_status)
     score = score or {}
-    if score.get("failed_tests") or score.get("error_tests"):
-        return LABEL_FLAG_MISLABELLED
     total = score.get("total")
     passed = score.get("passed")
+    full = (
+        isinstance(total, int)
+        and isinstance(passed, int)
+        and total > 0
+        and passed == total
+        and not score.get("failed_tests")
+        and not score.get("error_tests")
+    )
+    if status == "FAILED" and full:
+        return LABEL_FLAG_MISLABELLED
+    if status != "COMPLETED":
+        return None
+    if score.get("failed_tests") or score.get("error_tests"):
+        return LABEL_FLAG_MISLABELLED
     if (
         isinstance(total, int)
         and isinstance(passed, int)
@@ -420,6 +441,14 @@ PROCESS_TERMINAL_CLASSIFICATIONS = frozenset(
         FAILURE_CLASSIFICATION_TIMEOUT,
         FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE,
         FAILURE_CLASSIFICATION_PLAN_FAILED,
+        # Verdict layer (2026-12-27): a localized-recovery
+        # blocked ending is process-terminal exactly like a
+        # timeout — it names how the run ended (repair stall /
+        # run-scoped ledger), not what the shipped tree does.
+        # Task B run 203 scored 17/17 with probes 13/13 and
+        # classified blocked; without this entry the seam never
+        # gave its tree the verification pass.
+        FAILURE_CLASSIFICATION_BLOCKED,
     }
 )
 

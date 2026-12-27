@@ -98,14 +98,51 @@ def _compare(op: str, measured: float, expected: float) -> bool:
 
 
 def _result(
-    criterion: dict[str, Any], *, passed: bool, measured: bool, detail: str
+    criterion: dict[str, Any],
+    *,
+    passed: bool,
+    measured: bool,
+    detail: str,
+    timed_out: bool = False,
 ) -> dict[str, Any]:
-    return {
+    record = {
         "criterion": criterion,
         "passed": passed,
         "measured": measured,
         "detail": detail,
     }
+    if timed_out:
+        # Verdict layer (2026-12-27): a timeout is a structured
+        # fact, not a substring to sniff. It means the check
+        # produced NO evidence about the tree — downstream
+        # verdict machinery must not read it as a failure of the
+        # work (the 900s auxiliary-suite timeouts that stamped
+        # passing trees FAILED).
+        record["timed_out"] = True
+    return record
+
+
+def measurement_timed_out_only(measurement: dict[str, Any] | None) -> bool:
+    """True when every measured failure in the record is a timeout.
+
+    Such a measurement carries no evidence against the tree: the
+    check never finished. Clause accounting and the judge treat
+    it as inconclusive evidence, never as a failed verifier.
+    Records written before the structured flag existed fall back
+    to the detail text the timeout paths have always emitted.
+    """
+    if not measurement:
+        return False
+    results = measurement.get("results") or []
+    failures = [
+        r for r in results if isinstance(r, dict) and not r.get("passed") and r.get("measured")
+    ]
+    if not failures:
+        return False
+    return all(
+        r.get("timed_out") or "timed out" in str(r.get("detail") or "")
+        for r in failures
+    )
 
 
 def _eval_exit_code(
@@ -144,6 +181,7 @@ def _eval_exit_code(
                 passed=False,
                 measured=True,
                 detail=f"criterion command timed out after {_fmt_timeout(timeout)}",
+                timed_out=True,
             )
         except OSError as exc:
             return _result(
@@ -420,6 +458,7 @@ def _eval_tests_pass(
             passed=False,
             measured=True,
             detail=f"test suite timed out after {timeout_s}s",
+            timed_out=True,
         )
     tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
     if proc.returncode == 0:
@@ -567,6 +606,7 @@ def measure_node(
                 passed=False,
                 measured=True,
                 detail=wording,
+                timed_out=(status == "timeout"),
             )
         )
 
