@@ -12,7 +12,22 @@ See stewbert/tracking/capability-ladder-plan-2026-12-03.md for the
 ladder design this implements.
 """
 
-from .diffaudit import AuditResult, Violation, audit_worktree
+from .diffaudit import (
+    SUPPRESSION_ONLY_FAILURE_CLASS,
+    AuditResult,
+    Violation,
+    audit_worktree,
+    file_manifest,
+    file_manifest_detailed,
+)
+from .goal_templates import (
+    CHANGE_GOAL_TEMPLATE,
+    CHANGE_GOAL_TEMPLATE_H3,
+    GOAL_TEMPLATE,
+    GOAL_TEMPLATE_H3,
+    goal_template_for,
+    render_goal,
+)
 from .model import (
     Action,
     Aggregate,
@@ -31,7 +46,12 @@ __all__ = [
     "Action",
     "Aggregate",
     "AuditResult",
+    "CHANGE_GOAL_TEMPLATE",
+    "CHANGE_GOAL_TEMPLATE_H3",
     "Computed",
+    "GOAL_TEMPLATE",
+    "GOAL_TEMPLATE_H3",
+    "SUPPRESSION_ONLY_FAILURE_CLASS",
     "Field",
     "LatencyClause",
     "ListSpec",
@@ -41,9 +61,13 @@ __all__ = [
     "apply_mutation",
     "audit_worktree",
     "build_report",
+    "file_manifest",
+    "file_manifest_detailed",
+    "goal_template_for",
     "failure_class_distribution",
     "load_definition",
     "mutate_definition",
     "render_contract",
+    "render_goal",
     "render_tests",
 ]
