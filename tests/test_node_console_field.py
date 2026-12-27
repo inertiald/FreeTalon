@@ -98,28 +98,32 @@ class BandTests(unittest.TestCase):
 
     def test_net_band_edges(self):
         c = self.c
-        self.assertEqual(c._field_net_band(0.5), 0)
-        self.assertEqual(c._field_net_band(1.0), 1)
-        self.assertEqual(c._field_net_band(3.9), 2)
+        # calibrated anchors (design §9.3.1): doubling from 0.01 mbps
+        self.assertEqual(c._field_net_band(0.009), 0)
+        self.assertEqual(c._field_net_band(0.01), 1)
+        self.assertEqual(c._field_net_band(0.02), 2)
+        self.assertEqual(c._field_net_band(0.08), 4)
         self.assertEqual(c._field_net_band(1024.0), 11)
 
     def test_P8_impact_scale_leap_vs_nudge(self):
         c = self.c
-        leap = c._field_net_events_per_s(600.0) \
-            - c._field_net_events_per_s(5.0)
+        # the leap now lives at the fleet's real scale: gossip-class
+        # life (0.01 mbps) becoming job traffic (0.6 mbps)
+        leap = c._field_net_events_per_s(0.6) \
+            - c._field_net_events_per_s(0.01)
         nudge = c._field_net_events_per_s(1000.0) \
             - c._field_net_events_per_s(700.0)
         self.assertGreater(leap, 4 * nudge)
-        self.assertGreater(c._field_net_events_per_s(2.0), 0.0)
-        self.assertLessEqual(c._field_net_events_per_s(2.0), 0.25)
+        self.assertEqual(c._field_net_events_per_s(0.004), 0.0)
+        self.assertGreater(c._field_net_events_per_s(0.08), 0.5)
         self.assertLessEqual(c._field_net_events_per_s(2000.0), 3.5)
-        self.assertEqual(c._field_net_events_per_s(0.5), 0.0)
 
     def test_disk_band_zero_is_silent(self):
         c = self.c
-        self.assertEqual(c._field_disk_band(0.49), 0)
-        self.assertEqual(c._field_disk_events_per_s(0.49), 0.0)
-        self.assertGreater(c._field_disk_band(8.0), 0)
+        self.assertEqual(c._field_disk_band(0.004), 0)
+        self.assertEqual(c._field_disk_events_per_s(0.004), 0.0)
+        self.assertEqual(c._field_disk_band(0.005), 1)
+        self.assertEqual(c._field_disk_band(0.32), 7)
 
 
 class BuildNodesTests(unittest.TestCase):
@@ -271,7 +275,6 @@ class ProtocolTests(unittest.TestCase):
         now = time.time()
         f = self._field(_doc(now), _local())
         node = f.nodes["9c2c"]
-        hue = f.node_colour("9c2c", "core", now)
         pool = f.fill_pool["9c2c"]
         self.assertGreater(len(pool), 0)
         node["bands"]["load"] = 0
@@ -280,7 +283,7 @@ class ProtocolTests(unittest.TestCase):
             node["bands"]["disk_w"] = band
             node["bands"]["disk_r"] = 0
             cells, _ = f.render_grid(now, self_name="9c2c")
-            lit = [p for p in pool if cells.get(p) == hue]
+            lit = [p for p in pool if cells.get(p) == 255]
             self.assertEqual(len(lit), int(round(band / 7.0 * len(pool))),
                              "disk_w band %d" % band)
         rim = f.rim_rank["9c2c"]
@@ -390,6 +393,18 @@ class ProtocolTests(unittest.TestCase):
                            dongle=True)})
         self.assertIn("stalk", set(stalk.values()))
 
+    def test_P7_solid_body(self):
+        c = self.c
+        m = c._field_morphology(
+            {"name": "9c00", "cores": 16, "ram_gib": 32.0,
+             "ident": dict(cls="compute", vendor="intel", gpu_gib=0)})
+        core = [pt for pt, k in m.items() if k == "core"]
+        # r=4 form: interior fully placed (density, not speckle)
+        self.assertGreaterEqual(len(core), 45)
+        self.assertIn((2, 3), m)      # d2=13 <= r^2+1: inside the disc
+        self.assertNotIn((3, 3), m)   # d2=18: the disc corner is off
+        self.assertIn((0, 3), m)
+
     # P9 — age degradation: steady red, hollow gap, no stale spawns
     def test_P9_age_degradation(self):
         c = self.c
@@ -426,7 +441,13 @@ class ProtocolTests(unittest.TestCase):
             f.advance(0.125)
         self.assertEqual(f.births.get("ccb0", 0), 0)
         cells, _ = f.render_grid(now, self_name="9c2c")
-        self.assertNotIn(f.centres["ccb0"], cells)   # hollow gap
+        self.assertNotIn(f.centres["ccb0"], cells)   # interior gone
+        mine = [pt for pt, (n, _k) in f.identity.items() if n == "ccb0"]
+        drawn = [pt for pt in mine if pt in cells]
+        rim = f.outlines["ccb0"]
+        self.assertTrue(drawn)                       # rim survives
+        self.assertTrue(all(pt in rim for pt in drawn))
+        self.assertTrue(all(cells[pt] == 196 for pt in drawn))
 
     # P10 — DAC separation
     def test_P10_dac_separation(self):
@@ -437,8 +458,8 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(path[-1], f.centres["seeker7"])
         self.assertNotIn(f.centres["switch"], path)
         cells, _ = f.render_grid(now, self_name="9c2c")
-        mid = path[len(path) // 2]
-        self.assertEqual(cells.get(mid), 220)
+        on_path = [pt for pt in path if cells.get(pt) == 220]
+        self.assertGreaterEqual(len(on_path), 10)
         spoke = f.paths[("spoke", "9c00", "out")]
         sy = f.centres["switch"][1]
         self.assertTrue(sy - 23 <= spoke[-1][1] <= sy + 23)
@@ -485,6 +506,80 @@ class ProtocolTests(unittest.TestCase):
             self.assertGreater(len(mine), 0, name)
 
 
+class TagAndRealDataTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.c = _load_console()
+
+    # P11 (v3) — a tag character never overwrites identity
+    def test_P11_tag_never_overwrites(self):
+        c = self.c
+        cells = {(5, 4): 39, (5, 5): 39}
+        rows = c._field_cells_to_rows(
+            cells, [(5, 4, "X", 250)], 20, 12,
+            identity={(5, 4), (5, 5)})
+        self.assertNotEqual(rows[2][5][0], "X")   # identity wins
+        rows = c._field_cells_to_rows(
+            cells, [(5, 4, "X", 250)], 20, 12, identity=set())
+        self.assertEqual(rows[2][5][0], "X")      # path dots yield
+
+    # P15 — the recorded real fleet doc of 2026-12-26 23:15 PT:
+    # KB/s-class background life must be VISIBLE, and the all-zero
+    # twin must still be still (chirps are refresh-level, excluded)
+    def test_P15_real_data_is_visible(self):
+        c = self.c
+        now = time.time()
+        doc = {
+            "nodes": {"freetalon-9c00": {"cores": 16, "ram_mib": 32768},
+                      "freetalon-9c2c": {"cores": 12, "ram_mib": 64000}},
+            "telemetry": {"freetalon-9c00": {
+                "age_s": 2.0, "ifaces": {"enp89s0": [10159.1, 484.7]},
+                "disk_r_bps": 0.0, "disk_w_bps": 24299.0, "load1": 1.19,
+                "mem_avail_pct": 68.6, "gpu_pct": None,
+                "cpu_busy_pct": 1.7}},
+            "links": [{"a": "freetalon-9c00", "b": "seeker7",
+                       "kind": "dac-100g"}],
+            "_fetched_at": now - 1}
+        nodes, links = c._field_build_nodes(
+            doc, now - 1, _local({"net_in": 0, "net_out": 0,
+                                  "disk_r": 0, "disk_w": 0}), "9c2c", now)
+        f = c._Field(208, 106)
+        f.layout(nodes, links)
+        self.assertGreater(nodes["9c00"]["bands"]["net_in"], 0)
+        self.assertGreater(nodes["9c00"]["bands"]["disk_w"], 0)
+        for _ in range(80):
+            f.advance(0.125)
+        self.assertGreater(f.births.get("9c00", 0), 0)
+        cells, _ = f.render_grid(now, self_name="9c2c")
+        pool = f.fill_pool["9c00"]
+        self.assertGreater(
+            len([pt for pt in pool if cells.get(pt) == 255]), 0)
+
+    # chirps: queued events fire as bounded-lifetime pale pulses
+    def test_chirp_channel(self):
+        c = self.c
+        now = time.time()
+        nodes, links = c._field_build_nodes(
+            _doc(now), now - 3, _local(), "9c2c", now)
+        f = c._Field(208, 106)
+        f.layout(nodes, links)
+        f.queue_chirp(f.paths[("spoke", "9c00", "out")], "9c00", 0)
+        f.advance(0.125)
+        self.assertEqual(f.chirps_fired, 1)
+        chirp_cols = set()
+        for pl in f.pulses:
+            if pl["family"] == "chirp":
+                for cell, _h in f._pulse_cells(pl):
+                    chirp_cols.add(f.pulse_cell_colours()[cell])
+        self.assertTrue(chirp_cols)
+        self.assertTrue(chirp_cols <= {153, 195}, chirp_cols)
+        chirp = [pl for pl in f.pulses if pl["family"] == "chirp"][0]
+        bound = len(chirp["path"]) // 2 + 8
+        for _ in range(bound):
+            f.advance(0.125)
+        self.assertNotIn(chirp, f.pulses)    # bounded lifetime
+
+
 class ColourFoldTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -510,7 +605,7 @@ class EntryPointTests(unittest.TestCase):
     def test_entry_points_and_version(self):
         self.assertTrue(callable(self.c.screensaver))
         self.assertTrue(hasattr(self.c, "_FieldView"))
-        self.assertEqual(self.c.CONSOLE_VERSION, "3.26")
+        self.assertEqual(self.c.CONSOLE_VERSION, "3.27")
 
     def test_forms_are_gone(self):
         self.assertFalse(hasattr(self.c, "_DerivedView"))

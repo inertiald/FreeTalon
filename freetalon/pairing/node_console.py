@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.26"
+CONSOLE_VERSION = "3.27"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -2500,29 +2500,36 @@ def _field_node_rng(stable_id, seq):
 
 
 def _field_net_band(mbps):
-    """12 one-hot bands, doubling edges from 1 mbps (design 4.3)."""
-    if mbps < 1:
+    """12 one-hot bands, doubling edges from 0.01 mbps (design §9.3.1:
+    calibrated to the fleet's measured magnitudes — the v2 edges at
+    1 mbps sat 10-60x above the fleet's real background life)."""
+    if mbps < 0.01:
         return 0
-    return min(11, int(math.floor(math.log2(mbps))) + 1)
+    return min(11, int(math.floor(math.log2(mbps / 0.01))) + 1)
 
 
 def _field_net_events_per_s(mbps):
-    """Impact scale: 5->600 mbps is a leap, 700->1000 a nudge."""
-    if mbps < 1:
+    """Impact scale on the calibrated range: log across
+    0.005..1000 mbps mapped to 0.15..3.5 events/s — a step at the
+    low end (gossip-scale life becoming job traffic) outweighs a
+    step at the top (700->1000 mbps is a nudge)."""
+    if mbps < 0.005:
         return 0.0            # band 0: zero band, zero births
-    return max(0.2, min(3.5, 0.2 + (math.log2(mbps) - 1) * 0.331))
+    frac = math.log2(mbps / 0.005) / math.log2(1000.0 / 0.005)
+    return min(3.5, 0.15 + frac * 3.35)
 
 
 def _field_disk_band(mb_s):
-    if mb_s < 0.5:
+    if mb_s < 0.005:
         return 0
-    return min(7, int(math.floor(math.log2(mb_s / 0.5))) + 1)
+    return min(7, int(math.floor(math.log2(mb_s / 0.005))) + 1)
 
 
 def _field_disk_events_per_s(mb_s):
-    if mb_s < 0.5:
+    if mb_s < 0.005:
         return 0.0
-    return max(0.2, min(3.0, 0.2 + math.log2(mb_s / 0.5) * 0.35))
+    frac = math.log2(mb_s / 0.005) / math.log2(200.0 / 0.005)
+    return min(3.0, 0.15 + frac * 2.85)
 
 
 def _field_chirp_string(n):
@@ -2538,11 +2545,18 @@ def _field_chirp_string(n):
 
 
 def _field_make_bands(net_in_mbps, net_out_mbps, disk_r_mb, disk_w_mb,
-               load_ratio, mem_used_pct, temp_c, gpu_pct):
+               load_ratio, mem_used_pct, temp_c, gpu_pct,
+               cpu_busy_pct=None):
+    if cpu_busy_pct is not None:
+        load_band = min(7, int(cpu_busy_pct / 12.5))
+    elif load_ratio is not None:
+        load_band = min(7, int(load_ratio * 4))
+    else:
+        load_band = 0
     return {
         "net_in": _field_net_band(net_in_mbps), "net_out": _field_net_band(net_out_mbps),
         "disk_r": _field_disk_band(disk_r_mb), "disk_w": _field_disk_band(disk_w_mb),
-        "load": min(7, int(load_ratio * 4)) if load_ratio is not None else 0,
+        "load": load_band,
         "mem": min(7, int(mem_used_pct / 14)) if mem_used_pct is not None else 0,
         "temp": (min(7, max(0, int((temp_c - 30) / 8)))
                  if temp_c is not None else None),
@@ -2556,8 +2570,26 @@ class _FieldSampler:
     def __init__(self):
         self.prev = None
         self.prev_t = None
+        self.prev_cpu = None
+        self.cpu_busy_pct = None
         self.rates = dict(net_in=0.0, net_out=0.0, fabric_in=0.0,
                           fabric_out=0.0, disk_r=0.0, disk_w=0.0)
+
+    def _cpu_busy(self):
+        try:
+            with open("/proc/stat") as fh:
+                f = fh.readline().split()[1:]
+            vals = [int(x) for x in f[:8]]
+            idle = vals[3] + vals[4]
+            total = sum(vals)
+        except Exception:
+            return None
+        prev, self.prev_cpu = self.prev_cpu, (idle, total)
+        if prev is None or total <= prev[1]:
+            return self.cpu_busy_pct
+        self.cpu_busy_pct = 100.0 * (1 - (idle - prev[0])
+                                     / (total - prev[1]))
+        return self.cpu_busy_pct
 
     @staticmethod
     def _net():
@@ -2652,7 +2684,8 @@ class _FieldSampler:
         except Exception:
             pass
         return dict(rates=dict(self.rates), load1=load1,
-                    mem_used_pct=mem_used, temp_c=self._temp_c())
+                    mem_used_pct=mem_used, temp_c=self._temp_c(),
+                    cpu_busy_pct=self._cpu_busy())
 
 
 def _field_build_nodes(doc, doc_fetched_at, local, self_name, now):
@@ -2674,7 +2707,8 @@ def _field_build_nodes(doc, doc_fetched_at, local, self_name, now):
             r = local["rates"]
             bands = _field_make_bands(r["net_in"], r["net_out"], r["disk_r"],
                                r["disk_w"], local["load1"] / max(1, cores),
-                               local["mem_used_pct"], local["temp_c"], None)
+                               local["mem_used_pct"], local["temp_c"], None,
+                               cpu_busy_pct=local.get("cpu_busy_pct"))
             nodes[name] = dict(
                 name=name, ident=ident, cores=cores, ram_gib=ram_gib,
                 bands=bands, age_s=0.0, source="live-proc",
@@ -2691,18 +2725,19 @@ def _field_build_nodes(doc, doc_fetched_at, local, self_name, now):
         age = None
         if tel.get("age_s") is not None and doc_age is not None:
             age = tel["age_s"] + doc_age
-        bands = _field_make_bands(rx / 1e6, tx / 1e6,
+        bands = _field_make_bands(rx * 8 / 1e6, tx * 8 / 1e6,
                            (tel.get("disk_r_bps") or 0) / 1e6,
                            (tel.get("disk_w_bps") or 0) / 1e6,
                            (tel.get("load1") or 0) / max(1, cores),
                            (100 - tel["mem_avail_pct"])
                            if tel.get("mem_avail_pct") is not None else None,
-                           None, tel.get("gpu_pct"))
+                           None, tel.get("gpu_pct"),
+                           cpu_busy_pct=tel.get("cpu_busy_pct"))
         nodes[name] = dict(
             name=name, ident=ident, cores=cores, ram_gib=ram_gib,
             bands=bands, age_s=age,
             source="fleet-telemetry" if tel else "census-only",
-            raw=dict(net_in=rx / 1e6, net_out=tx / 1e6,
+            raw=dict(net_in=rx * 8 / 1e6, net_out=tx * 8 / 1e6,
                      disk_r=(tel.get("disk_r_bps") or 0) / 1e6,
                      disk_w=(tel.get("disk_w_bps") or 0) / 1e6,
                      load1=tel.get("load1"), temp_c=None))
@@ -2743,20 +2778,18 @@ def _field_morphology(node):
             cells[(1, dy)] = "spine"
         return cells
     ram = node.get("ram_gib") or 16
-    r = 2 if ram <= 17 else 3 if ram <= 40 else 4
+    r = 3 if ram <= 17 else 4 if ram <= 40 else 5
     if ident["cls"] == "host":
-        r = 4 if name == "seeker7" else 3
-    # still-life nucleus: ring + sparse inner pattern, so interior
-    # disk-write churn is visible inside the body, not hidden by it
+        r = 5 if name == "seeker7" else 4
+    # solid body (§9.3.3): the v2 checkerboard interior read as
+    # speckle at console scale; identity is a filled form, and the
+    # disk-write quota lights a ranked prefix of the interior
     for dy in range(-r, r + 1):
         for dx in range(-r, r + 1):
             d2 = dx * dx + dy * dy
             if d2 > r * r + 1:
                 continue
-            if d2 >= (r - 1) * (r - 1):
-                cells[(dx, dy)] = "core"
-            elif (dx + dy) % 2 == 0 and _field_hash01(name, "mark%d,%d" % (dx, dy)) > 0.35:
-                cells[(dx, dy)] = "core"
+            cells[(dx, dy)] = "core"
     cells[(0, 0)] = "core"
     # satellite clusters: count scales with threads (9c00: 16t -> 8)
     sats = max(2, min(10, (node.get("cores") or 8) // 2))
@@ -2798,6 +2831,8 @@ _FIELD_PULSE_OUT = 214        # amber family: out of the node
 _FIELD_PULSE_OUT_HEAD = 226
 _FIELD_PULSE_IN = 45          # cyan family: into the node
 _FIELD_PULSE_IN_HEAD = 51
+_FIELD_PULSE_CHIRP = 153      # pale family: a telemetry report arriving
+_FIELD_PULSE_CHIRP_HEAD = 195
 _FIELD_SPOKE_SPEED = 16.0     # cells/s on fleet spokes
 _FIELD_DAC_SPEED = 40.0       # cells/s on fabric tendrils (faster medium)
 
@@ -2823,7 +2858,9 @@ class _Field:
         self.paths = {}           # channel key -> [cells], oriented
         self.pulses = []          # in-flight measured events
         self.flares = {}          # (x,y) -> (colour, frames left)
-        self.acc = {}             # (node, channel) -> fractional events
+        self.acc = {}             # (node, channel) -> event accumulator
+        self._chirp_queue = []    # (delay_frames, path, dest)
+        self.chirps_fired = 0
         self.seq = 0
         self.frame = 0
         self.births = {}          # node -> pulses spawned (evidence)
@@ -2837,6 +2874,7 @@ class _Field:
         self.nodes, self.links = nodes, links
         self.identity, self.centres = {}, {}
         self.outlines, self.interiors = {}, {}
+        self.tag_dy = {}
         self.fill_pool, self.rim_rank, self.paths = {}, {}, {}
         self.pulses, self.flares = [], {}
         W, H = self.w, self.h
@@ -2844,7 +2882,7 @@ class _Field:
                  if n not in ("seeker7", "seeker88", "switch")]
         fleet.sort(key=lambda n: _field_hash01(n, "ring"))
         cx, cy = W * 0.50, H * 0.55
-        rx, ry = W * 0.43, H * 0.38
+        rx, ry = W * 0.40, H * 0.36
         pos = {"switch": (cx, cy), "seeker7": (cx, H * 0.10),
                "seeker88": (W * 0.94, H * 0.08)}
         # fleet ring leaves the top sector to the hub
@@ -2865,6 +2903,8 @@ class _Field:
                     self.identity[(x, y)] = (name, kind)
             self.interiors[name] = [p for p, k in placed.items()
                                     if k == "core"]
+            self.tag_dy[name] = max(
+                [yy - int(py) for (_xx, yy) in placed] or [0]) + 2
             # the form's own boundary cells (placed cells touching
             # the outside), deduplicated — the shimmer quota and the
             # arrival flares both address this rim
@@ -2944,6 +2984,13 @@ class _Field:
                 family=family, owner=name, dest=dest))
             self.births[name] = self.births.get(name, 0) + 1
 
+    def queue_chirp(self, path, dest, delay=0):
+        """A measured arrival event (design §9.3.2): a telemetry
+        report reaching the fleet, or the hub answering a doc
+        fetch. Queued by the view at refresh; fired by advance."""
+        if path and len(path) >= 4:
+            self._chirp_queue.append((delay, path, dest))
+
     def advance(self, dt):
         """One frame of v2 dynamics. State layers are rendered from
         the snapshot in render_grid; the only things that move here
@@ -2951,6 +2998,18 @@ class _Field:
         lifetime (its path traversal)."""
         self.seq += 1
         self.frame += 1
+        if self._chirp_queue:
+            waiting = []
+            for delay, path, dest in self._chirp_queue:
+                if delay > 0:
+                    waiting.append((delay - 1, path, dest))
+                else:
+                    self.pulses.append(dict(
+                        path=path, pos=0.0, speed=_FIELD_SPOKE_SPEED,
+                        size=1, family="chirp", owner="chirp",
+                        dest=dest))
+                    self.chirps_fired += 1
+            self._chirp_queue = waiting
         self.flares = {c: (col, ttl - 1) for c, (col, ttl)
                        in self.flares.items() if ttl > 1}
         live = []
@@ -2997,12 +3056,12 @@ class _Field:
         return out
 
     def pulse_cell_colours(self):
+        fam = {"out": (_FIELD_PULSE_OUT, _FIELD_PULSE_OUT_HEAD),
+               "in": (_FIELD_PULSE_IN, _FIELD_PULSE_IN_HEAD),
+               "chirp": (_FIELD_PULSE_CHIRP, _FIELD_PULSE_CHIRP_HEAD)}
         cells = {}
         for p in self.pulses:
-            body = _FIELD_PULSE_OUT if p["family"] == "out" \
-                else _FIELD_PULSE_IN
-            head = _FIELD_PULSE_OUT_HEAD if p["family"] == "out" \
-                else _FIELD_PULSE_IN_HEAD
+            body, head = fam[p["family"]]
             for cell, is_head in self._pulse_cells(p):
                 cells[cell] = head if is_head else body
         return cells
@@ -3071,16 +3130,14 @@ class _Field:
             pool = self.fill_pool.get(name) or []
             lit = int(round(bands["disk_w"] / 7.0 * len(pool)))
             for cell in pool[:lit]:
-                cells[cell] = hue
+                cells[cell] = 255   # body filling with light (§9.3.3)
         # identity (hollow when stale past silent threshold)
         for (x, y), (name, kind) in self.identity.items():
             node = self.nodes[name]
             age = node["age_s"]
-            if age is not None and age > 300 and kind == "core":
-                if (x + 1, y) in self.identity and (x - 1, y) in \
-                        self.identity and (x, y + 1) in self.identity and \
-                        (x, y - 1) in self.identity:
-                    continue                      # hollow gap
+            if age is not None and age > 300 and \
+                    (x, y) not in self.outlines.get(name, ()):
+                continue          # stale ghost: rim only (§9.3.4)
             cells[(x, y)] = self.node_colour(name, kind, now)
         # outline shimmer + load sparks ride the rim itself, over
         # the identity colour (the rim IS identity cells, so this
@@ -3125,20 +3182,27 @@ class _Field:
                 label = name
                 if name == self_name:
                     label = "THIS NODE · " + name
-                tag_list.append((x - len(label) // 2, y + 8, label,
+                tag_list.append((x - len(label) // 2,
+                                 y + self.tag_dy.get(name, 8), label,
                                  255 if name == self_name else 250))
         return cells, tag_list
 
 
 
 
-def _field_cells_to_rows(cells, tags, width, height):
+def _field_cells_to_rows(cells, tags, width, height, identity=None):
     """Half-block rows: each char cell = upper fg / lower bg."""
     rows = []
     tag_map = {}
     for x, y, text, colour in tags:
         for i, ch in enumerate(text):
-            tag_map[(x + i, y // 2)] = (ch, colour)
+            # a label never overwrites identity (§9.3.5): a tag
+            # character yields only to a form cell — spoke and
+            # tendril dots under a label are expendable
+            top = (y // 2) * 2
+            if identity is None or ((x + i, top) not in identity
+                                    and (x + i, top + 1) not in identity):
+                tag_map[(x + i, y // 2)] = (ch, colour)
     for ry in range(height // 2):
         row = []
         for x in range(width):
@@ -3162,13 +3226,16 @@ def _field_cells_to_rows(cells, tags, width, height):
 
 def _field_overlay_lines(nodes, links, self_name):
     lines = ["L — raw numbers + key (slice 1 sources labelled)",
-             "bands: net 12 doubling from 1mbps; events/s = "
-             "0.2+(log2(mbps)-1)*0.331 clamp[0.2,3.5]; band0 = silence",
+             "bands: net 12 doubling from 0.01mbps; "
+             "impact scale across 0.005..1000mbps -> 0.15..3.5 "
+             "events/s; band0 = silence (zero measured, zero shown)",
              "pulses ride the drawn links: amber = out of the node, "
              "cyan = into it; arrival flares the rim, then dies",
-             "disk 8 doubling from 0.5MB/s; write=interior density "
-             "quota, read=outline shimmer quota; load=rim breathing "
-             "+ sparks; age>30s warms, 300s steady red/hollow",
+             "disk 8 doubling from 0.005MB/s; write=interior white "
+             "quota, read=outline shimmer quota; load=cpu busy; "
+             "age>30s warms, 300s steady red ghost outline",
+             "pale chirp = a telemetry report arriving; the hub "
+             "chirps on the DAC tendrils when the fleet doc refreshes",
              "_field_morphology: class=body plan (switch comb / compute colony / "
              "gpu-host two-hearted / host), vendor=surface hue, "
              "hash=individual; satellites=threads/2",
@@ -3257,6 +3324,8 @@ class _FieldView:
         self.nodes = {}
         self.links = []
         self.tags = True
+        self._prev_ages = None
+        self._prev_fetched = None
         self._pairs = {}
         self._colours_ready = False
 
@@ -3351,6 +3420,30 @@ class _FieldView:
             self._names = set(nodes)
         self.field.nodes, self.field.links = nodes, links
         self.nodes, self.links = nodes, links
+        # chirp events (§9.3.2): a node's age dropping means its
+        # report just arrived; the doc's fetched_at advancing means
+        # the hub just answered — both are measured events
+        prev_ages = self._prev_ages or {}
+        for name, node in nodes.items():
+            age = node["age_s"]
+            if name in prev_ages and age is not None \
+                    and prev_ages[name] is not None \
+                    and age < prev_ages[name] - 1.0:
+                delay = int(_field_hash01(name, "chirp%d" % int(now))
+                            * 16)
+                self.field.queue_chirp(
+                    self.field.paths.get(("spoke", name, "out")),
+                    name, delay)
+        self._prev_ages = {n: nd["age_s"] for n, nd in nodes.items()}
+        if fetched and self._prev_fetched \
+                and fetched != self._prev_fetched:
+            for (a, b, kind) in links:
+                if kind.startswith("dac"):
+                    self.field.queue_chirp(
+                        self.field.paths.get(("dac", a, b)), b, 0)
+                    self.field.queue_chirp(
+                        self.field.paths.get(("dac", b, a)), a, 8)
+        self._prev_fetched = fetched
 
     def step(self, dt):
         if self.field is not None:
@@ -3375,7 +3468,8 @@ class _FieldView:
             now, tags=self.tags, self_name=self.me)
         self.win.erase()
         for ry, row in enumerate(_field_cells_to_rows(
-                cells, tag_list, self.field.w, self.field.h)):
+                cells, tag_list, self.field.w, self.field.h,
+                identity=self.field.identity)):
             if ry >= rows_n - 1:
                 break
             x = 0
