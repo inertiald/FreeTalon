@@ -61,7 +61,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.25"
+CONSOLE_VERSION = "3.26"
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -2223,13 +2223,17 @@ FLOWS = {
 #     the individual variation. Layout IS the measured topology:
 #     nodes ring the switch, DAC links are drawn as tendrils, spokes
 #     land on the switch's tooth row.
-#   * Signal is a Life layer (B3/S23) seeded ONLY by measured bands
-#     (design §3): net-out emits gliders toward the switch, net-in
-#     absorbs them, disk writes churn a node's interior, disk reads
-#     shimmer its outline, load is metabolism. The anti-animation
-#     rule is mechanical, not a promise: a birth requires a signal
-#     neighbour, so identity cells alone never create motion, and a
-#     zero band is zero births — a quiet fleet is a quiet field.
+#   * Signal is rendered, never simulated (design v2 §4.2 — the
+#     B3/S23 Life layer of 3.25 was rejected by Pat 2026-12-26 as the
+#     generic attractor, "classic LLM interpretation"). Network
+#     traffic is pulses: measured events that spawn from a band,
+#     travel the drawn path of their link, and die on arrival.
+#     Direction is carried twice — travel direction and colour
+#     family (amber out, cyan in; myco v1's encoding, restored).
+#     Disk writes are an interior density quota, disk reads an
+#     outline shimmer quota: pure functions of the current bands.
+#     Nothing on screen evolves by its own rules; a quiet fleet is
+#     a quiet field because zero band is zero pulses and zero quota.
 #   * Energy reads on the impact scale (design §4.3): events/s =
 #     0.2+(log2(mbps)-1)*0.331 clamped [0.2, 3.5], so 5->600 mbps is
 #     a leap and 700->1000 a nudge.
@@ -2250,10 +2254,11 @@ FLOWS = {
 # dim, labelled as such in the overlay. Per-port switch measurement
 # is a later slice; the overlay says so.
 #
-# The renderer core below (_field_* / _Field) is the slice-1
-# prototype (field renderer, first run on 9c00 2026-12-24) ported
-# into the console unchanged in behaviour; the prototype's own
-# selftest assertions live in tests/test_node_console_field.py.
+# The renderer core below (_field_* / _Field) began as the slice-1
+# prototype (field renderer, first run on 9c00 2026-12-24); v2
+# (3.26) replaces its dynamics per derived-view-design-v2-2026-12-26
+# while keeping its morphology, layout, banding and degradation.
+# The protocol assertions live in tests/test_node_console_field.py.
 # Colours are xterm-256 indices; on terminals without 256 colours
 # (tty1 is TERM=linux, 8 colours) _field_base_colour folds them to
 # the base palette so the field still reads — hues approximate,
@@ -2779,31 +2784,52 @@ def _field_morphology(node):
     return cells
 
 
-_FIELD_GLIDER = [(1, 0), (2, 1), (0, 2), (1, 2), (2, 2)]  # travels (+1,+1)
+# ------------------------------------------------------------ v2 dynamics
+# Design v2 §4.2: no neighbour rule, no gliders, no signal-cell
+# population with a life of its own. A pulse is a measured event with
+# a birth (a band above zero), a journey (the drawn path of its link)
+# and a death (arrival, absorbed). Direction is carried twice — by
+# travel direction and by colour family: amber = emitted by the node,
+# cyan = absorbed by it (myco v1's families, restored after the S23
+# regression). State layers (interior density, outline shimmer) are
+# quotas rendered from the current snapshot, never simulated.
+
+_FIELD_PULSE_OUT = 214        # amber family: out of the node
+_FIELD_PULSE_OUT_HEAD = 226
+_FIELD_PULSE_IN = 45          # cyan family: into the node
+_FIELD_PULSE_IN_HEAD = 51
+_FIELD_SPOKE_SPEED = 16.0     # cells/s on fleet spokes
+_FIELD_DAC_SPEED = 40.0       # cells/s on fabric tendrils (faster medium)
 
 
-def _field_glider_cells(dx, dy):
-    """Glider oriented to travel in direction (dx,dy) signs."""
-    sx = 1 if dx >= 0 else -1
-    sy = 1 if dy >= 0 else -1
-    if abs(dx) >= abs(dy):
-        return [(sx * x, sy * y) for x, y in _FIELD_GLIDER]
-    return [(sx * y, sy * x) for x, y in _FIELD_GLIDER]
+def _field_path(x0, y0, x1, y1):
+    """Every cell on the straight line (x0,y0)->(x1,y1), inclusive."""
+    steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+    return [(int(round(x0 + (x1 - x0) * i / steps)),
+             int(round(y0 + (y1 - y0) * i / steps)))
+            for i in range(steps + 1)]
 
 
 class _Field:
     def __init__(self, width, height):
         self.w, self.h = width, height
-        self.signal = {}          # (x,y) -> node name (owner hue)
+        self.signal = {}          # pulse cells (x,y) -> owner (footer)
         self.identity = {}        # (x,y) -> (node name, kind)
         self.centres = {}
-        self.outlines = {}        # node -> list[(x,y)] boundary cells
-        self.interiors = {}
+        self.outlines = {}        # node -> boundary cells
+        self.interiors = {}       # node -> core-kind cells
+        self.fill_pool = {}       # node -> interior cells, hash-ranked
+        self.rim_rank = {}        # node -> outline cells, hash-ranked
+        self.paths = {}           # channel key -> [cells], oriented
+        self.pulses = []          # in-flight measured events
+        self.flares = {}          # (x,y) -> (colour, frames left)
         self.acc = {}             # (node, channel) -> fractional events
         self.seq = 0
-        self.births = {}          # node -> seeded birth count (evidence)
+        self.frame = 0
+        self.births = {}          # node -> pulses spawned (evidence)
         self.links = []
         self.nodes = {}
+        self.membrane = (0, 0, 0, 0)
 
     # layout: measured topology — switch spine centre, seeker7 hub above,
     # fleet nodes around the membrane by stable-hash order, seeker88 out.
@@ -2811,6 +2837,8 @@ class _Field:
         self.nodes, self.links = nodes, links
         self.identity, self.centres = {}, {}
         self.outlines, self.interiors = {}, {}
+        self.fill_pool, self.rim_rank, self.paths = {}, {}, {}
+        self.pulses, self.flares = [], {}
         W, H = self.w, self.h
         fleet = [n for n in nodes
                  if n not in ("seeker7", "seeker88", "switch")]
@@ -2837,130 +2865,147 @@ class _Field:
                     self.identity[(x, y)] = (name, kind)
             self.interiors[name] = [p for p, k in placed.items()
                                     if k == "core"]
-            outline = []
-            for (x, y) in placed:
-                for ddx, ddy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-                    q = (x + ddx, y + ddy)
-                    if q not in placed:
-                        outline.append(q)
-            self.outlines[name] = outline
+            # the form's own boundary cells (placed cells touching
+            # the outside), deduplicated — the shimmer quota and the
+            # arrival flares both address this rim
+            outline = [q for q in placed
+                       if any((q[0] + ddx, q[1] + ddy) not in placed
+                              for ddx, ddy in ((1, 0), (-1, 0),
+                                               (0, 1), (0, -1)))]
+            self.outlines[name] = set(outline)
+            # interior fill pool: cells enclosed by the form, ranked by
+            # identity hash — the disk-write quota (§4.2.3) lights a
+            # prefix of this ranking, so the lit count is exact.
+            r_max = max([math.hypot(x - int(px), y - int(py))
+                         for (x, y) in placed] or [0])
+            pool = []
+            rr = int(r_max)
+            for yy in range(int(py) - rr, int(py) + rr + 1):
+                for xx in range(int(px) - rr, int(px) + rr + 1):
+                    if (xx, yy) in placed:
+                        continue
+                    if math.hypot(xx - px, yy - py) <= r_max - 1.5 \
+                            and 0 <= xx < W and 0 <= yy < H:
+                        pool.append((xx, yy))
+            pool.sort(key=lambda c: _field_hash01(
+                name, "fill%d,%d" % (c[0], c[1])))
+            self.fill_pool[name] = pool
+            self.rim_rank[name] = sorted(
+                outline, key=lambda c: _field_hash01(
+                    name, "rim%d,%d" % (c[0], c[1])))
         self.membrane = (cx, cy, rx + W * 0.055, ry + H * 0.075)
+        # oriented paths — pulses ride exactly the lines render draws
+        sx, sy = self.centres.get("switch", (W // 2, H // 2))
+        for name in nodes:
+            if name in ("switch", "seeker88"):
+                continue
+            x0, y0 = self.centres[name]
+            tooth_y = max(sy - 23, min(sy + 23, y0))
+            fwd = _field_path(x0, y0, sx, tooth_y)
+            self.paths[("spoke", name, "out")] = fwd
+            self.paths[("spoke", name, "in")] = list(reversed(fwd))
+        for a, b, _kind in links:
+            if a in self.centres and b in self.centres:
+                x0, y0 = self.centres[a]
+                x1, y1 = self.centres[b]
+                fwd = _field_path(x0, y0, x1, y1)
+                self.paths[("dac", a, b)] = fwd
+                self.paths[("dac", b, a)] = list(reversed(fwd))
 
     # ------------------------------------------------------------ dynamics
-    def _seed(self, x, y, owner):
-        if 0 <= x < self.w and 0 <= y < self.h and \
-                (x, y) not in self.identity:
-            if (x, y) not in self.signal:
-                self.births[owner] = self.births.get(owner, 0) + 1
-            self.signal[(x, y)] = owner
+    def _arrive(self, p):
+        """A pulse dies at its destination; the rim (or the landing
+        tooth) holds its colour for 2 frames — a receipt, not a blink."""
+        col = _FIELD_PULSE_OUT if p["family"] == "out" else _FIELD_PULSE_IN
+        end = p["path"][-1]
+        cells = [end]
+        rim = self.outlines.get(p["dest"])
+        if rim:
+            near = sorted(rim, key=lambda c: abs(c[0] - end[0])
+                          + abs(c[1] - end[1]))[:6]
+            if near:
+                cells = near
+        for c in cells:
+            if c not in self.identity:
+                self.flares[c] = (col, 2)
 
-    def seed_from_bands(self, dt):
-        """Every birth is caused by a band; zero band => zero births."""
+    def _spawn(self, name, channel, mbps, path, family, dest, dt,
+               speed=_FIELD_SPOKE_SPEED):
+        if not path or len(path) < 4:
+            return
+        key = (name, channel)
+        self.acc[key] = self.acc.get(key, 0.0) + \
+            _field_net_events_per_s(mbps) * dt
+        band = _field_net_band(mbps)
+        while self.acc[key] >= 1.0:
+            self.acc[key] -= 1.0
+            self.pulses.append(dict(
+                path=path, pos=0.0, speed=speed, size=1 + band // 5,
+                family=family, owner=name, dest=dest))
+            self.births[name] = self.births.get(name, 0) + 1
+
+    def advance(self, dt):
+        """One frame of v2 dynamics. State layers are rendered from
+        the snapshot in render_grid; the only things that move here
+        are pulses — measured events in transit, each with a bounded
+        lifetime (its path traversal)."""
         self.seq += 1
-        switch_c = self.centres.get("switch", (self.w // 2, self.h // 2))
-        hub_c = self.centres.get("seeker7", switch_c)
+        self.frame += 1
+        self.flares = {c: (col, ttl - 1) for c, (col, ttl)
+                       in self.flares.items() if ttl > 1}
+        live = []
+        for p in self.pulses:
+            p["pos"] += p["speed"] * dt
+            if p["pos"] >= len(p["path"]) - 1:
+                self._arrive(p)
+            else:
+                live.append(p)
+        self.pulses = live
         for name, node in self.nodes.items():
             if name in ("switch", "seeker88"):
                 continue
             if node["age_s"] is not None and node["age_s"] > 60:
-                continue      # stale word: frozen metrics seed nothing
-            raw, bands = node["raw"], node["bands"]
-            rng = _field_node_rng(name, self.seq)
-            cx, cy = self.centres[name]
-            # network out: gliders emitted toward the switch
-            for channel, mbps, origin, target in (
-                    ("net_out", raw["net_out"], (cx, cy), switch_c),
-                    ("net_in", raw["net_in"], switch_c, (cx, cy))):
-                key = (name, channel)
-                self.acc[key] = self.acc.get(key, 0.0) + \
-                    _field_net_events_per_s(mbps) * dt
-                while self.acc[key] >= 1.0:
-                    self.acc[key] -= 1.0
-                    dx, dy = target[0] - origin[0], target[1] - origin[1]
-                    dist = max(1.0, math.hypot(dx, dy))
-                    ux, uy = dx / dist, dy / dist
-                    start = 9 if channel == "net_out" else 4
-                    gx = int(origin[0] + ux * start + rng.randint(-2, 2))
-                    gy = int(origin[1] + uy * start + rng.randint(-2, 2))
-                    for ox, oy in _field_glider_cells(dx, dy):
-                        self._seed(gx + ox, gy + oy, name)
-            # fabric traffic (this node only, measured): tendril gliders
+                continue      # stale word: frozen metrics spawn nothing
+            raw = node["raw"]
+            self._spawn(name, "net_out", raw["net_out"],
+                        self.paths.get(("spoke", name, "out")),
+                        "out", "switch", dt)
+            self._spawn(name, "net_in", raw["net_in"],
+                        self.paths.get(("spoke", name, "in")),
+                        "in", name, dt)
             if raw.get("fabric_out"):
-                key = (name, "fabric_out")
-                self.acc[key] = self.acc.get(key, 0.0) + \
-                    _field_net_events_per_s(raw["fabric_out"]) * dt
-                while self.acc[key] >= 1.0:
-                    self.acc[key] -= 1.0
-                    dx, dy = hub_c[0] - cx, hub_c[1] - cy
-                    dist = max(1.0, math.hypot(dx, dy))
-                    gx = int(cx + dx / dist * 9 + rng.randint(-2, 2))
-                    gy = int(cy + dy / dist * 9 + rng.randint(-2, 2))
-                    for ox, oy in _field_glider_cells(dx, dy):
-                        self._seed(gx + ox, gy + oy, name)
-            # disk write: interior churn; disk read: outline shimmer
-            for channel, mb, pool in (
-                    ("disk_w", raw["disk_w"], self.interiors.get(name)),
-                    ("disk_r", raw["disk_r"], self.outlines.get(name))):
-                if not pool:
-                    continue
-                key = (name, channel)
-                self.acc[key] = self.acc.get(key, 0.0) + \
-                    _field_disk_events_per_s(mb) * dt * 3
-                while self.acc[key] >= 1.0:
-                    self.acc[key] -= 1.0
-                    x, y = pool[rng.randrange(len(pool))]
-                    # interior births land just outside core cells so the
-                    # churn is visible against the body, not hidden in it
-                    self._seed(x + rng.randint(-1, 1),
-                               y + rng.randint(-1, 1), name)
-            # load metabolism: loaded nodes seed oscillator sparks faster
-            load_ratio = (raw["load1"] or 0) / max(1, node["cores"] or 1)
-            if load_ratio > 0.10:
-                key = (name, "load")
-                self.acc[key] = self.acc.get(key, 0.0) + \
-                    min(1.5, load_ratio * 3) * dt
-                while self.acc[key] >= 1.0:
-                    self.acc[key] -= 1.0
-                    pool = self.outlines.get(name) or [(cx, cy)]
-                    x, y = pool[rng.randrange(len(pool))]
-                    self._seed(x, y, name)
+                self._spawn(name, "fabric_out", raw["fabric_out"],
+                            self.paths.get(("dac", name, "seeker7")),
+                            "out", "seeker7", dt, speed=_FIELD_DAC_SPEED)
+            if raw.get("fabric_in"):
+                self._spawn(name, "fabric_in", raw["fabric_in"],
+                            self.paths.get(("dac", "seeker7", name)),
+                            "in", name, dt, speed=_FIELD_DAC_SPEED)
+        self.signal = {}
+        for p in self.pulses:
+            for cell, _head in self._pulse_cells(p):
+                self.signal[cell] = p["owner"]
 
-    def step_life(self):
-        """B3/S23 on signal cells. Identity counts as neighbour mass but
-        never creates signal alone: a birth needs >=1 signal neighbour
-        (the anti-animation rule made mechanical)."""
-        counts = {}
-        for (x, y) in self.signal:
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dx or dy:
-                        counts[(x + dx, y + dy)] = \
-                            counts.get((x + dx, y + dy), 0) + 1
-        ident_counts = {}
-        for (x, y) in self.identity:
-            for dy in (-1, 0, 1):
-                for dx in (-1, 0, 1):
-                    if dx or dy:
-                        ident_counts[(x + dx, y + dy)] = \
-                            ident_counts.get((x + dx, y + dy), 0) + 1
-        new = {}
-        for pos, sig_n in counts.items():
-            total = sig_n + ident_counts.get(pos, 0)
-            if pos in self.identity:
-                continue
-            if not (0 <= pos[0] < self.w and 0 <= pos[1] < self.h):
-                continue
-            if pos in self.signal:
-                if total in (2, 3):
-                    new[pos] = self.signal[pos]
-            elif total == 3 and sig_n >= 1:
-                # owner: majority of signal neighbours
-                owners = [self.signal[(pos[0] + dx, pos[1] + dy)]
-                          for dy in (-1, 0, 1) for dx in (-1, 0, 1)
-                          if (pos[0] + dx, pos[1] + dy) in self.signal]
-                new[pos] = max(set(owners), key=owners.count) \
-                    if owners else "switch"
-        self.signal = new
+    def _pulse_cells(self, p):
+        """[(cell, is_head)] — the bolus trails behind its head."""
+        head = int(p["pos"])
+        out = []
+        for k in range(p["size"]):
+            i = head - k
+            if 0 <= i < len(p["path"]):
+                out.append((p["path"][i], k == 0))
+        return out
+
+    def pulse_cell_colours(self):
+        cells = {}
+        for p in self.pulses:
+            body = _FIELD_PULSE_OUT if p["family"] == "out" \
+                else _FIELD_PULSE_IN
+            head = _FIELD_PULSE_OUT_HEAD if p["family"] == "out" \
+                else _FIELD_PULSE_IN_HEAD
+            for cell, is_head in self._pulse_cells(p):
+                cells[cell] = head if is_head else body
+        return cells
 
     # ------------------------------------------------------------ rendering
     def node_colour(self, name, kind, now):
@@ -2984,7 +3029,12 @@ class _Field:
         return hue
 
     def render_grid(self, now, tags=True, self_name=None):
-        """Returns {(x,y): colour} cell map + tag list [(x,y,text,colour)]."""
+        """Returns {(x,y): colour} cell map + tag list [(x,y,text,colour)].
+
+        Every state layer here is a pure function of the current
+        snapshot (+ frame index for the documented viewpoint motions:
+        rim breathing and spark rotation). Pulses come from advance().
+        """
         cells = {}
         # membrane
         cx, cy, rx, ry = self.membrane
@@ -2993,31 +3043,35 @@ class _Field:
             x, y = int(cx + rx * math.cos(ang)), int(cy + ry * math.sin(ang))
             if 0 <= x < self.w and 0 <= y < self.h:
                 cells[(x, y)] = 238
-        # spokes node -> switch tooth row (port unmeasured in slice 1)
-        sx, sy = self.centres.get("switch", (self.w // 2, self.h // 2))
+        # spokes node -> switch tooth row, on the stored paths
         for name in self.nodes:
-            if name in ("switch", "seeker88"):
+            path = self.paths.get(("spoke", name, "out"))
+            if not path:
                 continue
-            x0, y0 = self.centres[name]
-            tooth_y = max(sy - 23, min(sy + 23, y0))
-            steps = max(abs(sx - x0), abs(tooth_y - y0), 1)
-            for i in range(0, steps + 1, 3):
-                x = int(x0 + (sx - x0) * i / steps)
-                y = int(y0 + (tooth_y - y0) * i / steps)
+            for i in range(0, len(path), 3):
+                x, y = path[i]
                 if (x, y) not in self.identity:
                     cells.setdefault((x, y), 236)
-        # DAC tendrils (measured links only)
-        for a, b, kind in self.links:
-            if a not in self.centres or b not in self.centres:
+        # DAC tendrils (measured links only), on the stored paths
+        for (a, b, _kind) in self.links:
+            path = self.paths.get(("dac", a, b))
+            if not path:
                 continue
-            x0, y0 = self.centres[a]
-            x1, y1 = self.centres[b]
-            steps = max(abs(x1 - x0), abs(y1 - y0), 1)
-            for i in range(0, steps + 1, 2):
-                x = int(x0 + (x1 - x0) * i / steps)
-                y = int(y0 + (y1 - y0) * i / steps)
+            for i in range(0, len(path), 2):
+                x, y = path[i]
                 if (x, y) not in self.identity:
                     cells[(x, y)] = 220
+        # state quotas: disk-write interior density, disk-read outline
+        # shimmer, load sparks — pure functions of the current bands
+        for name, node in self.nodes.items():
+            if name == "switch":
+                continue
+            bands = node["bands"]
+            hue = self.node_colour(name, "core", now)
+            pool = self.fill_pool.get(name) or []
+            lit = int(round(bands["disk_w"] / 7.0 * len(pool)))
+            for cell in pool[:lit]:
+                cells[cell] = hue
         # identity (hollow when stale past silent threshold)
         for (x, y), (name, kind) in self.identity.items():
             node = self.nodes[name]
@@ -3028,9 +3082,43 @@ class _Field:
                         (x, y - 1) in self.identity:
                     continue                      # hollow gap
             cells[(x, y)] = self.node_colour(name, kind, now)
-        # signal on top, brighter
-        for (x, y), owner in self.signal.items():
-            cells[(x, y)] = self.node_colour(owner, "signal", now)
+        # outline shimmer + load sparks ride the rim itself, over
+        # the identity colour (the rim IS identity cells, so this
+        # pass must follow the identity pass): the read quota
+        # recolours a prefix of the rim ranking, breathing through
+        # the load ramp; sparks take rim cells outside the prefix
+        for name, node in self.nodes.items():
+            if name == "switch":
+                continue
+            bands = node["bands"]
+            rim = self.rim_rank.get(name) or []
+            if not rim:
+                continue
+            shim = int(round(bands["disk_r"] / 7.0 * len(rim)))
+            load_band = bands["load"]
+            period = max(1, 8 - load_band)
+            for j, cell in enumerate(rim[:shim]):
+                if load_band:
+                    step = ((self.frame // period) + j) % 3
+                    cells[cell] = [159, 123, 51][step]
+                else:
+                    cells[cell] = 159
+            raw = node.get("raw") or {}
+            load_ratio = (raw.get("load1") or 0) / max(1, node["cores"] or 1)
+            sparks = int(round(min(1.0, load_ratio) * len(rim)))
+            if sparks:
+                rot = self.frame % len(rim)
+                rotated = rim[rot:] + rim[:rot]
+                shim_cells = set(rim[:shim])
+                for cell in rotated[:sparks]:
+                    if cell not in shim_cells:
+                        cells[cell] = 222
+        # arrival receipts, then pulses on top
+        for cell, (col, _ttl) in self.flares.items():
+            if cell not in self.identity:
+                cells[cell] = col
+        for cell, col in self.pulse_cell_colours().items():
+            cells[cell] = col
         tag_list = []
         if tags:
             for name, (x, y) in self.centres.items():
@@ -3040,6 +3128,8 @@ class _Field:
                 tag_list.append((x - len(label) // 2, y + 8, label,
                                  255 if name == self_name else 250))
         return cells, tag_list
+
+
 
 
 def _field_cells_to_rows(cells, tags, width, height):
@@ -3073,10 +3163,12 @@ def _field_cells_to_rows(cells, tags, width, height):
 def _field_overlay_lines(nodes, links, self_name):
     lines = ["L — raw numbers + key (slice 1 sources labelled)",
              "bands: net 12 doubling from 1mbps; events/s = "
-             "0.2+(log2(mbps)-1)*0.331 clamp[0.2,3.5]; band0 = no births",
-             "disk 8 doubling from 0.5MB/s; write=interior churn, "
-             "read=outline shimmer; load=metabolism; age>30s warms, "
-             "300s steady red/hollow",
+             "0.2+(log2(mbps)-1)*0.331 clamp[0.2,3.5]; band0 = silence",
+             "pulses ride the drawn links: amber = out of the node, "
+             "cyan = into it; arrival flares the rim, then dies",
+             "disk 8 doubling from 0.5MB/s; write=interior density "
+             "quota, read=outline shimmer quota; load=rim breathing "
+             "+ sparks; age>30s warms, 300s steady red/hollow",
              "_field_morphology: class=body plan (switch comb / compute colony / "
              "gpu-host two-hearted / host), vendor=surface hue, "
              "hash=individual; satellites=threads/2",
@@ -3262,8 +3354,7 @@ class _FieldView:
 
     def step(self, dt):
         if self.field is not None:
-            self.field.seed_from_bands(dt)
-            self.field.step_life()
+            self.field.advance(dt)
 
     # -- drawing ------------------------------------------------------
 
