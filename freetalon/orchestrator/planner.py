@@ -11192,6 +11192,38 @@ def _suite_segment_suite_name(segment: str) -> str | None:
     return None
 
 
+def _suite_segment_pattern(segment: str) -> str | None:
+    """The -p/--pattern selection a unittest discovery segment carries.
+
+    Run 224 scope-loss fix (2026-12-28): a scoped discovery
+    (``discover -s tests -p 'test_notes*.py'``) relocated onto a
+    tests_pass criterion must keep its pattern, or the criterion
+    re-runs the whole suite. Returns None when the segment names
+    no pattern (a genuinely unscoped run).
+    """
+    try:
+        tokens = shlex.split(segment)
+    except ValueError:
+        return None
+    for position, token in enumerate(tokens):
+        if (
+            token == "unittest"
+            and position >= 1
+            and tokens[position - 1] == "-m"
+        ):
+            args = tokens[position + 1:]
+            for index, arg in enumerate(args):
+                if arg in ("-p", "--pattern"):
+                    if index + 1 < len(args):
+                        return args[index + 1]
+                elif arg.startswith("--pattern="):
+                    return arg.split("=", 1)[1] or None
+                elif arg.startswith("-p") and len(arg) > 2:
+                    return arg[2:]
+            return None
+    return None
+
+
 def _relocate_full_suite_commands(
     nodes: list[PlanNode],
 ) -> list[dict[str, Any]]:
@@ -11265,6 +11297,7 @@ def _relocate_full_suite_commands(
         suite = _suite_segment_suite_name(segments[suite_index])
         if suite is None:
             continue
+        pattern = _suite_segment_pattern(segments[suite_index])
         kept = [
             (index, segment)
             for index, segment in enumerate(segments)
@@ -11281,24 +11314,37 @@ def _relocate_full_suite_commands(
         inputs[command_key] = remaining
         inputs[SUITE_RELOCATED_INPUT_KEY] = suite
         criteria = list(node.criteria or [])
-        if not any(
-            isinstance(criterion, dict)
-            and criterion.get("type") == CRITERION_TESTS_PASS
-            and criterion.get("suite") == suite
-            for criterion in criteria
-        ):
-            criteria.append(
-                {"type": CRITERION_TESTS_PASS, "suite": suite}
-            )
-            node.criteria = criteria
-        relocations.append(
-            {
-                "node": node.id,
-                "from_command": command,
-                "suite": suite,
-                "remaining_command": remaining,
-            }
+        existing = next(
+            (
+                criterion
+                for criterion in criteria
+                if isinstance(criterion, dict)
+                and criterion.get("type") == CRITERION_TESTS_PASS
+                and criterion.get("suite") == suite
+            ),
+            None,
         )
+        if existing is None:
+            criterion: dict[str, Any] = {
+                "type": CRITERION_TESTS_PASS,
+                "suite": suite,
+            }
+            if pattern:
+                criterion["pattern"] = pattern
+            criteria.append(criterion)
+            node.criteria = criteria
+        elif pattern and not existing.get("pattern"):
+            existing["pattern"] = pattern
+            node.criteria = criteria
+        record: dict[str, Any] = {
+            "node": node.id,
+            "from_command": command,
+            "suite": suite,
+            "remaining_command": remaining,
+        }
+        if pattern:
+            record["pattern"] = pattern
+        relocations.append(record)
     return relocations
 
 

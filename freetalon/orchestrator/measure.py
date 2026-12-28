@@ -439,6 +439,9 @@ def _eval_tests_pass(
         )
     if suite.is_dir():
         cmd = [sys.executable, "-m", "unittest", "discover", "-s", str(suite)]
+        pattern = criterion.get("pattern")
+        if isinstance(pattern, str) and pattern:
+            cmd += ["-p", pattern]
     else:
         cmd = [
             sys.executable,
