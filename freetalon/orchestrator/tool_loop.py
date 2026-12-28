@@ -46,6 +46,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .intake import (
+    LLMBackendError,
     LLMSettings,
     LLMTimeoutError,
     _normalize_base_url,
@@ -307,6 +308,31 @@ RESTRICTED_TOOL_DEFINITIONS: list[dict[str, Any]] = [
 
 @dataclass
 class ToolLoopConfig:
+    @classmethod
+    def for_num_ctx(cls, num_ctx: int) -> "ToolLoopConfig":
+        """Config sized for a window larger than the Ollama default.
+
+        QUEUE V leg-2 (pool profile): the defaults are sized to the
+        24,576 window (request ceiling 4,576 under num_ctx, compact
+        trigger 4,000 under the ceiling, compact target 4,000 under
+        the trigger). A larger window -- e.g. the pool's 131,072 --
+        keeps the same margins instead of inheriting the 24,576
+        ceilings, which would price the small window, not the pool's.
+        A num_ctx at or below the default returns the defaults
+        unchanged.
+        """
+        if num_ctx <= NUM_CTX:
+            return cls(num_ctx=num_ctx)
+        max_request = num_ctx - (NUM_CTX - MAX_REQUEST_TOKENS)
+        compact_at = max_request - (MAX_REQUEST_TOKENS - COMPACT_AT_TOKENS)
+        compact_to = compact_at - (COMPACT_AT_TOKENS - COMPACT_TO_TOKENS)
+        return cls(
+            num_ctx=num_ctx,
+            max_request_tokens=max_request,
+            compact_at_tokens=compact_at,
+            compact_to_tokens=compact_to,
+        )
+
     max_turns: int = MAX_TURNS
     wall_seconds: float = WALL_SECONDS
     max_request_tokens: int = MAX_REQUEST_TOKENS
@@ -3263,15 +3289,30 @@ class ToolLoopRunner:
     ) -> None:
         self.worktree = Path(worktree).resolve()
         self.goal = goal
-        self.config = config or ToolLoopConfig()
         base = settings or LLMSettings.from_env()
+        if config is not None:
+            self.config = config
+        elif base.num_ctx:
+            # Context plumbing (QUEUE V leg-2): a settings/env
+            # num_ctx above the default (FREETALON_LLM_NUM_CTX on a
+            # pool profile) sizes the request/compact ceilings to
+            # that window; an explicit config always wins, and the
+            # no-num_ctx path keeps the defaults exactly as before.
+            self.config = ToolLoopConfig.for_num_ctx(base.num_ctx)
+        else:
+            self.config = ToolLoopConfig()
         self.settings = replace(
             base,
             num_ctx=self.config.num_ctx,
             num_predict=self.config.num_predict,
             format_mode="unconstrained",
         )
-        self.chat_fn = chat_fn or self._ollama_chat
+        if chat_fn is not None:
+            self.chat_fn = chat_fn
+        elif self.settings.backend == "openai_compatible":
+            self.chat_fn = self._openai_chat
+        else:
+            self.chat_fn = self._ollama_chat
         self.trace_path = Path(trace_path) if trace_path else None
         self.audit_logger = audit_logger
 
@@ -3602,6 +3643,155 @@ class ToolLoopRunner:
         message = response.get("message")
         if not isinstance(message, dict):
             raise RuntimeError("Ollama response did not include a message object.")
+        return message
+
+    # -- OpenAI-compatible transport (QUEUE V leg-2) ------------------
+    # Prior art: intake._call_openai_compatible. Reused: the
+    # _normalize_base_url + _post_chat_json helpers, the Bearer
+    # api_key header pattern, and _record_transport_metadata (fed a
+    # translated dict, below). NOT reused: _call_openai_compatible
+    # itself -- it takes (system, user) string prompts and returns
+    # content text, raising on empty content; a tool-loop turn is a
+    # full message list whose valid answer is often empty content
+    # plus tool_calls, and its base is assumed to already end in /v1
+    # (the pool base, http://127.0.0.1:8081, does not).
+
+    @staticmethod
+    def _openai_chat_url(base_url: str) -> str:
+        base = _normalize_base_url(base_url)
+        if base.endswith("/v1"):
+            return f"{base}/chat/completions"
+        return f"{base}/v1/chat/completions"
+
+    @staticmethod
+    def _openai_messages(messages):
+        """Translate loop messages to the OpenAI wire shape.
+
+        Loop assistant turns carry tool_calls in the Ollama shape
+        ({function:{name, arguments}}) and loop tool results are
+        {role: tool, tool_name, content} with no call id. On the
+        wire: arguments become a JSON string, each call gains
+        type=function and keeps its id, and a tool result takes the
+        id of the earliest unmatched preceding call of the same
+        name as its tool_call_id.
+        """
+        sent = []
+        pending: dict[str, list[str]] = {}
+        for message in messages:
+            role = message.get("role")
+            if role == "assistant" and message.get("tool_calls"):
+                calls = []
+                for call in message["tool_calls"]:
+                    fn = call.get("function") or {}
+                    args = fn.get("arguments")
+                    if not isinstance(args, str):
+                        args = json.dumps(args or {})
+                    wire_call = {
+                        "type": "function",
+                        "function": {"name": fn.get("name", ""), "arguments": args},
+                    }
+                    if call.get("id"):
+                        wire_call["id"] = call["id"]
+                        pending.setdefault(str(fn.get("name", "")), []).append(
+                            str(call["id"])
+                        )
+                    calls.append(wire_call)
+                sent.append(
+                    {
+                        "role": "assistant",
+                        "content": message.get("content") or "",
+                        "tool_calls": calls,
+                    }
+                )
+            elif role == "tool":
+                wire = {"role": "tool", "content": message.get("content") or ""}
+                ids = pending.get(str(message.get("tool_name", "")), [])
+                if ids:
+                    wire["tool_call_id"] = ids.pop(0)
+                sent.append(wire)
+            else:
+                sent.append(
+                    {"role": role, "content": message.get("content") or ""}
+                )
+        return sent
+
+    def _openai_chat(self, messages, tools, settings) -> dict[str, Any]:
+        # preflight_model_fit is skipped DELIBERATELY here: it is an
+        # Ollama-shaped probe (/api/ps + /api/tags via model_fit.py)
+        # and already returns None for non-Ollama backends; the pool
+        # implements neither endpoint. No preflight state is faked --
+        # self._preflight_done is simply never consulted on this path.
+        headers: dict[str, str] = {}
+        if settings.api_key:
+            headers["Authorization"] = "Bearer " + settings.api_key
+        payload: dict[str, Any] = {
+            "model": settings.model,
+            "temperature": settings.temperature,
+            "max_tokens": settings.num_predict or NUM_PREDICT,
+            "messages": self._openai_messages(messages),
+            "tools": tools,
+        }
+        response = _post_chat_json(
+            self._openai_chat_url(settings.base_url),
+            payload,
+            timeout_seconds=settings.timeout_seconds,
+            headers=headers,
+        )
+        choices = response.get("choices")
+        if not isinstance(choices, list) or not choices:
+            raise LLMBackendError(
+                "OpenAI-compatible response did not include choices."
+            )
+        choice = choices[0] if isinstance(choices[0], dict) else {}
+        raw_message = choice.get("message")
+        if not isinstance(raw_message, dict):
+            raise LLMBackendError(
+                "OpenAI-compatible response did not include "
+                "choices[0].message."
+            )
+        # Transport metadata in the keys the loop calibrates from:
+        # usage.prompt_tokens -> prompt_eval_count,
+        # usage.completion_tokens -> eval_count, finish_reason ->
+        # done_reason (verbatim: "length" keeps the truncation
+        # recovery meaning; "tool_calls"/"stop" are recorded as-is).
+        usage = response.get("usage") or {}
+        _record_transport_metadata(
+            {
+                "done_reason": choice.get("finish_reason"),
+                "eval_count": usage.get("completion_tokens"),
+                "prompt_eval_count": usage.get("prompt_tokens"),
+            }
+        )
+        metadata = last_transport_metadata()
+        self._last_done_reason = metadata.get("done_reason")
+        actual = metadata.get("prompt_eval_count")
+        if isinstance(actual, int):
+            self._calibrate_token_estimate(
+                actual, estimate_tokens(messages, tools)
+            )
+        # Map back to the loop's message dict: content plus
+        # tool_calls in the {function:{name, arguments}} shape the
+        # loop consumes; arguments stay the JSON string the server
+        # sent (_parse_tool_arguments already tolerates strings),
+        # and the call id is preserved for the next request's
+        # tool_call_id matching.
+        message: dict[str, Any] = {"content": raw_message.get("content") or ""}
+        tool_calls = []
+        for call in raw_message.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            fn = call.get("function") or {}
+            mapped: dict[str, Any] = {
+                "function": {
+                    "name": fn.get("name", ""),
+                    "arguments": fn.get("arguments"),
+                }
+            }
+            if call.get("id"):
+                mapped["id"] = call["id"]
+            tool_calls.append(mapped)
+        if tool_calls:
+            message["tool_calls"] = tool_calls
         return message
 
     def _calibrate_token_estimate(
