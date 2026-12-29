@@ -302,6 +302,162 @@ def offer_projection(spec: Any) -> dict[str, Any] | None:
     }
 
 
+#: Admission (QUEUE V Slice A slice 3, brief sections 3.2/3.4/3.6).
+#: The runner is the admission authority: it owns the node's budget
+#: and admits by declared accounting plus temperature, never by live
+#: load. These pure functions are the arithmetic; the standalone
+#: runner implements them inline (it cannot import this package) and
+#: the tests pin them here, the spare_yield_due precedent.
+
+#: A node whose temperature cannot be read packs cautiously: its
+#: effective slots are capped here and the condition is flagged in
+#: telemetry -- neither fail-open at full packing nor silently
+#: sidelined (brief section 3.2, rule 3).
+UNKNOWN_TEMP_SLOT_CAP = 2
+
+#: Temperature hysteresis: once admission pauses at the ceiling it
+#: resumes only at ceiling minus this many degrees, so a node
+#: hovering at the ceiling does not flap jobs on and off.
+TEMP_HYSTERESIS_C = 5.0
+
+#: How long the oldest exclusive offer must wait before the node
+#: drains for it (brief section 3.4): past this, smaller jobs stop
+#: being admitted until the exclusive job runs.
+DRAIN_THRESHOLD_S = 120.0
+
+
+def _valid_slots(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value >= 1:
+        return value
+    return None
+
+
+def effective_slots(slots_total: Any, temp_c: float | None) -> int:
+    """The slot budget admission may actually spend right now.
+
+    Full ``slots_total`` when the temperature is known; capped at
+    UNKNOWN_TEMP_SLOT_CAP when it is not. A malformed total falls
+    back to the serial runner's 1 -- a budget must never be invented
+    upward.
+    """
+    slots = _valid_slots(slots_total) or 1
+    if temp_c is None:
+        return min(slots, UNKNOWN_TEMP_SLOT_CAP)
+    return slots
+
+
+def temp_pause_update(
+    temp_c: float | None,
+    temp_ceiling_c: float | None,
+    paused: bool,
+) -> bool:
+    """Advance the temperature pause state by one reading.
+
+    Not paused and temp at/above the ceiling pauses; paused and temp
+    at/below ceiling - TEMP_HYSTERESIS_C resumes. An unknown temp or
+    ceiling keeps the current state: the unknown-temp slot cap is
+    the guard there, not a pause nobody can clear.
+    """
+    if temp_c is None or temp_ceiling_c is None:
+        return paused
+    if paused:
+        return temp_c > temp_ceiling_c - TEMP_HYSTERESIS_C
+    return temp_c >= temp_ceiling_c
+
+
+def resolve_offer_resources(
+    offer: dict[str, Any],
+    slots_total: Any,
+) -> tuple[int, int, bool]:
+    """Resolve one offer to (cpu_slots, mem_mib, exclusive).
+
+    Undeclared cpu_slots means exclusive (brief section 3.1): the
+    job consumes the node's whole slot budget, resolved here at
+    admission. Undeclared or invalid mem_mib accounts as 0 -- the
+    live MemAvailable floor in admission_fits is the backstop for
+    jobs that under-declare, and slice 5 probes enforcement.
+    """
+    total = _valid_slots(slots_total) or 1
+    cpu = _valid_slots(offer.get("cpu_slots"))
+    exclusive = cpu is None or cpu >= total
+    if cpu is None:
+        cpu = total
+    mem = offer.get("mem_mib")
+    if not isinstance(mem, int) or isinstance(mem, bool) or mem < 0:
+        mem = 0
+    return cpu, mem, exclusive
+
+
+def admission_fits(
+    running: list[tuple[int, int]],
+    offer: dict[str, Any],
+    *,
+    slots_total: Any,
+    ram_mib: float | None,
+    reserved_mem_mib: float | None,
+    mem_available_mib: float | None,
+    temp_c: float | None,
+    temp_ceiling_c: float | None,
+    temp_paused: bool,
+) -> tuple[bool, str | None, bool]:
+    """Decide one candidate against the node's current budget.
+
+    ``running`` is the (cpu_slots, mem_mib) of jobs already admitted.
+    Returns (fits, reason, temp_paused): reason names the dimension
+    that refused ("temp", "slots", "memory", "memory-floor") or is
+    None when the job fits; temp_paused is the pause state after
+    this reading, which the caller keeps for hysteresis. Checks run
+    in brief order: temperature (a hot node admits nothing, not even
+    "for progress"), slots by declared sum against the effective
+    budget, declared memory sum against ram minus reserve, and the
+    live MemAvailable floor as a veto on the candidate alone.
+    """
+    paused = temp_pause_update(temp_c, temp_ceiling_c, temp_paused)
+    if paused:
+        return False, "temp", paused
+    cpu, mem, _exclusive = resolve_offer_resources(offer, slots_total)
+    budget = effective_slots(slots_total, temp_c)
+    if sum(c for c, _m in running) + cpu > budget:
+        return False, "slots", paused
+    reserve = reserved_mem_mib or 0
+    if ram_mib:
+        if sum(m for _c, m in running) + mem > ram_mib - reserve:
+            return False, "memory", paused
+    if mem > 0 and mem_available_mib is not None:
+        if mem > mem_available_mib - reserve:
+            return False, "memory-floor", paused
+    return True, None, paused
+
+
+def drain_due(
+    offers: list[dict[str, Any]],
+    now: float,
+    *,
+    slots_total: Any,
+    threshold_s: float = DRAIN_THRESHOLD_S,
+) -> bool:
+    """True when the node must drain for its oldest offer.
+
+    Only the oldest pending offer can trigger a drain, and only if
+    it is exclusive and has waited at least ``threshold_s``: while
+    draining, the runner admits no smaller job, so running work
+    finishes, slots free, and the exclusive job runs instead of
+    starving under a trickle of small declared jobs (brief 3.4).
+    """
+    if not offers:
+        return False
+    oldest = offers[0]
+    _cpu, _mem, exclusive = resolve_offer_resources(oldest, slots_total)
+    if not exclusive:
+        return False
+    submitted_at = oldest.get("submitted_at")
+    if not isinstance(submitted_at, (int, float)) \
+            or isinstance(submitted_at, bool):
+        return False
+    return now - submitted_at >= threshold_s
+
+
 class FleetJobsError(RuntimeError):
     """Raised when the channel contract cannot be honoured."""
 
