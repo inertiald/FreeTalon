@@ -644,6 +644,199 @@ def memory_scope_failure(
     }
 
 
+#: Claim lease + fencing (QUEUE V Slice A slice 6, brief sections
+#: 2.3/2.4/3.5). A claim is a lease, not a possession: claimed.json
+#: carries ``attempt`` (starts at 1) and ``lease_expires_at``; the
+#: runner heartbeats to extend the lease; the dispatcher/CLI sweeper
+#: returns an expired retryable job to pending and marks an expired
+#: non-retryable (or attempt-exhausted) job ``lost`` -- at lease
+#: expiry, not at the old timeout+600 silence rule, which stranded
+#: claims forever when the server had processed a claim the runner
+#: never saw complete (slice-3 live test: 3 RemoteDisconnected, one
+#: job stranded in claimed/). Attempt fencing closes the other
+#: half: a result posted for a superseded attempt is rejected BY
+#: NAME, because a partitioned-but-alive runner's late result must
+#: not overwrite its replacement's run. The standalone server,
+#: runner, and operator CLI implement these rules inline (they
+#: cannot import this package); the tests pin them here.
+LEASE_DURATION_S = 180.0
+
+#: A retryable job is claimed at most this many times; the lease
+#: expiry of the last attempt marks it lost, by name.
+MAX_ATTEMPTS = 3
+
+
+def spec_retryable(spec: Any) -> bool:
+    """True when the job's spec declares itself retryable.
+
+    Retryability is the job's own declaration (placement.retryable,
+    slice 2 vocabulary); absent or mistyped is False -- a job that
+    did not declare itself safe to rerun is never rerun by the
+    channel (brief section 2.3: our argv jobs are not generally
+    idempotent, so HTCondor's rerun-on-vacate does not transfer).
+    """
+    if not isinstance(spec, dict):
+        return False
+    placement = spec.get("placement") or {}
+    if not isinstance(placement, dict):
+        return False
+    return placement.get("retryable") is True
+
+
+def _valid_attempt(value: Any) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool) \
+            and value >= 1:
+        return value
+    return None
+
+
+def _valid_ts(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def claim_record(
+    node: str,
+    now: float,
+    attempt: int = 1,
+    lease_s: float = LEASE_DURATION_S,
+) -> dict[str, Any]:
+    """The claimed.json a fresh claim writes (server mirror).
+
+    ``attempt`` is the claim's fencing token: it starts at 1 and
+    increments on every lease-expiry requeue, and result posts must
+    carry it. ``lease_expires_at`` is on the SERVER's clock (the
+    claim is written server-side; fleet node clocks are unsynced
+    and no lease arithmetic may read them).
+    """
+    return {
+        "node": node,
+        "claimed_at": float(now),
+        "attempt": _valid_attempt(attempt) or 1,
+        "lease_expires_at": float(now) + float(lease_s),
+    }
+
+
+def lease_deadline(claimed_info: Any) -> float | None:
+    """When the claim in ``claimed_info`` expires, or None.
+
+    The stamped ``lease_expires_at`` wins. A legacy record without
+    one (claimed before slice 6) falls back to claimed_at +
+    LEASE_DURATION_S: pre-lease claims get one lease's grace from
+    their claim, not the old timeout+600 silence. A record with
+    neither timestamp has no deadline a sweeper may act on.
+    """
+    if not isinstance(claimed_info, dict):
+        return None
+    expires = _valid_ts(claimed_info.get("lease_expires_at"))
+    if expires is not None:
+        return expires
+    claimed_at = _valid_ts(claimed_info.get("claimed_at"))
+    if claimed_at is not None:
+        return claimed_at + LEASE_DURATION_S
+    return None
+
+
+def lease_expired(claimed_info: Any, now: float) -> bool:
+    """True when the claim's lease deadline has passed by ``now``."""
+    deadline = lease_deadline(claimed_info)
+    return deadline is not None and now > deadline
+
+
+def heartbeat_extension(
+    claimed_info: Any,
+    now: float,
+    lease_s: float = LEASE_DURATION_S,
+) -> dict[str, Any] | None:
+    """claimed.json after a heartbeat at ``now``, or None.
+
+    A heartbeat extends the lease to now + lease_s and preserves
+    every other field (node, claimed_at, attempt). A record that is
+    not a dict has no lease to extend.
+    """
+    if not isinstance(claimed_info, dict):
+        return None
+    updated = dict(claimed_info)
+    updated["lease_expires_at"] = float(now) + float(lease_s)
+    return updated
+
+
+def sweep_decision(
+    spec: Any,
+    claimed_info: Any,
+    now: float,
+) -> dict[str, Any]:
+    """What the sweeper does with one claimed job at ``now``.
+
+    Returns {action, attempt, next_attempt, reason}: ``none`` while
+    the lease lives; ``requeue`` when the lease expired, the job
+    declared itself retryable, and attempts remain (the job returns
+    to pending and its next claim is attempt+1); ``lost`` when the
+    lease expired and the job is not retryable, or its attempts are
+    exhausted at MAX_ATTEMPTS. The reason names the cause so a lost
+    job is a named loss, never a silent hole.
+    """
+    attempt = _valid_attempt(
+        (claimed_info or {}).get("attempt")
+        if isinstance(claimed_info, dict) else None) or 1
+    if not lease_expired(claimed_info, now):
+        return {"action": "none", "attempt": attempt,
+                "next_attempt": attempt, "reason": "lease live"}
+    if spec_retryable(spec) and attempt < MAX_ATTEMPTS:
+        return {"action": "requeue", "attempt": attempt,
+                "next_attempt": attempt + 1,
+                "reason": "lease expired; retryable job requeued"}
+    if spec_retryable(spec):
+        reason = ("lease expired; attempts exhausted "
+                  f"({attempt}/{MAX_ATTEMPTS})")
+    else:
+        reason = "lease expired; job not retryable"
+    return {"action": "lost", "attempt": attempt,
+            "next_attempt": attempt, "reason": reason}
+
+
+def stale_attempt_error(
+    job_id: Any,
+    claimed_attempt: Any,
+    posted_attempt: Any,
+) -> str:
+    """The by-name rejection of a superseded attempt's result post.
+
+    Names the job and both attempts: a fencing rejection the caller
+    can act on (its claim was requeued and reclaimed) rather than a
+    bare refusal.
+    """
+    return (f"STALE-ATTEMPT job={job_id} attempt={posted_attempt} "
+            f"superseded by attempt={_valid_attempt(claimed_attempt) or 1}")
+
+
+def attempt_accepted(
+    claimed_attempt: Any,
+    posted_attempt: Any,
+) -> tuple[bool, str | None]:
+    """Fence one result post: (accepted, rejection-or-None).
+
+    The claimed attempt is the only attempt whose result may land.
+    A post carrying a different attempt is rejected with
+    stale_attempt_error's by-name message (the caller supplies the
+    job id via that function; here the pair is returned so the
+    server mirror can format it). A post carrying NO attempt (a
+    pre-slice-6 runner, mid-rollout) is accepted: fencing binds
+    attempts that declare themselves, and a rollout must not strand
+    results from runners that have not restarted yet. An invalid
+    claimed attempt reads as attempt 1 (the first claim).
+    """
+    claimed = _valid_attempt(claimed_attempt) or 1
+    if posted_attempt is None:
+        return True, None
+    posted = _valid_attempt(posted_attempt)
+    if posted is not None and posted == claimed:
+        return True, None
+    return False, (f"attempt={posted_attempt} "
+                   f"superseded by attempt={claimed}")
+
+
 class FleetJobsError(RuntimeError):
     """Raised when the channel contract cannot be honoured."""
 
@@ -854,6 +1047,80 @@ class FleetJobsDispatcher:
         offers.sort(key=lambda o: (o["submitted_at"] or 0, o["job_id"]))
         return offers
 
+    # -- lease sweep (slice 6) ----------------------------------------
+    def sweep_one(self, job_id: str, now: float | None = None) -> dict[str, Any]:
+        """Apply the lease sweep to one claimed job; return the action.
+
+        An expired retryable claim returns to pending: the directory
+        move claimed->pending is the same atomic rename the claim
+        itself uses, claimed.json is replaced by lease.json carrying
+        the expired attempt (the next claim increments it), and a
+        partitioned-but-alive runner's late result is fenced by that
+        attempt. An expired non-retryable / attempt-exhausted claim
+        moves to done with a lost.json naming the reason -- lost at
+        lease expiry, not at timeout+600. A live lease is untouched.
+        """
+        if now is None:
+            now = time.time()
+        claimed = self.claimed_dir / job_id
+        if not claimed.is_dir():
+            return {"job_id": job_id, "action": "none",
+                    "reason": "not claimed"}
+        spec = _load_json(claimed / "spec.json", None)
+        info = _load_json(claimed / "claimed.json", {})
+        decision = sweep_decision(spec, info, now)
+        if decision["action"] == "none":
+            return {"job_id": job_id, **decision}
+        if decision["action"] == "requeue":
+            _save_json(claimed / "lease.json", {
+                "attempt": decision["attempt"],
+                "requeued_at": now,
+                "reason": decision["reason"],
+            })
+            try:
+                (claimed / "claimed.json").unlink()
+            except OSError:
+                pass
+            self.pending_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                os.rename(claimed, self.pending_dir / job_id)
+            except OSError:
+                # A result landed concurrently (server moved the job
+                # to done): the claim resolved itself, no sweep.
+                return {"job_id": job_id, "action": "none",
+                        "attempt": decision["attempt"],
+                        "next_attempt": decision["next_attempt"],
+                        "reason": "claim resolved during sweep"}
+            return {"job_id": job_id, **decision}
+        _save_json(claimed / "lost.json", {
+            "job_id": job_id,
+            "attempt": decision["attempt"],
+            "reason": decision["reason"],
+            "lost_at": now,
+        })
+        self.done_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(claimed, self.done_dir / job_id)
+        except OSError:
+            return {"job_id": job_id, "action": "none",
+                    "attempt": decision["attempt"],
+                    "next_attempt": decision["next_attempt"],
+                    "reason": "claim resolved during sweep"}
+        return {"job_id": job_id, **decision}
+
+    def sweep_expired(self, now: float | None = None) -> list[dict[str, Any]]:
+        """Sweep every claimed job; return the non-``none`` actions."""
+        if now is None:
+            now = time.time()
+        actions = []
+        if self.claimed_dir.is_dir():
+            for entry in sorted(self.claimed_dir.iterdir()):
+                if entry.is_dir():
+                    action = self.sweep_one(entry.name, now)
+                    if action["action"] != "none":
+                        actions.append(action)
+        return actions
+
     # -- state / wait --------------------------------------------------
     def run_jobs(self, run_id: str) -> list[dict[str, Any]] | None:
         manifest = _load_json(self.runs_dir / f"{run_id}.json", None)
@@ -886,12 +1153,39 @@ class FleetJobsDispatcher:
             return "done", result
         claimed = self.claimed_dir / job_id
         if claimed.is_dir():
+            # Slice 6: reading state IS the sweep -- an expired lease
+            # is acted on here (requeue or lost), never just aged.
+            swept = self.sweep_one(job_id)
+            if swept["action"] == "requeue":
+                return "pending", {
+                    "attempt": swept["next_attempt"],
+                    "requeued_from_attempt": swept["attempt"],
+                    "reason": swept["reason"]}
+            if swept["action"] == "lost":
+                return "lost", {
+                    "attempt": swept["attempt"],
+                    "reason": swept["reason"]}
             info = _load_json(claimed / "claimed.json", {})
             age = time.time() - info.get("claimed_at", time.time())
-            return "claimed", {"claimed_age_s": round(age)}
+            return "claimed", {
+                "claimed_age_s": round(age),
+                "attempt": _valid_attempt(info.get("attempt")) or 1,
+                "lease_expires_at": lease_deadline(info),
+            }
         if (self.pending_dir / job_id).is_dir():
+            lease = _load_json(
+                self.pending_dir / job_id / "lease.json", None)
+            if isinstance(lease, dict) \
+                    and _valid_attempt(lease.get("attempt")):
+                return "pending", {
+                    "attempt": (lease["attempt"] or 0) + 1,
+                    "requeued_from_attempt": lease["attempt"],
+                    "reason": lease.get("reason")}
             return "pending", {}
         if (self.done_dir / job_id).is_dir():
+            lost = _load_json(self.done_dir / job_id / "lost.json", None)
+            if isinstance(lost, dict) and lost.get("reason"):
+                return "lost", lost
             return "done-noresult", {}
         return "missing", {}
 
@@ -914,6 +1208,11 @@ class FleetJobsDispatcher:
         A job claimed longer than ``lost_after_s`` (default: its own
         timeout + 600s grace) with no result is declared lost — a
         dead node surfaces as a named loss, never a silent hole.
+        Since slice 6 the lease sweep inside job_state acts first:
+        an expired lease requeues a retryable job (wait keeps
+        waiting for its next attempt) and marks a non-retryable one
+        lost at expiry, so the grace rule remains only as a backstop
+        for claims whose lease record is unreadable.
         With a ``server_alive`` probe configured, zero results plus a
         dead server after ``dead_after_s`` returns early with
         ``infra_dead`` set: the channel, not the workload, is broken.
@@ -934,6 +1233,11 @@ class FleetJobsDispatcher:
                     states[job_id] = "lost"
                     continue
                 state, detail = self.job_state(job)
+                if state == "lost":
+                    # Declared by the lease sweep inside job_state
+                    # (slice 6): record it in the manifest's lost
+                    # list exactly like a grace-rule loss.
+                    lost.add(job_id)
                 if state == "claimed":
                     grace = lost_after_s
                     if grace is None:
