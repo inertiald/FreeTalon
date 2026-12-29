@@ -637,6 +637,196 @@ def resolve_offer_resources(
     return cpu, mem, exclusive
 
 
+#: Placement scoring (QUEUE V Slice C slice C1). Telemetry fresher
+#: than this (seconds) may contribute a score component; older
+#: records contribute nothing -- the pair is scored on census
+#: fields alone. Same freshness rule merge_live_telemetry applies
+#: to load1 in the claw.
+PLACEMENT_TELEMETRY_MAX_AGE_S = 90.0
+
+#: Default spare ceiling for placement_score when the offer does
+#: not declare one (the claw's DEFAULT_SPARE_MAX_LOAD_PER_CORE).
+DEFAULT_SPARE_MAX_LOAD_PER_CORE = 0.5
+
+
+def placement_score(
+    offer: dict[str, Any],
+    node: str,
+    census_entry: dict[str, Any] | None,
+    telemetry_entry: dict[str, Any] | None,
+    now: float,
+) -> tuple[bool, str | None, tuple | None]:
+    """Score one (job, node) pair: the shared Slice C contract.
+
+    Returns (feasible, rejection, score). Feasibility is the landed
+    rule set, each refusal named exactly as choose_node has always
+    named it: policy allowing the class, node not draining, the
+    spare gate on fresh telemetry, declared fit (cpu_slots vs free
+    slots, mem_mib vs usable memory); a fresh temperature at/above
+    the census ceiling is infeasible, never merely a bad score.
+
+    A feasible pair's score is the deterministic tuple, compared
+    lexicographically: (temp_band, best_fit_slots, load_per_core,
+    mem_avail_pct desc, name). temp_band: 0 comfortable (headroom
+    >= 10 C), 1 warm, 2 unknown temperature (eligible only under
+    the unknown-temp slot cap; never preferred over known-temp).
+    best_fit_slots is free slots after placing (undeclared
+    cpu_slots = exclusive, per resolve_offer_resources).
+    load_per_core is fresh load1 / cores, else census load, else
+    inf (last-but-finite). The memory component is negated live
+    mem_avail_pct (tuple stays ascending); no fresh figure sorts
+    below any node with one. Stale telemetry (>90 s) contributes
+    no component at all.
+    """
+    if not isinstance(offer, dict):
+        offer = {}
+    placement = offer.get("placement")
+    if not isinstance(placement, dict):
+        placement = {}
+    resources = placement.get("resources")
+    if not isinstance(resources, dict):
+        resources = {}
+    job_class = offer.get("class") or placement.get("class") or "firm"
+
+    def _declared(key: str) -> int | None:
+        value = offer.get(key, resources.get(key))
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and value >= 1:
+            return value
+        return None
+
+    cpu_decl = _declared("cpu_slots")
+    mem_decl = _declared("mem_mib")
+    entry = census_entry if isinstance(census_entry, dict) else {}
+    cores = entry.get("cores")
+    if not isinstance(cores, int) or isinstance(cores, bool) \
+            or cores < 0:
+        cores = 0
+    ram = entry.get("ram_mib")
+    if not isinstance(ram, (int, float)) or isinstance(ram, bool) \
+            or ram < 0:
+        ram = 0
+    # Fresh live telemetry, under the landed freshness rule. A
+    # merged census entry's ``live`` sub-dict stands in when the
+    # caller did not pass the raw record separately.
+    tel = telemetry_entry
+    if not isinstance(tel, dict):
+        live = entry.get("live")
+        tel = live if isinstance(live, dict) else None
+    fresh = False
+    sig: dict[str, Any] = telemetry_signal(None)
+    if tel is not None:
+        ts = tel.get("ts")
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+                and now - float(ts) <= PLACEMENT_TELEMETRY_MAX_AGE_S:
+            fresh = True
+            sig = telemetry_signal(tel)
+    temp_c = sig["temp_c"] if fresh else None
+    slots_total = _valid_slots(entry.get("slots"))
+    if slots_total is None:
+        slots_total = max(1, cores // 2) if cores else 1
+    budget = effective_slots(slots_total, temp_c)
+    slots_used = sig["slots_used"] or 0 if fresh else 0
+    free_slots = budget - slots_used
+    # Feasibility, in choose_node's historical order.
+    if job_class not in JOB_CLASSES:
+        return False, f"{node}: unknown job class {job_class!r}", None
+    policy = node_policy_for(node, {node: entry})
+    if not policy_allows_class(policy, job_class):
+        if policy == "none":
+            rejection = f"{node}: node_policy=none (donor opted out)"
+        elif policy == "spare-only":
+            rejection = (f"{node}: node_policy=spare-only rejects "
+                         f"class {job_class!r}")
+        else:
+            rejection = f"{node}: unknown node_policy {policy!r}"
+        return False, rejection, None
+    if fresh and sig["draining"]:
+        return False, f"{node}: node is draining (drain in progress)", None
+    if job_class == "spare":
+        ceiling_spare = offer.get("spare_max_load_per_core")
+        if ceiling_spare is None:
+            spare_cfg = offer.get("spare") or placement.get("spare") or {}
+            if isinstance(spare_cfg, dict):
+                ceiling_spare = spare_cfg.get("max_load_per_core")
+        ceiling_spare = float(ceiling_spare) \
+            if isinstance(ceiling_spare, (int, float)) \
+            and not isinstance(ceiling_spare, bool) \
+            else DEFAULT_SPARE_MAX_LOAD_PER_CORE
+        if not fresh:
+            return False, (
+                f"{node}: spare requires fresh telemetry; "
+                "no fresh telemetry for this node"), None
+        load1 = tel.get("load1") if tel else None
+        if not isinstance(load1, (int, float)) \
+                or isinstance(load1, bool) or not cores:
+            return False, (
+                f"{node}: spare requires live load1; telemetry "
+                "carries none"), None
+        live_lpc = float(load1) / float(cores)
+        if live_lpc >= ceiling_spare:
+            return False, (
+                f"{node}: spare ceiling exceeded: live "
+                f"load-per-core {live_lpc:.3f} >= {ceiling_spare}"), None
+    if cpu_decl is not None and cpu_decl > free_slots:
+        return False, (
+            f"{node}: declared cpu_slots {cpu_decl} > free "
+            f"slots {free_slots} (slots {budget}, "
+            f"slots_used {slots_used})"), None
+    if mem_decl is not None:
+        reserved = entry.get("reserved_mem_mib")
+        if not isinstance(reserved, (int, float)) \
+                or isinstance(reserved, bool) or reserved < 0:
+            reserved = max(MIN_RESERVED_MEM_MIB,
+                           math.ceil(ram * 0.10)) if ram else 0
+        usable = int(ram) - int(reserved)
+        if mem_decl > usable:
+            return False, (
+                f"{node}: declared mem_mib {mem_decl} > usable "
+                f"mem_mib {usable} (ram_mib {ram}, "
+                f"reserved_mem_mib {int(reserved)})"), None
+    ceiling_c = entry.get("temp_ceiling_c")
+    if not isinstance(ceiling_c, (int, float)) \
+            or isinstance(ceiling_c, bool):
+        ceiling_c = DEFAULT_TEMP_CEILING_C
+    headroom = None
+    if temp_c is not None:
+        headroom = float(ceiling_c) - float(temp_c)
+        if headroom <= 0:
+            return False, (
+                f"{node}: temp_c {temp_c} at/above ceiling "
+                f"{ceiling_c} (no temp headroom)"), None
+    # Score components.
+    if temp_c is None:
+        temp_band = 2
+    elif headroom is not None and headroom >= 10.0:
+        temp_band = 0
+    else:
+        temp_band = 1
+    cpu_resolved, _mem, _exclusive = resolve_offer_resources(
+        {"cpu_slots": cpu_decl, "mem_mib": mem_decl}, budget)
+    best_fit_slots = free_slots - cpu_resolved
+    load_per_core = float("inf")
+    load1 = tel.get("load1") if fresh and tel else None
+    if isinstance(load1, (int, float)) and not isinstance(load1, bool) \
+            and cores:
+        load_per_core = float(load1) / float(cores)
+    else:
+        census_load = (entry.get("metrics") or {}).get("cpu_load")
+        if isinstance(census_load, (int, float)) \
+                and not isinstance(census_load, bool) and cores:
+            load_per_core = float(census_load) / float(cores)
+    mem_component = float("inf")
+    if fresh and tel is not None:
+        mem_pct = tel.get("mem_avail_pct")
+        if isinstance(mem_pct, (int, float)) \
+                and not isinstance(mem_pct, bool):
+            mem_component = -float(mem_pct)
+    score = (temp_band, best_fit_slots, load_per_core, mem_component,
+             node)
+    return True, None, score
+
+
 def admission_fits(
     running: list[tuple[int, int]],
     offer: dict[str, Any],

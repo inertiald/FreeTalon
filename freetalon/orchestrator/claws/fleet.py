@@ -64,7 +64,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..fleet_jobs import FleetJobsDispatcher, FleetJobsError, build_inputs_tar
+from ..fleet_jobs import (
+    FleetJobsDispatcher,
+    FleetJobsError,
+    build_inputs_tar,
+    placement_score,
+)
 
 CAPABILITY = "fleet"
 
@@ -123,12 +128,108 @@ def merge_live_telemetry(
                 live["age_s"] = round(now - float(ts), 1)
                 entry["live"] = live
                 load1 = record.get("load1")
+                metrics = dict(entry.get("metrics") or {})
                 if isinstance(load1, (int, float)):
-                    metrics = dict(entry.get("metrics") or {})
                     metrics["cpu_load"] = float(load1)
+                # Slice C C1 (gap C3): live free RAM and CPU busy
+                # merge alongside load1 under the same freshness
+                # rule, so placement can see them.
+                for field in ("mem_avail_pct", "cpu_busy_pct"):
+                    value = record.get(field)
+                    if isinstance(value, (int, float)) \
+                            and not isinstance(value, bool):
+                        metrics[field] = float(value)
+                if metrics != (entry.get("metrics") or {}):
                     entry["metrics"] = metrics
         merged[name] = entry
     return merged
+
+
+def _rank_nodes(
+    census: dict[str, dict[str, Any]],
+    healthy: list[str],
+    *,
+    min_cores: int = 0,
+    min_ram_mib: int = 0,
+    require_gpu: bool = False,
+    telemetry: dict[str, dict[str, Any]] | None = None,
+    job_class: str = "firm",
+    spare_max_load_per_core: float | None = None,
+    now: float | None = None,
+    cpu_slots: int | None = None,
+    mem_mib: int | None = None,
+) -> tuple[str, dict[str, Any], list[tuple[str, tuple]]]:
+    """Rank eligible nodes; return (winner, info, ranked scores).
+
+    Feasibility and scoring are the shared Slice C contract
+    (:func:`freetalon.orchestrator.fleet_jobs.placement_score`);
+    this function adds only the claw's census floors (cores / RAM /
+    GPU advertisement, checked first, in their historical order and
+    wording) and the final ranking rule:
+
+    - when any eligible node carries a fresh temperature, the
+      contract tuple decides (temp band, best fit, load-per-core,
+      live free RAM, name);
+    - when NO eligible node carries one, the historical ranking
+      stands unchanged: lowest live load-per-core, ties toward
+      more cores, then name.
+    """
+    if job_class not in ("firm", "spare"):
+        raise FleetPlacementError(
+            f"fleet placement failed: unknown job class {job_class!r} "
+            "(known: 'firm', 'spare')"
+        )
+    now = time.time() if now is None else now
+    merged = merge_live_telemetry(census, telemetry, now=now)
+    offer: dict[str, Any] = {"class": job_class}
+    if cpu_slots is not None:
+        offer["cpu_slots"] = cpu_slots
+    if mem_mib is not None:
+        offer["mem_mib"] = mem_mib
+    if spare_max_load_per_core is not None:
+        offer["spare_max_load_per_core"] = spare_max_load_per_core
+    eligible: list[tuple[tuple, str, dict[str, Any]]] = []
+    rejected: list[str] = []
+    for name in healthy:
+        info = merged.get(name)
+        if info is None:
+            rejected.append(f"{name}: healthy but absent from census")
+            continue
+        cores = info.get("cores") or 0
+        ram = info.get("ram_mib") or 0
+        if cores < min_cores:
+            rejected.append(f"{name}: cores {cores} < {min_cores}")
+            continue
+        if ram < min_ram_mib:
+            rejected.append(f"{name}: ram_mib {ram} < {min_ram_mib}")
+            continue
+        if require_gpu and not info.get("gpu"):
+            rejected.append(f"{name}: no GPU advertised in census")
+            continue
+        feasible, rejection, score = placement_score(
+            offer, name, census.get(name) or {},
+            (telemetry or {}).get(name), now)
+        if not feasible:
+            rejected.append(str(rejection))
+            continue
+        assert score is not None
+        eligible.append((score, name, info))
+    if not eligible:
+        detail = "; ".join(rejected) if rejected else "no healthy runners"
+        raise FleetPlacementError(
+            "fleet placement failed: no eligible node "
+            f"(min_cores={min_cores}, min_ram_mib={min_ram_mib}, "
+            f"require_gpu={require_gpu}, class={job_class}): {detail}"
+        )
+    if any(score[0] < 2 for score, _n, _i in eligible):
+        eligible.sort(key=lambda item: item[0])
+    else:
+        eligible.sort(key=lambda item: (
+            _load_per_core(item[2]), -(item[2].get("cores") or 0),
+            item[1]))
+    ranked = [(name, score) for score, name, _i in eligible]
+    _score, name, info = eligible[0]
+    return name, info, ranked
 
 
 def choose_node(
@@ -157,16 +258,12 @@ def choose_node(
     temperature is at/above its census ceiling is ineligible while
     hot — pool spill and addressed placement share that rule.
 
-    Ranking (slice 4 hybrid, brief section 3.4): when any eligible
-    node carries a fresh live temperature, nodes with temp headroom
-    >= 10 C are thermally comfortable and rank by best fit (least
-    free slots after placing ``cpu_slots``, default 1), ties by
-    name; if none is comfortable, the greatest temp headroom wins,
-    ties by best fit then name. When NO eligible node carries a
-    fresh temperature, the historical ranking stands unchanged:
-    lowest live load-per-core, ties toward more cores, then name.
-    Load-per-core otherwise leaves the ranking; it remains the
-    spare-class gate below.
+    Ranking is the shared Slice C scoring contract
+    (:func:`placement_score`): temp band, best fit, load-per-core,
+    live free RAM, name — except when NO eligible node carries a
+    fresh temperature, where the historical ranking stands
+    (lowest live load-per-core, ties toward more cores, then
+    name). Load-per-core is also the spare-class gate below.
 
     A ``spare`` job additionally requires fresh live telemetry on
     the node showing load-per-core strictly below
@@ -174,139 +271,12 @@ def choose_node(
     :data:`DEFAULT_SPARE_MAX_LOAD_PER_CORE`): donated capacity is
     only claimed on evidence, never on a stale census.
     """
-    if job_class not in ("firm", "spare"):
-        raise FleetPlacementError(
-            f"fleet placement failed: unknown job class {job_class!r} "
-            "(known: 'firm', 'spare')"
-        )
-    ceiling = (
-        DEFAULT_SPARE_MAX_LOAD_PER_CORE
-        if spare_max_load_per_core is None
-        else float(spare_max_load_per_core)
-    )
-    merged = merge_live_telemetry(census, telemetry, now=now)
-    eligible: list[tuple[float, int, str, dict[str, Any]]] = []
-    rejected: list[str] = []
-    for name in healthy:
-        info = merged.get(name)
-        if info is None:
-            rejected.append(f"{name}: healthy but absent from census")
-            continue
-        cores = info.get("cores") or 0
-        ram = info.get("ram_mib") or 0
-        if cores < min_cores:
-            rejected.append(f"{name}: cores {cores} < {min_cores}")
-            continue
-        if ram < min_ram_mib:
-            rejected.append(f"{name}: ram_mib {ram} < {min_ram_mib}")
-            continue
-        if require_gpu and not info.get("gpu"):
-            rejected.append(f"{name}: no GPU advertised in census")
-            continue
-        policy = info.get("node_policy") or "firm"
-        if policy == "none":
-            rejected.append(f"{name}: node_policy=none (donor opted out)")
-            continue
-        if policy == "spare-only" and job_class != "spare":
-            rejected.append(
-                f"{name}: node_policy=spare-only rejects class "
-                f"{job_class!r}")
-            continue
-        if policy not in ("firm", "spare-only"):
-            rejected.append(f"{name}: unknown node_policy {policy!r}")
-            continue
-        if job_class == "spare":
-            live = info.get("live")
-            if not live:
-                rejected.append(
-                    f"{name}: spare requires fresh telemetry; "
-                    "no fresh telemetry for this node")
-                continue
-            load1 = live.get("load1")
-            if not isinstance(load1, (int, float)) or not cores:
-                rejected.append(
-                    f"{name}: spare requires live load1; telemetry "
-                    "carries none")
-                continue
-            live_lpc = float(load1) / float(cores)
-            if live_lpc >= ceiling:
-                rejected.append(
-                    f"{name}: spare ceiling exceeded: live "
-                    f"load-per-core {live_lpc:.3f} >= {ceiling}")
-                continue
-        # Slice 4 declared fit + temperature eligibility. Slot
-        # capacity is the census field, derived from cores when the
-        # census predates slice 1; free slots subtract fresh live
-        # occupancy only (stale telemetry never shrinks a node).
-        slots_total = info.get("slots")
-        if not isinstance(slots_total, int) \
-                or isinstance(slots_total, bool) or slots_total < 1:
-            slots_total = max(1, cores // 2) if cores else 1
-        live = info.get("live") or {}
-        slots_used = live.get("slots_used")
-        if not isinstance(slots_used, int) \
-                or isinstance(slots_used, bool) or slots_used < 0:
-            slots_used = 0
-        free_slots = slots_total - slots_used
-        if cpu_slots is not None and cpu_slots > free_slots:
-            rejected.append(
-                f"{name}: declared cpu_slots {cpu_slots} > free "
-                f"slots {free_slots} (slots {slots_total}, "
-                f"slots_used {slots_used})")
-            continue
-        if mem_mib is not None:
-            reserved = info.get("reserved_mem_mib")
-            if not isinstance(reserved, (int, float)) \
-                    or isinstance(reserved, bool) or reserved < 0:
-                reserved = max(1024, int(ram * 0.10)) if ram else 0
-            usable = int(ram) - int(reserved)
-            if mem_mib > usable:
-                rejected.append(
-                    f"{name}: declared mem_mib {mem_mib} > usable "
-                    f"mem_mib {usable} (ram_mib {ram}, "
-                    f"reserved_mem_mib {int(reserved)})")
-                continue
-        temp_c = live.get("temp_c")
-        if not isinstance(temp_c, (int, float)) \
-                or isinstance(temp_c, bool):
-            temp_c = None
-        ceiling = info.get("temp_ceiling_c")
-        if not isinstance(ceiling, (int, float)) \
-                or isinstance(ceiling, bool):
-            ceiling = 85
-        headroom = None
-        if temp_c is not None:
-            headroom = float(ceiling) - float(temp_c)
-            if headroom <= 0:
-                rejected.append(
-                    f"{name}: temp_c {temp_c} at/above ceiling "
-                    f"{ceiling} (no temp headroom)")
-                continue
-        eligible.append((_load_per_core(info), -cores, name, info,
-                         free_slots, headroom))
-    if not eligible:
-        detail = "; ".join(rejected) if rejected else "no healthy runners"
-        raise FleetPlacementError(
-            "fleet placement failed: no eligible node "
-            f"(min_cores={min_cores}, min_ram_mib={min_ram_mib}, "
-            f"require_gpu={require_gpu}, class={job_class}): {detail}"
-        )
-    want = cpu_slots if cpu_slots is not None else 1
-    if any(item[5] is not None for item in eligible):
-        comfortable = [i for i in eligible
-                       if i[5] is not None and i[5] >= 10.0]
-        if comfortable:
-            comfortable.sort(
-                key=lambda i: (i[4] - want, i[2]))
-            chosen = comfortable[0]
-        else:
-            known = [i for i in eligible if i[5] is not None]
-            known.sort(key=lambda i: (-i[5], i[4] - want, i[2]))
-            chosen = known[0]
-        name, info = chosen[2], chosen[3]
-        return name, info
-    eligible.sort(key=lambda item: (item[0], item[1], item[2]))
-    _load, _neg_cores, name, info, _free, _hr = eligible[0]
+    name, info, _ranked = _rank_nodes(
+        census, healthy, min_cores=min_cores, min_ram_mib=min_ram_mib,
+        require_gpu=require_gpu, telemetry=telemetry,
+        job_class=job_class,
+        spare_max_load_per_core=spare_max_load_per_core, now=now,
+        cpu_slots=cpu_slots, mem_mib=mem_mib)
     return name, info
 
 
@@ -340,6 +310,41 @@ def _placement_config(config: dict[str, Any]) -> tuple[str, float | None]:
     return job_class, (float(ceiling) if ceiling is not None else None)
 
 
+def _declared_resources(
+    config: dict[str, Any],
+) -> tuple[int | None, int | None]:
+    """Declared (cpu_slots, mem_mib) from a node's claw config.
+
+    Accepts top-level ``cpu_slots`` / ``mem_mib`` keys, a
+    ``resources`` dict, or the spec-shaped
+    ``placement: {"resources": {...}}`` (gap C2: these declarations
+    exist in plan configs but, before Slice C C1, never reached
+    placement). Invalid values are ignored here -- submit-side
+    validation names them when a spec is built from them.
+    """
+    placement = config.get("placement") or {}
+    if not isinstance(placement, dict):
+        placement = {}
+    resources = config.get("resources") or placement.get("resources") or {}
+    if not isinstance(resources, dict):
+        resources = {}
+
+    def _value(key: str) -> int | None:
+        value = config.get(key, resources.get(key))
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and value >= 1:
+            return value
+        return None
+
+    return _value("cpu_slots"), _value("mem_mib")
+
+
+def _score_for_lineage(score: tuple) -> list:
+    """A score tuple as JSON-safe lineage (inf load -> None)."""
+    return [None if isinstance(v, float) and v == float("inf") else v
+            for v in score]
+
+
 class FleetClaw:
     """Executes plan nodes on fleet nodes through the job channel."""
 
@@ -363,7 +368,8 @@ class FleetClaw:
         for key in ("argv", "env", "input_files", "outputs",
                     "min_cores", "min_ram_mib", "require_gpu", "run_id",
                     "job_class", "class", "placement", "spare",
-                    "spare_max_load_per_core"):
+                    "spare_max_load_per_core", "cpu_slots", "mem_mib",
+                    "resources"):
             if key in inputs and key not in config:
                 config[key] = inputs[key]
         workdir = Path(str(inputs.get("workdir") or "."))
@@ -375,6 +381,7 @@ class FleetClaw:
                 or f"fleet-{node_id}-{int(time.time())}")
         )
         job_class, spare_ceiling = _placement_config(config)
+        decl_cpu, decl_mem = _declared_resources(config)
         return self._execute(
             run_id=run_id,
             node_id=node_id,
@@ -387,6 +394,8 @@ class FleetClaw:
             require_gpu=bool(config.get("require_gpu")),
             job_class=job_class,
             spare_max_load_per_core=spare_ceiling,
+            cpu_slots=decl_cpu,
+            mem_mib=decl_mem,
             timeout_s=timeout_s,
             workdir=workdir,
             search_dirs=[workdir] + ([Path(str(run_dir))] if run_dir else []),
@@ -412,11 +421,13 @@ class FleetClaw:
         for key in ("argv", "env", "input_files",
                     "min_cores", "min_ram_mib", "require_gpu",
                     "job_class", "class", "placement", "spare",
-                    "spare_max_load_per_core"):
+                    "spare_max_load_per_core", "cpu_slots", "mem_mib",
+                    "resources"):
             if key in inputs and key not in config:
                 config[key] = inputs[key]
         workdir_path = Path(workdir)
         job_class, spare_ceiling = _placement_config(config)
+        decl_cpu, decl_mem = _declared_resources(config)
         return self._execute(
             run_id=_sanitize_run_id(run_id),
             node_id=str(getattr(node, "id", "node")),
@@ -429,6 +440,8 @@ class FleetClaw:
             require_gpu=bool(config.get("require_gpu")),
             job_class=job_class,
             spare_max_load_per_core=spare_ceiling,
+            cpu_slots=decl_cpu,
+            mem_mib=decl_mem,
             timeout_s=float(
                 timeout_s
                 or getattr(node, "timeout_s", None)
@@ -454,6 +467,8 @@ class FleetClaw:
         require_gpu: bool,
         job_class: str = "firm",
         spare_max_load_per_core: float | None = None,
+        cpu_slots: int | None = None,
+        mem_mib: int | None = None,
         timeout_s: float = 3600.0,
         workdir: Path,
         search_dirs: list[Path],
@@ -476,7 +491,7 @@ class FleetClaw:
         healthy = self._dispatcher.healthy_nodes(self._healthy_max_age_s)
         telemetry = self._dispatcher.load_telemetry()
         try:
-            node_name, info = choose_node(
+            node_name, info, ranked = _rank_nodes(
                 census,
                 healthy,
                 min_cores=min_cores,
@@ -485,6 +500,8 @@ class FleetClaw:
                 telemetry=telemetry,
                 job_class=job_class,
                 spare_max_load_per_core=spare_max_load_per_core,
+                cpu_slots=cpu_slots,
+                mem_mib=mem_mib,
             )
         except FleetPlacementError as exc:
             lineage["healthy_nodes"] = healthy
@@ -501,7 +518,24 @@ class FleetClaw:
             "live_load1": live.get("load1"),
             "live_cpu_busy_pct": live.get("cpu_busy_pct"),
             "telemetry_age_s": live.get("age_s"),
+            # Slice C C1: the placement is auditable -- the winner's
+            # score tuple and the runner-up's ride in lineage.
+            "score": _score_for_lineage(ranked[0][1]) if ranked else None,
+            "runner_up": (
+                {"node": ranked[1][0],
+                 "score": _score_for_lineage(ranked[1][1])}
+                if len(ranked) > 1 else None
+            ),
+            "declared_cpu_slots": cpu_slots,
+            "declared_mem_mib": mem_mib,
         }
+        # Gap C2: declared resources reach the submitted spec for
+        # firm jobs too, not only the placement decision.
+        resources_spec: dict[str, Any] = {}
+        if cpu_slots is not None:
+            resources_spec["cpu_slots"] = cpu_slots
+        if mem_mib is not None:
+            resources_spec["mem_mib"] = mem_mib
         placement_spec = None
         if job_class == "spare":
             placement_spec = {
@@ -515,6 +549,14 @@ class FleetClaw:
                     ),
                     "yield": "kill",
                 },
+            }
+            if resources_spec:
+                placement_spec["resources"] = resources_spec
+        elif resources_spec:
+            placement_spec = {
+                "kind": "single",
+                "class": "firm",
+                "resources": resources_spec,
             }
 
         try:

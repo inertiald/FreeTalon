@@ -207,6 +207,37 @@ class ChooseNodeHybridTests(unittest.TestCase):
             choose_node(self.c, ["node-firm"], telemetry=telemetry,
                         cpu_slots=1)
 
+    def test_mem_tight_node_loses_via_live_telemetry(self):
+        # Slice C C1: live mem_avail_pct enters the ranking (gap C3).
+        # Identical nodes, both comfortable; the 38.7%-available node
+        # must lose to the 94.0%-available one.
+        def telem_mem(mem_pct, load1=0.8):
+            return {"load1": load1, "temp_c": 40.0, "slots_used": 0,
+                    "mem_avail_pct": mem_pct, "ts": time.time()}
+        c = census()
+        c["node-small"]["slots"] = 8  # equal fit: memory must decide
+        # Equal load-per-core too (1.6/16 == 0.8/8): memory decides.
+        telemetry = {"node-firm": telem_mem(38.7, load1=1.6),
+                     "node-small": telem_mem(94.0, load1=0.8)}
+        name, _ = choose_node(c, self.healthy, telemetry=telemetry,
+                              cpu_slots=1)
+        self.assertEqual(name, "node-small")
+
+    def test_loaded_node_loses_at_equal_headroom_and_fit(self):
+        # Slice C C1: load re-enters the live-branch ranking (gap
+        # C4) below best fit. Same slots, same headroom: the loaded
+        # node loses even though it has more cores.
+        def telem_load(load1):
+            return {"load1": load1, "temp_c": 40.0, "slots_used": 0,
+                    "mem_avail_pct": 90.0, "ts": time.time()}
+        c = census()
+        c["node-small"]["slots"] = 8  # equal fit with node-firm
+        telemetry = {"node-firm": telem_load(28.8),   # 1.8/core
+                     "node-small": telem_load(0.4)}   # 0.05/core
+        name, _ = choose_node(c, self.healthy, telemetry=telemetry,
+                              cpu_slots=1)
+        self.assertEqual(name, "node-small")
+
     def test_no_temp_data_keeps_load_ranking(self):
         # Back-compat: with no temperature signal anywhere, the
         # historical lowest load-per-core ranking stands.
