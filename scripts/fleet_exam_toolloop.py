@@ -177,6 +177,32 @@ def install_pool_token_header(pool_base: str, token: str | None):
     return restore
 
 
+def _pool_toolloop_config(environ=None):
+    """ToolLoopConfig for the pool window, with the E4 per-turn
+    generation cap applied when a pool concurrency is declared:
+    num_predict is capped at the profile's per-turn cap so one turn
+    cannot consume the whole per-request window. No declaration ->
+    the for_num_ctx config exactly as E2 built it."""
+    from dataclasses import replace as _dc_replace
+
+    from freetalon.orchestrator.tool_loop import ToolLoopConfig
+    config = ToolLoopConfig.for_num_ctx(POOL_NUM_CTX)
+    environ = os.environ if environ is None else environ
+    raw_conc = (environ.get("FREETALON_POOL_CONCURRENCY") or "").strip()
+    if raw_conc:
+        from freetalon.orchestrator.fleet_jobs import pool_concurrency_profile
+        try:
+            declared = int(raw_conc)
+        except ValueError:
+            declared = raw_conc
+        profile = pool_concurrency_profile(declared)
+        config = _dc_replace(
+            config,
+            num_predict=min(config.num_predict,
+                            profile["per_turn_generation_cap_tokens"]))
+    return config
+
+
 def build_pool_settings(pool_base: str, model: str, token: str | None,
                         environ=None):
     """The openai_compatible pool profile, built explicitly -- never
@@ -187,6 +213,20 @@ def build_pool_settings(pool_base: str, model: str, token: str | None,
 
     environ = os.environ if environ is None else environ
     timeout = 900.0
+    # E4 pool-paced pricing: a declared pool concurrency
+    # (FREETALON_POOL_CONCURRENCY) prices the per-request layer from
+    # the fleet_jobs pool profile (900 s x concurrency) instead of
+    # the single-stream 900 s default. An invalid declaration
+    # refuses by name (FleetJobsError) before any work. An explicit
+    # FREETALON_LLM_TIMEOUT_SECONDS still wins over the profile.
+    raw_conc = (environ.get("FREETALON_POOL_CONCURRENCY") or "").strip()
+    if raw_conc:
+        from freetalon.orchestrator.fleet_jobs import pool_concurrency_profile
+        try:
+            declared = int(raw_conc)
+        except ValueError:
+            declared = raw_conc  # profile refuses it by name
+        timeout = pool_concurrency_profile(declared)["per_request_timeout_s"]
     raw = (environ.get("FREETALON_LLM_TIMEOUT_SECONDS") or "").strip()
     if raw:
         try:
@@ -377,7 +417,7 @@ def run_exam(*, head: str, run_index: int, task: str, pool_base: str,
             worktree,
             goal,
             settings=settings,
-            config=ToolLoopConfig.for_num_ctx(POOL_NUM_CTX),
+            config=_pool_toolloop_config(environ),
             trace_path=trace_path,
             audit_logger=AuditLogger(
                 work_root / "logs" / ("heldout-%s-run%d-audit.jsonl"

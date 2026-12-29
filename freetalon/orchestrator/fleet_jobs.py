@@ -1966,6 +1966,83 @@ def shard_completed(record: Any) -> bool:
     draw that did not complete -- counted, never softened.
     """
     return isinstance(record, dict) and record.get("plan_status") == "submit"
+# ---------------------------------------------------------------------------
+# QUEUE V Slice E E4: pool-paced timeout + concurrency profile.
+#
+# Design gaps 5-7 (queue-v-slice-e-design-2026-12-29.md SS2/SS4/SS5-E4).
+# The 900 s per-request default (intake._DEFAULT_TIMEOUT_SECONDS) was
+# priced for a local single-stream backend. At the pool's measured
+# single-stream pace (~1.96 tok/s, leg 1) 900 s admits only ~1,750
+# generated tokens before prefill, and leg 2 died 0/4 at exactly
+# 900.0 s (turns 5-9 of 60). Sharing the pool's 4 slots
+# (live /props total_slots=4) degrades per-stream pace further, so
+# the per-request layer is priced PER DECLARED CONCURRENT STREAM:
+# 900 s x the declared concurrency (3,600 s at the full 4 slots).
+# The layers above it are priced for a surviving 60-turn draw, not
+# the old defaults: job 14,400 s and wait 18,000 s (vs 3,600/7,200),
+# per the design's starting points. A per-turn generation cap keeps
+# one turn from consuming the whole window: 2,048 tokens is ~1,045 s
+# of generation at the measured single-stream pace, leaving the
+# rest of even a shared-slot window for prefill and headroom.
+# Ollama-profile defaults are untouched: this profile applies only
+# where a pool concurrency is explicitly declared.
+POOL_TOTAL_SLOTS = 4
+POOL_SINGLE_STREAM_TOK_S = 1.96
+POOL_BASE_PER_REQUEST_TIMEOUT_S = 900.0
+POOL_JOB_TIMEOUT_S = 14400.0
+POOL_WAIT_TIMEOUT_S = 18000.0
+POOL_PER_TURN_GENERATION_CAP_TOKENS = 2048
+
+
+def pool_concurrency_refusal(concurrency, active=0):
+    """The by-name refusal for a pool concurrency declaration the
+    pool's verified slots cannot honour (design gap 7)."""
+    return ("POOL-CONCURRENCY-REFUSED declared=%r active=%r bound=%d "
+            "pool slots (POOL_TOTAL_SLOTS): the pool serves at most "
+            "%d simultaneous clients; declare concurrency 1..%d and "
+            "keep declared+active within the bound"
+            % (concurrency, active, POOL_TOTAL_SLOTS,
+               POOL_TOTAL_SLOTS, POOL_TOTAL_SLOTS))
+
+
+def pool_concurrency_profile(concurrency, active=0):
+    """The named pool profile for `concurrency` declared clients.
+
+    Returns the priced layers as a dict. Raises FleetJobsError with
+    the by-name refusal when concurrency is not an int in
+    1..POOL_TOTAL_SLOTS, or when declared+active would oversubscribe
+    the pool's slots -- a fifth simultaneous pool client is refused
+    by name, never silently queued into degraded streams.
+    """
+    if isinstance(concurrency, bool) or not isinstance(concurrency, int) \
+            or concurrency < 1 or concurrency > POOL_TOTAL_SLOTS \
+            or (isinstance(active, bool) or not isinstance(active, int)
+                or active < 0 or active + concurrency > POOL_TOTAL_SLOTS):
+        raise FleetJobsError(pool_concurrency_refusal(concurrency, active))
+    return {
+        "profile": "pool",
+        "concurrency": concurrency,
+        "pool_slots": POOL_TOTAL_SLOTS,
+        "per_request_timeout_s": POOL_BASE_PER_REQUEST_TIMEOUT_S * concurrency,
+        "job_timeout_s": POOL_JOB_TIMEOUT_S,
+        "wait_timeout_s": POOL_WAIT_TIMEOUT_S,
+        "per_turn_generation_cap_tokens": POOL_PER_TURN_GENERATION_CAP_TOKENS,
+        "single_stream_tok_s": POOL_SINGLE_STREAM_TOK_S,
+    }
+
+
+def pool_profile_from_placement(placement):
+    """The pool profile declared in a placement dict, or None.
+
+    A placement declares pool work with ``pool_concurrency`` (int).
+    Absent declaration -> None (non-pool jobs keep every existing
+    default). A present-but-invalid declaration raises by name via
+    pool_concurrency_profile -- a malformed pool declaration must
+    not silently fall back to the mispriced 900 s / 3,600 s stack.
+    """
+    if not isinstance(placement, dict) or "pool_concurrency" not in placement:
+        return None
+    return pool_concurrency_profile(placement.get("pool_concurrency"))
 
 
 class FleetJobsError(RuntimeError):
@@ -2332,6 +2409,14 @@ class FleetJobsDispatcher:
         if placement is not None:
             stored_placement = normalize_placement(
                 placement, self.load_census())
+        pool_profile = pool_profile_from_placement(placement)
+        if pool_profile is not None:
+            # E4 priced layers win over the generic defaults: a pool
+            # job declared at the 3,600 s default would die inside
+            # its own per-request pricing. An explicitly longer
+            # caller timeout is honoured; a shorter one is raised
+            # to the profile's job layer (stated in the spec).
+            timeout_s = max(float(timeout_s), pool_profile["job_timeout_s"])
         manifest_path = self.runs_dir / f"{run_id}.json"
         manifest = _load_json(
             manifest_path,
@@ -2359,6 +2444,8 @@ class FleetJobsDispatcher:
             # Optional and additive: a job with no placement writes
             # exactly the slice-1 spec shape above, byte for byte.
             spec["placement"] = stored_placement
+        if pool_profile is not None:
+            spec["pool_profile"] = pool_profile
         _save_json(job_dir / "spec.json", spec)
         if inputs_tar is not None:
             data = (
@@ -3266,6 +3353,9 @@ def _validate_placement(
         raise FleetJobsError(
             "placement.queue_timeout_s must be a positive number: "
             f"{queue_timeout!r}")
+    # E4: a declared pool concurrency is validated by name at submit;
+    # an oversubscribed or malformed declaration refuses the job.
+    pool_profile_from_placement(placement)
     if census:
         # C5(c): a class no node's policy admits can never be
         # claimed -- refuse it here BY NAME instead of accepting
