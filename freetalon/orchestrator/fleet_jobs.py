@@ -436,6 +436,7 @@ def drain_due(
     *,
     slots_total: Any,
     threshold_s: float = DRAIN_THRESHOLD_S,
+    first_seen: dict[str, float] | None = None,
 ) -> bool:
     """True when the node must drain for its oldest offer.
 
@@ -444,6 +445,18 @@ def drain_due(
     draining, the runner admits no smaller job, so running work
     finishes, slots free, and the exclusive job runs instead of
     starving under a trickle of small declared jobs (brief 3.4).
+
+    The wait is measured on ONE clock. ``first_seen`` maps job_id to
+    when this observer first saw the offer pending, in the same
+    clock as ``now``; when it names the oldest offer, it wins.
+    ``submitted_at`` is stamped by the submitter on another machine
+    and fleet clocks are unsynced (the server derives telemetry
+    rates on its own receipt clock for the same reason), so a
+    cross-clock subtraction can be hours wrong in either direction
+    -- observed live 2026-12-28: a node one hour behind the
+    submitter never saw its drain come due. Without a first_seen
+    entry the wait is taken from submitted_at, which is only sound
+    when submitter and observer share a clock.
     """
     if not offers:
         return False
@@ -451,11 +464,14 @@ def drain_due(
     _cpu, _mem, exclusive = resolve_offer_resources(oldest, slots_total)
     if not exclusive:
         return False
-    submitted_at = oldest.get("submitted_at")
-    if not isinstance(submitted_at, (int, float)) \
-            or isinstance(submitted_at, bool):
+    seen_at = (first_seen or {}).get(oldest.get("job_id"))
+    if not isinstance(seen_at, (int, float)) \
+            or isinstance(seen_at, bool):
+        seen_at = oldest.get("submitted_at")
+    if not isinstance(seen_at, (int, float)) \
+            or isinstance(seen_at, bool):
         return False
-    return now - submitted_at >= threshold_s
+    return now - seen_at >= threshold_s
 
 
 class FleetJobsError(RuntimeError):

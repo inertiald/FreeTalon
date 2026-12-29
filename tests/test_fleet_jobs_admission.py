@@ -189,6 +189,23 @@ class DrainTests(unittest.TestCase):
         self.assertTrue(drain_due(offers, 1031.0, slots_total=8,
                                    threshold_s=30.0))
 
+    def test_first_seen_wins_over_skewed_submitted_at(self):
+        # Submitter's clock is an hour ahead of the observer's: the
+        # cross-clock wait reads negative and the drain never fires
+        # (observed live 2026-12-28). The observer's own first-seen
+        # ledger is the sound clock.
+        offers = [offer(None, submitted_at=4600.0, job_id="x")]
+        self.assertFalse(drain_due(offers, 1121.0, slots_total=8))
+        self.assertTrue(drain_due(offers, 1121.0, slots_total=8,
+                                   first_seen={"x": 1000.0}))
+
+    def test_first_seen_recent_beats_ancient_submitted_at(self):
+        # Opposite skew: submitted_at looks ancient, but this
+        # observer only just saw the offer — no drain yet.
+        offers = [offer(None, submitted_at=10.0, job_id="x")]
+        self.assertFalse(drain_due(offers, 1121.0, slots_total=8,
+                                   first_seen={"x": 1100.0}))
+
 
 if __name__ == "__main__":
     unittest.main()
