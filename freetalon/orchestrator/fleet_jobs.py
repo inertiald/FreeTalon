@@ -47,7 +47,35 @@ _NAME = re.compile(r"^[A-Za-z0-9._-]+$")
 
 #: Job states that end a wait. "lost" is declared by the claim-age
 #: rule, never inferred from silence alone while a job is pending.
-TERMINAL_STATES = frozenset({"done", "runner-failed", "lost", "done-noresult"})
+TERMINAL_STATES = frozenset({"done", "runner-failed", "lost", "done-noresult",
+                             "queue-expired"})
+
+#: Queue bound (QUEUE V Slice C slice C3): every pending job has
+#: one, declared per placement or this channel default. A default
+#: exists so the bound is universal; it is generous because
+#: suite-gate waits are legitimately long.
+DEFAULT_QUEUE_TIMEOUT_S = 3600
+
+
+def queue_timeout_for(spec_or_placement: Any) -> float:
+    """The queue bound for a spec dict or a placement dict.
+
+    The declared ``queue_timeout_s`` (placement top level) wins;
+    anything absent or malformed falls back to
+    DEFAULT_QUEUE_TIMEOUT_S -- validation at submit rejects a
+    malformed declaration BY NAME, so a malformed value reaching
+    here came from a hand-written spec and must not invent a
+    tighter bound than the default.
+    """
+    placement = spec_or_placement
+    if isinstance(placement, dict) and "placement" in placement:
+        placement = placement.get("placement")
+    if isinstance(placement, dict):
+        value = placement.get("queue_timeout_s")
+        if isinstance(value, (int, float)) \
+                and not isinstance(value, bool) and value > 0:
+            return float(value)
+    return float(DEFAULT_QUEUE_TIMEOUT_S)
 
 
 #: Job classes a placement may declare. "firm" is the historical
@@ -1791,6 +1819,131 @@ class FleetJobsDispatcher:
             self.load_census(), self.load_telemetry(),
             self.load_seen(), now)
 
+    # -- queue expiry (C3) -------------------------------------------
+    def _queue_expired_record(
+        self, job_id: str, spec: dict[str, Any], now: float,
+    ) -> dict[str, Any]:
+        """The queue_expired record for one pending job, exact shape
+        {job_id, submitted_at, expired_at, queue_timeout_s,
+        last_routing}: last_routing is the routing record's
+        preferred node + score when one exists (on disk or freshly
+        computed), else the named reason no node was ever feasible.
+        """
+        bound = queue_timeout_for(spec)
+        routing = self.load_routing(job_id)
+        if routing is None:
+            offer = offer_projection(spec)
+            if offer is not None:
+                routing = compute_routing(
+                    offer, self.load_census(), self.load_telemetry(),
+                    self.load_seen(), now)
+        if routing is not None:
+            last_routing: dict[str, Any] = {
+                "preferred": routing.get("preferred"),
+                "score": routing.get("score"),
+            }
+        else:
+            offer = offer_projection(spec) or {}
+            reasons: list[str] = []
+            census = self.load_census()
+            telemetry = self.load_telemetry()
+            for node in sorted(census):
+                feasible, rejection, _s = placement_score(
+                    offer, node, census.get(node),
+                    telemetry.get(node), now)
+                if rejection:
+                    reasons.append(str(rejection))
+            last_routing = {"reason": (
+                "no node was ever feasible: "
+                + ("; ".join(reasons) if reasons
+                   else "no census nodes"))}
+        return {
+            "job_id": job_id,
+            "submitted_at": spec.get("submitted_at"),
+            "expired_at": float(now),
+            "queue_timeout_s": bound,
+            "last_routing": last_routing,
+        }
+
+    def expire_queue_job(
+        self, job_id: str, now: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Expire one pending job past its queue bound, or None.
+
+        The job directory moves pending -> done with
+        queue_expired.json inside it (the lost.json family shape).
+        A claimed job is never touched: claimed before the bound
+        means the queue did its job.
+        """
+        if now is None:
+            now = time.time()
+        pending = self.pending_dir / job_id
+        if not pending.is_dir():
+            return None
+        if (pending / "lease.json").is_file():
+            # A requeued job (lease expiry / shed) is in a fresh
+            # pending stint governed by the lease machinery, not
+            # by its original submission's queue bound.
+            return None
+        spec = _load_json(pending / "spec.json", None)
+        if not isinstance(spec, dict):
+            return None
+        submitted = spec.get("submitted_at")
+        if not isinstance(submitted, (int, float)) \
+                or isinstance(submitted, bool):
+            return None
+        if now - float(submitted) < queue_timeout_for(spec):
+            return None
+        record = self._queue_expired_record(job_id, spec, now)
+        _save_json(pending / "queue_expired.json", record)
+        self.done_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(pending, self.done_dir / job_id)
+        except OSError:
+            return None
+        return record
+
+    def queue_sweep(
+        self, now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Expire every pending job past its queue bound."""
+        if now is None:
+            now = time.time()
+        actions: list[dict[str, Any]] = []
+        if self.pending_dir.is_dir():
+            for job_dir in sorted(self.pending_dir.iterdir()):
+                if not job_dir.is_dir():
+                    continue
+                record = self.expire_queue_job(job_dir.name, now)
+                if record is not None:
+                    actions.append({"job_id": job_dir.name,
+                                    "action": "queue-expired",
+                                    "queue_expired": record})
+        return actions
+
+    def queue_summary(
+        self, now: float | None = None,
+    ) -> dict[str, Any]:
+        """{pending_count, oldest_pending_age_s} for /fleet."""
+        if now is None:
+            now = time.time()
+        count = 0
+        oldest: float = 0.0
+        if self.pending_dir.is_dir():
+            for job_dir in self.pending_dir.iterdir():
+                if not job_dir.is_dir():
+                    continue
+                spec = _load_json(job_dir / "spec.json", None)
+                if not isinstance(spec, dict):
+                    continue
+                count += 1
+                submitted = spec.get("submitted_at")
+                if isinstance(submitted, (int, float)) \
+                        and not isinstance(submitted, bool):
+                    oldest = max(oldest, now - float(submitted))
+        return {"pending_count": count,
+                "oldest_pending_age_s": float(oldest)}
+
     # -- node drain (B4) ---------------------------------------------
     def load_drain(self, node: str) -> dict[str, Any] | None:
         rec = _load_json(self.drains_dir / f"{node}.json", None)
@@ -2323,6 +2476,12 @@ class FleetJobsDispatcher:
                 "lease_expires_at": lease_deadline(info),
             }
         if (self.pending_dir / job_id).is_dir():
+            # C3: reading state IS the queue sweep for this job --
+            # a job past its queue bound expires here, never just
+            # ages silently in pending/.
+            expired = self.expire_queue_job(job_id)
+            if expired is not None:
+                return "queue-expired", expired
             lease = _load_json(
                 self.pending_dir / job_id / "lease.json", None)
             if isinstance(lease, dict) \
@@ -2343,8 +2502,24 @@ class FleetJobsDispatcher:
                     pending_detail["routing"] = routing
                     pending_detail["preferred"] = routing.get("preferred")
                     pending_detail["score"] = routing.get("score")
+            # C3: QUEUED is a named state with age + bound.
+            spec = _load_json(
+                self.pending_dir / job_id / "spec.json", None)
+            if isinstance(spec, dict):
+                submitted = spec.get("submitted_at")
+                age = time.time() - float(submitted) \
+                    if isinstance(submitted, (int, float)) \
+                    and not isinstance(submitted, bool) else 0.0
+                pending_detail["queued"] = True
+                pending_detail["queue_age_s"] = float(age)
+                pending_detail["queue_timeout_s"] = \
+                    queue_timeout_for(spec)
             return "pending", pending_detail
         if (self.done_dir / job_id).is_dir():
+            expired_rec = _load_json(
+                self.done_dir / job_id / "queue_expired.json", None)
+            if isinstance(expired_rec, dict) and expired_rec:
+                return "queue-expired", expired_rec
             lost = _load_json(self.done_dir / job_id / "lost.json", None)
             if isinstance(lost, dict) and lost.get("reason"):
                 return "lost", lost
@@ -2470,6 +2645,24 @@ def _validate_placement(
             f"unknown job class in placement: {job_class!r} "
             f"(known: {sorted(JOB_CLASSES)})"
         )
+    queue_timeout = placement.get("queue_timeout_s")
+    if "queue_timeout_s" in placement and (
+            not isinstance(queue_timeout, (int, float))
+            or isinstance(queue_timeout, bool) or queue_timeout <= 0):
+        raise FleetJobsError(
+            "placement.queue_timeout_s must be a positive number: "
+            f"{queue_timeout!r}")
+    if census:
+        # C5(c): a class no node's policy admits can never be
+        # claimed -- refuse it here BY NAME instead of accepting
+        # a permanently unplaceable job.
+        if not any(policy_allows_class(node_policy_for(name, census),
+                                       job_class)
+                   for name in census):
+            raise FleetJobsError(
+                f"no node policy admits class {job_class!r}: every "
+                "node in the census forbids it (policy/class "
+                "intersection is empty)")
     if job_class == "spare":
         spare = placement.get("spare") or {}
         if not isinstance(spare, dict):

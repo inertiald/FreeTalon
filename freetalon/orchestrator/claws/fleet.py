@@ -65,10 +65,13 @@ from pathlib import Path
 from typing import Any
 
 from ..fleet_jobs import (
+    DEFAULT_QUEUE_TIMEOUT_S,
     FleetJobsDispatcher,
     FleetJobsError,
     build_inputs_tar,
+    node_policy_for,
     placement_score,
+    policy_allows_class,
 )
 
 CAPABILITY = "fleet"
@@ -77,7 +80,22 @@ _NAME = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class FleetPlacementError(RuntimeError):
-    """No census node satisfies the node's declared requirements."""
+    """No census node satisfies the node's declared requirements.
+
+    Slice C C3: the error splits by cause. ``permanent`` is True
+    when no node could ever take the job as declared (never-fits,
+    policy-empty, census floors, no GPU advertised) -- failing at
+    once BY NAME is correct. ``transient`` is True when at least
+    one node passes every permanent check but all such nodes are
+    busy/hot/draining right now -- the claw then queues the job
+    as a pool job instead of failing the plan node.
+    """
+
+    def __init__(self, message: str, *, permanent: bool = False,
+                 transient: bool = False) -> None:
+        super().__init__(message)
+        self.permanent = permanent
+        self.transient = transient
 
 
 def _load_per_core(info: dict[str, Any]) -> float:
@@ -177,7 +195,8 @@ def _rank_nodes(
     if job_class not in ("firm", "spare"):
         raise FleetPlacementError(
             f"fleet placement failed: unknown job class {job_class!r} "
-            "(known: 'firm', 'spare')"
+            "(known: 'firm', 'spare')",
+            permanent=True,
         )
     now = time.time() if now is None else now
     merged = merge_live_telemetry(census, telemetry, now=now)
@@ -190,6 +209,7 @@ def _rank_nodes(
         offer["spare_max_load_per_core"] = spare_max_load_per_core
     eligible: list[tuple[tuple, str, dict[str, Any]]] = []
     rejected: list[str] = []
+    potential = 0  # nodes passing every PERMANENT check (C3 split)
     for name in healthy:
         info = merged.get(name)
         if info is None:
@@ -206,6 +226,29 @@ def _rank_nodes(
         if require_gpu and not info.get("gpu"):
             rejected.append(f"{name}: no GPU advertised in census")
             continue
+        # C3 permanent checks for this node: policy admits the
+        # class, declared cpu_slots fit the node's TOTAL budget
+        # (not its free slots), declared mem fits usable memory.
+        entry = census.get(name) or {}
+        permanent_ok = policy_allows_class(
+            node_policy_for(name, census), job_class)
+        if permanent_ok and cpu_slots is not None:
+            total = entry.get("slots")
+            if not isinstance(total, int) or isinstance(total, bool) \
+                    or total < 1:
+                total = max(1, cores // 2) if cores else 1
+            if cpu_slots > total:
+                permanent_ok = False
+        if permanent_ok and mem_mib is not None:
+            reserved = entry.get("reserved_mem_mib")
+            if not isinstance(reserved, (int, float)) \
+                    or isinstance(reserved, bool) or reserved < 0:
+                import math as _math
+                reserved = max(1024, _math.ceil(ram * 0.10)) if ram else 0
+            if mem_mib > int(ram) - int(reserved):
+                permanent_ok = False
+        if permanent_ok:
+            potential += 1
         feasible, rejection, score = placement_score(
             offer, name, census.get(name) or {},
             (telemetry or {}).get(name), now)
@@ -219,7 +262,8 @@ def _rank_nodes(
         raise FleetPlacementError(
             "fleet placement failed: no eligible node "
             f"(min_cores={min_cores}, min_ram_mib={min_ram_mib}, "
-            f"require_gpu={require_gpu}, class={job_class}): {detail}"
+            f"require_gpu={require_gpu}, class={job_class}): {detail}",
+            permanent=potential == 0, transient=potential > 0,
         )
     if any(score[0] < 2 for score, _n, _i in eligible):
         eligible.sort(key=lambda item: item[0])
@@ -310,6 +354,25 @@ def _placement_config(config: dict[str, Any]) -> tuple[str, float | None]:
     return job_class, (float(ceiling) if ceiling is not None else None)
 
 
+def _queue_timeout_config(config: dict[str, Any]) -> float | None:
+    """Declared queue_timeout_s from a node's claw config (C3).
+
+    Accepts a top-level ``queue_timeout_s`` key or the spec-shaped
+    ``placement: {"queue_timeout_s": ...}``. Invalid values are
+    ignored here -- submit-side validation names them when a spec
+    is built from them; None means the channel default applies.
+    """
+    placement = config.get("placement") or {}
+    if not isinstance(placement, dict):
+        placement = {}
+    value = config.get("queue_timeout_s",
+                       placement.get("queue_timeout_s"))
+    if isinstance(value, (int, float)) and not isinstance(value, bool) \
+            and value > 0:
+        return float(value)
+    return None
+
+
 def _declared_resources(
     config: dict[str, Any],
 ) -> tuple[int | None, int | None]:
@@ -369,7 +432,7 @@ class FleetClaw:
                     "min_cores", "min_ram_mib", "require_gpu", "run_id",
                     "job_class", "class", "placement", "spare",
                     "spare_max_load_per_core", "cpu_slots", "mem_mib",
-                    "resources"):
+                    "resources", "queue_timeout_s"):
             if key in inputs and key not in config:
                 config[key] = inputs[key]
         workdir = Path(str(inputs.get("workdir") or "."))
@@ -396,6 +459,7 @@ class FleetClaw:
             spare_max_load_per_core=spare_ceiling,
             cpu_slots=decl_cpu,
             mem_mib=decl_mem,
+            queue_timeout_s=_queue_timeout_config(config),
             timeout_s=timeout_s,
             workdir=workdir,
             search_dirs=[workdir] + ([Path(str(run_dir))] if run_dir else []),
@@ -422,7 +486,7 @@ class FleetClaw:
                     "min_cores", "min_ram_mib", "require_gpu",
                     "job_class", "class", "placement", "spare",
                     "spare_max_load_per_core", "cpu_slots", "mem_mib",
-                    "resources"):
+                    "resources", "queue_timeout_s"):
             if key in inputs and key not in config:
                 config[key] = inputs[key]
         workdir_path = Path(workdir)
@@ -442,6 +506,7 @@ class FleetClaw:
             spare_max_load_per_core=spare_ceiling,
             cpu_slots=decl_cpu,
             mem_mib=decl_mem,
+            queue_timeout_s=_queue_timeout_config(config),
             timeout_s=float(
                 timeout_s
                 or getattr(node, "timeout_s", None)
@@ -469,6 +534,7 @@ class FleetClaw:
         spare_max_load_per_core: float | None = None,
         cpu_slots: int | None = None,
         mem_mib: int | None = None,
+        queue_timeout_s: float | None = None,
         timeout_s: float = 3600.0,
         workdir: Path,
         search_dirs: list[Path],
@@ -490,47 +556,10 @@ class FleetClaw:
         census = self._dispatcher.load_census()
         healthy = self._dispatcher.healthy_nodes(self._healthy_max_age_s)
         telemetry = self._dispatcher.load_telemetry()
-        try:
-            node_name, info, ranked = _rank_nodes(
-                census,
-                healthy,
-                min_cores=min_cores,
-                min_ram_mib=min_ram_mib,
-                require_gpu=require_gpu,
-                telemetry=telemetry,
-                job_class=job_class,
-                spare_max_load_per_core=spare_max_load_per_core,
-                cpu_slots=cpu_slots,
-                mem_mib=mem_mib,
-            )
-        except FleetPlacementError as exc:
-            lineage["healthy_nodes"] = healthy
-            return self._failure(lineage, str(exc))
-        lineage["node"] = node_name
-        live = info.get("live") or {}
-        lineage["placement"] = {
-            "cores": info.get("cores"),
-            "ram_mib": info.get("ram_mib"),
-            "cpu_load": (info.get("metrics") or {}).get("cpu_load"),
-            "healthy_nodes": healthy,
-            "class": job_class,
-            "node_policy": info.get("node_policy") or "firm",
-            "live_load1": live.get("load1"),
-            "live_cpu_busy_pct": live.get("cpu_busy_pct"),
-            "telemetry_age_s": live.get("age_s"),
-            # Slice C C1: the placement is auditable -- the winner's
-            # score tuple and the runner-up's ride in lineage.
-            "score": _score_for_lineage(ranked[0][1]) if ranked else None,
-            "runner_up": (
-                {"node": ranked[1][0],
-                 "score": _score_for_lineage(ranked[1][1])}
-                if len(ranked) > 1 else None
-            ),
-            "declared_cpu_slots": cpu_slots,
-            "declared_mem_mib": mem_mib,
-        }
-        # Gap C2: declared resources reach the submitted spec for
-        # firm jobs too, not only the placement decision.
+        # Gap C2 + C3: the placement spec (declared resources, and
+        # the declared queue bound when one is given) is built
+        # BEFORE placement, because the transient-queue path below
+        # submits this same spec as a pool job.
         resources_spec: dict[str, Any] = {}
         if cpu_slots is not None:
             resources_spec["cpu_slots"] = cpu_slots
@@ -558,21 +587,125 @@ class FleetClaw:
                 "class": "firm",
                 "resources": resources_spec,
             }
-
+        if queue_timeout_s is not None:
+            if placement_spec is None:
+                placement_spec = {"kind": "single", "class": job_class}
+            placement_spec["queue_timeout_s"] = queue_timeout_s
+        job_id: str | None = None
         try:
-            job_id = self._dispatcher.submit(
-                run_id,
-                node_name,
-                argv,
-                env={str(k): str(v) for k, v in env.items()},
-                inputs_tar=build_inputs_tar(files) if files else None,
-                timeout_s=timeout_s,
-                placement=placement_spec,
+            node_name, info, ranked = _rank_nodes(
+                census,
+                healthy,
+                min_cores=min_cores,
+                min_ram_mib=min_ram_mib,
+                require_gpu=require_gpu,
+                telemetry=telemetry,
+                job_class=job_class,
+                spare_max_load_per_core=spare_max_load_per_core,
+                cpu_slots=cpu_slots,
+                mem_mib=mem_mib,
             )
-        except FleetJobsError as exc:
-            return self._failure(lineage, str(exc))
+        except FleetPlacementError as exc:
+            lineage["healthy_nodes"] = healthy
+            if not exc.transient:
+                # Never-fits / policy-empty: fail at once BY NAME.
+                return self._failure(lineage, str(exc))
+            # C3 transient: the feasible set is non-empty but every
+            # feasible node is busy/hot right now. Submit as a POOL
+            # job and wait out the queue bound; if it is claimed in
+            # that window, fall through to the normal wait with the
+            # claiming node as node_name.
+            bound = queue_timeout_s if queue_timeout_s is not None \
+                else float(DEFAULT_QUEUE_TIMEOUT_S)
+            pool_placement = dict(placement_spec) if placement_spec \
+                else {"class": job_class}
+            pool_placement["queue_timeout_s"] = bound
+            try:
+                job_id = self._dispatcher.submit(
+                    run_id, None, argv,
+                    env={str(k): str(v) for k, v in env.items()},
+                    inputs_tar=build_inputs_tar(files) if files else None,
+                    timeout_s=timeout_s, placement=pool_placement)
+            except FleetJobsError as submit_exc:
+                return self._failure(lineage, str(submit_exc))
+            submitted_at = time.time()
+            lineage.update({
+                "job_id": job_id, "submitted_at": submitted_at,
+                "queued": True, "queue_timeout_s": bound,
+                "placement_error": str(exc)})
+            job_ref = {"run_id": run_id, "node": None,
+                       "job_id": job_id}
+            while True:
+                state, detail = self._dispatcher.job_state(job_ref)
+                age = time.time() - submitted_at
+                if state == "claimed":
+                    import json as _json
+                    try:
+                        claimed = _json.loads((
+                            self._dispatcher.claimed_dir / job_id
+                            / "claimed.json").read_text())
+                    except (OSError, ValueError):
+                        claimed = {}
+                    node_name = claimed.get("node") or ""
+                    info = census.get(node_name) or {}
+                    ranked = []
+                    lineage["node"] = node_name
+                    lineage["queue_age_s"] = round(age, 3)
+                    break
+                if state in ("done", "runner-failed"):
+                    node_name = str(detail.get("node") or "")
+                    info = census.get(node_name) or {}
+                    ranked = []
+                    lineage["node"] = node_name
+                    lineage["queue_age_s"] = round(age, 3)
+                    break
+                if state == "queue-expired" or age >= bound:
+                    lineage["queue_age_s"] = round(age, 3)
+                    return self._failure(
+                        lineage,
+                        f"fleet job {job_id} queued for "
+                        f"{age:.1f}s without a claim (queue bound "
+                        f"{bound}s): {exc}",
+                        status="queued")
+                time.sleep(self._wait_poll_s)
+        lineage["node"] = node_name
+        live = info.get("live") or {}
+        lineage["placement"] = {
+            "cores": info.get("cores"),
+            "ram_mib": info.get("ram_mib"),
+            "cpu_load": (info.get("metrics") or {}).get("cpu_load"),
+            "healthy_nodes": healthy,
+            "class": job_class,
+            "node_policy": info.get("node_policy") or "firm",
+            "live_load1": live.get("load1"),
+            "live_cpu_busy_pct": live.get("cpu_busy_pct"),
+            "telemetry_age_s": live.get("age_s"),
+            # Slice C C1: the placement is auditable -- the winner's
+            # score tuple and the runner-up's ride in lineage.
+            "score": _score_for_lineage(ranked[0][1]) if ranked else None,
+            "runner_up": (
+                {"node": ranked[1][0],
+                 "score": _score_for_lineage(ranked[1][1])}
+                if len(ranked) > 1 else None
+            ),
+            "declared_cpu_slots": cpu_slots,
+            "declared_mem_mib": mem_mib,
+        }
+        if job_id is None:
+            try:
+                job_id = self._dispatcher.submit(
+                    run_id,
+                    node_name,
+                    argv,
+                    env={str(k): str(v) for k, v in env.items()},
+                    inputs_tar=build_inputs_tar(files) if files else None,
+                    timeout_s=timeout_s,
+                    placement=placement_spec,
+                )
+            except FleetJobsError as exc:
+                return self._failure(lineage, str(exc))
+            lineage["submitted_at"] = time.time()
         lineage["job_id"] = job_id
-        lineage["submitted_at"] = time.time()
 
         # The node's timeout governs the whole dispatch (queue + run):
         # the executor's hard timeout is effective_timeout + 15s grace,
