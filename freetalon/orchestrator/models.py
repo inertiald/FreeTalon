@@ -62,6 +62,16 @@ class RunBudget(BaseModel):
         default=3, ge=1, description="Max attempts (retries + re-plans) per hypothesis"
     )
     max_replans: int = Field(default=3, ge=0, description="Max re-plans per run")
+    max_replans_run_wide: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "Max re-plans across the whole run, all branches combined "
+            "(QUEUE W W2 run-wide cap). None = read as max_replans, "
+            "that field's own per-run meaning; set it to bound the "
+            "run's total independently of the per-branch reading."
+        ),
+    )
     max_nodes: int = Field(default=50, ge=1, description="Max nodes across all plan versions")
     max_money: float = Field(
         default=0.0, ge=0, description="Max real money at risk (0 = paper/dry-run only)"

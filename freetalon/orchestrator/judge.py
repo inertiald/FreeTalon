@@ -2274,11 +2274,41 @@ class Judge:
             self.replans_by_branch.get(branch_key, 0) + 1
         )
 
+    @property
+    def run_wide_replan_cap(self) -> int:
+        """The run-wide re-plan cap (QUEUE W W2, 2026-12-29): the
+        total re-plans this run may spend across ALL branches.
+
+        The verdict-layer follow-up named at the c9ae8b7 landing
+        (verdict-layer-fix-2026-12-27.md): under the #167 reading
+        max_replans is a per-branch budget, so the run's total
+        multiplied by branch count — three branches burned 9
+        re-plans against a cap of 3 in h3-t1 draw 1. The cap is
+        shared and non-resetting (the shared repair-budget shape
+        the verdict-layer design took from Aider/SWE-agent):
+        every charge, from any branch, draws the one run-wide
+        counter ``replans_used``. Reads as the budget's
+        ``max_replans_run_wide`` when set, else ``max_replans``
+        itself — that field's documented per-run meaning."""
+        if self.budget.max_replans_run_wide is not None:
+            return self.budget.max_replans_run_wide
+        return self.budget.max_replans
+
+    def run_wide_remaining(self) -> int:
+        """Re-plans the whole run still holds under the run-wide cap."""
+        return max(self.run_wide_replan_cap - self.replans_used, 0)
+
     def branch_remaining(self, branch_key: str) -> int:
-        """Re-plans one branch still holds under the per-branch
-        reading of the budget (max_replans per branch, design §2)."""
+        """Re-plans one branch can still spend: its per-branch
+        remaining (max_replans per branch, design §2) bounded by
+        the run-wide remaining (QUEUE W W2) — a branch never
+        holds more than the run itself holds."""
         return max(
-            self.budget.max_replans - self.replans_by_branch.get(branch_key, 0),
+            min(
+                self.budget.max_replans
+                - self.replans_by_branch.get(branch_key, 0),
+                self.run_wide_remaining(),
+            ),
             0,
         )
 
@@ -2505,7 +2535,7 @@ class Judge:
 
     def remaining_budget(self) -> dict[str, Any]:
         return {
-            "replans": max(self.budget.max_replans - self.replans_used, 0),
+            "replans": self.run_wide_remaining(),
             "wall_clock_s": max(
                 self.budget.max_wall_clock_s - (time.monotonic() - self.started), 0.0
             ),
@@ -2710,10 +2740,10 @@ class Judge:
             )
 
         # Informative failure: re-plan if budget and progress allow.
-        if self.replans_used >= self.budget.max_replans:
+        if self.replans_used >= self.run_wide_replan_cap:
             return JudgeDecision(
                 Decision.ESCALATE,
-                f"re-plan budget spent ({self.budget.max_replans} re-plans)",
+                f"re-plan budget spent ({self.run_wide_replan_cap} re-plans)",
                 failure_class="replan_budget_spent",
             )
         if self.progress.stalled():
@@ -2766,15 +2796,28 @@ class Judge:
                 groups[key] = []
                 order.append(key)
             groups[key].append(node)
-        return BranchDecisionSet(
-            run_decision=None,
-            branches=[
-                self._decide_branch(key, groups[key]) for key in order
-            ],
-        )
+        # QUEUE W W2: REPLANs granted earlier in THIS pass count
+        # against the run-wide cap for the branches decided after
+        # them — charges land in the loop after the whole set is
+        # decided, so the judge accounts its own grants here or a
+        # single pass could mint a full per-branch budget per
+        # branch in one decision point.
+        branches: list[BranchDecision] = []
+        granted = 0
+        for key in order:
+            branch_decision = self._decide_branch(
+                key, groups[key], granted_replans=granted
+            )
+            if branch_decision.decision.decision == Decision.REPLAN:
+                granted += 1
+            branches.append(branch_decision)
+        return BranchDecisionSet(run_decision=None, branches=branches)
 
     def _decide_branch(
-        self, branch_key: str, failed: list[PlanNode]
+        self,
+        branch_key: str,
+        failed: list[PlanNode],
+        granted_replans: int = 0,
     ) -> BranchDecision:
         """decide()'s ladder, scoped to one branch's failed nodes.
 
@@ -2870,6 +2913,25 @@ class Judge:
                 JudgeDecision(
                     Decision.ESCALATE,
                     f"re-plan budget spent ({self.budget.max_replans} re-plans)",
+                    failure_class="replan_budget_spent",
+                ),
+                failed_ids,
+            )
+        # QUEUE W W2 (2026-12-29): the run-wide cap. This branch's
+        # own ledger may hold units while the RUN's total is spent
+        # — by siblings in earlier passes, or by REPLANs already
+        # granted in this pass (granted_replans). Exhaustion is the
+        # same named outcome as a per-branch spend, decided here
+        # deterministically with no model call: the branch closes
+        # replan_budget_spent, and the c9ae8b7 verdict layer reads
+        # the closure exactly as it reads a per-branch spend.
+        if self.replans_used + granted_replans >= self.run_wide_replan_cap:
+            return BranchDecision(
+                branch_key,
+                JudgeDecision(
+                    Decision.ESCALATE,
+                    "run-wide re-plan budget spent "
+                    f"({self.run_wide_replan_cap} re-plans across the run)",
                     failure_class="replan_budget_spent",
                 ),
                 failed_ids,

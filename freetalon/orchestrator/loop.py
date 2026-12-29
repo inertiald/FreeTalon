@@ -2343,6 +2343,15 @@ class LoopRunner:
             # diagnostics for the branch's nodes, and the conversion
             # is audit-logged here and stamped into the new version's
             # metadata — never silent.
+            # QUEUE W W2: REPLANs already granted in this pass
+            # count against the run-wide cap for conversions too —
+            # a conversion is a re-plan grant like any other, and
+            # branch_remaining alone reads only charges landed.
+            _run_wide_granted = sum(
+                1
+                for _bd in branch_decisions
+                if _bd.decision.decision == Decision.REPLAN
+            )
             branch_conversions: dict[str, dict[str, Any]] = {}
             branch_conversion_diagnostics: dict[str, list[dict[str, Any]]] = {}
             _diagnostics: list[dict[str, Any]] | None = None
@@ -2352,6 +2361,7 @@ class LoopRunner:
                     or _bd.decision.failure_class
                     not in _CONVERTIBLE_FAILURE_CLASSES
                     or judge.branch_remaining(_bd.branch_id) <= 0
+                    or judge.run_wide_remaining() <= _run_wide_granted
                 ):
                     continue
                 # Verdict layer (2026-12-27): converting a timeout
@@ -2400,6 +2410,7 @@ class LoopRunner:
                         _entry["node_id"] for _entry in _bd_diagnostics
                     ],
                 )
+                _run_wide_granted += 1
                 _bd.decision = JudgeDecision(
                     Decision.REPLAN,
                     "escalation converted to re-plan: "
@@ -5664,9 +5675,19 @@ class LoopRunner:
                         >= judge.budget.max_replans
                     ):
                         return None, f"re-planner failed: {exc}"
+                    if judge.replans_used >= getattr(
+                        judge, "run_wide_replan_cap", judge.budget.max_replans
+                    ):
+                        # QUEUE W W2: the run-wide cap binds the
+                        # re-brief too — a sibling's spend ends this
+                        # branch's re-asks; no further model call is
+                        # bought with a spent run-wide budget.
+                        return None, f"re-planner failed: {exc}"
                     judge.charge_branch_replan(branch_key)
                     judge.progress.note_branch_replan(branch_key, progressed)
-                elif judge.replans_used >= judge.budget.max_replans:
+                elif judge.replans_used >= getattr(
+                    judge, "run_wide_replan_cap", judge.budget.max_replans
+                ):
                     return None, f"re-planner failed: {exc}"
                 else:
                     judge.replans_used += 1
