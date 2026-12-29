@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 import tarfile
@@ -74,6 +75,103 @@ def spare_yield_due(
     if consecutive < 1 or len(load_per_core_samples) < consecutive:
         return False
     return all(v >= ceiling for v in load_per_core_samples[-consecutive:])
+
+
+#: Telemetry signal fields a runner reports and the server stores
+#: verbatim in the node's /fleet record (QUEUE V Slice A slice 1).
+#: Before this slice the channel carried no temperature at all; the
+#: runner now reads hwmon/thermal sensors and its own occupancy, and
+#: these fields are the passthrough contract between the two.
+TELEMETRY_SIGNAL_FIELDS = (
+    "temp_c", "running", "slots_used", "slots_total", "draining")
+
+
+def telemetry_signal(payload: Any) -> dict[str, Any]:
+    """Project a runner telemetry payload onto the signal fields.
+
+    Each field degrades independently: an honestly typed value passes
+    through, an absent or mistyped one becomes None (``draining``:
+    False). A sensor that cannot be read is reported as None by the
+    runner — never faked — and a malformed payload must not take the
+    rest of the record down with it. The job server implements the
+    same rule inline in ``_store_telemetry`` (it is a standalone
+    operator tool and cannot import this package); this function is
+    the contract the tests pin.
+    """
+    if not isinstance(payload, dict):
+        payload = {}
+
+    def _number(v: Any) -> float | None:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return float(v)
+
+    def _count(v: Any) -> int | None:
+        if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+            return None
+        return v
+
+    return {
+        "temp_c": _number(payload.get("temp_c")),
+        "running": _count(payload.get("running")),
+        "slots_used": _count(payload.get("slots_used")),
+        "slots_total": _count(payload.get("slots_total")),
+        "draining": payload.get("draining") is True,
+    }
+
+
+#: Built-in donor policy defaults, preserved from the pre-slice
+#: hardcoded table in the census CLI: 9c00/9c2c donate spare cycles
+#: only, 792b takes nothing until its cooling is resolved, every
+#: other node is firm. An operator policy table (census data) wins
+#: over these per node.
+NODE_POLICY_DEFAULTS = {
+    "freetalon-9c00": "spare-only",
+    "freetalon-9c2c": "spare-only",
+    "freetalon-792b": "none",
+}
+DEFAULT_NODE_POLICY = "firm"
+DEFAULT_TEMP_CEILING_C = 85
+MIN_RESERVED_MEM_MIB = 1024
+
+
+def census_capacity_fields(
+    name: str,
+    cores: int | None,
+    ram_mib: int | None,
+    policy_table: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Derive one node's capacity fields for the census (nodes.json).
+
+    ``slots`` is the measured throughput knee — half the cores, at
+    least one (fleet-capacity-program-2026-12-26: useful concurrency
+    plateaus at cores/2). ``reserved_mem_mib`` is what admission
+    later subtracts before declared memory is accounted: the larger
+    of 1 GiB and 10% of RAM. ``temp_ceiling_c`` defaults to 85.
+    ``node_policy`` comes from the operator policy table when it
+    names the node, else the built-in defaults. Unknown probe values
+    (cores/RAM None) yield None fields, never invented numbers. The
+    census CLI implements the same rule inline (standalone tool);
+    this function is the contract the tests pin.
+    """
+    entry = (policy_table or {}).get(name) or {}
+    policy = entry.get("node_policy") \
+        or NODE_POLICY_DEFAULTS.get(name, DEFAULT_NODE_POLICY)
+    ceiling = entry.get("temp_ceiling_c")
+    if isinstance(ceiling, bool) \
+            or not isinstance(ceiling, (int, float)):
+        ceiling = DEFAULT_TEMP_CEILING_C
+    slots = None
+    if isinstance(cores, int) and not isinstance(cores, bool) \
+            and cores > 0:
+        slots = max(1, cores // 2)
+    reserved = None
+    if isinstance(ram_mib, (int, float)) \
+            and not isinstance(ram_mib, bool) and ram_mib > 0:
+        reserved = max(MIN_RESERVED_MEM_MIB,
+                       math.ceil(ram_mib * 0.10))
+    return {"slots": slots, "reserved_mem_mib": reserved,
+            "temp_ceiling_c": ceiling, "node_policy": policy}
 
 
 class FleetJobsError(RuntimeError):
