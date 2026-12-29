@@ -952,6 +952,104 @@ def spec_retryable(spec: Any) -> bool:
     return placement.get("retryable") is True
 
 
+#: Shed reasons (QUEUE V Slice B B3, G3): a closed enum. "thermal"
+#: and "pressure" are the opt-in triggers a job declares in
+#: placement.shed.on; "spare-yield" and "operator" are reasons the
+#: channel itself produces (spare-yield reroutes a declared spare
+#: job through the shed verb, G6; operator is B4's drain).
+SHED_REASONS = frozenset({"thermal", "pressure", "spare-yield", "operator"})
+
+#: Triggers a job may opt into via placement.shed.on.
+SHED_TRIGGERS = frozenset({"thermal", "pressure"})
+
+#: A thermal shed requires the job to have run at least this long:
+#: a job admitted before an excursion must not shed-loop instantly.
+SHED_GRACE_S = 60.0
+
+
+def shed_declared(spec: Any) -> list[str]:
+    """The job's declared shed triggers (placement.shed.on).
+
+    Absent or malformed shed declaration reads as [] -- never shed
+    voluntarily; that is today's behaviour for undeclared jobs.
+    """
+    if not isinstance(spec, dict):
+        return []
+    placement = spec.get("placement") or {}
+    if not isinstance(placement, dict):
+        return []
+    shed = placement.get("shed")
+    if not isinstance(shed, dict):
+        return []
+    on = shed.get("on")
+    if not isinstance(on, list):
+        return []
+    return [v for v in on if isinstance(v, str)]
+
+
+def shed_rejection(spec: Any, reason: Any) -> str | None:
+    """By-name rejection of a shed request, or None when it stands.
+
+    A shed that loses the run is a contradiction: only a retryable
+    job that declared placement.shed may be shed, and only for a
+    reason in the closed enum. "thermal"/"pressure" must also be
+    declared triggers; "spare-yield"/"operator" are channel
+    reasons, available to any shed-declared retryable job.
+    """
+    job_id = spec.get("job_id") if isinstance(spec, dict) else None
+    if reason not in SHED_REASONS:
+        return (f"SHED-REJECTED job={job_id} reason={reason!r} "
+                f"unknown shed reason (known: {sorted(SHED_REASONS)})")
+    if not spec_retryable(spec):
+        return (f"SHED-REJECTED job={job_id} reason={reason} "
+                f"job not retryable (placement.retryable is not true)")
+    on = shed_declared(spec)
+    if not on:
+        return (f"SHED-REJECTED job={job_id} reason={reason} "
+                f"placement.shed not declared")
+    if reason in SHED_TRIGGERS and reason not in on:
+        return (f"SHED-REJECTED job={job_id} reason={reason} "
+                f"not declared in placement.shed.on {on}")
+    return None
+
+
+def thermal_shed_due(
+    temp_paused: bool,
+    job_started_at: float | None,
+    now: float,
+    grace_s: float = SHED_GRACE_S,
+) -> bool:
+    """True when a running job must shed for heat (B3, G5).
+
+    Requires the TempPauseTracker to ALREADY be paused (a sustained
+    package-temp excursion, never a single spike and never a blind
+    max) AND the job to have run at least ``grace_s``.
+    """
+    if not temp_paused or job_started_at is None:
+        return False
+    return (float(now) - float(job_started_at)) >= grace_s
+
+
+def pressure_shed_due(
+    mem_available_samples_mib: list[float],
+    floor_mib: float | None,
+    *,
+    consecutive: int = 2,
+) -> bool:
+    """True when memory pressure must shed a running job (B3, G5).
+
+    MemAvailable below the reserve floor on ``consecutive`` back-to-
+    back telemetry ticks (the spare_yield_due shape): one low sample
+    is a spike, not pressure.
+    """
+    if floor_mib is None or consecutive < 1:
+        return False
+    if len(mem_available_samples_mib) < consecutive:
+        return False
+    return all(v < floor_mib
+               for v in mem_available_samples_mib[-consecutive:])
+
+
 def _valid_attempt(value: Any) -> int | None:
     if isinstance(value, int) and not isinstance(value, bool) \
             and value >= 1:
@@ -1461,6 +1559,74 @@ class FleetJobsDispatcher:
                 "reason": decision["reason"],
                 "rerouted_from": None}
 
+    def shed_job(
+        self,
+        job_id: str,
+        node: str,
+        attempt: Any,
+        reason: Any,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Voluntarily shed one live claim (B3, G3): requeue FIRST.
+
+        Attempt-fenced exactly like a result post (a superseded
+        attempt is rejected BY NAME with STALE-ATTEMPT), ownership-
+        checked, and validated by shed_rejection (non-retryable or
+        shed-undeclared jobs are rejected BY NAME). On acceptance
+        the job returns to pending IMMEDIATELY -- lease.json gains
+        {shed: true, reason, from_node, attempt} -- so it is
+        claimable elsewhere before the shedding runner kills its
+        local copy. A job addressed to the shedding node is
+        requeued to the pool (node cleared) so attempt 2 can land
+        on another node.
+        """
+        if now is None:
+            now = time.time()
+        claimed = self.claimed_dir / job_id
+        if not claimed.is_dir():
+            raise FleetJobsError(
+                f"SHED-REJECTED job={job_id} reason={reason} not claimed")
+        spec = _load_json(claimed / "spec.json", None)
+        info = _load_json(claimed / "claimed.json", {})
+        claimed_attempt = _valid_attempt(info.get("attempt")) or 1
+        posted = _valid_attempt(attempt)
+        if posted is None or posted != claimed_attempt:
+            raise FleetJobsError(
+                stale_attempt_error(job_id, claimed_attempt, attempt))
+        if info.get("node") != node:
+            raise FleetJobsError(
+                f"SHED-REJECTED job={job_id} reason={reason} "
+                f"not your job (claimed by {info.get('node')!r})")
+        rejection = shed_rejection(spec, reason)
+        if rejection is not None:
+            raise FleetJobsError(rejection)
+        if claimed_attempt >= MAX_ATTEMPTS:
+            raise FleetJobsError(
+                f"SHED-REJECTED job={job_id} reason={reason} "
+                f"attempts exhausted ({claimed_attempt}/{MAX_ATTEMPTS})")
+        lease_rec = {
+            "attempt": claimed_attempt,
+            "requeued_at": now,
+            "reason": reason,
+            "shed": True,
+            "from_node": node,
+        }
+        if isinstance(spec, dict) and spec.get("node"):
+            new_spec = dict(spec)
+            new_spec["node"] = None
+            new_spec["shed_from"] = node
+            _save_json(claimed / "spec.json", new_spec)
+        _save_json(claimed / "lease.json", lease_rec)
+        try:
+            (claimed / "claimed.json").unlink()
+        except OSError:
+            pass
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        os.rename(claimed, self.pending_dir / job_id)
+        return {"job_id": job_id, "action": "shed", "node": node,
+                "from_node": node, "attempt": claimed_attempt,
+                "next_attempt": claimed_attempt + 1, "reason": reason}
+
     def sweep_expired(self, now: float | None = None) -> list[dict[str, Any]]:
         """Sweep every claimed job; return the non-``none`` actions.
 
@@ -1572,6 +1738,10 @@ class FleetJobsDispatcher:
                     "attempt": (lease["attempt"] or 0) + 1,
                     "requeued_from_attempt": lease["attempt"],
                     "rerouted_from": lease.get("rerouted_from"),
+                    "shed": lease.get("shed") is True,
+                    "shed_reason": lease.get("reason")
+                    if lease.get("shed") is True else None,
+                    "shed_from": lease.get("from_node"),
                     "reason": lease.get("reason")}
             return "pending", {}
         if (self.done_dir / job_id).is_dir():
@@ -1764,6 +1934,29 @@ def _validate_placement(
     if retryable is not None and not isinstance(retryable, bool):
         raise FleetJobsError(
             f"placement.retryable must be a bool: {retryable!r}")
+    shed = placement.get("shed")
+    if shed is not None:
+        # B3: placement.shed {on: ["thermal", "pressure"]} -- absent
+        # means never shed voluntarily. A shed without retryable
+        # loses the run it meant to save, so it dies here BY NAME.
+        if not isinstance(shed, dict):
+            raise FleetJobsError(
+                f"placement.shed must be a dict: {shed!r}")
+        on = shed.get("on")
+        if not isinstance(on, list) or not on:
+            raise FleetJobsError(
+                "placement.shed.on must be a non-empty list of "
+                f"shed triggers: {on!r} (known: {sorted(SHED_TRIGGERS)})")
+        for trigger in on:
+            if trigger not in SHED_TRIGGERS:
+                raise FleetJobsError(
+                    f"unknown trigger in placement.shed.on: {trigger!r} "
+                    f"(known: {sorted(SHED_TRIGGERS)})")
+        if placement.get("retryable") is not True:
+            raise FleetJobsError(
+                "placement.shed requires placement.retryable: true "
+                "(a shed requeues the job; a non-retryable job would "
+                f"lose the run): retryable={placement.get('retryable')!r}")
 
 
 def build_inputs_tar(files: dict[str, bytes]) -> bytes:
