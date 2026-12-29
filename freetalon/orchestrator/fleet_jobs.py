@@ -1791,6 +1791,114 @@ def attempt_accepted(
                    f"superseded by attempt={claimed}")
 
 
+# QUEUE V Slice E E1: authenticated pool proxy contract. The
+# fleet-jobs server exposes /pool/<path> on 10.50.0.1:8801, gated
+# by the existing jobs token, forwarding ONLY the allowlisted
+# paths below to the pool llama-server on 127.0.0.1:8081. The
+# operator server mirrors these rules inline (it is standalone);
+# the tests pin them here. Rebinding llama-server to the fleet
+# interface was rejected: it has no auth of its own and a rebind
+# restarts the pool.
+POOL_PROXY_ALLOWLIST = frozenset({"/v1/chat/completions", "/health",
+                                  "/props", "/slots"})
+POOL_PROXY_UPSTREAM_HOST = "127.0.0.1"
+POOL_PROXY_UPSTREAM_PORT = 8081
+#: Default per-request ceiling when the caller declares none; a
+#: caller declares its own via the X-Pool-Timeout-S header and the
+#: proxy inherits it (Slice E design: ceiling inherited from the
+#: caller, never invented by the proxy).
+POOL_PROXY_DEFAULT_TIMEOUT_S = 900.0
+
+
+def pool_proxy_upstream_path(raw_path: Any) -> str | None:
+    """Map a /pool/<path>[?query] request path onto its upstream
+    path, or None when the path is not on the allowlist."""
+    if not isinstance(raw_path, str):
+        return None
+    from urllib.parse import urlsplit
+    parts = urlsplit(raw_path)
+    if not parts.path.startswith("/pool/"):
+        return None
+    upstream = parts.path[len("/pool"):]
+    if upstream not in POOL_PROXY_ALLOWLIST:
+        return None
+    if parts.query:
+        return upstream + "?" + parts.query
+    return upstream
+
+
+def pool_proxy_refusal(raw_path: Any) -> str:
+    """The by-name refusal for a non-allowlisted pool path."""
+    from urllib.parse import urlsplit
+    path = urlsplit(raw_path).path if isinstance(raw_path, str) else raw_path
+    upstream = path[len("/pool"):] if isinstance(path, str) \
+        and path.startswith("/pool/") else path
+    return ("POOL-PROXY-REFUSED path=%s not in allowlist %s"
+            % (upstream, sorted(POOL_PROXY_ALLOWLIST)))
+
+
+def pool_proxy_timeout_s(headers: Any) -> float:
+    """The per-request ceiling inherited from the caller: the
+    X-Pool-Timeout-S header (case-insensitive) when it parses to a
+    positive number, else POOL_PROXY_DEFAULT_TIMEOUT_S."""
+    if not headers:
+        return POOL_PROXY_DEFAULT_TIMEOUT_S
+    raw = None
+    try:
+        items = headers.items()
+    except AttributeError:
+        return POOL_PROXY_DEFAULT_TIMEOUT_S
+    for key, value in items:
+        if isinstance(key, str) and key.lower() == "x-pool-timeout-s":
+            raw = value
+            break
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return POOL_PROXY_DEFAULT_TIMEOUT_S
+    return value if value > 0 else POOL_PROXY_DEFAULT_TIMEOUT_S
+
+
+def forward_pool_proxy(method: str, raw_path: str, body: bytes = b"",
+                       headers: Any = None, write_chunk=None,
+                       timeout_s: float | None = None,
+                       upstream_host: str = POOL_PROXY_UPSTREAM_HOST,
+                       upstream_port: int = POOL_PROXY_UPSTREAM_PORT):
+    """Forward one allowlisted pool request to the upstream
+    llama-server, streaming the response through write_chunk as
+    chunks arrive (never buffering a streamed completion whole).
+    Returns (status, content_type). Raises ValueError with the
+    by-name refusal for a non-allowlisted path. The jobs token and
+    the timeout header are proxy-local and are never forwarded."""
+    import http.client
+    upstream = pool_proxy_upstream_path(raw_path)
+    if upstream is None:
+        raise ValueError(pool_proxy_refusal(raw_path))
+    if timeout_s is None:
+        timeout_s = pool_proxy_timeout_s(headers)
+    fwd = {}
+    if headers:
+        for key, value in headers.items():
+            if isinstance(key, str) and key.lower() in (
+                    "content-type", "accept"):
+                fwd[key] = value
+    conn = http.client.HTTPConnection(upstream_host, upstream_port,
+                                      timeout=float(timeout_s))
+    try:
+        conn.request(method, upstream, body=body or None, headers=fwd)
+        resp = conn.getresponse()
+        while True:
+            chunk = resp.read1(65536)
+            if not chunk:
+                break
+            if write_chunk is not None:
+                write_chunk(chunk)
+        return resp.status, resp.getheader("Content-Type")
+    finally:
+        conn.close()
+
+
+
 class FleetJobsError(RuntimeError):
     """Raised when the channel contract cannot be honoured."""
 
