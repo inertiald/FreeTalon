@@ -111,7 +111,8 @@ def spare_yield_due(
 #: runner now reads hwmon/thermal sensors and its own occupancy, and
 #: these fields are the passthrough contract between the two.
 TELEMETRY_SIGNAL_FIELDS = (
-    "temp_c", "running", "slots_used", "slots_total", "draining")
+    "temp_c", "running", "slots_used", "slots_total", "draining",
+    "slots_budget_census")
 
 
 def telemetry_signal(payload: Any) -> dict[str, Any]:
@@ -145,6 +146,8 @@ def telemetry_signal(payload: Any) -> dict[str, Any]:
         "slots_used": _count(payload.get("slots_used")),
         "slots_total": _count(payload.get("slots_total")),
         "draining": payload.get("draining") is True,
+        "slots_budget_census": _count(
+            payload.get("slots_budget_census")),
     }
 
 
@@ -441,18 +444,117 @@ def _valid_slots(value: Any) -> int | None:
     return None
 
 
-def effective_slots(slots_total: Any, temp_c: float | None) -> int:
+#: Dynamic concurrency derating (QUEUE V Slice C slice C4): a node
+#: under sustained load or near its thermal ceiling halves its
+#: effective budget per step, so admission thins before the node is
+#: in trouble; recovery is hysteretic (Dask wait_count shape) so a
+#: quiet moment does not instantly re-admit the load that derated.
+DERATE_HOT_TICKS = 3
+DERATE_CALM_TICKS = 3
+DERATE_LOAD_HOT_PER_CORE = 1.0
+DERATE_LOAD_CALM_PER_CORE = 0.5
+DERATE_TEMP_HOT_HEADROOM_C = 10.0
+DERATE_TEMP_CALM_HEADROOM_C = 15.0
+
+
+def derated_budget(slots_total: Any, derate_level: Any) -> int:
+    """Census budget stepped down by ``derate_level`` halvings.
+
+    Each level halves with ceil (an odd budget keeps its odd slot
+    until the next step), floored at 1: a derated node still runs
+    serial work, it never vanishes. A malformed level counts as 0
+    and a malformed total as 1, like effective_slots.
+    """
+    slots = _valid_slots(slots_total) or 1
+    level = derate_level if isinstance(derate_level, int) \
+        and not isinstance(derate_level, bool) and derate_level > 0 else 0
+    for _ in range(level):
+        slots = max(1, -(-slots // 2))
+    return slots
+
+
+class SlotDerateTracker:
+    """Stateful per-node derate tracker (telemetry-tick cadence).
+
+    Feed one sample per telemetry tick. A tick is HOT when
+    load-per-core >= DERATE_LOAD_HOT_PER_CORE or the temperature
+    headroom is under DERATE_TEMP_HOT_HEADROOM_C; DERATE_HOT_TICKS
+    consecutive hot ticks step the level up by one (never one
+    spike). A tick is CALM when load-per-core is under
+    DERATE_LOAD_CALM_PER_CORE AND headroom is at least
+    DERATE_TEMP_CALM_HEADROOM_C; DERATE_CALM_TICKS consecutive
+    calm ticks step the level down by one, ceiling = census
+    (level 0). Any other tick (mid load, warm band, unknown
+    signals) resets both streaks and changes nothing. This
+    composes with, and never replaces, TempPauseTracker: the
+    pause still fires at the ceiling itself. The runner mirrors
+    this inline; the tests pin it here.
+    """
+
+    def __init__(self) -> None:
+        self.level = 0
+        self.hot_streak = 0
+        self.calm_streak = 0
+
+    def update(
+        self,
+        load_per_core: float | None,
+        temp_c: float | None,
+        temp_ceiling_c: float | None,
+    ) -> int:
+        hot = False
+        calm = True
+        if isinstance(load_per_core, (int, float)) \
+                and not isinstance(load_per_core, bool):
+            hot = hot or load_per_core >= DERATE_LOAD_HOT_PER_CORE
+            calm = calm and load_per_core < DERATE_LOAD_CALM_PER_CORE
+        else:
+            calm = False
+        if temp_c is not None and temp_ceiling_c is not None:
+            headroom = float(temp_ceiling_c) - float(temp_c)
+            hot = hot or headroom < DERATE_TEMP_HOT_HEADROOM_C
+            calm = calm and headroom >= DERATE_TEMP_CALM_HEADROOM_C
+        else:
+            calm = False
+        if hot:
+            self.hot_streak += 1
+            self.calm_streak = 0
+            if self.hot_streak >= DERATE_HOT_TICKS:
+                self.level += 1
+                self.hot_streak = 0
+        elif calm:
+            self.calm_streak += 1
+            self.hot_streak = 0
+            if self.calm_streak >= DERATE_CALM_TICKS and self.level > 0:
+                self.level -= 1
+                self.calm_streak = 0
+        else:
+            self.hot_streak = 0
+            self.calm_streak = 0
+        return self.level
+
+    def budget(self, slots_total: Any) -> int:
+        return derated_budget(slots_total, self.level)
+
+
+def effective_slots(
+    slots_total: Any,
+    temp_c: float | None,
+    derate_level: Any = 0,
+) -> int:
     """The slot budget admission may actually spend right now.
 
     Full ``slots_total`` when the temperature is known; capped at
     UNKNOWN_TEMP_SLOT_CAP when it is not. A malformed total falls
     back to the serial runner's 1 -- a budget must never be invented
-    upward.
+    upward. Slice C4: the derated budget (SlotDerateTracker) applies
+    beside the unknown-temp cap; the two compose by min, so a node
+    that is both blind and loaded gets the smaller budget.
     """
-    slots = _valid_slots(slots_total) or 1
+    derated = derated_budget(slots_total, derate_level)
     if temp_c is None:
-        return min(slots, UNKNOWN_TEMP_SLOT_CAP)
-    return slots
+        return min(derated, UNKNOWN_TEMP_SLOT_CAP)
+    return derated
 
 
 def _sane_temp(value: Any) -> float | None:
@@ -1022,6 +1124,7 @@ def admission_fits(
     temp_paused: bool,
     temp_hot_streak: int = 0,
     temp_hot_span_s: float = 0.0,
+    derate_level: int = 0,
 ) -> tuple[bool, str | None, bool]:
     """Decide one candidate against the node's current budget.
 
@@ -1041,7 +1144,8 @@ def admission_fits(
     if paused:
         return False, "temp", paused
     cpu, mem, _exclusive = resolve_offer_resources(offer, slots_total)
-    budget = effective_slots(slots_total, temp_c)
+    budget = effective_slots(slots_total, temp_c,
+                             derate_level=derate_level)
     if sum(c for c, _m in running) + cpu > budget:
         return False, "slots", paused
     reserve = reserved_mem_mib or 0
