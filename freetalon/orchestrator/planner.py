@@ -16527,6 +16527,114 @@ def _compact_existing_files_block(
     return "\n".join(lines)
 
 
+#: Char budget for the RUNNABLE TEST MODULES line (QUEUE W W3-S3,
+#: 2026-12-29). The line names existing test modules in dotted form;
+#: on a tree with hundreds of test modules the full list alone would
+#: blow the section budget, so the line caps itself and states the
+#: omitted count plus the conversion rule, which grounds every
+#: remaining name against the EXISTING FILES listing above it.
+_RUNNABLE_TEST_MODULES_LINE_CHAR_BUDGET = 1_500
+
+
+def _is_runnable_test_module(rel: str) -> bool:
+    """True when an inventory path is a runnable unittest module.
+
+    The naming follows unittest discovery's test-file convention as
+    the tree actually uses it: a ``test_<name>`` / ``tests`` module
+    anywhere, or a ``<name>_tests`` module (the one grounded example
+    the H3 prompts carried, ``freetalon.parcellocker.baseline_tests``).
+    Everything else in the inventory — package modules, helpers,
+    ``__init__`` files, non-Python entries — is not a test module
+    and stays out of the line; it keeps the section's ordinary
+    per-file semantics.
+    """
+    if not rel.endswith(".py"):
+        return False
+    stem = rel.rsplit("/", 1)[-1][: -len(".py")]
+    return (
+        stem.startswith("test_")
+        or stem in ("test", "tests")
+        or stem.endswith("_tests")
+    )
+
+
+def _runnable_test_module_names(
+    entries: list[tuple[str, int]],
+) -> list[str]:
+    """The tree's existing runnable test modules, in dotted form.
+
+    Computed from the same inventory the EXISTING FILES section
+    lists, converted with ``_dotted_module_for_path`` — never
+    hand-written, so the names the planner sees are exactly the
+    modules ``_module_resolves`` will accept for the tree.
+    """
+    names = {
+        dotted
+        for rel, _count in entries
+        if _is_runnable_test_module(rel)
+        for dotted in [_dotted_module_for_path(rel)]
+        if dotted
+    }
+    return sorted(names)
+
+
+def _runnable_test_modules_line(entries: list[tuple[str, int]]) -> str:
+    """One computed line naming the tree's runnable test modules.
+
+    QUEUE W slice W3-S3 (diagnosis 2026-12-29): the EXISTING FILES
+    section listed files by directory but never stated a single
+    runnable test-module name in dotted form, so skeleton emission
+    guessed the convention and invented colocated
+    ``<package>.test_<module>`` names (34 of 36 unittest_module
+    rejection records were invented modules). This line attacks the
+    guess at the source: the real dotted names, before first
+    emission, plus the rule for a plan's own test files. Bounded by
+    ``_RUNNABLE_TEST_MODULES_LINE_CHAR_BUDGET``: when the names do
+    not all fit, the line states how many more exist and the
+    conversion rule that derives any of them from the EXISTING
+    FILES listing (drop ``.py``, replace ``/`` with ``.``).
+    """
+    names = _runnable_test_module_names(entries)
+    if not names:
+        return ""
+    prefix = (
+        "RUNNABLE TEST MODULES — the tree's existing test modules, "
+        "in the dotted form `python -m unittest <module>` takes: "
+    )
+    suffix = (
+        ". A test file this plan writes under tests/ runs as "
+        "tests.test_<name>. Name only a module listed here or one "
+        "this plan writes; do not invent a colocated "
+        "<package>.test_<module> name."
+    )
+    budget = _RUNNABLE_TEST_MODULES_LINE_CHAR_BUDGET
+    if len(prefix) + len(", ".join(names)) + len(suffix) <= budget:
+        return prefix + ", ".join(names) + suffix
+    omitted_upper = len(names)
+    note_reserve = len(
+        f", \u2026 and {omitted_upper} more runnable test modules in "
+        "the tree (the EXISTING FILES listing above names every "
+        "test file; convert a path the same way: drop .py, "
+        "replace / with .)"
+    )
+    shown: list[str] = []
+    used = len(prefix) + len(suffix)
+    for name in names:
+        extra = len(name) + (2 if shown else 0)
+        # Reserve room for the truncation note itself.
+        if used + extra + note_reserve > budget:
+            break
+        shown.append(name)
+        used += extra
+    omitted = len(names) - len(shown)
+    note = (
+        f", … and {omitted} more runnable test modules in the tree "
+        "(the EXISTING FILES listing above names every test file; "
+        "convert a path the same way: drop .py, replace / with .)"
+    )
+    return prefix + ", ".join(shown) + note + suffix
+
+
 def _existing_files_section(
     specs: list[Any], repo_root: str | Path | None
 ) -> str:
@@ -16554,6 +16662,9 @@ def _existing_files_section(
     block = format_existing_file_inventory(entries)
     if len(block) > _EXISTING_FILES_SECTION_CHAR_BUDGET:
         block = _compact_existing_files_block(entries, focus_dirs)
+    runnable_line = _runnable_test_modules_line(entries)
+    if runnable_line:
+        block = f"{block}\n{runnable_line}" if block else runnable_line
     return f"\n\n{block}" if block else ""
 
 
