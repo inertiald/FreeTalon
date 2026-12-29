@@ -3281,6 +3281,28 @@ class LoopRunner:
             shipped_clause_states=_shipped_clause_states,
             shipped_version=_shipped_version,
         )
+        # QUEUE W W1 (2026-12-29): verdict-seam reachability. The
+        # calibrated pass at screening/failure_visibility.py:548
+        # (verdict_seam_resolution, routed from
+        # completion_verdict_for_record at :387) had no production
+        # caller -- the held-out driver populated only
+        # failure_record_fragment + label_flag_for_record, and this
+        # finish path never called it -- so a process-terminal run
+        # (run 224's shape) ended INCONCLUSIVE without its shipped
+        # tree ever getting the verification pass. A gate-unresolved
+        # finish is exempt: its INCONCLUSIVE is forced below, by
+        # design, because verification never ran at all.
+        if goal_verdict == VERDICT_INCONCLUSIVE and not any(
+            n.status == PlanStatus.AWAITING_APPROVAL for n in plan.nodes
+        ):
+            goal_verdict, goal_detail = self._resolve_verdict_seam(
+                run_id,
+                plan,
+                goal_verdict,
+                goal_detail,
+                escalation,
+                decision_history,
+            )
         # BACKLOG #141 (from the #140 diagnosis): a gate pause
         # that reaches _finish_run is finishing in this call --
         # resume is a separate entry point that reloads the plan
@@ -5336,6 +5358,103 @@ class LoopRunner:
                     f"{value} {measure.op} {measure.value} is false"
                 ), "measure_unmet"
         return VERDICT_PASS, "all success measures met", "pass"
+
+    def _resolve_verdict_seam(
+        self,
+        run_id: str,
+        plan: ExecutionPlan,
+        goal_verdict: str,
+        goal_detail: str,
+        escalation: str | None,
+        decision_history: list[dict[str, Any]],
+    ) -> tuple[str, str]:
+        """QUEUE W W1: reach verdict_seam_resolution at finish.
+
+        Called only on a process-terminal INCONCLUSIVE verdict.
+        The seam's default verification pass is the terminal
+        scoped contract probes over the shipped tree
+        (contract_clauses.run_contract_probes over
+        plan.metadata["repo_root"], with the plan's frozen
+        clauses) -- no model call. A verified PASS/FAIL/PARTIAL
+        from the seam becomes the run's criteria verdict; a
+        no-verdict-yet outcome, a missing tree/clauses, or any
+        seam error leaves the standing verdict untouched (the
+        seam never breaks a finish).
+        """
+        try:
+            clauses = clauses_from_metadata(plan.metadata)
+            root_value = (plan.metadata or {}).get("repo_root")
+            if not clauses or not root_value:
+                return goal_verdict, goal_detail
+            from freetalon.screening.failure_visibility import (
+                failure_record_fragment,
+                verdict_seam_resolution,
+            )
+
+            classification = failure_record_fragment(
+                plan.status,
+                goal_verdict=goal_verdict,
+                goal_detail=goal_detail,
+                escalation=escalation,
+                decision_history=decision_history,
+            ).get("failure_classification")
+            resolution = verdict_seam_resolution(
+                None,
+                criteria_verdict=goal_verdict,
+                failure_classification=classification,
+                plan_status=plan.status,
+                shipped_tree_root=root_value,
+                clauses=clauses,
+            )
+        except Exception as exc:  # noqa: BLE001 - reported, not raised
+            self._log(
+                "loop.verdict_seam.error",
+                run_id=run_id,
+                plan_id=plan.plan_id,
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            return goal_verdict, goal_detail
+        self._log(
+            "loop.verdict_seam.resolution",
+            run_id=run_id,
+            plan_id=plan.plan_id,
+            verification_invoked=resolution.get("verification_invoked"),
+            verdict_state=resolution.get("verdict_state"),
+            criteria_verdict=resolution.get("criteria_verdict"),
+            failure_classification=resolution.get(
+                "failure_classification"
+            ),
+        )
+        if not resolution.get("verification_invoked"):
+            return goal_verdict, goal_detail
+        verified = resolution.get("criteria_verdict")
+        reasons = "; ".join(
+            str(r) for r in (resolution.get("verification_reasons") or [])
+        )
+        if verified == VERDICT_PASS:
+            return (
+                VERDICT_PASS,
+                f"{goal_detail} — verdict seam: process-terminal "
+                f"ending resolved by the verification pass over "
+                f"the shipped tree ({reasons})",
+            )
+        if verified == VERDICT_FAIL:
+            return (
+                VERDICT_FAIL,
+                f"{goal_detail} — verdict seam: verification pass "
+                f"over the shipped tree failed ({reasons})",
+            )
+        if verified == VERDICT_PARTIAL:
+            return (
+                VERDICT_PARTIAL,
+                f"{goal_detail} — verdict seam: verification pass "
+                f"over the shipped tree was partial ({reasons})",
+            )
+        return (
+            goal_verdict,
+            f"{goal_detail} — verdict seam: verification pass over "
+            f"the shipped tree produced no verdict yet ({reasons})",
+        )
 
     # ── Summary ──────────────────────────────────────────────────────────
 
