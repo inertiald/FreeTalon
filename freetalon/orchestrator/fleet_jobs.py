@@ -861,6 +861,80 @@ MAX_ATTEMPTS = 3
 HEALTHY_NODE_WINDOW_S = 120.0
 
 
+def node_down_nodes(
+    seen: Any,
+    now: float,
+    window_s: float = HEALTHY_NODE_WINDOW_S,
+) -> dict[str, float | None]:
+    """B2 (G4): nodes declared down from seen.json staleness.
+
+    Pure function over the seen mapping {node: last-poll epoch}.
+    A node is down when its age exceeds ``window_s`` (the same
+    120 s healthy window reroute uses, named once as
+    HEALTHY_NODE_WINDOW_S) or its timestamp is malformed (age
+    None: no trustworthy poll was ever recorded). Returns
+    {node: seen_age_s-or-None} for down nodes only. A node absent
+    from ``seen`` cannot be declared from this mapping alone --
+    the sweep attributes never-seen claimed nodes itself (their
+    claiming node has no seen entry at all).
+    """
+    if not isinstance(seen, dict):
+        return {}
+    down: dict[str, float | None] = {}
+    for name, ts in seen.items():
+        if not isinstance(name, str) or not name:
+            continue
+        if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+            age = float(now) - float(ts)
+            if age > window_s:
+                down[name] = age
+        else:
+            down[name] = None
+    return down
+
+
+def incident_record(
+    node: str,
+    declared_at: float,
+    seen_age_s: float | None,
+    jobs: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """B2 (G7): one persistent incident record for a node-down.
+
+    Shape {node, declared_at, evidence: {seen_age_s}, jobs:
+    [{job_id, action, attempt}]} -- one record per incident (per
+    node per sweep that lost/rerouted its jobs), not per job.
+    """
+    return {
+        "node": node,
+        "declared_at": float(declared_at),
+        "evidence": {"seen_age_s": seen_age_s},
+        "jobs": [
+            {"job_id": j.get("job_id"), "action": j.get("action"),
+             "attempt": j.get("attempt")}
+            for j in jobs
+        ],
+    }
+
+
+def sweep_rollup(
+    actions: list[dict[str, Any]],
+    down: dict[str, float | None],
+) -> dict[str, list[dict[str, Any]]]:
+    """B2: group sweep actions by the down node they belong to.
+
+    An action belongs to a node via its ``node`` (the claiming /
+    addressed node recorded by sweep_one) or ``rerouted_from``.
+    Actions for nodes not in ``down`` are excluded.
+    """
+    rollup: dict[str, list[dict[str, Any]]] = {}
+    for action in actions:
+        node = action.get("rerouted_from") or action.get("node")
+        if isinstance(node, str) and node in down:
+            rollup.setdefault(node, []).append(action)
+    return rollup
+
+
 def spec_retryable(spec: Any) -> bool:
     """True when the job's spec declares itself retryable.
 
@@ -1148,6 +1222,10 @@ class FleetJobsDispatcher:
         return self.root / "queue" / "done"
 
     @property
+    def incidents_dir(self) -> Path:
+        return self.root / "incidents"
+
+    @property
     def results_dir(self) -> Path:
         return self.root / "results"
 
@@ -1315,6 +1393,8 @@ class FleetJobsDispatcher:
         spec = _load_json(claimed / "spec.json", None)
         info = _load_json(claimed / "claimed.json", {})
         addressed = spec.get("node") if isinstance(spec, dict) else None
+        claim_node = info.get("node") if isinstance(info, dict) else None
+        sweep_node = claim_node if isinstance(claim_node, str) and claim_node else addressed
         seen_age = None
         if isinstance(addressed, str) and addressed:
             ts = self.load_seen().get(addressed)
@@ -1322,7 +1402,7 @@ class FleetJobsDispatcher:
                 seen_age = now - float(ts)
         decision = reroute_decision(spec, info, seen_age, now)
         if decision["action"] == "none":
-            return {"job_id": job_id, "action": "none",
+            return {"job_id": job_id, "action": "none", "node": sweep_node,
                     "attempt": decision["attempt"],
                     "next_attempt": decision["next_attempt"],
                     "reason": decision["reason"]}
@@ -1355,7 +1435,7 @@ class FleetJobsDispatcher:
                         "attempt": decision["attempt"],
                         "next_attempt": decision["next_attempt"],
                         "reason": "claim resolved during sweep"}
-            return {"job_id": job_id, "action": "requeue",
+            return {"job_id": job_id, "action": "requeue", "node": sweep_node,
                     "reroute_action": decision["action"],
                     "attempt": decision["attempt"],
                     "next_attempt": decision["next_attempt"],
@@ -1371,18 +1451,27 @@ class FleetJobsDispatcher:
         try:
             os.rename(claimed, self.done_dir / job_id)
         except OSError:
-            return {"job_id": job_id, "action": "none",
+            return {"job_id": job_id, "action": "none", "node": sweep_node,
                     "attempt": decision["attempt"],
                     "next_attempt": decision["next_attempt"],
                     "reason": "claim resolved during sweep"}
-        return {"job_id": job_id, "action": "lost",
+        return {"job_id": job_id, "action": "lost", "node": sweep_node,
                 "attempt": decision["attempt"],
                 "next_attempt": decision["next_attempt"],
                 "reason": decision["reason"],
                 "rerouted_from": None}
 
     def sweep_expired(self, now: float | None = None) -> list[dict[str, Any]]:
-        """Sweep every claimed job; return the non-``none`` actions."""
+        """Sweep every claimed job; return the non-``none`` actions.
+
+        B2: after the sweep, actions are rolled up per node. For
+        each node declared down (seen staleness via
+        node_down_nodes, or never seen at all) that rerouted or
+        lost >=1 job in this sweep, ONE incident record is written
+        to incidents/<node>-<epoch>.json. A returning node gets
+        nothing back: its old claims were already moved and are
+        fenced by attempt, and no code here resurrects them.
+        """
         if now is None:
             now = time.time()
         actions = []
@@ -1392,6 +1481,23 @@ class FleetJobsDispatcher:
                     action = self.sweep_one(entry.name, now)
                     if action["action"] != "none":
                         actions.append(action)
+        if actions:
+            seen = self.load_seen()
+            down = node_down_nodes(seen, now)
+            # A claiming/addressed node with NO seen entry at all
+            # is never-seen: down with age None (G4).
+            for action in actions:
+                node = action.get("rerouted_from") or action.get("node")
+                if isinstance(node, str) and node and node not in seen:
+                    down.setdefault(node, None)
+            rollup = sweep_rollup(actions, down)
+            for node, node_actions in sorted(rollup.items()):
+                record = incident_record(node, now, down[node], node_actions)
+                self.incidents_dir.mkdir(parents=True, exist_ok=True)
+                path = self.incidents_dir / f"{node}-{int(now)}.json"
+                _save_json(path, record)
+                for action in node_actions:
+                    action["incident"] = path.name
         return actions
 
     # -- state / wait --------------------------------------------------
