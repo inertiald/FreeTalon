@@ -856,6 +856,10 @@ LEASE_DURATION_S = 180.0
 #: expiry of the last attempt marks it lost, by name.
 MAX_ATTEMPTS = 3
 
+#: A node not seen (runner poll) within this window is stale for
+#: reroute purposes (B1): the same 120s window healthy_nodes uses.
+HEALTHY_NODE_WINDOW_S = 120.0
+
 
 def spec_retryable(spec: Any) -> bool:
     """True when the job's spec declares itself retryable.
@@ -985,6 +989,57 @@ def sweep_decision(
         reason = "lease expired; job not retryable"
     return {"action": "lost", "attempt": attempt,
             "next_attempt": attempt, "reason": reason}
+
+
+def reroute_decision(
+    spec: Any,
+    claimed_info: Any,
+    node_seen_age_s: float | None,
+    now: float,
+) -> dict[str, Any]:
+    """B1 reroute decision for one claimed job at ``now``.
+
+    Returns {action, attempt, next_attempt, reason, rerouted_from,
+    reroute_reason} where action is one of ``none``,
+    ``requeue-same``, ``requeue-pool`` or ``lost``:
+
+    - lease live -> ``none``; non-retryable / attempts exhausted ->
+      ``lost`` (exactly sweep_decision's named losses).
+    - expired retryable POOL job -> ``requeue-pool`` (already pool,
+      spec unchanged, rerouted_from None).
+    - expired retryable ADDRESSED job whose node is seen-stale
+      (age > HEALTHY_NODE_WINDOW_S, or never seen / age None) ->
+      ``requeue-pool`` with rerouted_from=<addressed node>: the
+      pending spec is rewritten to pool so any eligible node may
+      claim it (gap G2).
+    - expired retryable ADDRESSED job whose node is alive (age
+      <= window) -> ``requeue-same``: a partitioned runner on a
+      live node; the job requeues addressed and fencing covers
+      the zombie attempt.
+    """
+    base = sweep_decision(spec, claimed_info, now)
+    out = {"action": base["action"], "attempt": base["attempt"],
+           "next_attempt": base["next_attempt"],
+           "reason": base["reason"],
+           "rerouted_from": None, "reroute_reason": None}
+    if base["action"] != "requeue":
+        return out
+    addressed = spec.get("node") if isinstance(spec, dict) else None
+    if not isinstance(addressed, str) or not addressed:
+        out["action"] = "requeue-pool"
+        return out
+    stale = node_seen_age_s is None or node_seen_age_s > HEALTHY_NODE_WINDOW_S
+    if stale:
+        reason = ("lease expired; addressed node %s seen stale; "
+                  "rerouted to pool" % addressed)
+        out.update({"action": "requeue-pool", "reason": reason,
+                    "rerouted_from": addressed,
+                    "reroute_reason": reason})
+        return out
+    out.update({"action": "requeue-same",
+                "reason": ("lease expired; retryable job requeued "
+                           "addressed; node alive")})
+    return out
 
 
 def stale_attempt_error(
@@ -1124,7 +1179,7 @@ class FleetJobsDispatcher:
         telemetry = _load_json(self.root / "telemetry.json", {})
         return telemetry if isinstance(telemetry, dict) else {}
 
-    def healthy_nodes(self, max_age_s: float = 120.0) -> list[str]:
+    def healthy_nodes(self, max_age_s: float = HEALTHY_NODE_WINDOW_S) -> list[str]:
         """Nodes whose runner polled within ``max_age_s`` seconds."""
         now = time.time()
         return sorted(
@@ -1259,15 +1314,33 @@ class FleetJobsDispatcher:
                     "reason": "not claimed"}
         spec = _load_json(claimed / "spec.json", None)
         info = _load_json(claimed / "claimed.json", {})
-        decision = sweep_decision(spec, info, now)
+        addressed = spec.get("node") if isinstance(spec, dict) else None
+        seen_age = None
+        if isinstance(addressed, str) and addressed:
+            ts = self.load_seen().get(addressed)
+            if isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                seen_age = now - float(ts)
+        decision = reroute_decision(spec, info, seen_age, now)
         if decision["action"] == "none":
-            return {"job_id": job_id, **decision}
-        if decision["action"] == "requeue":
-            _save_json(claimed / "lease.json", {
+            return {"job_id": job_id, "action": "none",
+                    "attempt": decision["attempt"],
+                    "next_attempt": decision["next_attempt"],
+                    "reason": decision["reason"]}
+        if decision["action"] in ("requeue", "requeue-same", "requeue-pool"):
+            lease_rec = {
                 "attempt": decision["attempt"],
                 "requeued_at": now,
                 "reason": decision["reason"],
-            })
+            }
+            if decision.get("rerouted_from"):
+                lease_rec["rerouted_from"] = decision["rerouted_from"]
+                lease_rec["reroute_reason"] = decision["reason"]
+                new_spec = dict(spec)
+                new_spec["node"] = None
+                new_spec["rerouted_from"] = decision["rerouted_from"]
+                new_spec["reroute_reason"] = decision["reason"]
+                _save_json(claimed / "spec.json", new_spec)
+            _save_json(claimed / "lease.json", lease_rec)
             try:
                 (claimed / "claimed.json").unlink()
             except OSError:
@@ -1282,7 +1355,12 @@ class FleetJobsDispatcher:
                         "attempt": decision["attempt"],
                         "next_attempt": decision["next_attempt"],
                         "reason": "claim resolved during sweep"}
-            return {"job_id": job_id, **decision}
+            return {"job_id": job_id, "action": "requeue",
+                    "reroute_action": decision["action"],
+                    "attempt": decision["attempt"],
+                    "next_attempt": decision["next_attempt"],
+                    "reason": decision["reason"],
+                    "rerouted_from": decision.get("rerouted_from")}
         _save_json(claimed / "lost.json", {
             "job_id": job_id,
             "attempt": decision["attempt"],
@@ -1297,7 +1375,11 @@ class FleetJobsDispatcher:
                     "attempt": decision["attempt"],
                     "next_attempt": decision["next_attempt"],
                     "reason": "claim resolved during sweep"}
-        return {"job_id": job_id, **decision}
+        return {"job_id": job_id, "action": "lost",
+                "attempt": decision["attempt"],
+                "next_attempt": decision["next_attempt"],
+                "reason": decision["reason"],
+                "rerouted_from": None}
 
     def sweep_expired(self, now: float | None = None) -> list[dict[str, Any]]:
         """Sweep every claimed job; return the non-``none`` actions."""
@@ -1327,7 +1409,18 @@ class FleetJobsDispatcher:
             result = _load_json(
                 self.result_dir(run_id, node, job_id) / "result.json",
                 None)
-        else:
+            if result is None:
+                # B1: a rerouted job's result lands under the node
+                # that actually ran attempt 2, not the addressed one.
+                run_results = self.results_dir / run_id
+                if run_results.is_dir():
+                    for node_dir in sorted(run_results.iterdir()):
+                        candidate = _load_json(
+                            node_dir / job_id / "result.json", None)
+                        if candidate is not None:
+                            result = candidate
+                            break
+        if node is None:
             # Pool job: the claiming node is known only from where
             # its result landed — scan the run's result tree.
             run_results = self.results_dir / run_id
@@ -1351,6 +1444,7 @@ class FleetJobsDispatcher:
                 return "pending", {
                     "attempt": swept["next_attempt"],
                     "requeued_from_attempt": swept["attempt"],
+                    "rerouted_from": swept.get("rerouted_from"),
                     "reason": swept["reason"]}
             if swept["action"] == "lost":
                 return "lost", {
@@ -1371,6 +1465,7 @@ class FleetJobsDispatcher:
                 return "pending", {
                     "attempt": (lease["attempt"] or 0) + 1,
                     "requeued_from_attempt": lease["attempt"],
+                    "rerouted_from": lease.get("rerouted_from"),
                     "reason": lease.get("reason")}
             return "pending", {}
         if (self.done_dir / job_id).is_dir():
