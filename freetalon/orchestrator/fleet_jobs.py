@@ -174,6 +174,134 @@ def census_capacity_fields(
             "temp_ceiling_c": ceiling, "node_policy": policy}
 
 
+#: Resource vocabulary (QUEUE V Slice A slice 2, brief section 3.1).
+#: A placement may declare what a job consumes, in exactly two
+#: fields. The vocabulary is fixed on purpose (Dask's abstract
+#: resources, cut down): at ten nodes a general mechanism nobody
+#: populates honestly loses to two fields accounting can check.
+RESOURCE_FIELDS = frozenset({"cpu_slots", "mem_mib"})
+
+#: Declared memory is quantized UP to this multiple at submit
+#: (HTCondor's request quantization, at our scale): accounting is
+#: coarse and honest rather than falsely precise. Quantization is
+#: bookkeeping, not enforcement (brief section 4, objection 4).
+MEM_QUANTUM_MIB = 512
+
+
+def _quantize_mem_mib(mem_mib: int) -> int:
+    return -(-mem_mib // MEM_QUANTUM_MIB) * MEM_QUANTUM_MIB
+
+
+def _census_capacity_ceiling(
+    census: dict[str, Any],
+) -> tuple[int | None, int | None]:
+    """(max slots, max usable mem_mib) across a census, or Nones.
+
+    Usable memory is ram_mib minus the node's reserve (the census
+    field when slice 1 stamped one, else the same rule
+    census_capacity_fields derives it by). A node missing a figure
+    contributes nothing to that dimension; an empty census yields
+    (None, None) and the never-fits check has no basis to run on.
+    """
+    max_slots: int | None = None
+    max_usable: int | None = None
+    for info in census.values():
+        if not isinstance(info, dict):
+            continue
+        slots = info.get("slots")
+        if not isinstance(slots, int) or isinstance(slots, bool) \
+                or slots < 1:
+            cores = info.get("cores")
+            if isinstance(cores, int) and not isinstance(cores, bool) \
+                    and cores > 0:
+                slots = max(1, cores // 2)
+            else:
+                slots = None
+        if slots is not None:
+            max_slots = slots if max_slots is None \
+                else max(max_slots, slots)
+        ram = info.get("ram_mib")
+        if isinstance(ram, (int, float)) and not isinstance(ram, bool) \
+                and ram > 0:
+            reserved = info.get("reserved_mem_mib")
+            if not isinstance(reserved, (int, float)) \
+                    or isinstance(reserved, bool) or reserved < 0:
+                reserved = max(MIN_RESERVED_MEM_MIB,
+                               math.ceil(ram * 0.10))
+            usable = int(ram) - int(reserved)
+            max_usable = usable if max_usable is None \
+                else max(max_usable, usable)
+    return max_slots, max_usable
+
+
+def normalize_placement(
+    placement: Any,
+    census: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Validate a placement and return the copy submit stores.
+
+    The only rewrite is mem_mib quantization; a placement without
+    resources comes back unchanged, so pre-slice specs (including
+    the claw's spare shape) are stored exactly as before. When a
+    census is supplied, a declaration that can never fit any node in
+    it fails here, by name -- the never-fits case dies at the door
+    instead of becoming a refusal loop at a node (brief section 4,
+    objection 3). The standalone operator CLI mirrors this rule
+    inline (it cannot import this package); the tests pin it here.
+    """
+    _validate_placement(placement, census)
+    stored = json.loads(json.dumps(placement))
+    resources = stored.get("resources") or {}
+    if "mem_mib" in resources:
+        resources["mem_mib"] = _quantize_mem_mib(resources["mem_mib"])
+    return stored
+
+
+def offer_projection(spec: Any) -> dict[str, Any] | None:
+    """Project one job spec onto its offers record (brief 3.3).
+
+    Exactly {job_id, node, class, cpu_slots, mem_mib, retryable,
+    submitted_at} -- the admission-relevant projection, nothing
+    else. Undeclared cpu_slots/mem_mib project as None: undeclared
+    means exclusive, resolved at admission (slice 3), and the
+    projection must not invent a number the spec never declared.
+    mem_mib is re-quantized defensively, so a spec written by a
+    path that skipped submit normalization still projects the
+    accounted figure. A spec without job_id/node is not an offer.
+    The job server mirrors this inline in its /offers handler.
+    """
+    if not isinstance(spec, dict):
+        return None
+    job_id, node = spec.get("job_id"), spec.get("node")
+    if not job_id or not node:
+        return None
+    placement = spec.get("placement") or {}
+    if not isinstance(placement, dict):
+        placement = {}
+    resources = placement.get("resources") or {}
+    if not isinstance(resources, dict):
+        resources = {}
+    cpu_slots = resources.get("cpu_slots")
+    if not isinstance(cpu_slots, int) or isinstance(cpu_slots, bool) \
+            or cpu_slots < 1:
+        cpu_slots = None
+    mem_mib = resources.get("mem_mib")
+    if isinstance(mem_mib, int) and not isinstance(mem_mib, bool) \
+            and mem_mib > 0:
+        mem_mib = _quantize_mem_mib(mem_mib)
+    else:
+        mem_mib = None
+    return {
+        "job_id": job_id,
+        "node": node,
+        "class": placement.get("class", "firm"),
+        "cpu_slots": cpu_slots,
+        "mem_mib": mem_mib,
+        "retryable": placement.get("retryable") is True,
+        "submitted_at": spec.get("submitted_at"),
+    }
+
+
 class FleetJobsError(RuntimeError):
     """Raised when the channel contract cannot be honoured."""
 
@@ -305,8 +433,10 @@ class FleetJobsDispatcher:
         if not argv or not all(isinstance(a, str) and a for a in argv):
             raise FleetJobsError("argv must be a non-empty list of strings")
 
+        stored_placement = None
         if placement is not None:
-            _validate_placement(placement)
+            stored_placement = normalize_placement(
+                placement, self.load_census())
         manifest_path = self.runs_dir / f"{run_id}.json"
         manifest = _load_json(
             manifest_path,
@@ -330,10 +460,10 @@ class FleetJobsDispatcher:
             "timeout_s": float(timeout_s),
             "submitted_at": time.time(),
         }
-        if placement is not None:
+        if stored_placement is not None:
             # Optional and additive: a job with no placement writes
             # exactly the slice-1 spec shape above, byte for byte.
-            spec["placement"] = json.loads(json.dumps(placement))
+            spec["placement"] = stored_placement
         _save_json(job_dir / "spec.json", spec)
         if inputs_tar is not None:
             data = (
@@ -348,6 +478,25 @@ class FleetJobsDispatcher:
         )
         _save_json(manifest_path, manifest)
         return job_id
+
+    def pending_offers(self, node: str) -> list[dict[str, Any]]:
+        """Offers for ``node``: the admission projections of every
+        pending job addressed to it, oldest first (submitted_at,
+        then job_id -- deterministic). This is the directory-side
+        twin of the server's GET /offers/<node>; the runner's
+        pre-claim admission (slice 3) reads one of the two.
+        """
+        offers: list[dict[str, Any]] = []
+        if self.pending_dir.is_dir():
+            for job_dir in self.pending_dir.iterdir():
+                if not job_dir.is_dir():
+                    continue
+                offer = offer_projection(
+                    _load_json(job_dir / "spec.json", None))
+                if offer is not None and offer["node"] == node:
+                    offers.append(offer)
+        offers.sort(key=lambda o: (o["submitted_at"] or 0, o["job_id"]))
+        return offers
 
     # -- state / wait --------------------------------------------------
     def run_jobs(self, run_id: str) -> list[dict[str, Any]] | None:
@@ -466,12 +615,17 @@ class FleetJobsDispatcher:
             time.sleep(poll_s)
 
 
-def _validate_placement(placement: Any) -> None:
+def _validate_placement(
+    placement: Any,
+    census: dict[str, Any] | None = None,
+) -> None:
     """Fail an unsatisfiable placement declaration by name, at submit.
 
-    Only the class vocabulary is validated here; node eligibility is
-    placement's job (choose_node), because eligibility depends on
-    live telemetry the submitter may not be the one reading.
+    The class vocabulary, the resource vocabulary, and retryable are
+    validated here; node eligibility is placement's job
+    (choose_node), because eligibility depends on live telemetry the
+    submitter may not be the one reading. When a census is supplied,
+    a declaration no node in it could ever satisfy also fails here.
     """
     if not isinstance(placement, dict):
         raise FleetJobsError(f"placement must be a dict: {placement!r}")
@@ -499,6 +653,52 @@ def _validate_placement(placement: Any) -> None:
                 f"placement.spare.yield: only 'kill' is supported: "
                 f"{yield_mode!r}"
             )
+    resources = placement.get("resources")
+    if resources is not None:
+        if not isinstance(resources, dict):
+            raise FleetJobsError(
+                f"placement.resources must be a dict: {resources!r}")
+        for key in resources:
+            if key not in RESOURCE_FIELDS:
+                raise FleetJobsError(
+                    f"unknown resource in placement.resources: {key!r} "
+                    f"(known: {sorted(RESOURCE_FIELDS)})")
+        cpu_slots = resources.get("cpu_slots")
+        if "cpu_slots" in resources and (
+            not isinstance(cpu_slots, int)
+            or isinstance(cpu_slots, bool)
+            or cpu_slots < 1
+        ):
+            raise FleetJobsError(
+                "placement.resources.cpu_slots must be an integer "
+                f">= 1: {cpu_slots!r}")
+        mem_mib = resources.get("mem_mib")
+        if "mem_mib" in resources and (
+            not isinstance(mem_mib, int)
+            or isinstance(mem_mib, bool)
+            or mem_mib < 1
+        ):
+            raise FleetJobsError(
+                "placement.resources.mem_mib must be a positive "
+                f"integer: {mem_mib!r}")
+        if census:
+            max_slots, max_usable = _census_capacity_ceiling(census)
+            if cpu_slots is not None and max_slots is not None \
+                    and cpu_slots > max_slots:
+                raise FleetJobsError(
+                    f"placement.resources.cpu_slots={cpu_slots} never "
+                    f"fits: no node in the census has more than "
+                    f"{max_slots} slots")
+            if mem_mib is not None and max_usable is not None \
+                    and _quantize_mem_mib(mem_mib) > max_usable:
+                raise FleetJobsError(
+                    f"placement.resources.mem_mib={mem_mib} never "
+                    f"fits: no node in the census has more than "
+                    f"{max_usable} MiB usable memory")
+    retryable = placement.get("retryable")
+    if retryable is not None and not isinstance(retryable, bool):
+        raise FleetJobsError(
+            f"placement.retryable must be a bool: {retryable!r}")
 
 
 def build_inputs_tar(files: dict[str, bytes]) -> bytes:
