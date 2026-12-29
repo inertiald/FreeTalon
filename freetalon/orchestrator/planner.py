@@ -11797,6 +11797,50 @@ def _rewrite_unittest_module_arg(
     return result
 
 
+def _unittest_module_stem_pair(bad_module: str, candidate: str) -> bool:
+    """True when a bad module and a grounded test module stem-pair.
+
+    W3-S1 (2026-12-29): the invented modules in the H3 draws are
+    convention guesses whose distinguishing stem survives in the
+    grounded module's name -- ``freetalon.usageledger.test_store``
+    pairs with ``tests.test_usageledger_store`` because the token
+    sequence of one stem (``test_`` stripped) occurs contiguously
+    in the other's (``store`` in ``usageledger_store``; the
+    run-104 shape is the mirror image, ``change_request`` in
+    ``notes_change_request``). Exact stem equality pairs too.
+    Anything weaker (a shared substring without a token boundary)
+    does not pair.
+    """
+    bad_stem = bad_module.rsplit(".", 1)[-1]
+    cand_stem = candidate.rsplit(".", 1)[-1]
+    if bad_stem == cand_stem:
+        return True
+    bad_tokens = (
+        bad_stem[len("test_"):].split("_")
+        if bad_stem.startswith("test_")
+        else bad_stem.split("_")
+    )
+    cand_tokens = (
+        cand_stem[len("test_"):].split("_")
+        if cand_stem.startswith("test_")
+        else cand_stem.split("_")
+    )
+    bad_tokens = [t for t in bad_tokens if t]
+    cand_tokens = [t for t in cand_tokens if t]
+    if not bad_tokens or not cand_tokens:
+        return False
+    shorter, longer = (
+        (bad_tokens, cand_tokens)
+        if len(bad_tokens) <= len(cand_tokens)
+        else (cand_tokens, bad_tokens)
+    )
+    span = len(shorter)
+    return any(
+        longer[i : i + span] == shorter
+        for i in range(len(longer) - span + 1)
+    )
+
+
 def _complete_unittest_module_delta(
     nodes: list[dict[str, Any]],
     error_records: Collection,
@@ -11804,80 +11848,74 @@ def _complete_unittest_module_delta(
     index: Any | None = None,
     extra_written: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Deterministically complete a sole unittest_module delta.
+    """Deterministically complete unittest_module rejections.
 
-    Unittest-module delta completion (2026-12-23, run-104
-    diagnosis): at d2ee4ee, Task B run 104's skeleton was rejected
-    3/3 attempts with exactly one error, code unittest_module, on
-    step_5 -- the plan wrote tests/test_change_request.py
-    (step_4) but step_5 ran "./.venv/bin/python -m unittest -v
-    tests.test_notes_change_request", an invented module. The
-    rejection text itself names the grounded replacement ("the
-    plan's own test file is run as \\"python -m unittest
-    tests.test_change_request\\""), yet both delta repairs
-    refilled step_5's command byte-identically and the stall
-    detector -- correctly -- closed the call in 67.3s with zero
-    execution. This completion is the deterministic inverse for
-    exactly that shape, of the same family as
-    _complete_suite_gate_depends_on: when the candidate's SOLE
-    rejection is unittest_module on a bash/shell_exec node's own
-    command, and the plan's declared writes identify exactly one
-    grounded replacement module (the validator's own steering
-    computation: the plan's single declared test_*.py file, in
-    dotted form), rewrite that node's module argument to the
-    replacement instead of leaving the merged delta to re-fail
-    on a field no delta reply was ever going to change.
+    Unittest-module completion (2026-12-23, run-104 diagnosis;
+    generalized by W3-S1, 2026-12-29, from the H3 diagnosis):
+    when a candidate's rejections are ALL unittest_module and
+    every bad module argument pairs uniquely -- by stem, see
+    _unittest_module_stem_pair -- with exactly one grounded test
+    module (a declared test_*.py write, an accumulated write
+    passed as extra_written, or a test_*.py file already in the
+    worktree tree under tests/ or the root) that resolves, rewrite
+    every bad argument to its paired replacement instead of
+    leaving the model to refill it byte-identically. The original
+    sole-error / exactly-one-module / exactly-one-replacement
+    conditions are dropped for this code only: h3-t1 draw 1
+    carried 2 bad modules and 2 grounded replacements in a full
+    re-plan skeleton and the old shape fired 0 times in all 6
+    H3 draws.
 
-    Every other shape stands unchanged and returns no records: a
-    multi-error rejection, a non-unittest_module rejection, a
-    rejection whose named module is not among the flagged node's
-    own-command arguments (a criterion command's module, a
-    discovery start directory), zero or multiple grounded
-    replacements among the plan's declared test files, and a
-    command that already names the grounded module. The
-    stagnation limit is NOT raised and the S1 widening is NOT
-    reverted: the detector was right about the stall; this
-    removes the dead repair loop it was detecting. Mutates the
-    flagged dict in place and returns one record per completion,
-    so the transform is recorded, never silent. The caller gates
-    this behind FREETALON_LOCALIZED_RECOVERY_ENABLED (the delta
-    path itself only exists flag-on); flag off, nothing consults
-    it.
+    Every other shape stands unchanged and returns no records:
+    any non-unittest_module rejection alongside, a bad module
+    with zero or several stem-paired replacements, one grounded
+    module pairing with two different bad modules, a named module
+    that is not among the flagged node's own-command arguments
+    (a criterion command's module, a discovery start directory),
+    and a command that already names the grounded module. The
+    rewrite is all-or-nothing across the candidate: a partially
+    grounded candidate is never half-rewritten. Mutates the
+    flagged dicts in place only after every rewrite is computed,
+    and returns one record per completed module, so the transform
+    is recorded, never silent. Callers: the delta merge path and
+    the re-plan skeleton consultation in _call_llm_with_repair,
+    both under their existing flag discipline.
     """
     records = list(error_records or [])
-    if len(records) != 1:
+    if not records:
         return []
-    record = records[0]
-    if isinstance(record, dict):
-        code = record.get("code")
-        node_id = record.get("node_id")
-        message = record.get("message")
-    else:
-        code = getattr(record, "code", None)
-        node_id = getattr(record, "node_id", None)
-        message = getattr(record, "message", "")
-    if code != "unittest_module":
-        return []
-    if not node_id:
-        node_id = validator_node_id_from_message(str(message or ""))
-    if not node_id:
-        return []
-    target: dict[str, Any] | None = None
-    for node in nodes or []:
-        if isinstance(node, dict) and str(node.get("id")) == str(node_id):
-            target = node
-            break
-    if target is None:
-        return []
-    if (target.get("assigned_claw") or "") not in ("bash", "shell_exec"):
-        return []
-    inputs = target.get("inputs")
-    if not isinstance(inputs, dict):
-        return []
-    command_key = "command" if inputs.get("command") else "cmd"
-    command = inputs.get(command_key)
-    if not isinstance(command, str) or not command.strip():
-        return []
+    # Group the records by flagged node, deduping records that
+    # name the same bad module for the same node.
+    grouped: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for record in records:
+        if isinstance(record, dict):
+            code = record.get("code")
+            node_id = record.get("node_id")
+            message = record.get("message")
+        else:
+            code = getattr(record, "code", None)
+            node_id = getattr(record, "node_id", None)
+            message = getattr(record, "message", "")
+        if code != "unittest_module":
+            return []
+        message_text = str(message or "")
+        if "unittest discover" in message_text:
+            # A discovery start directory names no module argument
+            # to rewrite; this completion does not touch it.
+            return []
+        if not node_id:
+            node_id = validator_node_id_from_message(message_text)
+        if not node_id:
+            return []
+        key = str(node_id)
+        if key not in grouped:
+            grouped[key] = {"named": set(), "saw_named": False}
+            order.append(key)
+        named = _UNITTEST_MODULE_MESSAGE_RE.search(message_text)
+        if named:
+            grouped[key]["named"].add(named.group(1))
+            grouped[key]["saw_named"] = True
     root = index.root if index is not None else resolve_repo_root(repo_root)
     if root is None:
         return []
@@ -11893,59 +11931,133 @@ def _complete_unittest_module_delta(
     for path in extra_written or ():
         if isinstance(path, str) and path:
             declared.add(_declared_rel_path(path, root_path))
-    # The validator's own steering computation, recomputed from
-    # the candidate's declared writes: the plan's test files in
-    # dotted form. Exactly one is a grounded replacement; zero or
-    # several identify none, and the model repair path stands.
-    test_modules = sorted(
-        dotted
-        for dotted in (
-            _dotted_module_for_path(path)
-            for path in declared
-            if path.rsplit("/", 1)[-1].startswith("test_")
-        )
-        if dotted
-    )
-    if len(test_modules) != 1:
+    declared_dirs = _declared_dirs_for(declared)
+    # Grounded replacements: declared test modules that resolve
+    # (the validator's own steering computation), plus test
+    # modules already in the worktree tree under tests/ or the
+    # root -- the re-plan fragment case, where the test file was
+    # written by an earlier plan version and now exists on disk.
+    candidate_set: set[str] = set()
+    for path in declared:
+        if path.rsplit("/", 1)[-1].startswith("test_"):
+            dotted = _dotted_module_for_path(path)
+            if dotted and _module_resolves(
+                dotted, root_path, declared, declared_dirs
+            ):
+                candidate_set.add(dotted)
+    if root_path.is_dir():
+        disk_paths: list[Path] = []
+        tests_dir = root_path / "tests"
+        if tests_dir.is_dir():
+            disk_paths.extend(sorted(tests_dir.glob("test_*.py")))
+        disk_paths.extend(sorted(root_path.glob("test_*.py")))
+        for disk_path in disk_paths:
+            dotted = _dotted_module_for_path(
+                disk_path.relative_to(root_path).as_posix()
+            )
+            if dotted:
+                candidate_set.add(dotted)
+    candidates = sorted(candidate_set)
+    if not candidates:
         return []
-    replacement = test_modules[0]
-    bad_modules = {
-        module
-        for module in _unittest_module_args(command)
-        if not _module_resolves(
-            module, root_path, declared, _declared_dirs_for(declared)
-        )
-    }
-    # The recorded rejection names the module it judged; when it
-    # does, only that module is this completion's business -- an
-    # unjudged out-of-tree argument that also fails to resolve is
-    # not, and a record whose named module is no longer among the
-    # command's unresolvable arguments is stale for this command.
-    named = _UNITTEST_MODULE_MESSAGE_RE.search(str(message or ""))
-    if named:
-        if named.group(1) not in bad_modules:
+    # Per-node bad modules, from each flagged node's OWN command.
+    per_node: list[dict[str, Any]] = []
+    for key in order:
+        target: dict[str, Any] | None = None
+        for node in nodes or []:
+            if isinstance(node, dict) and str(node.get("id")) == key:
+                target = node
+                break
+        if target is None:
             return []
-        bad_modules = {named.group(1)}
-    if len(bad_modules) != 1:
-        return []
-    bad_module = next(iter(bad_modules))
-    if bad_module == replacement:
-        return []
-    rewritten = _rewrite_unittest_module_arg(
-        command, bad_module, replacement
-    )
-    if rewritten is None or rewritten == command:
-        return []
-    inputs[command_key] = rewritten
-    return [
-        {
-            "node": str(node_id),
-            "from_command": command,
-            "module": bad_module,
-            "replacement": replacement,
-            "command": rewritten,
+        if (target.get("assigned_claw") or "") not in ("bash", "shell_exec"):
+            return []
+        inputs = target.get("inputs")
+        if not isinstance(inputs, dict):
+            return []
+        command_key = "command" if inputs.get("command") else "cmd"
+        command = inputs.get(command_key)
+        if not isinstance(command, str) or not command.strip():
+            return []
+        bad_modules = {
+            module
+            for module in _unittest_module_args(command)
+            if not _module_resolves(
+                module, root_path, declared, declared_dirs
+            )
         }
-    ]
+        named = grouped[key]["named"]
+        if grouped[key]["saw_named"]:
+            # Only the modules the rejection named are this
+            # completion's business; a record whose named module
+            # is no longer among the command's unresolvable
+            # arguments is stale for this command.
+            if not named <= bad_modules:
+                return []
+            bad_modules = set(named)
+        if not bad_modules:
+            return []
+        per_node.append(
+            {
+                "node_id": key,
+                "target": target,
+                "inputs": inputs,
+                "command_key": command_key,
+                "command": command,
+                "bad_modules": sorted(bad_modules),
+            }
+        )
+    # Unique stem pairing across the whole candidate: every bad
+    # module pairs with exactly one grounded module, and no
+    # grounded module is claimed by two different bad modules.
+    pairing: dict[str, str] = {}
+    claimed: dict[str, str] = {}
+    for entry in per_node:
+        for bad_module in entry["bad_modules"]:
+            paired = [
+                cand
+                for cand in candidates
+                if cand != bad_module
+                and _unittest_module_stem_pair(bad_module, cand)
+            ]
+            if len(paired) != 1:
+                return []
+            replacement = paired[0]
+            if claimed.get(replacement, bad_module) != bad_module:
+                return []
+            claimed[replacement] = bad_module
+            pairing[bad_module] = replacement
+    # Compute every rewrite before mutating anything.
+    completions: list[dict[str, Any]] = []
+    for entry in per_node:
+        rewritten = entry["command"]
+        for bad_module in entry["bad_modules"]:
+            replacement = pairing[bad_module]
+            next_text = _rewrite_unittest_module_arg(
+                rewritten, bad_module, replacement
+            )
+            if next_text is None or next_text == rewritten:
+                return []
+            completions.append(
+                {
+                    "node": entry["node_id"],
+                    "from_command": entry["command"],
+                    "module": bad_module,
+                    "replacement": replacement,
+                    "command": next_text,
+                }
+            )
+            rewritten = next_text
+        entry["rewritten"] = rewritten
+    for entry in per_node:
+        entry["inputs"][entry["command_key"]] = entry["rewritten"]
+    # Each completion record's command is the node's final text.
+    final_by_node = {
+        entry["node_id"]: entry["rewritten"] for entry in per_node
+    }
+    for completion in completions:
+        completion["command"] = final_by_node[completion["node"]]
+    return completions
 
 def _restamp_suite_relocations(
     nodes: list[PlanNode],

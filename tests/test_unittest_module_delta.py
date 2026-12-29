@@ -247,15 +247,21 @@ class TestCompleteUnittestModuleDelta(unittest.TestCase):
         self.assertEqual(records, [])
         self.assertEqual(candidate, before)
 
-    def test_two_unittest_module_records_unchanged(self):
+    def test_duplicate_unittest_module_records_complete_once(self):
+        # W3-S1: the exactly-one-record condition is dropped for
+        # the unittest_module code only; duplicate records naming
+        # the same bad module dedupe to a single completion.
         candidate = _run104_candidate()
         record, _message = _genuine_record(candidate, self.root)
-        before = copy.deepcopy(candidate)
         records = planner_module._complete_unittest_module_delta(
             candidate, [record, record], repo_root=self.root
         )
-        self.assertEqual(records, [])
-        self.assertEqual(candidate, before)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["node"], "step_5")
+        completed = next(n for n in candidate if n["id"] == "step_5")
+        self.assertEqual(
+            completed["inputs"]["command"], RUN104_COMPLETED_COMMAND
+        )
 
     def test_non_unittest_module_rejection_unchanged(self):
         candidate = _run104_candidate()
@@ -572,6 +578,220 @@ class TestUnittestModuleDeltaIntegration(_DeltaCase):
         self.assertEqual(parse.texts[1], whole_plan)
         self.assertNotIn("delta_recovery", metadata)
         self.assertNotIn("unittest_module_completions", metadata)
+
+
+# ---------------------------------------------------------------------------
+# W3-S1 (2026-12-29): multi-module stem-paired completion.
+# The h3-t1 draw 1 shape: a re-plan skeleton whose verifier nodes
+# run freetalon.usageledger.test_store / .test_server while the
+# plan (this fragment plus accumulated writes) grounds
+# tests.test_usageledger_store / tests.test_usageledger_server.
+# ---------------------------------------------------------------------------
+
+import re as _re
+
+
+def _h3_candidate():
+    return [
+        _write_dict("step_1w", "tests/test_usageledger_store.py"),
+        _write_dict("step_2w", "tests/test_usageledger_server.py"),
+        _bash_dict(
+            "step_1",
+            "python -m unittest freetalon.usageledger.test_store",
+            depends_on=["step_1w"],
+        ),
+        _bash_dict(
+            "step_2",
+            "python -m unittest freetalon.usageledger.test_server",
+            depends_on=["step_2w"],
+        ),
+    ]
+
+
+def _genuine_records(candidate, root):
+    nodes = _to_plan_nodes(candidate)
+    errors = planner_module._unittest_module_errors(nodes, root)
+    records = []
+    for err in errors:
+        m = _re.search(r"Planner node '([^']+)'", err)
+        assert m, err
+        records.append(_record("unittest_module", err, m.group(1)))
+    return records, errors
+
+
+class TestCompleteUnittestModuleMulti(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        (self.root / "tests").mkdir()
+        pkg = self.root / "freetalon" / "usageledger"
+        pkg.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (pkg / "__init__.py").write_text("")
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_multi_module_two_nodes_completed(self):
+        candidate = _h3_candidate()
+        records_in, errors = _genuine_records(candidate, self.root)
+        self.assertEqual(len(errors), 2, errors)
+        records = planner_module._complete_unittest_module_delta(
+            candidate, records_in, repo_root=self.root
+        )
+        self.assertEqual(len(records), 2)
+        by_node = {r["node"]: r for r in records}
+        self.assertEqual(
+            by_node["step_1"]["replacement"], "tests.test_usageledger_store"
+        )
+        self.assertEqual(
+            by_node["step_2"]["replacement"], "tests.test_usageledger_server"
+        )
+        cmds = {n["id"]: n["inputs"]["command"] for n in candidate if "command" in n.get("inputs", {})}
+        self.assertEqual(cmds["step_1"], "python -m unittest tests.test_usageledger_store")
+        self.assertEqual(cmds["step_2"], "python -m unittest tests.test_usageledger_server")
+        self.assertEqual(
+            planner_module._unittest_module_errors(_to_plan_nodes(candidate), self.root),
+            [],
+        )
+
+    def test_multi_module_one_node_one_command_completed(self):
+        candidate = [
+            _write_dict("step_1w", "tests/test_usageledger_store.py"),
+            _write_dict("step_2w", "tests/test_usageledger_server.py"),
+            _bash_dict(
+                "step_1",
+                "python -m unittest freetalon.usageledger.test_store freetalon.usageledger.test_server",
+                depends_on=["step_1w", "step_2w"],
+            ),
+        ]
+        records_in, errors = _genuine_records(candidate, self.root)
+        self.assertEqual(len(errors), 2, errors)
+        records = planner_module._complete_unittest_module_delta(
+            candidate, records_in, repo_root=self.root
+        )
+        self.assertEqual(len(records), 2)
+        cmd = next(n for n in candidate if n["id"] == "step_1")["inputs"]["command"]
+        self.assertEqual(
+            cmd,
+            "python -m unittest tests.test_usageledger_store tests.test_usageledger_server",
+        )
+
+    def test_multi_module_via_extra_written_replan_fragment(self):
+        # Re-plan fragment declares no test writes itself; the
+        # grounded modules arrive via extra_written (accumulated
+        # writes from earlier plan versions).
+        candidate = [
+            _bash_dict("step_1", "python -m unittest freetalon.usageledger.test_store"),
+            _bash_dict("step_2", "python -m unittest freetalon.usageledger.test_server"),
+        ]
+        extra = ["tests/test_usageledger_store.py", "tests/test_usageledger_server.py"]
+        nodes = _to_plan_nodes(candidate)
+        errors = planner_module._unittest_module_errors(nodes, self.root, extra_written=extra)
+        self.assertEqual(len(errors), 2, errors)
+        records_in = []
+        for err in errors:
+            m = _re.search(r"Planner node '([^']+)'", err)
+            records_in.append(_record("unittest_module", err, m.group(1)))
+        records = planner_module._complete_unittest_module_delta(
+            candidate, records_in, repo_root=self.root, extra_written=extra
+        )
+        self.assertEqual(len(records), 2)
+
+    def test_ambiguous_stem_pairing_unchanged(self):
+        candidate = [
+            _write_dict("step_1w", "tests/test_usageledger_store.py"),
+            _write_dict("step_2w", "tests/test_other_store.py"),
+            _bash_dict(
+                "step_1",
+                "python -m unittest freetalon.usageledger.test_store",
+                depends_on=["step_1w", "step_2w"],
+            ),
+        ]
+        records_in, errors = _genuine_records(candidate, self.root)
+        self.assertEqual(len(errors), 1, errors)
+        before = copy.deepcopy(candidate)
+        records = planner_module._complete_unittest_module_delta(
+            candidate, records_in, repo_root=self.root
+        )
+        self.assertEqual(records, [])
+        self.assertEqual(candidate, before)
+
+    def test_ungrounded_bad_module_unchanged(self):
+        candidate = _h3_candidate()
+        candidate.append(
+            _bash_dict("step_3", "python -m unittest freetalon.usageledger.test_billing")
+        )
+        records_in, errors = _genuine_records(candidate, self.root)
+        self.assertEqual(len(errors), 3, errors)
+        before = copy.deepcopy(candidate)
+        records = planner_module._complete_unittest_module_delta(
+            candidate, records_in, repo_root=self.root
+        )
+        self.assertEqual(records, [])
+        self.assertEqual(candidate, before)
+
+    def test_candidate_reused_by_two_bad_modules_unchanged(self):
+        candidate = [
+            _write_dict("step_1w", "tests/test_usageledger_store.py"),
+            _bash_dict("step_1", "python -m unittest freetalon.usageledger.test_store"),
+            _bash_dict("step_2", "python -m unittest tests.test_store"),
+        ]
+        records_in, errors = _genuine_records(candidate, self.root)
+        self.assertEqual(len(errors), 2, errors)
+        before = copy.deepcopy(candidate)
+        records = planner_module._complete_unittest_module_delta(
+            candidate, records_in, repo_root=self.root
+        )
+        self.assertEqual(records, [])
+        self.assertEqual(candidate, before)
+
+    def test_multi_with_non_unittest_record_unchanged(self):
+        candidate = _h3_candidate()
+        records_in, _errors = _genuine_records(candidate, self.root)
+        records_in.append(_record("clause_coverage", "clause x uncovered", "step_1"))
+        before = copy.deepcopy(candidate)
+        records = planner_module._complete_unittest_module_delta(
+            candidate, records_in, repo_root=self.root
+        )
+        self.assertEqual(records, [])
+        self.assertEqual(candidate, before)
+
+
+class TestMultiModuleReplanConsultation(_DeltaCase):
+    def setUp(self):
+        super().setUp()
+        (self.root / "tests").mkdir(exist_ok=True)
+        pkg = self.root / "freetalon" / "usageledger"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (pkg / "__init__.py").write_text("")
+
+    def test_replan_skeleton_multi_module_completed(self):
+        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
+        candidate = _h3_candidate()
+        records_in, _errors = _genuine_records(candidate, self.root)
+        candidate_text = _envelope(*candidate)
+        driver = _PlanDriver([candidate_text])
+        outcomes = [
+            planner_module._attach_plan_errors(
+                LLMResponseError("rejected"), records_in
+            ),
+            ([], {}),
+        ]
+        parse = _ParseScript(outcomes)
+        _nodes, metadata = self._run(
+            driver, parse, attempt_phase="replan_skeleton"
+        )
+        self.assertEqual(len(driver.calls), 1)
+        self.assertEqual(len(parse.texts), 2)
+        self.assertIn("tests.test_usageledger_store", parse.texts[1])
+        self.assertIn("tests.test_usageledger_server", parse.texts[1])
+        self.assertNotIn("freetalon.usageledger.test_store", parse.texts[1])
+        self.assertNotIn("freetalon.usageledger.test_server", parse.texts[1])
+        self.assertEqual(
+            metadata["unittest_module_completions"], {"fired": 2, "not_fired": 0}
+        )
 
 
 if __name__ == "__main__":
