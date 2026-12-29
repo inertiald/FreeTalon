@@ -827,6 +827,160 @@ def placement_score(
     return True, None, score
 
 
+#: Steering (QUEUE V Slice C slice C2). The server routing pass
+#: steers a pending POOL job toward its best-scoring node for a
+#: short claim window from submission; past the window -- or at
+#: once, if the preferred node stops being feasible -- every
+#: feasible node may claim it. Steering never applies past the
+#: aging bound, permanently for that submission, and never to an
+#: addressed job (an address is the submitter's own routing).
+STEERING_WINDOW_S = 20.0
+STEERING_MAX_PENDING_AGE_S = 120.0
+
+
+def _score_components(score: tuple) -> dict[str, Any]:
+    """Name a placement_score tuple's components for the record."""
+    band, best_fit, load, mem_comp, name = score
+    return {
+        "temp_band": band,
+        "best_fit_slots": best_fit,
+        "load_per_core": None if load == float("inf") else load,
+        "mem_avail_pct": None if mem_comp == float("inf") else -mem_comp,
+        "name": name,
+    }
+
+
+def _node_seen_fresh(seen: Any, node: str, now: float) -> bool:
+    if not isinstance(seen, dict):
+        return False
+    ts = seen.get(node)
+    return isinstance(ts, (int, float)) and not isinstance(ts, bool) \
+        and now - float(ts) <= HEALTHY_NODE_WINDOW_S
+
+
+def compute_routing(
+    offer: dict[str, Any],
+    census: dict[str, Any] | None,
+    telemetry: dict[str, Any] | None,
+    seen: dict[str, Any] | None,
+    now: float,
+) -> dict[str, Any] | None:
+    """The routing record for one pending POOL job, or None.
+
+    Scores every healthy (seen-fresh) census node with
+    placement_score and records the best feasible node as
+    ``preferred`` plus the runner-up: exactly {preferred, score,
+    runner_up, computed_at, components}, score as a list (JSON
+    shape) and components naming the winner's tuple parts.
+    Addressed jobs are never steered and get no record; a job no
+    healthy node can feasibly take gets none either.
+    """
+    if not isinstance(offer, dict) or offer.get("node") is not None:
+        return None
+    census = census if isinstance(census, dict) else {}
+    telemetry = telemetry if isinstance(telemetry, dict) else {}
+    scored: list[tuple] = []
+    for node in sorted(census):
+        if not _node_seen_fresh(seen, node, now):
+            continue
+        feasible, _rej, score = placement_score(
+            offer, node, census.get(node), telemetry.get(node), now)
+        if feasible and score is not None:
+            scored.append(score)
+    if not scored:
+        return None
+    scored.sort()
+    best = scored[0]
+    runner_up = scored[1][-1] if len(scored) > 1 else None
+    return {
+        "preferred": best[-1],
+        "score": list(best),
+        "runner_up": runner_up,
+        "computed_at": float(now),
+        "components": _score_components(best),
+    }
+
+
+def _preferred_viable(
+    offer: dict[str, Any],
+    preferred: str,
+    census: dict[str, Any],
+    telemetry: dict[str, Any],
+    seen: dict[str, Any] | None,
+    now: float,
+) -> bool:
+    """True while the preferred node could still claim the job:
+    seen-fresh and feasible under placement_score right now (which
+    refuses draining and at/above-ceiling nodes by name)."""
+    if not _node_seen_fresh(seen, preferred, now):
+        return False
+    feasible, _rej, _score = placement_score(
+        offer, preferred, census.get(preferred),
+        telemetry.get(preferred), now)
+    return feasible
+
+
+def steering_refusal(
+    offer: dict[str, Any],
+    record: dict[str, Any] | None,
+    node: str,
+    census: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
+    seen: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> str | None:
+    """``STEERED-TO-<preferred>`` when ``node`` may not claim yet.
+
+    All of: the job is a pool job with a routing record naming a
+    different preferred node; now is inside the steering window
+    (submitted_at + STEERING_WINDOW_S); the job's pending age is
+    under STEERING_MAX_PENDING_AGE_S (the aging escape); and the
+    preferred node is still viable. Any failure opens the job to
+    every feasible node at once. Addressed jobs: always None.
+    """
+    if not isinstance(offer, dict) or offer.get("node") is not None:
+        return None
+    if not isinstance(record, dict):
+        return None
+    preferred = record.get("preferred")
+    if not isinstance(preferred, str) or not preferred \
+            or preferred == node:
+        return None
+    submitted = offer.get("submitted_at")
+    if not isinstance(submitted, (int, float)) \
+            or isinstance(submitted, bool):
+        return None
+    if now is None:
+        now = time.time()
+    if now >= float(submitted) + STEERING_WINDOW_S:
+        return None
+    if now - float(submitted) >= STEERING_MAX_PENDING_AGE_S:
+        return None
+    census = census if isinstance(census, dict) else {}
+    telemetry = telemetry if isinstance(telemetry, dict) else {}
+    if not _preferred_viable(offer, preferred, census, telemetry,
+                             seen, now):
+        return None
+    return f"STEERED-TO-{preferred}"
+
+
+def steered_until(
+    offer: dict[str, Any],
+    record: dict[str, Any] | None,
+    node: str,
+    census: dict[str, Any] | None = None,
+    telemetry: dict[str, Any] | None = None,
+    seen: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> float | None:
+    """The steered_until timestamp an /offers line carries for a
+    non-preferred node, or None when the job is open to it."""
+    if steering_refusal(offer, record, node, census, telemetry,
+                        seen, now) is None:
+        return None
+    return float(offer["submitted_at"]) + STEERING_WINDOW_S
+
+
 def admission_fits(
     running: list[tuple[int, int]],
     offer: dict[str, Any],
@@ -1577,6 +1731,66 @@ class FleetJobsDispatcher:
     def drains_dir(self) -> Path:
         return self.root / "drains"
 
+    @property
+    def routing_dir(self) -> Path:
+        return self.root / "routing"
+
+    # -- steering (C2) ---------------------------------------------
+    def load_routing(self, job_id: str) -> dict[str, Any] | None:
+        rec = _load_json(self.routing_dir / f"{job_id}.json", None)
+        return rec if isinstance(rec, dict) else None
+
+    def routing_pass(
+        self, now: float | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Score every pending POOL job and write its routing
+        record (routing/<job_id>.json). Jobs with no feasible
+        healthy node lose any stale record. Returns the records
+        written, keyed by job_id. Addressed jobs are skipped."""
+        if now is None:
+            now = time.time()
+        census = self.load_census()
+        telemetry = self.load_telemetry()
+        seen = self.load_seen()
+        records: dict[str, dict[str, Any]] = {}
+        if self.pending_dir.is_dir():
+            for job_dir in sorted(self.pending_dir.iterdir()):
+                if not job_dir.is_dir():
+                    continue
+                offer = offer_projection(
+                    _load_json(job_dir / "spec.json", None))
+                if offer is None or offer["node"] is not None:
+                    continue
+                rec = compute_routing(offer, census, telemetry,
+                                      seen, now)
+                path = self.routing_dir / f"{offer['job_id']}.json"
+                if rec is None:
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    continue
+                self.routing_dir.mkdir(parents=True, exist_ok=True)
+                _save_json(path, rec)
+                records[offer["job_id"]] = rec
+        return records
+
+    def steering_refusal_for(
+        self, job_id: str, node: str, now: float | None = None,
+    ) -> str | None:
+        """The named steering refusal for one pending job + node,
+        from the on-disk spec and routing record, or None."""
+        if now is None:
+            now = time.time()
+        spec = _load_json(self.pending_dir / job_id / "spec.json", None)
+        offer = offer_projection(spec)
+        if offer is None:
+            return None
+        return steering_refusal(
+            offer, self.load_routing(job_id), node,
+            self.load_census(), self.load_telemetry(),
+            self.load_seen(), now)
+
     # -- node drain (B4) ---------------------------------------------
     def load_drain(self, node: str) -> dict[str, Any] | None:
         rec = _load_json(self.drains_dir / f"{node}.json", None)
@@ -1757,6 +1971,28 @@ class FleetJobsDispatcher:
                         or pool_eligible(offer, node, census)):
                     offers.append(offer)
         offers.sort(key=lambda o: (o["submitted_at"] or 0, o["job_id"]))
+        # C2: annotate pool offers with their steering state. The
+        # record on disk (written by routing_pass) wins; without
+        # one, compute inline so a fresh submit is steered from
+        # its first window. Non-preferred nodes inside the window
+        # carry steered_until; the preferred node carries only
+        # ``preferred``. Addressed offers are never annotated.
+        now = time.time()
+        census_now = census
+        telemetry = self.load_telemetry()
+        seen = self.load_seen()
+        for offer in offers:
+            if offer["node"] is not None:
+                continue
+            rec = self.load_routing(offer["job_id"]) or compute_routing(
+                offer, census_now, telemetry, seen, now)
+            if rec is None:
+                continue
+            offer["preferred"] = rec["preferred"]
+            until = steered_until(offer, rec, node, census_now,
+                                  telemetry, seen, now)
+            if until is not None:
+                offer["steered_until"] = until
         return offers
 
     # -- lease sweep (slice 6) ----------------------------------------
@@ -2100,7 +2336,14 @@ class FleetJobsDispatcher:
                     if lease.get("shed") is True else None,
                     "shed_from": lease.get("from_node"),
                     "reason": lease.get("reason")}
-            return "pending", {}
+            pending_detail: dict[str, Any] = {}
+            if node is None:
+                routing = self.load_routing(job_id)
+                if routing is not None:
+                    pending_detail["routing"] = routing
+                    pending_detail["preferred"] = routing.get("preferred")
+                    pending_detail["score"] = routing.get("score")
+            return "pending", pending_detail
         if (self.done_dir / job_id).is_dir():
             lost = _load_json(self.done_dir / job_id / "lost.json", None)
             if isinstance(lost, dict) and lost.get("reason"):
