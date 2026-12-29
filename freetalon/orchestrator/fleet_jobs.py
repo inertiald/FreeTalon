@@ -535,6 +535,115 @@ def drain_due(
     return now - seen_at >= threshold_s
 
 
+#: Memory enforcement (QUEUE V Slice A slice 5b). The slice-5 probe
+#: adopted systemd-run --user --scope with MemoryMax=<declared MiB>
+#: and MemorySwapMax=0: the kernel OOM-killed a 512 MiB-declared
+#: liar at exactly its cap (MemoryPeak 536,870,912 B), the whole
+#: fork tree died with the scope, neighbours and the runner were
+#: unharmed, and legitimate jobs passed at baseline speed.
+#: RLIMIT_AS was rejected: a fork-liar escaped it entirely.
+#: The standalone runner implements these rules inline (it cannot
+#: import this package); the tests pin them here.
+MEMORY_FAIL_REASON = "memory_max_exceeded"
+
+#: The scope Result value that means the kernel OOM killer fired
+#: inside the scope. The child exit code must NEVER be used for
+#: this: scope teardown surfaced 143 (TERM) in the probe and -9
+#: (KILL) in the build re-probe for the same kill.
+MEMORY_SCOPE_OOM_RESULT = "oom-kill"
+
+
+def declared_mem_mib(spec: Any) -> int | None:
+    """The job's declared memory from its spec, or None.
+
+    Reads placement.resources.mem_mib (slice 2 vocabulary) and
+    re-quantizes defensively, like offer_projection. An absent or
+    invalid declaration is None: the job runs unwrapped, exactly
+    as before this slice.
+    """
+    if not isinstance(spec, dict):
+        return None
+    placement = spec.get("placement") or {}
+    if not isinstance(placement, dict):
+        return None
+    resources = placement.get("resources") or {}
+    if not isinstance(resources, dict):
+        return None
+    mem_mib = resources.get("mem_mib")
+    if isinstance(mem_mib, int) and not isinstance(mem_mib, bool) \
+            and mem_mib > 0:
+        return _quantize_mem_mib(mem_mib)
+    return None
+
+
+def memory_scope_unit(job_id: Any) -> str:
+    """Deterministic systemd scope unit name (without .scope).
+
+    Sanitized to unit-name characters and bounded in length; the
+    name is how the runner asks systemd for the scope's Result
+    after the job ends.
+    """
+    raw = re.sub(r"[^A-Za-z0-9_.-]+", "-", str(job_id or "job"))
+    return ("fleet-job-" + raw)[:80]
+
+
+def memory_wrap_argv(
+    argv: Any,
+    mem_mib: Any,
+    unit: str | None = None,
+) -> list[str]:
+    """Wrap argv in the adopted memory scope, or return it as-is.
+
+    A job with no valid memory declaration gets its argv back
+    unchanged -- byte-identical behaviour to before this slice.
+    """
+    argv = [str(a) for a in (argv or [])]
+    if not isinstance(mem_mib, int) or isinstance(mem_mib, bool) \
+            or mem_mib < 1:
+        return argv
+    return [
+        "systemd-run", "--user", "--scope",
+        "--unit=" + (unit or memory_scope_unit(None)),
+        "-p", "MemoryMax=%dM" % mem_mib,
+        "-p", "MemorySwapMax=0",
+        "--",
+    ] + argv
+
+
+def parse_scope_result(show_output: Any) -> str | None:
+    """The Result= value from `systemctl --user show` output."""
+    if not isinstance(show_output, str):
+        return None
+    for line in show_output.splitlines():
+        if line.startswith("Result="):
+            return line[len("Result="):].strip() or None
+    return None
+
+
+def memory_scope_failure(
+    scope_result: Any,
+    mem_mib: Any,
+) -> dict[str, Any] | None:
+    """Map a finished scope's Result to a named job failure.
+
+    Only an oom-kill Result on a memory-declared job maps, to
+    {fail_reason: memory_max_exceeded, scope_result, mem_mib} --
+    the additive result.json fields the runner stamps. Every
+    other result (success, exit-code, signal, timeout, unreadable)
+    is the job's ordinary outcome, not this failure.
+    """
+    if scope_result != MEMORY_SCOPE_OOM_RESULT:
+        return None
+    if not isinstance(mem_mib, int) or isinstance(mem_mib, bool) \
+            or mem_mib < 1:
+        return None
+    return {
+        "fail_reason": MEMORY_FAIL_REASON,
+        "scope_result": MEMORY_SCOPE_OOM_RESULT,
+        "mem_mib": mem_mib,
+    }
+
+
 class FleetJobsError(RuntimeError):
     """Raised when the channel contract cannot be honoured."""
 
