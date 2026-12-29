@@ -381,6 +381,25 @@ UNKNOWN_TEMP_SLOT_CAP = 2
 #: hovering at the ceiling does not flap jobs on and off.
 TEMP_HYSTERESIS_C = 5.0
 
+#: Sustained-excursion rule (2026-12-28 temp-ceiling measurement):
+#: coretemp DTS legitimately swings 40+ C in 1 s when a burn ends, so
+#: a single instantaneous sample at/above the ceiling must NOT pause
+#: admission. A pause requires at least this many consecutive
+#: at/above-ceiling samples spanning at least TEMP_PAUSE_MIN_SPAN_S.
+TEMP_PAUSE_MIN_SAMPLES = 3
+TEMP_PAUSE_MIN_SPAN_S = 10.0
+
+#: The runner samples package temperature on this interval inside
+#: its temp path (never the 10 s offer poll): aliasing a sub-second
+#: DTS signal at 10 s made temp_c a coin flip on bursty job mixes.
+TEMP_SAMPLE_INTERVAL_S = 1.0
+
+#: Named fallback source when a node exposes no package sensor:
+#: acpitz. There is deliberately no other fallback -- a blind max
+#: over every sensor binds the ceiling to whichever device (NIC,
+#: nvme, pch, GPU) is warmest, which is wrong in both directions.
+TEMP_FALLBACK_SOURCE = "acpitz-fallback"
+
 #: How long the oldest exclusive offer must wait before the node
 #: drains for it (brief section 3.4): past this, smaller jobs stop
 #: being admitted until the exclusive job runs.
@@ -408,23 +427,191 @@ def effective_slots(slots_total: Any, temp_c: float | None) -> int:
     return slots
 
 
+def _sane_temp(value: Any) -> float | None:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) \
+            and 0.0 < float(value) < 120.0:
+        return float(value)
+    return None
+
+
+def select_package_temp(
+    hwmon_sensors: Any,
+    thermal_zones: Any,
+) -> tuple[float | None, str | None]:
+    """Pick the admission temperature from enumerated sensors.
+
+    ``hwmon_sensors`` yields (chip_name, label, temp_c) and
+    ``thermal_zones`` yields (zone_type, temp_c). The admission
+    signal is the CPU package temperature ONLY, for every node
+    class: coretemp "Package id 0" first, then the x86_pkg_temp
+    thermal zone (the same physical sensor; they agreed exactly on
+    every firm node measured 2026-12-28). NIC (ice/mlx5), nvme,
+    pch and GPU sensors are excluded -- at idle the old blind max
+    was set by a NIC sensor on two of four firm nodes. The only
+    fallback when no package sensor exists is the NAMED acpitz
+    fallback (TEMP_FALLBACK_SOURCE); never a blind max. Returns
+    (temp_c, source) with source None when nothing usable exists.
+    """
+    package = None
+    zone_pkg = None
+    acpitz = None
+    for name, label, value in hwmon_sensors or ():
+        c = _sane_temp(value)
+        if c is None:
+            continue
+        if name == "coretemp" and label == "Package id 0":
+            package = c
+        elif name == "acpitz" and acpitz is None:
+            acpitz = c
+    for kind, value in thermal_zones or ():
+        c = _sane_temp(value)
+        if c is None:
+            continue
+        if kind == "x86_pkg_temp":
+            zone_pkg = c
+        elif kind == "acpitz" and acpitz is None:
+            acpitz = c
+    if package is not None:
+        return package, "coretemp-package"
+    if zone_pkg is not None:
+        return zone_pkg, "x86_pkg_temp"
+    if acpitz is not None:
+        return acpitz, TEMP_FALLBACK_SOURCE
+    return None, None
+
+
+def read_package_temp_c(
+    sysfs_root: str = "/sys",
+) -> tuple[float | None, str | None]:
+    """Read the package temperature from a sysfs tree.
+
+    Scans hwmon (name / temp*_label / temp*_input) and thermal
+    zones (type / temp) under ``sysfs_root`` and applies
+    select_package_temp. Returns (None, None) when no package or
+    acpitz sensor is readable -- never faked, never a blind max.
+    """
+    hwmon_sensors = []
+    hw_base = os.path.join(sysfs_root, "class", "hwmon")
+    try:
+        chips = sorted(os.listdir(hw_base))
+    except OSError:
+        chips = []
+    for chip in chips:
+        cdir = os.path.join(hw_base, chip)
+        try:
+            with open(os.path.join(cdir, "name")) as f:
+                name = f.read().strip()
+        except OSError:
+            continue
+        try:
+            entries = sorted(os.listdir(cdir))
+        except OSError:
+            continue
+        for entry in entries:
+            if not (entry.startswith("temp") and entry.endswith("_input")):
+                continue
+            stem = entry[: -len("_input")]
+            label = ""
+            try:
+                with open(os.path.join(cdir, stem + "_label")) as f:
+                    label = f.read().strip()
+            except OSError:
+                pass
+            try:
+                with open(os.path.join(cdir, entry)) as f:
+                    milli = int(f.read().strip())
+            except (OSError, ValueError):
+                continue
+            hwmon_sensors.append((name, label, milli / 1000.0))
+    zones = []
+    z_base = os.path.join(sysfs_root, "class", "thermal")
+    try:
+        zone_dirs = sorted(os.listdir(z_base))
+    except OSError:
+        zone_dirs = []
+    for zd in zone_dirs:
+        if not zd.startswith("thermal_zone"):
+            continue
+        zdir = os.path.join(z_base, zd)
+        try:
+            with open(os.path.join(zdir, "type")) as f:
+                kind = f.read().strip()
+            with open(os.path.join(zdir, "temp")) as f:
+                milli = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        zones.append((kind, milli / 1000.0))
+    return select_package_temp(hwmon_sensors, zones)
+
+
 def temp_pause_update(
     temp_c: float | None,
     temp_ceiling_c: float | None,
     paused: bool,
+    *,
+    hot_streak: int = 0,
+    hot_span_s: float = 0.0,
 ) -> bool:
     """Advance the temperature pause state by one reading.
 
-    Not paused and temp at/above the ceiling pauses; paused and temp
-    at/below ceiling - TEMP_HYSTERESIS_C resumes. An unknown temp or
-    ceiling keeps the current state: the unknown-temp slot cap is
-    the guard there, not a pause nobody can clear.
+    Paused and temp at/below ceiling - TEMP_HYSTERESIS_C resumes.
+    Not paused: a pause requires a SUSTAINED excursion -- the
+    caller supplies ``hot_streak`` (consecutive samples at/above
+    the ceiling including this one) and ``hot_span_s`` (seconds
+    from the first of those samples to this one); both
+    TEMP_PAUSE_MIN_SAMPLES and TEMP_PAUSE_MIN_SPAN_S must be met.
+    A lone spike never pauses. An unknown temp or ceiling keeps
+    the current state: the unknown-temp slot cap is the guard
+    there, not a pause nobody can clear.
     """
     if temp_c is None or temp_ceiling_c is None:
         return paused
     if paused:
         return temp_c > temp_ceiling_c - TEMP_HYSTERESIS_C
-    return temp_c >= temp_ceiling_c
+    return temp_c >= temp_ceiling_c \
+        and hot_streak >= TEMP_PAUSE_MIN_SAMPLES \
+        and hot_span_s >= TEMP_PAUSE_MIN_SPAN_S
+
+
+class TempPauseTracker:
+    """Stateful sustained-excursion tracker for one node.
+
+    Feed it package samples with their timestamps (the runner
+    samples at TEMP_SAMPLE_INTERVAL_S); ``update`` returns the
+    pause state after that sample. A below-ceiling or unknown
+    sample resets the hot streak: sustained means consecutive.
+    """
+
+    def __init__(self) -> None:
+        self.paused = False
+        self.hot_streak = 0
+        self.hot_span_s = 0.0
+        self._streak = 0
+        self._first_hot_s: float | None = None
+
+    def update(
+        self,
+        temp_c: float | None,
+        temp_ceiling_c: float | None,
+        now: float,
+    ) -> bool:
+        if temp_c is None or temp_ceiling_c is None \
+                or temp_c < temp_ceiling_c:
+            self._streak = 0
+            self._first_hot_s = None
+        else:
+            if self._streak == 0:
+                self._first_hot_s = now
+            self._streak += 1
+        span = 0.0
+        if self._first_hot_s is not None:
+            span = now - self._first_hot_s
+        self.hot_streak = self._streak
+        self.hot_span_s = span
+        self.paused = temp_pause_update(
+            temp_c, temp_ceiling_c, self.paused,
+            hot_streak=self._streak, hot_span_s=span)
+        return self.paused
 
 
 def resolve_offer_resources(
@@ -461,6 +648,8 @@ def admission_fits(
     temp_c: float | None,
     temp_ceiling_c: float | None,
     temp_paused: bool,
+    temp_hot_streak: int = 0,
+    temp_hot_span_s: float = 0.0,
 ) -> tuple[bool, str | None, bool]:
     """Decide one candidate against the node's current budget.
 
@@ -474,7 +663,9 @@ def admission_fits(
     budget, declared memory sum against ram minus reserve, and the
     live MemAvailable floor as a veto on the candidate alone.
     """
-    paused = temp_pause_update(temp_c, temp_ceiling_c, temp_paused)
+    paused = temp_pause_update(temp_c, temp_ceiling_c, temp_paused,
+                               hot_streak=temp_hot_streak,
+                               hot_span_s=temp_hot_span_s)
     if paused:
         return False, "temp", paused
     cpu, mem, _exclusive = resolve_offer_resources(offer, slots_total)

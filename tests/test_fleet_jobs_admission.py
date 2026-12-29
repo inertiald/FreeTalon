@@ -75,7 +75,11 @@ class TempPauseTests(unittest.TestCase):
         self.assertFalse(temp_pause_update(84.9, 85.0, False))
 
     def test_at_ceiling_pauses(self):
-        self.assertTrue(temp_pause_update(85.0, 85.0, False))
+        # Sustained-excursion rule (2026-12-28): at/above the ceiling
+        # pauses only with >=3 consecutive samples spanning >=10 s.
+        self.assertTrue(temp_pause_update(
+            85.0, 85.0, False, hot_streak=3, hot_span_s=10.0))
+        self.assertFalse(temp_pause_update(85.0, 85.0, False))
 
     def test_hysteresis_band_holds_pause(self):
         self.assertEqual(TEMP_HYSTERESIS_C, 5.0)
@@ -136,7 +140,8 @@ class AdmissionTests(unittest.TestCase):
         self.assertTrue(fits)
 
     def test_temp_pause_blocks_even_empty_node(self):
-        budget = dict(BUDGET, temp_c=90.0)
+        budget = dict(BUDGET, temp_c=90.0, temp_hot_streak=3,
+                      temp_hot_span_s=10.0)
         fits, reason, paused = admission_fits([], offer(1, 512), **budget)
         self.assertFalse(fits)
         self.assertEqual(reason, "temp")
