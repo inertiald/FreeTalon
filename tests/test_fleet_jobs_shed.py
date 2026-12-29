@@ -35,7 +35,8 @@ def spec(job_id, node=NODE, retryable=True, shed_on=("thermal", "pressure")):
 class VocabularyTests(unittest.TestCase):
     def test_reasons_closed_enum(self):
         self.assertEqual(SHED_REASONS, frozenset(
-            {"thermal", "pressure", "spare-yield", "operator"}))
+            {"thermal", "pressure", "spare-yield", "operator",
+             "operator-deadline"}))  # operator-deadline added by B4
 
     def test_shed_without_retryable_rejected_by_name(self):
         with self.assertRaises(FleetJobsError) as ctx:

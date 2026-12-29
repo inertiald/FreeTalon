@@ -957,7 +957,8 @@ def spec_retryable(spec: Any) -> bool:
 #: placement.shed.on; "spare-yield" and "operator" are reasons the
 #: channel itself produces (spare-yield reroutes a declared spare
 #: job through the shed verb, G6; operator is B4's drain).
-SHED_REASONS = frozenset({"thermal", "pressure", "spare-yield", "operator"})
+SHED_REASONS = frozenset({"thermal", "pressure", "spare-yield", "operator",
+                          "operator-deadline"})
 
 #: Triggers a job may opt into via placement.shed.on.
 SHED_TRIGGERS = frozenset({"thermal", "pressure"})
@@ -1003,6 +1004,11 @@ def shed_rejection(spec: Any, reason: Any) -> str | None:
     if not spec_retryable(spec):
         return (f"SHED-REJECTED job={job_id} reason={reason} "
                 f"job not retryable (placement.retryable is not true)")
+    if reason == "operator-deadline":
+        # B4: the drain deadline is the operator's explicit
+        # override -- a retryable job sheds at the deadline even
+        # when it never declared placement.shed.
+        return None
     on = shed_declared(spec)
     if not on:
         return (f"SHED-REJECTED job={job_id} reason={reason} "
@@ -1048,6 +1054,60 @@ def pressure_shed_due(
         return False
     return all(v < floor_mib
                for v in mem_available_samples_mib[-consecutive:])
+
+
+def drain_record(
+    node: str,
+    now: float,
+    deadline_s: float,
+) -> dict[str, Any]:
+    """B4 (G3): one whole-node drain record (drains/<node>.json).
+
+    Shape {node, started_at, deadline_s, deadline_at, status,
+    left_behind}: status "draining" while the drain stands and
+    "closed" once the runner reports the deadline outcome;
+    left_behind names the non-retryable jobs still running at the
+    deadline (reported, never silently killed).
+    """
+    return {
+        "node": node,
+        "started_at": float(now),
+        "deadline_s": float(deadline_s),
+        "deadline_at": float(now) + float(deadline_s),
+        "status": "draining",
+        "left_behind": None,
+    }
+
+
+def node_draining(record: Any) -> bool:
+    """True when a drain record stands for a node (B4).
+
+    This is the NEW node_draining signal: the telemetry field
+    ``draining`` is the slice-3 exclusive-job admission drain and
+    is a different thing -- the two are never conflated.
+    """
+    return isinstance(record, dict) and record.get("status") == "draining"
+
+
+def drain_action_for_job(spec: Any, phase: str) -> str:
+    """What a drain does to one running job, per phase (B4).
+
+    Immediate phase (Nomad batch semantics): a retryable job that
+    declared placement.shed sheds at once with reason "operator";
+    everything else is left to finish. Deadline phase: every
+    remaining retryable job sheds regardless of declaration with
+    reason "operator-deadline"; a non-retryable job is
+    "left-behind" -- reported in the drain record, never killed.
+    """
+    if phase == "immediate":
+        if spec_retryable(spec) and shed_declared(spec):
+            return "shed-operator"
+        return "finish"
+    if phase == "deadline":
+        if spec_retryable(spec):
+            return "shed-operator-deadline"
+        return "left-behind"
+    raise ValueError(f"unknown drain phase: {phase!r}")
 
 
 def _valid_attempt(value: Any) -> int | None:
@@ -1324,6 +1384,43 @@ class FleetJobsDispatcher:
         return self.root / "incidents"
 
     @property
+    def drains_dir(self) -> Path:
+        return self.root / "drains"
+
+    # -- node drain (B4) ---------------------------------------------
+    def load_drain(self, node: str) -> dict[str, Any] | None:
+        rec = _load_json(self.drains_dir / f"{node}.json", None)
+        return rec if isinstance(rec, dict) else None
+
+    def start_drain(
+        self, node: str, deadline_s: float, now: float | None = None,
+    ) -> dict[str, Any]:
+        """Open a whole-node drain: while it stands, pending_offers
+        offers this node NOTHING (eligibility off, Nomad phase a)."""
+        if now is None:
+            now = time.time()
+        rec = drain_record(node, now, deadline_s)
+        self.drains_dir.mkdir(parents=True, exist_ok=True)
+        _save_json(self.drains_dir / f"{node}.json", rec)
+        return rec
+
+    def close_drain(
+        self, node: str, left_behind: list[str],
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Close a drain with its deadline outcome: the names of
+        the non-retryable jobs left behind (never silently killed)."""
+        if now is None:
+            now = time.time()
+        rec = self.load_drain(node) or drain_record(node, now, 0.0)
+        rec["status"] = "closed"
+        rec["closed_at"] = float(now)
+        rec["left_behind"] = list(left_behind)
+        self.drains_dir.mkdir(parents=True, exist_ok=True)
+        _save_json(self.drains_dir / f"{node}.json", rec)
+        return rec
+
+    @property
     def results_dir(self) -> Path:
         return self.root / "results"
 
@@ -1455,6 +1552,9 @@ class FleetJobsDispatcher:
         """
         if census is None:
             census = self.load_census()
+        if node_draining(self.load_drain(node)):
+            # B4: a draining node is offered NOTHING.
+            return []
         offers: list[dict[str, Any]] = []
         if self.pending_dir.is_dir():
             for job_dir in self.pending_dir.iterdir():
@@ -1626,6 +1726,73 @@ class FleetJobsDispatcher:
         return {"job_id": job_id, "action": "shed", "node": node,
                 "from_node": node, "attempt": claimed_attempt,
                 "next_attempt": claimed_attempt + 1, "reason": reason}
+
+    def force_reroute(
+        self,
+        job_id: str,
+        evidence: Any,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Force-unlock fast path (B4, G4): B1's reroute, NOW.
+
+        Applies the reroute immediately regardless of lease expiry,
+        for when the operator KNOWS the claiming node is down. The
+        ``evidence`` string is required and is written into
+        lease.json -- fencing (attempt+1) is the safety case, the
+        evidence is the audit case. No automatic trigger calls this.
+        """
+        if now is None:
+            now = time.time()
+        if not isinstance(evidence, str) or not evidence.strip():
+            raise FleetJobsError(
+                f"FORCE-REROUTE-REJECTED job={job_id} "
+                f"evidence required (a non-empty --evidence string)")
+        claimed = self.claimed_dir / job_id
+        if not claimed.is_dir():
+            raise FleetJobsError(
+                f"FORCE-REROUTE-REJECTED job={job_id} not claimed")
+        spec = _load_json(claimed / "spec.json", None)
+        info = _load_json(claimed / "claimed.json", {})
+        attempt = _valid_attempt(info.get("attempt")) or 1
+        if not spec_retryable(spec):
+            raise FleetJobsError(
+                f"FORCE-REROUTE-REJECTED job={job_id} job not "
+                f"retryable (placement.retryable is not true)")
+        if attempt >= MAX_ATTEMPTS:
+            raise FleetJobsError(
+                f"FORCE-REROUTE-REJECTED job={job_id} attempts "
+                f"exhausted ({attempt}/{MAX_ATTEMPTS})")
+        from_node = info.get("node") if isinstance(info, dict) else None
+        addressed = spec.get("node") if isinstance(spec, dict) else None
+        rerouted_from = addressed if isinstance(addressed, str) \
+            and addressed else from_node
+        reason = f"force-reroute: {evidence.strip()}"
+        lease_rec = {
+            "attempt": attempt,
+            "requeued_at": now,
+            "reason": reason,
+            "force_rerouted": True,
+            "evidence": evidence.strip(),
+            "rerouted_from": rerouted_from,
+            "reroute_reason": reason,
+        }
+        if isinstance(spec, dict) and spec.get("node"):
+            new_spec = dict(spec)
+            new_spec["node"] = None
+            new_spec["rerouted_from"] = rerouted_from
+            new_spec["reroute_reason"] = reason
+            _save_json(claimed / "spec.json", new_spec)
+        _save_json(claimed / "lease.json", lease_rec)
+        try:
+            (claimed / "claimed.json").unlink()
+        except OSError:
+            pass
+        self.pending_dir.mkdir(parents=True, exist_ok=True)
+        os.rename(claimed, self.pending_dir / job_id)
+        return {"job_id": job_id, "action": "force-reroute",
+                "node": from_node, "rerouted_from": rerouted_from,
+                "attempt": attempt, "next_attempt": attempt + 1,
+                "reason": reason, "evidence": evidence.strip()}
 
     def sweep_expired(self, now: float | None = None) -> list[dict[str, Any]]:
         """Sweep every claimed job; return the non-``none`` actions.
