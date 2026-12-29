@@ -131,6 +131,63 @@ NODE_POLICY_DEFAULTS = {
     "freetalon-792b": "none",
 }
 DEFAULT_NODE_POLICY = "firm"
+
+#: Census donor policies (slice 1). ``firm`` takes any class,
+#: ``spare-only`` takes spare-class jobs only, ``none`` takes
+#: nothing. Unknown policies take nothing: a policy the channel
+#: does not understand must not become an accidental firm node.
+NODE_POLICIES = frozenset({"firm", "spare-only", "none"})
+
+
+def node_policy_for(
+    name: str,
+    census: dict[str, Any] | None = None,
+) -> str:
+    """One node's census donor policy, by name.
+
+    The census entry wins; a node the census does not name falls
+    back to the built-in defaults (the same table census_capacity_
+    fields stamps from), then to firm.
+    """
+    entry = (census or {}).get(name)
+    if isinstance(entry, dict):
+        policy = entry.get("node_policy")
+        if isinstance(policy, str) and policy:
+            return policy
+    return NODE_POLICY_DEFAULTS.get(name, DEFAULT_NODE_POLICY)
+
+
+def policy_allows_class(policy: Any, job_class: Any) -> bool:
+    """True when a node with ``policy`` may claim a ``job_class`` job.
+
+    This is the pool-eligibility rule (brief section 3.4): firm
+    nodes take firm and spare jobs, spare-only nodes take spare
+    jobs only, none (and any unknown policy) takes nothing.
+    """
+    if job_class not in JOB_CLASSES:
+        return False
+    if policy == "firm":
+        return True
+    if policy == "spare-only":
+        return job_class == "spare"
+    return False
+
+
+def pool_eligible(
+    offer: dict[str, Any],
+    node: str,
+    census: dict[str, Any] | None = None,
+) -> bool:
+    """True when ``node`` may claim the pool job behind ``offer``.
+
+    Only a pool offer (node is None) can be pool-eligible; an
+    addressed offer is claimable by its own node alone, which is
+    not this function's question.
+    """
+    if not isinstance(offer, dict) or offer.get("node") is not None:
+        return False
+    return policy_allows_class(
+        node_policy_for(node, census), offer.get("class", "firm"))
 DEFAULT_TEMP_CEILING_C = 85
 MIN_RESERVED_MEM_MIB = 1024
 
@@ -267,13 +324,17 @@ def offer_projection(spec: Any) -> dict[str, Any] | None:
     projection must not invent a number the spec never declared.
     mem_mib is re-quantized defensively, so a spec written by a
     path that skipped submit normalization still projects the
-    accounted figure. A spec without job_id/node is not an offer.
+    accounted figure. A spec without job_id, or with no ``node``
+    key at all, is not an offer; a pool spec (slice 4) carries
+    ``node: None`` explicitly and projects with node None.
     The job server mirrors this inline in its /offers handler.
     """
     if not isinstance(spec, dict):
         return None
     job_id, node = spec.get("job_id"), spec.get("node")
-    if not job_id or not node:
+    if not job_id or "node" not in spec:
+        return None
+    if node is not None and not isinstance(node, str):
         return None
     placement = spec.get("placement") or {}
     if not isinstance(placement, dict):
@@ -583,7 +644,7 @@ class FleetJobsDispatcher:
     def submit(
         self,
         run_id: str,
-        node: str,
+        node: str | None,
         argv: list[str],
         *,
         env: dict[str, str] | None = None,
@@ -596,11 +657,14 @@ class FleetJobsDispatcher:
         The job_id is ``<run_id>--<node>--<n>`` where n counts prior
         jobs for that node in the run manifest — the same derivation
         the operator CLI uses, so ids never collide across submitters
-        sharing a run_id.
+        sharing a run_id. ``node=None`` submits a POOL job (slice 4):
+        its spec carries ``node: None``, its id segment is ``pool``,
+        and any node whose census policy allows its class may claim
+        it — spill is a hot or full node simply not claiming.
         """
         if not _NAME.match(run_id):
             raise FleetJobsError(f"bad run id: {run_id!r}")
-        if not _NAME.match(node):
+        if node is not None and not _NAME.match(node):
             raise FleetJobsError(f"bad node name: {node!r}")
         if not argv or not all(isinstance(a, str) and a for a in argv):
             raise FleetJobsError("argv must be a non-empty list of strings")
@@ -615,7 +679,7 @@ class FleetJobsDispatcher:
             {"run_id": run_id, "submitted_at": time.time(), "jobs": []},
         )
         idx = sum(1 for j in manifest.get("jobs", []) if j.get("node") == node)
-        job_id = f"{run_id}--{node}--{idx}"
+        job_id = f"{run_id}--{node if node is not None else 'pool'}--{idx}"
         job_dir = self.pending_dir / job_id
         if job_dir.exists():
             raise FleetJobsError(f"job already exists: {job_id}")
@@ -651,13 +715,22 @@ class FleetJobsDispatcher:
         _save_json(manifest_path, manifest)
         return job_id
 
-    def pending_offers(self, node: str) -> list[dict[str, Any]]:
+    def pending_offers(
+        self,
+        node: str,
+        census: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
         """Offers for ``node``: the admission projections of every
-        pending job addressed to it, oldest first (submitted_at,
-        then job_id -- deterministic). This is the directory-side
-        twin of the server's GET /offers/<node>; the runner's
-        pre-claim admission (slice 3) reads one of the two.
+        pending job addressed to it, plus every pool job this node's
+        census policy makes it eligible for (slice 4), oldest first
+        (submitted_at, then job_id -- deterministic). This is the
+        directory-side twin of the server's GET /offers/<node>; the
+        runner's pre-claim admission (slice 3) reads one of the two.
+        Addressed jobs are offered to their node regardless of its
+        donor policy — policy binds the pool, not an address.
         """
+        if census is None:
+            census = self.load_census()
         offers: list[dict[str, Any]] = []
         if self.pending_dir.is_dir():
             for job_dir in self.pending_dir.iterdir():
@@ -665,7 +738,9 @@ class FleetJobsDispatcher:
                     continue
                 offer = offer_projection(
                     _load_json(job_dir / "spec.json", None))
-                if offer is not None and offer["node"] == node:
+                if offer is not None and (
+                        offer["node"] == node
+                        or pool_eligible(offer, node, census)):
                     offers.append(offer)
         offers.sort(key=lambda o: (o["submitted_at"] or 0, o["job_id"]))
         return offers
@@ -679,10 +754,23 @@ class FleetJobsDispatcher:
 
     def job_state(self, job: dict[str, Any]) -> tuple[str, dict[str, Any]]:
         """Derive one job's state from the directory layout."""
-        run_id, node, job_id = job["run_id"], job["node"], job["job_id"]
-        result = _load_json(
-            self.result_dir(run_id, node, job_id) / "result.json", None
-        )
+        run_id, node, job_id = job["run_id"], job.get("node"), job["job_id"]
+        result = None
+        if node:
+            result = _load_json(
+                self.result_dir(run_id, node, job_id) / "result.json",
+                None)
+        else:
+            # Pool job: the claiming node is known only from where
+            # its result landed — scan the run's result tree.
+            run_results = self.results_dir / run_id
+            if run_results.is_dir():
+                for node_dir in sorted(run_results.iterdir()):
+                    candidate = _load_json(
+                        node_dir / job_id / "result.json", None)
+                    if candidate is not None:
+                        result = candidate
+                        break
         if result is not None:
             if result.get("state") == "runner-failed":
                 return "runner-failed", result

@@ -142,16 +142,31 @@ def choose_node(
     job_class: str = "firm",
     spare_max_load_per_core: float | None = None,
     now: float | None = None,
+    cpu_slots: int | None = None,
+    mem_mib: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Pick the placement node from census facts, never a name.
 
     Eligible = healthy runner + census entry meeting the declared
     core/RAM floors (+ an advertised GPU when required) + census
-    ``node_policy`` allowing the job's class. Among eligible nodes
-    the lowest live load-per-core wins; ties break toward more
-    cores, then name, so placement is deterministic for a given
-    snapshot. Load is live telemetry load1 when fresh (see
-    :func:`merge_live_telemetry`), else the census snapshot.
+    ``node_policy`` allowing the job's class + declared fit when
+    the caller declares resources (slice 4): ``cpu_slots`` must fit
+    the node's free slots (census slots minus fresh live
+    ``slots_used``) and ``mem_mib`` its usable memory (RAM minus
+    reserve), each rejection named. A node whose FRESH live
+    temperature is at/above its census ceiling is ineligible while
+    hot — pool spill and addressed placement share that rule.
+
+    Ranking (slice 4 hybrid, brief section 3.4): when any eligible
+    node carries a fresh live temperature, nodes with temp headroom
+    >= 10 C are thermally comfortable and rank by best fit (least
+    free slots after placing ``cpu_slots``, default 1), ties by
+    name; if none is comfortable, the greatest temp headroom wins,
+    ties by best fit then name. When NO eligible node carries a
+    fresh temperature, the historical ranking stands unchanged:
+    lowest live load-per-core, ties toward more cores, then name.
+    Load-per-core otherwise leaves the ranking; it remains the
+    spare-class gate below.
 
     A ``spare`` job additionally requires fresh live telemetry on
     the node showing load-per-core strictly below
@@ -219,7 +234,56 @@ def choose_node(
                     f"{name}: spare ceiling exceeded: live "
                     f"load-per-core {live_lpc:.3f} >= {ceiling}")
                 continue
-        eligible.append((_load_per_core(info), -cores, name, info))
+        # Slice 4 declared fit + temperature eligibility. Slot
+        # capacity is the census field, derived from cores when the
+        # census predates slice 1; free slots subtract fresh live
+        # occupancy only (stale telemetry never shrinks a node).
+        slots_total = info.get("slots")
+        if not isinstance(slots_total, int) \
+                or isinstance(slots_total, bool) or slots_total < 1:
+            slots_total = max(1, cores // 2) if cores else 1
+        live = info.get("live") or {}
+        slots_used = live.get("slots_used")
+        if not isinstance(slots_used, int) \
+                or isinstance(slots_used, bool) or slots_used < 0:
+            slots_used = 0
+        free_slots = slots_total - slots_used
+        if cpu_slots is not None and cpu_slots > free_slots:
+            rejected.append(
+                f"{name}: declared cpu_slots {cpu_slots} > free "
+                f"slots {free_slots} (slots {slots_total}, "
+                f"slots_used {slots_used})")
+            continue
+        if mem_mib is not None:
+            reserved = info.get("reserved_mem_mib")
+            if not isinstance(reserved, (int, float)) \
+                    or isinstance(reserved, bool) or reserved < 0:
+                reserved = max(1024, int(ram * 0.10)) if ram else 0
+            usable = int(ram) - int(reserved)
+            if mem_mib > usable:
+                rejected.append(
+                    f"{name}: declared mem_mib {mem_mib} > usable "
+                    f"mem_mib {usable} (ram_mib {ram}, "
+                    f"reserved_mem_mib {int(reserved)})")
+                continue
+        temp_c = live.get("temp_c")
+        if not isinstance(temp_c, (int, float)) \
+                or isinstance(temp_c, bool):
+            temp_c = None
+        ceiling = info.get("temp_ceiling_c")
+        if not isinstance(ceiling, (int, float)) \
+                or isinstance(ceiling, bool):
+            ceiling = 85
+        headroom = None
+        if temp_c is not None:
+            headroom = float(ceiling) - float(temp_c)
+            if headroom <= 0:
+                rejected.append(
+                    f"{name}: temp_c {temp_c} at/above ceiling "
+                    f"{ceiling} (no temp headroom)")
+                continue
+        eligible.append((_load_per_core(info), -cores, name, info,
+                         free_slots, headroom))
     if not eligible:
         detail = "; ".join(rejected) if rejected else "no healthy runners"
         raise FleetPlacementError(
@@ -227,8 +291,22 @@ def choose_node(
             f"(min_cores={min_cores}, min_ram_mib={min_ram_mib}, "
             f"require_gpu={require_gpu}, class={job_class}): {detail}"
         )
+    want = cpu_slots if cpu_slots is not None else 1
+    if any(item[5] is not None for item in eligible):
+        comfortable = [i for i in eligible
+                       if i[5] is not None and i[5] >= 10.0]
+        if comfortable:
+            comfortable.sort(
+                key=lambda i: (i[4] - want, i[2]))
+            chosen = comfortable[0]
+        else:
+            known = [i for i in eligible if i[5] is not None]
+            known.sort(key=lambda i: (-i[5], i[4] - want, i[2]))
+            chosen = known[0]
+        name, info = chosen[2], chosen[3]
+        return name, info
     eligible.sort(key=lambda item: (item[0], item[1], item[2]))
-    _load, _neg_cores, name, info = eligible[0]
+    _load, _neg_cores, name, info, _free, _hr = eligible[0]
     return name, info
 
 
