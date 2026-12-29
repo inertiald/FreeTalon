@@ -1607,6 +1607,7 @@ def parse_planner_response(
     clause_probe_failures: Collection[dict[str, Any]] | None = None,
     clause_verify_only: Collection[str] | None = None,
     replan_skeleton: bool = False,
+    extra_written: Collection[str] | None = None,
     test_suspect_files: dict[str, str] | None = None,
     clause_facts: Any = None,
     suite_relocation: bool = False,
@@ -1646,6 +1647,19 @@ def parse_planner_response(
     goal-named spec: when supplied, the clause-coverage rule
     judges the plan's per-node inputs.clauses declarations
     against it; when omitted, that rule does not run at all.
+
+    ``extra_written`` (QUEUE W W3-S2, 2026-12-29) carries the
+    run's accumulated writes -- the files earlier plan versions /
+    re-plan fragments in this run wrote -- into the plan-error
+    collector, whose unittest-module validator judges and steers
+    against declared writes plus this set. A re-plan fragment does
+    not re-declare an earlier fragment's test files, so without
+    this set those modules counted as invented and the rejection's
+    steering could never name them (h3-t1 draw 1: 0 of 27
+    unittest_module records carried the specific steering). The
+    delta caller already passed the same set to the deterministic
+    completion; the parse that judges the fragment now sees it
+    too. Callers that supply no set keep byte-unchanged behaviour.
 
     ``suite_relocation`` (2026-12-15) opts this parse into the
     deterministic full-suite relocation: a bash node whose own
@@ -2137,6 +2151,7 @@ def parse_planner_response(
         clause_verify_only=clause_verify_only,
         clause_facts=clause_facts,
         test_suspect_files=test_suspect_files,
+        extra_written=extra_written,
     )
     records = contract_records + records
     if skeleton:
@@ -2187,6 +2202,7 @@ def parse_planner_response(
                 clause_verify_only=clause_verify_only,
                 clause_facts=clause_facts,
                 test_suspect_files=test_suspect_files,
+                extra_written=extra_written,
             )
             retry_records = contract_records + retry_records
             if skeleton:
@@ -18841,6 +18857,7 @@ def _call_llm_with_repair(
                 clause_probe_failures=clause_probe_failures,
                 clause_verify_only=clause_verify_only,
                 replan_skeleton=(attempt_phase == "replan_skeleton"),
+                extra_written=accumulated_written,
                 test_suspect_files=test_suspect_files,
                 clause_facts=clause_facts,
                 # Deterministic full-suite relocation (2026-12-15):
@@ -25895,6 +25912,16 @@ def _replan_from_brief(
             clause_verify_only=verify_only_clause_ids if clauses else None,
             test_suspect_files=test_suspect_files or None,
             clause_facts=brief.get("clause_system_facts"),
+            # W3-S2: the assembled re-plan fragment is judged with
+            # the same accumulated writes as its skeleton phase --
+            # the brief's produced_files (see the
+            # accumulated_written pass in this function above).
+            extra_written=[
+                path
+                for path in (brief.get("produced_files") or [])
+                if isinstance(path, str)
+            ]
+            or None,
         )
         _restamp_no_change_nodes(assembled_nodes, filled_dicts)
         nodes = assembled_nodes
