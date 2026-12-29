@@ -1899,6 +1899,75 @@ def forward_pool_proxy(method: str, raw_path: str, body: bytes = b"",
 
 
 
+#: Cooperative groups (QUEUE V Slice E slice E3). A group is ONE
+#: test executed cooperatively by distinct nodes: one ADDRESSED job
+#: per shard, group identity carried in groups/<run_id>.json plus
+#: the run manifest's ``group`` entry (run_id alone was the only
+#: grouping before E3 -- design SS1.1). Exam shards are never
+#: retryable: a lost shard is a named hole in the fan-in verdict,
+#: never a silent re-draw (SWE-bench run_id/instance lesson, SS3.2).
+GROUP_MIN_SHARDS = 2
+GROUP_MAX_SHARDS = 4
+GROUP_STATES = frozenset({"COMPLETE", "INCOMPLETE"})
+
+#: The exam record a shard job returns under its outputs/ tree
+#: (the E2 payload's --out default, returned by the runner).
+GROUP_SHARD_RECORD_NAME = "exam-result.json"
+
+
+def shard_record_key(record: dict[str, Any], host: str) -> tuple:
+    """The results_collection dedupe key: (host, task, head, run_index).
+
+    Exactly the key freetalon.screening.results_collection
+    .aggregate_collected groups by -- a shard record is evidence
+    keyed by the node that produced it, its task, its HEAD, and its
+    run index; a second record with the same key is a duplicate,
+    never a second count.
+    """
+    return (host, record.get("task"), record.get("head"),
+            record.get("run_index"))
+
+
+def dedupe_shard_records(
+    entries: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """First-wins dedupe of shard entries by shard_record_key.
+
+    ``entries`` are verdict shard dicts carrying ``node`` and
+    ``record``; returns (kept, duplicates) in input order, where
+    duplicates are the entries whose record key an earlier entry
+    already claimed (mirrors aggregate_collected: duplicates are
+    reported, never silently double-counted).
+    """
+    seen: set[tuple] = set()
+    kept: list[dict[str, Any]] = []
+    duplicates: list[dict[str, Any]] = []
+    for entry in entries:
+        record = entry.get("record")
+        if not isinstance(record, dict):
+            kept.append(entry)
+            continue
+        key = shard_record_key(
+            record, str(entry.get("record_node") or entry.get("node")))
+        if key in seen:
+            duplicates.append(entry)
+            continue
+        seen.add(key)
+        kept.append(entry)
+    return kept, duplicates
+
+
+def shard_completed(record: Any) -> bool:
+    """True when a shard record is a completed draw.
+
+    The tool loop's model_terminal vocabulary (E2 record shape):
+    a draw completes when it submits (plan_status "submit"); every
+    other terminal (give_up / budget / wall / error) is a finished
+    draw that did not complete -- counted, never softened.
+    """
+    return isinstance(record, dict) and record.get("plan_status") == "submit"
+
+
 class FleetJobsError(RuntimeError):
     """Raised when the channel contract cannot be honoured."""
 
@@ -2836,6 +2905,339 @@ class FleetJobsDispatcher:
                 }
             time.sleep(poll_s)
 
+
+    # -- cooperative groups (E3) --------------------------------------
+    @property
+    def groups_dir(self) -> Path:
+        return self.root / "groups"
+
+    def group_path(self, run_id: str) -> Path:
+        return self.groups_dir / f"{run_id}.json"
+
+    def group_verdict_path(self, run_id: str) -> Path:
+        return self.groups_dir / f"{run_id}-verdict.json"
+
+    def load_group(self, run_id: str) -> dict[str, Any] | None:
+        rec = _load_json(self.group_path(run_id), None)
+        return rec if isinstance(rec, dict) else None
+
+    def select_group_nodes(
+        self,
+        offer: dict[str, Any],
+        count: int,
+        *,
+        candidates: list[str] | None = None,
+        now: float | None = None,
+    ) -> list[str]:
+        """Pick ``count`` distinct feasible firm nodes, best first.
+
+        Every candidate is scored with placement_score (Slice C);
+        infeasible nodes are refused by that function's own names
+        and never picked. Fewer feasible nodes than ``count`` is a
+        by-name GROUP-REFUSED listing every rejection -- a group
+        never silently shrinks below its declared node count.
+        """
+        if now is None:
+            now = time.time()
+        census = self.load_census()
+        telemetry = self.load_telemetry()
+        names = candidates if candidates is not None else sorted(census)
+        scored: list[tuple] = []
+        rejections: list[str] = []
+        for node in names:
+            feasible, rejection, score = placement_score(
+                offer, node, census.get(node), telemetry.get(node), now)
+            if feasible and score is not None:
+                scored.append(score)
+            elif rejection:
+                rejections.append(rejection)
+        scored.sort()
+        if len(scored) < count:
+            raise FleetJobsError(
+                f"GROUP-REFUSED run needs {count} distinct feasible "
+                f"firm nodes, only {len(scored)} feasible: "
+                + ("; ".join(rejections) if rejections
+                   else "no census nodes"))
+        return [str(score[-1]) for score in scored[:count]]
+
+    def submit_group(
+        self,
+        run_id: str,
+        shards: list[dict[str, Any]],
+        *,
+        node_count: int | None = None,
+        nodes: list[str] | None = None,
+        env: dict[str, str] | None = None,
+        inputs_tar: bytes | Path | str | None = None,
+        timeout_s: float = 3600.0,
+        placement: dict[str, Any] | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Submit ONE cooperative group: one addressed job per shard.
+
+        ``shards`` is a list of {run_index, argv} with distinct
+        run-indices; the group size (2-4, GROUP_MIN/MAX_SHARDS) is
+        the shard count unless ``node_count`` declares it, in which
+        case they must agree. Nodes are distinct firm nodes chosen
+        by placement_score, best first, unless ``nodes`` names them
+        explicitly -- explicit nodes are still placement-checked
+        and an infeasible one refuses the whole group by name
+        (nothing is submitted on a refusal: selection happens
+        before the first submit). Every shard's placement carries
+        class firm and retryable: false, whatever the caller asked:
+        a lost exam shard is a named hole, never a silent re-draw.
+
+        Returns (and writes, to groups/<run_id>.json and the run
+        manifest's ``group`` entry) the group record: group_id,
+        run_id, and per-shard {run_index, job_id, node,
+        placement_score} -- the group identity beyond the run_id
+        string the channel had before E3.
+        """
+        if not _NAME.match(run_id):
+            raise FleetJobsError(f"bad run id: {run_id!r}")
+        if self.load_group(run_id) is not None \
+                or self.run_jobs(run_id) is not None:
+            raise FleetJobsError(f"GROUP-REFUSED run already exists: {run_id}")
+        if not isinstance(shards, list) or not shards:
+            raise FleetJobsError("GROUP-REFUSED shards must be a non-empty list")
+        count = node_count if node_count is not None else len(shards)
+        if count != len(shards):
+            raise FleetJobsError(
+                f"GROUP-REFUSED node_count {count} != shard count "
+                f"{len(shards)} (one addressed job per shard)")
+        if not GROUP_MIN_SHARDS <= count <= GROUP_MAX_SHARDS:
+            raise FleetJobsError(
+                f"GROUP-REFUSED group size {count} outside "
+                f"{GROUP_MIN_SHARDS}-{GROUP_MAX_SHARDS} nodes")
+        indices: list[Any] = []
+        for shard in shards:
+            if not isinstance(shard, dict) \
+                    or not isinstance(shard.get("run_index"), int) \
+                    or isinstance(shard.get("run_index"), bool):
+                raise FleetJobsError(
+                    f"GROUP-REFUSED shard run_index must be an int: {shard!r}")
+            argv = shard.get("argv")
+            if not argv or not all(isinstance(a, str) and a for a in argv):
+                raise FleetJobsError(
+                    f"GROUP-REFUSED shard argv must be a non-empty list "
+                    f"of strings: run_index={shard.get('run_index')!r}")
+            indices.append(shard["run_index"])
+        if len(set(indices)) != len(indices):
+            raise FleetJobsError(
+                f"GROUP-REFUSED duplicate shard run_index in {indices}")
+        group_placement: dict[str, Any] = dict(placement or {})
+        group_placement["class"] = "firm"
+        group_placement["retryable"] = False
+        offer = {"job_id": f"{run_id}--group--0", "node": None,
+                 "class": "firm",
+                 "cpu_slots": (group_placement.get("resources") or {}).get(
+                     "cpu_slots") if isinstance(
+                         group_placement.get("resources"), dict) else None,
+                 "mem_mib": (group_placement.get("resources") or {}).get(
+                     "mem_mib") if isinstance(
+                         group_placement.get("resources"), dict) else None,
+                 "retryable": False, "submitted_at": now or time.time()}
+        if nodes is not None:
+            if len(nodes) != count or len(set(nodes)) != len(nodes):
+                raise FleetJobsError(
+                    f"GROUP-REFUSED explicit nodes must be {count} "
+                    f"distinct nodes: {nodes}")
+            census = self.load_census()
+            telemetry = self.load_telemetry()
+            chosen: list[str] = []
+            scores: dict[str, Any] = {}
+            for node in nodes:
+                feasible, rejection, score = placement_score(
+                    offer, node, census.get(node), telemetry.get(node),
+                    now or time.time())
+                if not feasible:
+                    raise FleetJobsError(
+                        f"GROUP-REFUSED explicit node infeasible: {rejection}")
+                chosen.append(node)
+                scores[node] = list(score) if score is not None else None
+        else:
+            chosen = self.select_group_nodes(offer, count, now=now)
+            census = self.load_census()
+            telemetry = self.load_telemetry()
+            scores = {}
+            for node in chosen:
+                _f, _r, score = placement_score(
+                    offer, node, census.get(node), telemetry.get(node),
+                    now or time.time())
+                scores[node] = list(score) if score is not None else None
+        group: dict[str, Any] = {
+            "group_id": f"{run_id}-group",
+            "run_id": run_id,
+            "submitted_at": time.time(),
+            "node_count": count,
+            "state": "SUBMITTED",
+            "shards": [],
+        }
+        for shard, node in zip(shards, chosen):
+            shard_env = {str(k): str(v) for k, v in (env or {}).items()}
+            shard_env["FLEET_GROUP_ID"] = group["group_id"]
+            shard_env["FLEET_GROUP_RUN_INDEX"] = str(shard["run_index"])
+            job_id = self.submit(
+                run_id, node, list(shard["argv"]), env=shard_env,
+                inputs_tar=inputs_tar, timeout_s=timeout_s,
+                placement=group_placement)
+            group["shards"].append({
+                "run_index": shard["run_index"], "job_id": job_id,
+                "node": node, "placement_score": scores.get(node)})
+        self.groups_dir.mkdir(parents=True, exist_ok=True)
+        _save_json(self.group_path(run_id), group)
+        manifest_path = self.runs_dir / f"{run_id}.json"
+        manifest = _load_json(manifest_path, {})
+        if isinstance(manifest, dict):
+            manifest["group"] = group
+            _save_json(manifest_path, manifest)
+        return group
+
+    def _shard_record(
+        self, run_id: str, node: str, job_id: str,
+    ) -> tuple[dict[str, Any] | None, str | None, str | None]:
+        """One shard's exam record, evidence pointer, producing host.
+
+        The record lives under the producing node's result tree at
+        outputs/<GROUP_SHARD_RECORD_NAME>; the addressed node's
+        tree is checked first, then every node tree in sorted order
+        (a record's own evidence is where it landed). The pointer
+        is the path relative to the fleet root, and the host is the
+        node tree the record was actually found in -- the host in
+        the dedupe key is where the record landed, not where the
+        shard was addressed.
+        """
+        run_results = self.results_dir / run_id
+        candidates: list[Path] = []
+        if node:
+            candidates.append(
+                run_results / node / job_id / "outputs"
+                / GROUP_SHARD_RECORD_NAME)
+        if run_results.is_dir():
+            for node_dir in sorted(run_results.iterdir()):
+                path = node_dir / job_id / "outputs" / GROUP_SHARD_RECORD_NAME
+                if path not in candidates:
+                    candidates.append(path)
+        for path in candidates:
+            record = _load_json(path, None)
+            if isinstance(record, dict):
+                return record, str(path.relative_to(self.root)),                     path.relative_to(run_results).parts[0]
+        return None, None, None
+
+    def build_group_verdict(
+        self,
+        run_id: str,
+        states: dict[str, str],
+        lost: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """The fan-in verdict for one group, from per-job states.
+
+        Pulls each shard's exam record out of the fleet results
+        tree, dedupes by (host, task, head, run_index), and states
+        the group plainly: COMPLETE only when every expected shard
+        is terminal WITH a record; INCOMPLETE when any shard is
+        lost, non-terminal, or missing its record -- stated, not
+        softened. Aggregate completions count deduped records whose
+        plan_status is "submit" (shard_completed).
+        """
+        group = self.load_group(run_id)
+        if group is None:
+            raise FleetJobsError(f"no such group: {run_id!r}")
+        lost_set = set(lost or [])
+        entries: list[dict[str, Any]] = []
+        for shard in group.get("shards", []):
+            job_id = shard["job_id"]
+            record, pointer, record_node = self._shard_record(
+                run_id, shard.get("node"), job_id)
+            state = states.get(job_id, "missing")
+            if job_id in lost_set:
+                state = "lost"
+            entries.append({
+                "run_index": shard["run_index"], "job_id": job_id,
+                "node": shard.get("node"), "state": state,
+                "plan_status": record.get("plan_status")
+                if isinstance(record, dict) else None,
+                "score": record.get("score")
+                if isinstance(record, dict) else None,
+                "record": record, "record_node": record_node,
+                "record_path": pointer,
+                "result_path": str(
+                    (self.result_dir(run_id, shard.get("node"), job_id)
+                     / "result.json").relative_to(self.root))
+                if shard.get("node") else None,
+            })
+        kept, duplicates = dedupe_shard_records(entries)
+        received = [e for e in kept if isinstance(e.get("record"), dict)]
+        missing = [e["run_index"] for e in entries
+                   if not isinstance(e.get("record"), dict)]
+        lost_indices = [e["run_index"] for e in entries
+                        if e["state"] == "lost"]
+        complete = (
+            len(entries) == int(group.get("node_count") or len(entries))
+            and not missing and not duplicates
+            and all(e["state"] in TERMINAL_STATES for e in entries))
+        verdict: dict[str, Any] = {
+            "group_id": group.get("group_id"), "run_id": run_id,
+            "state": "COMPLETE" if complete else "INCOMPLETE",
+            "shards_expected": len(entries),
+            "shards_received": len(received),
+            "shards_lost": lost_indices,
+            "shards_missing": missing,
+            "duplicates": [
+                {"run_index": e["run_index"], "node": e["node"],
+                 "job_id": e["job_id"]} for e in duplicates],
+            "completions": sum(
+                1 for e in received if shard_completed(e["record"])),
+            "score_total": sum(
+                int((e["record"].get("score") or {}).get("total", 0))
+                for e in received),
+            "score_passed": sum(
+                int((e["record"].get("score") or {}).get("passed", 0))
+                for e in received),
+            "shards": [
+                {k: e[k] for k in ("run_index", "job_id", "node", "state",
+                                   "plan_status", "score", "record_path",
+                                   "result_path")}
+                for e in entries],
+            "evidence": {
+                "group": str(self.group_path(run_id).relative_to(self.root)),
+                "manifest": f"runs/{run_id}.json",
+                "records": [e["record_path"] for e in received],
+            },
+            "finished_at": time.time(),
+        }
+        self.groups_dir.mkdir(parents=True, exist_ok=True)
+        _save_json(self.group_verdict_path(run_id), verdict)
+        return verdict
+
+    def collect_group(
+        self,
+        run_id: str,
+        *,
+        timeout_s: float = 7200.0,
+        poll_s: float = 5.0,
+    ) -> dict[str, Any]:
+        """Wait the group's run, then build + write its fan-in verdict.
+
+        This is wait()'s successor shape for cooperative work: the
+        per-job collection is exactly wait()'s, and the return is
+        the ONE group verdict (build_group_verdict), with wait's
+        own outcome (timed_out / infra_dead) carried on it -- a
+        timed-out wait yields an INCOMPLETE verdict naming the
+        non-terminal shards, never a hang or a softened state.
+        """
+        outcome = self.wait(run_id, timeout_s=timeout_s, poll_s=poll_s)
+        verdict = self.build_group_verdict(
+            run_id, outcome.get("states", {}), outcome.get("lost", []))
+        verdict["wait"] = {
+            "timed_out": outcome.get("timed_out", False),
+            "infra_dead": outcome.get("infra_dead", False),
+            "lost": outcome.get("lost", []),
+        }
+        if outcome.get("timed_out") or outcome.get("infra_dead"):
+            verdict["state"] = "INCOMPLETE"
+        _save_json(self.group_verdict_path(run_id), verdict)
+        return verdict
 
 def _validate_placement(
     placement: Any,
