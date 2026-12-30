@@ -4984,9 +4984,22 @@ def _delta_declared_implements_errors(
     """
     declaring: list[PlanNode] = []
     landed_clauses = landed_clause_ids(clause_facts)
+    # QUEUE W4 Slice A1 (2026-12-30, Task B regression diagnosis
+    # section 2): the written-path union is computed over ALL
+    # implements-declaring nodes BEFORE the landed-clause
+    # exclusion below. The exclusion may excuse a node from owing
+    # a fresh write; it must not erase a write the delta actually
+    # contains. Pre-fix, run 236 attempt 2 / run 240 call 2 were
+    # rejected here: step_1 created freetalon/notes/__main__.py
+    # declaring landed C06 (excluded), step_2 (bash, no written
+    # paths) declared C02, the union read empty, and an honest
+    # verifier-repair delta carrying a real implementation write
+    # was rejected as declared_implements_no_impl_write.
+    all_declaring_written: set[str] = set()
     for node in nodes:
         implements, _verifies, declaration_error = node_clause_declaration(node)
         if declaration_error is None and implements:
+            all_declaring_written.update(_node_written_paths(node))
             if getattr(node, "differs_by", ""):
                 continue
             if landed_clauses and set(implements) <= landed_clauses:
@@ -5009,6 +5022,34 @@ def _delta_declared_implements_errors(
         written.update(_node_written_paths(node))
     if any(not _is_test_file_path(path) for path in written):
         return []
+    if any(not _is_test_file_path(path) for path in all_declaring_written):
+        # A1: a declaring node the landed exclusion excused still
+        # wrote an implementation file in this delta -- the delta
+        # DOES write implementation, so the #155 rejection does
+        # not fire.
+        return []
+    if (
+        len(declaring) == 1
+        and (declaring[0].assigned_claw or "") in ("bash", "shell_exec")
+        and not _node_written_paths(declaring[0])
+    ):
+        # QUEUE W4 Slice A2: the sole declaring node is a
+        # non-writing verifier (the run 236/240 step_2 shape: a
+        # bash node whose inputs are only a command) and another
+        # node in the same delta writes a non-test file -- the
+        # declaration is attributed to the writing node instead of
+        # rejecting. Counter-shapes keep their teeth: a bash-only
+        # declaration with NO writing node anywhere (run 240's
+        # distilled counter-shape) and a sibling writing only a
+        # test file both still reject below.
+        for node in nodes:
+            if node is declaring[0]:
+                continue
+            if any(
+                not _is_test_file_path(path)
+                for path in _node_written_paths(node)
+            ):
+                return []
     ids = ", ".join(sorted(node.id for node in declaring))
     paths = ", ".join(sorted(written)) or "no written paths"
     return [

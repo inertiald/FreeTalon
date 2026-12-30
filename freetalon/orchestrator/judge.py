@@ -837,9 +837,17 @@ def _delta_declared_implements_error(
     note; the same shape without one is rejected here.
     """
     declaring: list[PlanNode] = []
+    # QUEUE W4 Slice A1 (2026-12-30): mirror of the planner-side
+    # fix in planner._delta_declared_implements_errors -- the
+    # written-path union is computed over ALL implements-declaring
+    # nodes BEFORE the landed-clause exclusion, so an excused
+    # node's real implementation write is not erased (run 236
+    # attempt 2 / run 240 call 2 shape).
+    all_declaring_written: set[str] = set()
     for node in new_nodes:
         implements, _verifies, declaration_error = node_clause_declaration(node)
         if declaration_error is None and implements:
+            all_declaring_written.update(write_targets_for_node(node))
             if getattr(node, "differs_by", ""):
                 continue
             if landed_clauses and set(implements) <= landed_clauses:
@@ -857,6 +865,29 @@ def _delta_declared_implements_error(
         written.update(write_targets_for_node(node))
     if any(not _is_test_path_j(path) for path in written):
         return None
+    if any(not _is_test_path_j(path) for path in all_declaring_written):
+        # A1: an excused declaring node still wrote an
+        # implementation file in this delta.
+        return None
+    if (
+        len(declaring) == 1
+        and (declaring[0].assigned_claw or "") in ("bash", "shell_exec")
+        and not write_targets_for_node(declaring[0])
+    ):
+        # QUEUE W4 Slice A2 (mirror): the sole declaring node is a
+        # non-writing bash verifier and another node in the same
+        # delta writes a non-test file -- attribute the
+        # declaration to the writing node instead of rejecting.
+        # A bash-only declaration with no writing node anywhere,
+        # or a sibling writing only a test file, still rejects.
+        for node in new_nodes:
+            if node is declaring[0]:
+                continue
+            if any(
+                not _is_test_path_j(path)
+                for path in write_targets_for_node(node)
+            ):
+                return None
     ids = ", ".join(sorted(node.id for node in declaring))
     paths = ", ".join(sorted(written)) or "no written paths"
     return (
