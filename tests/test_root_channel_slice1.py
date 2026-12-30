@@ -48,10 +48,16 @@ SSH_KEYGEN = shutil.which("ssh-keygen")
 NTP_PATH = "/etc/systemd/timesyncd.conf.d/freetalon-fleet.conf"
 NTP_CONF = b"[Time]\nNTP=10.50.0.1\n"
 UNIT_PATH = "/etc/systemd/system/freetalon-pool-rpc.service"
+# Slice 2 supersedes Slice 1's minimal fixture: for this admin_id
+# the console now requires the full rendered template (User,
+# WorkingDirectory, Environment, RestartSec, exact sections), so
+# the accepted fixture is that template for 9c2c's fabric address.
 UNIT_OK = (
-    b"[Unit]\nDescription=pool rpc\n\n[Service]\n"
+    b"[Unit]\nDescription=FreeTalon pool RPC server\n\n[Service]\n"
+    b"User=node\nWorkingDirectory=/home/node/rpc-stage\n"
+    b"Environment=LD_LIBRARY_PATH=/home/node/rpc-stage\n"
     b"ExecStart=/home/node/rpc-stage/ggml-rpc-server "
-    b"-H 10.99.0.14 -p 50052\nRestart=always\n\n"
+    b"-H 10.99.0.14 -p 50052\nRestart=always\nRestartSec=3\n\n"
     b"[Install]\nWantedBy=multi-user.target\n"
 )
 
@@ -452,7 +458,7 @@ class PublisherMirrorTests(unittest.TestCase):
 class CanonicalCopyPinTests(unittest.TestCase):
     def test_repo_console_carries_slice1(self) -> None:
         text = CONSOLE_PATH.read_text(encoding="utf-8")
-        self.assertIn('CONSOLE_VERSION = "3.30"', text)
+        self.assertIn('CONSOLE_VERSION = "3.31"', text)
         self.assertIn("EXECSTART_PROFILES", text)
         self.assertIn("_run_admin_steps", text)
         self.assertIn("_build_compensations", text)

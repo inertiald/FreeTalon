@@ -62,7 +62,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.30"
+CONSOLE_VERSION = "3.31"
 
 # Root-channel capability table (root-channel design 2026-12-29, Slice 0):
 # op name -> minimum CONSOLE_VERSION that implements it. Capability is a
@@ -112,7 +112,8 @@ def admin_ops():
 # here is REFUSED at verify time (design Risk R2: a unit is an exec
 # channel, so install-unit without a profile would be arbitrary root
 # exec with extra steps). Slice 1 ships the one profile the design
-# names (SS3.2, pool-rpc system unit); Slice 2 exercises it live.
+# names (SS3.2, pool-rpc system unit); Slice 2 adds the strict
+# template check below (_validate_pool_rpc_unit).
 EXECSTART_PROFILES = {
     "pool-rpc-system-unit-v1": [
         r"^/home/node/rpc-stage/ggml-rpc-server"
@@ -1221,6 +1222,55 @@ def _validate_timesyncd_dropin(path, data):
                     % (path, token))
 
 
+def _validate_pool_rpc_unit(text, path):
+    """Strict template check for admin_id pool-rpc-system-unit-v1
+    (root-channel Slice 2, design SS3.2): the ExecStart profile check
+    alone accepts any unit whose one ExecStart line matches, with
+    any other directives at all -- User=root, no Restart, an extra
+    Environment. For this admin_id the parser therefore accepts
+    ONLY the rendered template (freetalon/recovery/pool_rpc.py is
+    the publisher-side render; the console ships alone to nodes and
+    carries its own copy of the expectation, pinned by the Slice 2
+    tests): exactly the [Unit]/[Service]/[Install] sections, exactly
+    the template's keys and values, the profile-matched ExecStart
+    the only variable part."""
+    import configparser
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read_string(text)
+    except (ValueError, configparser.Error) as exc:
+        raise ValueError("pool-rpc unit %s does not parse: %s"
+                         % (path, exc))
+    if parser.sections() != ["Unit", "Service", "Install"]:
+        raise ValueError(
+            "pool-rpc unit %s does not match the template sections"
+            % path)
+    expected = {
+        "Unit": {"Description": "FreeTalon pool RPC server"},
+        "Service": {
+            "User": "node",
+            "WorkingDirectory": "/home/node/rpc-stage",
+            "Environment": "LD_LIBRARY_PATH=/home/node/rpc-stage",
+            "Restart": "always",
+            "RestartSec": "3",
+        },
+        "Install": {"WantedBy": "multi-user.target"},
+    }
+    for section, want in expected.items():
+        got = dict(parser.items(section))
+        if section == "Service":
+            if "ExecStart" not in got:
+                raise ValueError(
+                    "pool-rpc unit %s does not match the template: "
+                    "no ExecStart" % path)
+            del got["ExecStart"]
+        if got != want:
+            raise ValueError(
+                "pool-rpc unit %s does not match the template in "
+                "section [%s]" % (path, section))
+
+
 def _validate_unit_content(admin_id, path, data):
     """Stage-time unit-content check (design SS3.2 / Risk R2). A
     .service must carry exactly one ExecStart and it must match an
@@ -1263,6 +1313,8 @@ def _validate_unit_content(admin_id, path, data):
         raise ValueError(
             "unit %s ExecStart does not match the profile for %s"
             % (path, admin_id))
+    if admin_id == "pool-rpc-system-unit-v1":
+        _validate_pool_rpc_unit(text, path)
 
 
 def _validate_admin_content(manifest, files):
