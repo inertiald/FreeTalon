@@ -62,7 +62,7 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.27"
+CONSOLE_VERSION = "3.29"
 
 # Root-channel capability table (root-channel design 2026-12-29, Slice 0):
 # op name -> minimum CONSOLE_VERSION that implements it. Capability is a
@@ -3758,7 +3758,15 @@ class _Field:
 
 
 def _field_cells_to_rows(cells, tags, width, height, identity=None):
-    """Half-block rows: each char cell = upper fg / lower bg."""
+    """Pair rows: two logical rows fold into one char row.
+
+    Glyph discipline (chirp SUPERSEDE audit, 2026-12-30): the fold
+    glyph is U+2588 FULL BLOCK, verified present in Uni2-Fixed16 —
+    the U+2580/U+2584 half-blocks this fold originally used are NOT
+    in that tty font (the v4 lesson) and rendered as missing glyphs
+    on tty1. A both-halves cell renders in the upper colour; the
+    lower colour is carried as the cell background.
+    """
     rows = []
     tag_map = {}
     for x, y, text, colour in tags:
@@ -3782,11 +3790,11 @@ def _field_cells_to_rows(cells, tags, width, height, identity=None):
             if top is None and bot is None:
                 row.append((" ", None, None))
             elif top is not None and bot is not None:
-                row.append(("▀", top, bot))
+                row.append(("█", top, bot))
             elif top is not None:
-                row.append(("▀", top, None))
+                row.append(("█", top, None))
             else:
-                row.append(("▄", bot, None))
+                row.append(("█", bot, None))
         rows.append(row)
     return rows
 

@@ -622,7 +622,7 @@ class EntryPointTests(unittest.TestCase):
     def test_entry_points_and_version(self):
         self.assertTrue(callable(self.c.screensaver))
         self.assertTrue(hasattr(self.c, "_FieldView"))
-        self.assertEqual(self.c.CONSOLE_VERSION, "3.27")
+        self.assertEqual(self.c.CONSOLE_VERSION, "3.29")
 
     def test_forms_are_gone(self):
         self.assertFalse(hasattr(self.c, "_DerivedView"))
@@ -640,3 +640,30 @@ class EntryPointTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GlyphCoverageTests(unittest.TestCase):
+    """SUPERSEDE (2026-12-30): every non-ASCII glyph the console can
+    emit must be covered by Uni2-Fixed16 (the tty1 font). The covered
+    set below is the audit result: PSF1 mode=3, 512 glyphs, unicode
+    table parsed from /usr/share/consolefonts/Uni2-Fixed16.psf.gz on
+    seeker7 — 791 covered codepoints; the 11 non-ASCII glyphs in
+    node_console.py string literals all verified present. The
+    half-blocks U+2580/U+2584 failed the audit and were replaced
+    with U+2588."""
+
+    COVERED_NON_ASCII = frozenset(
+        "§°±·×ρ—↑↓≠≥█")
+
+    def test_console_version_is_329(self):
+        self.assertEqual(_load_console().CONSOLE_VERSION, "3.29")
+
+    def test_emitted_glyphs_within_uni2_fixed16(self):
+        import ast
+        tree = ast.parse(CONSOLE_PATH.read_text(encoding="utf-8"))
+        emitted = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                emitted.update(ch for ch in node.value if ord(ch) > 127)
+        self.assertTrue(emitted, "audit expects a non-empty glyph set")
+        self.assertLessEqual(emitted, self.COVERED_NON_ASCII)
