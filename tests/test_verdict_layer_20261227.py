@@ -151,8 +151,15 @@ class TimeoutIsNoEvidenceTests(unittest.TestCase):
         return clause_states(CLAUSES[:1], [verify], probes)
 
     def test_timed_out_verifier_leaves_clause_unverified_not_failed(self):
+        # QUEUE W W2 (2026-12-29) supersedes the state half of
+        # this pin: with green probes present, the scoped
+        # verification fallback now settles the clause (see
+        # tests/test_scoped_verification_fallback_w2.py). The
+        # not-failed law is unchanged and is pinned there for the
+        # no-probes shape, which still stays unverified.
         states = self._states(TIMEOUT_MEASUREMENT)
-        self.assertEqual(states["C01-alpha"]["state"], "unverified")
+        self.assertEqual(states["C01-alpha"]["state"], "verified")
+        self.assertNotEqual(states["C01-alpha"]["state"], "failed")
 
     def test_real_verifier_failure_still_fails_clause(self):
         states = self._states(REAL_FAILURE_MEASUREMENT)

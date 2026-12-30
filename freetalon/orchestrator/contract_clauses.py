@@ -4748,6 +4748,11 @@ def clause_states(
       operator/system record; the loop never writes one).
     unverified — everything else: no coverage, or coverage whose
       verification has not (yet) passed.
+    scoped fallback — QUEUE W W2 (2026-12-29): a clause whose
+      probes all pass and whose non-passing in-scope executing
+      verifiers are all timed-out-only is verified by those probes
+      (the timed-out verifiers produced no evidence and cannot
+      block scoped evidence); the fallback is named in the reasons.
     """
     from .models import PlanStatus
 
@@ -4983,8 +4988,45 @@ def clause_states(
             # its failure/timeout cannot block probe verification
             # and its pass cannot excuse an in-scope verifier.
             if in_scope_executing_verify_ids and not any_in_scope_executing_passed:
-                reasons.append("verification node has not passed")
-                state = "unverified"
+                # QUEUE W W2 scoped verification fallback
+                # (2026-12-29): every non-passing in-scope
+                # executing verifier being timed-out-only means
+                # the verifiers produced NO evidence (verdict
+                # layer, 2026-12-27) -- they cannot fail the
+                # clause, and they no longer block its scoped
+                # evidence either. The clause's passing contract
+                # probes -- deterministic checks scoped to this
+                # clause -- settle it. A clause with no passing
+                # probes never reaches this branch and stays
+                # unverified (#96 stands: the fallback produces
+                # real scoped evidence, it never waives it); a
+                # verifier that has not passed for any other
+                # reason still blocks exactly as before.
+                from .measure import measurement_timed_out_only as _mtimed
+
+                _timed_out_ids = [
+                    nid
+                    for nid in in_scope_executing_verify_ids
+                    if not node_passed(nid)
+                    and _mtimed((by_id.get(nid).measurement if by_id.get(nid) else None))
+                ]
+                _blocking_ids = [
+                    nid
+                    for nid in in_scope_executing_verify_ids
+                    if not node_passed(nid) and nid not in _timed_out_ids
+                ]
+                if _timed_out_ids and not _blocking_ids:
+                    reasons.append(
+                        "scoped verification fallback: executing "
+                        "verification node(s) "
+                        + ", ".join(_timed_out_ids)
+                        + " timed out (no evidence); clause settled "
+                        "by its passing contract probes"
+                    )
+                    state = "verified"
+                else:
+                    reasons.append("verification node has not passed")
+                    state = "unverified"
             else:
                 state = "verified"
         elif any_verify_passed:
