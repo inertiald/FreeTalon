@@ -53,6 +53,7 @@ import socket
 import subprocess
 import sys
 import time
+import traceback
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -290,6 +291,7 @@ class _CollectingResult(unittest.TextTestResult):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.outcomes: dict[str, str] = {}
+        self.error_details: dict[str, str] = {}
 
     def addSuccess(self, test):
         super().addSuccess(test)
@@ -298,10 +300,18 @@ class _CollectingResult(unittest.TextTestResult):
     def addFailure(self, test, err):
         super().addFailure(test, err)
         self.outcomes[test.id()] = "fail"
+        self.error_details[test.id()] = "".join(
+            traceback.format_exception(*err)).strip()
 
     def addError(self, test, err):
         super().addError(test, err)
         self.outcomes[test.id()] = "error"
+        # Legibility (E5 follow-on slice 1): a loader _FailedTest is
+        # a synthetic stand-in for an import failure; keep the real
+        # exception text so the record names the missing module
+        # instead of only the synthetic test id.
+        self.error_details[test.id()] = "".join(
+            traceback.format_exception(*err)).strip()
 
     def addSkip(self, test, reason):
         super().addSkip(test, reason)
@@ -326,12 +336,18 @@ def _score_in_process(worktree: Path, tests_dir: Path) -> dict:
     )
     result = runner.run(suite)
     outcomes = getattr(result, "outcomes", {})
+    error_details = getattr(result, "error_details", {})
     return {
         "total": result.testsRun,
         "passed": sum(1 for v in outcomes.values() if v == "pass"),
         "failed_tests": sorted(k for k, v in outcomes.items() if v == "fail"),
         "error_tests": sorted(k for k, v in outcomes.items() if v == "error"),
         "per_test": outcomes,
+        "error_details": error_details,
+        "error_detail": (
+            "\n".join(error_details[k] for k in sorted(error_details))
+            if error_details else None
+        ),
     }
 
 
@@ -353,6 +369,31 @@ def score_worktree(worktree: Path, tests_dir: Path) -> dict:
     record = json.loads(out.read_text())
     out.unlink()
     return record
+
+
+def inconclusive_transport_error(tool_loop_summary) -> str | None:
+    """The verbatim transport error when a draw is INCONCLUSIVE.
+
+    E5 (2026-12-30): all four shards ended in a pool transport
+    error (HTTP 502 POOL-PROXY-UPSTREAM-ERROR) before the model
+    wrote anything, yet scoring ran anyway and recorded a
+    synthetic loader error as 0/1. A draw is inconclusive only
+    when ALL of these hold: the loop terminal is "error", its
+    detail names a transport error, zero files were written, and
+    zero tests were executed by the loop. Returns the terminal
+    detail verbatim, else None.
+    """
+    summary = tool_loop_summary or {}
+    if str(summary.get("model_terminal") or "") != "error":
+        return None
+    detail = str(summary.get("terminal_detail") or "")
+    if "transport error" not in detail.lower():
+        return None
+    if summary.get("files_written"):
+        return None
+    if summary.get("test_executions"):
+        return None
+    return detail
 
 
 def _failure_fragment(plan_status, score, tool_loop_summary):
@@ -433,13 +474,25 @@ def run_exam(*, head: str, run_index: int, task: str, pool_base: str,
         json.dumps(result.summary, indent=2, sort_keys=True, default=str)
     )
 
-    scored = tests_dir is not None
-    if scored:
+    transport_error = inconclusive_transport_error(result.summary)
+    scored = tests_dir is not None and transport_error is None
+    if transport_error is not None:
+        # INCONCLUSIVE, not a score: do not run the scorer against
+        # a write-less worktree -- its loader error would be a
+        # synthetic 0/1 that masquerades as an exam result.
+        score = {"total": 0, "passed": 0, "failed_tests": [],
+                 "error_tests": [], "per_test": {},
+                 "error_details": {},
+                 "error_detail": transport_error}
+    elif scored:
         score = score_worktree(worktree, Path(tests_dir))
     else:
         score = {"total": 0, "passed": 0, "failed_tests": [],
                  "error_tests": [], "per_test": {}}
-    plan_status = str(result.model_terminal)
+    plan_status = (
+        "INCONCLUSIVE" if transport_error is not None
+        else str(result.model_terminal)
+    )
     fragment, label_flag = _failure_fragment(
         plan_status, score, result.summary
     )
@@ -457,6 +510,7 @@ def run_exam(*, head: str, run_index: int, task: str, pool_base: str,
         "transport": "openai_compatible",
         "token_present": bool(token),
         "scored": scored,
+        "transport_error": transport_error,
         "loop_wall_seconds": round(loop_wall, 1),
         "total_wall_seconds": round(time.time() - total_started, 1),
         "score": score,
