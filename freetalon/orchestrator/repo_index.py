@@ -982,10 +982,46 @@ def goal_named_specs(
     root_path = Path(root).expanduser().resolve()
     docs = index.docs if index is not None else _scan_repo_docs(root_path)
     matched: list[str] = []
-    for token in _SPEC_FILE_RE.findall(goal_text):
+    tokens = _SPEC_FILE_RE.findall(goal_text)
+    for token in tokens:
         rel = _match_spec_token(token, root_path, docs)
         if rel is not None and rel not in matched:
             matched.append(rel)
+    # Clause denominator pinning (QUEUE W W2, 2026-12-29): a bare
+    # basename token (CONTRACT.md, no directory) that matched
+    # nothing -- because the basename is ambiguous across the
+    # repo -- still resolves when the SAME goal names another
+    # spec by a directory-bearing path and that spec's own
+    # directory holds exactly one doc of this basename. The
+    # caller above feeds this function intent.goal, which is a
+    # model paraphrase of the goal: h3-p1 draws 1/3 paraphrased
+    # the baseline contract as a bare CONTRACT.md and silently
+    # lost it (5 clauses), while draw 2 spelled the full path
+    # and kept it (11 clauses) -- same task, same frozen
+    # contracts, denominator set by paraphrase wording. Anchored
+    # resolution makes the spec set a function of the goal's
+    # named package and the tree: a bare token resolves to the
+    # named package's own doc of that basename, never to a
+    # cross-package substitute (BACKLOG #78 still binds: with
+    # no anchor, or anchors in several directories, an ambiguous
+    # bare basename matches nothing, exactly as before).
+    if matched:
+        anchor_dirs = sorted(
+            {rel.rsplit("/", 1)[0] for rel in matched if "/" in rel}
+        )
+        for token in tokens:
+            cleaned = token
+            while cleaned.startswith("./"):
+                cleaned = cleaned[2:]
+            if "/" in cleaned or cleaned.startswith("/"):
+                continue
+            anchored = [
+                f"{directory}/{cleaned}"
+                for directory in anchor_dirs
+                if f"{directory}/{cleaned}" in docs
+            ]
+            if len(anchored) == 1 and anchored[0] not in matched:
+                matched.append(anchored[0])
     specs: list[SpecDocument] = []
     total = 0
     for rel in sorted(matched):
