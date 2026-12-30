@@ -78,6 +78,17 @@ UNIT_TEMPLATE = (
     "WantedBy=multi-user.target\n"
 )
 
+# Provisioning asset names (root-channel Slice 4, provisioning
+# parity): the provisioning tree ships one rendered unit per named
+# pool node under http/console/, pinned byte-for-byte to
+# render_pool_rpc_unit() by the Slice 4 tests, so a re-imaged pool
+# node is born with its system unit. There is deliberately no
+# generic asset: the unit is per-node (fabric IP in ExecStart).
+PROVISIONING_ASSETS: dict[str, str] = {
+    node: "freetalon-pool-rpc.%s.service" % (node,)
+    for node in NODE_FABRIC_IPS
+}
+
 # Console version whose strict template check this render is pinned
 # against (Slice 2 bumps the console to 3.31). A plan that names an
 # older console would be judged by the loose ExecStart-only check.
