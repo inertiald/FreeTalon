@@ -81,9 +81,26 @@ _ADMIN_OPS_MAX = 64
 # Root-channel Slice 1 (2026-12-30): the publisher mirrors the node's
 # closed op vocabulary and named-probe shapes, so a malformed admin
 # bundle fails HERE, at publish time — not at ten nodes. The
-# vocabulary is the design's (SS2.2), including capture-framebuffer,
-# which is reserved at the publisher and implemented in-console by
-# Slice 3; a console without it refuses the op, by design.
+# vocabulary is the design's (SS2.2), including capture-framebuffer.
+# Slice 3 (2026-12-30) implements it in-console (console 3.32) and
+# adds the mirror rules below: a capture bundle is action-only (no
+# file steps alongside it, no health_check -- its own result is the
+# outcome), and build_capture_admin_plan() is the plan shape.
+CAPTURE_MAX_BYTES = 1024 * 1024
+CAPTURE_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
+def build_capture_admin_plan() -> dict[str, Any]:
+    """The leg-3 capture plan (design SS3.3): an action-only
+    node-admin bundle -- no files, one capture-framebuffer step,
+    admin_id fb-capture-v1, requires console 3.32."""
+    return {
+        "kind": "node-admin",
+        "admin_id": "fb-capture-v1",
+        "steps": [{"op": "capture-framebuffer"}],
+        "requires_console": "3.32",
+        "files": [],
+    }
 _ADMIN_VOCABULARY = frozenset({
     "install-dropin", "install-unit", "set-flag", "enable-linger",
     "capture-framebuffer",
@@ -127,6 +144,20 @@ def _validate_admin_publish(
         if "enable-linger" in ops and "install-unit" not in ops:
             raise InvalidBundle(
                 "enable-linger requires an install-unit step")
+        if "capture-framebuffer" in ops:
+            # Slice 3 mirror (SS3.3): capture is an action op; the
+            # only step that may accompany it is a set-flag carrying
+            # its capture config file (the design's one allowed
+            # file shape for a capture bundle).
+            others = [o for o in ops if o != "capture-framebuffer"]
+            if others not in ([], ["set-flag"]):
+                raise InvalidBundle(
+                    "capture-framebuffer may only accompany a "
+                    "set-flag step")
+            if health_check is not None:
+                raise InvalidBundle(
+                    "a capture-framebuffer bundle carries no "
+                    "health_check (its own result is the outcome)")
         if admin_id is None:
             raise InvalidBundle("a node-admin bundle must carry admin_id")
     if health_check is not None:
@@ -654,6 +685,49 @@ class FleetStore:
             ]
         return {"nodes": nodes, "published": self.published_versions()}
 
+    # -- captures (root-channel Slice 3, design SS3.3) ------------------
+
+    def store_capture(
+        self, machine_id: str, version: str, data: bytes
+    ) -> dict[str, Any]:
+        """Store one framebuffer capture PNG under
+        captures/<machine_id>-<version>.png. Captures are node
+        screen contents (they can show a pairing code): the dir is
+        0700, the file 0600, and captures NEVER enter state.json or
+        the fleet view -- there is no read route for them."""
+        if not _MACHINE_ID_RE.fullmatch(machine_id or ""):
+            raise InvalidBundle(
+                "machine_id must be 32 lowercase hex characters")
+        if not _VERSION_RE.fullmatch(version or ""):
+            raise InvalidBundle("version must be a short token")
+        if not isinstance(data, (bytes, bytearray)) \
+                or not bytes(data).startswith(CAPTURE_PNG_SIGNATURE):
+            raise InvalidBundle("capture is not a PNG")
+        if len(data) > CAPTURE_MAX_BYTES:
+            raise InvalidBundle("capture exceeds the 1 MiB cap")
+        captures = self._root / "captures"
+        captures.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(captures, 0o700)
+        except OSError:
+            pass
+        name = "%s-%s.png" % (machine_id, version)
+        dest = captures / name
+        tmp = dest.with_name(dest.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(bytes(data))
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        os.replace(tmp, dest)
+        return {"name": name, "size": len(data),
+                "sha256": hashlib.sha256(bytes(data)).hexdigest()}
+
     # -- gossip key material -------------------------------------------
 
     def gossip_material(self) -> dict[str, Any]:
@@ -739,6 +813,20 @@ def _publish(args: argparse.Namespace) -> int:
                     "console probe failed for %s (--version did not answer)"
                     % source
                 )
+    steps = None
+    if getattr(args, "steps", None):
+        steps = json.loads(Path(args.steps).read_text(encoding="utf-8"))
+    health_check = None
+    if getattr(args, "health_check", None):
+        probe, _, timeout = args.health_check.partition(":")
+        # spec form is probe[:timeout_s]; probe itself may contain
+        # colons (listener:addr:port) -- the timeout, when present,
+        # is a trailing :<digits> segment.
+        health_check = {"probe": args.health_check}
+        parts = args.health_check.rsplit(":", 1)
+        if len(parts) == 2 and parts[1].isdigit() and ":" in parts[0]:
+            health_check = {"probe": parts[0],
+                            "timeout_s": int(parts[1])}
     bundle = build_bundle(
         machine_id=args.machine_id,
         version=args.version,
@@ -747,6 +835,12 @@ def _publish(args: argparse.Namespace) -> int:
         reboot_after_apply=args.reboot,
         notes=args.notes or "",
         console_version=console_version,
+        kind=getattr(args, "kind", None),
+        steps=steps,
+        admin_id=getattr(args, "admin_id", None),
+        health_check=health_check,
+        expires_at=getattr(args, "expires", None),
+        requires_console=getattr(args, "requires_console", None),
     )
     root = Path(args.fleet_dir)
     bundles = root / "bundles"
@@ -783,10 +877,20 @@ def main(argv: list[str] | None = None) -> int:
                      help="flag the bundle reboot-after-apply")
     pub.add_argument("--notes", default="")
     pub.add_argument(
-        "--file", action="append", required=True,
+        "--file", action="append", default=[],
         metavar="NAME=TARGET=SOURCE",
-        help="one payload file; repeat per file",
+        help="one payload file; repeat per file (an action-only "
+             "capture-framebuffer bundle carries none)",
     )
+    pub.add_argument("--kind", default=None,
+                     help="'files' or 'node-admin' (Slice 3 CLI)")
+    pub.add_argument("--steps", default=None,
+                     help="path to a JSON file with the steps list")
+    pub.add_argument("--admin-id", default=None)
+    pub.add_argument("--health-check", default=None,
+                     help="named probe, optionally :<timeout_s>")
+    pub.add_argument("--expires", default=None)
+    pub.add_argument("--requires-console", default=None)
     pub.set_defaults(func=_publish)
     show = sub.add_parser("show", help="print published bundles + node reports")
     show.add_argument("--fleet-dir", required=True)

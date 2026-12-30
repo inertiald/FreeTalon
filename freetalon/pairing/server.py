@@ -212,6 +212,9 @@ def _fleet_route_kind(path: str) -> str | None:
     if path.startswith("/fleet/updates/"):
         machine_id = path[len("/fleet/updates/"):]
         return "updates" if machine_id and "/" not in machine_id else None
+    if path.startswith("/fleet/capture/"):
+        machine_id = path[len("/fleet/capture/"):]
+        return "capture" if machine_id and "/" not in machine_id else None
     return None
 
 
@@ -424,6 +427,8 @@ class _PairingHandler(BaseHTTPRequestHandler):
             self._send_json(405, {"error": "method not allowed"})
         elif fkind == "report":
             self._handle_fleet_report()
+        elif fkind == "capture":
+            self._handle_fleet_capture(path[len("/fleet/capture/"):])
         elif fkind is not None:
             self._send_json(405, {"error": "method not allowed"})
         else:
@@ -576,6 +581,40 @@ class _PairingHandler(BaseHTTPRequestHandler):
             self._send_json(404, {"error": "no bundle published"})
             return
         self._send_json(200, bundle)
+
+    def _read_raw_body(self, max_bytes: int) -> bytes | None:
+        """Raw (non-JSON) body, or None after an error response."""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self._send_json(400, {"error": "invalid Content-Length"})
+            return None
+        if length > max_bytes:
+            self._send_json(413, {"error": "request body too large"})
+            return None
+        return self.rfile.read(length) if length else b""
+
+    def _handle_fleet_capture(self, machine_id: str) -> None:
+        """Root-channel Slice 3 return path (design SS3.3):
+        POST /fleet/capture/<machine_id> with a raw PNG body and
+        the bundle version in X-Bundle-Version. Stored seeker7-side
+        only by FleetStore.store_capture; never served back."""
+        store = self.server.fleet_store
+        if store is None:
+            self._send_json(404, {"error": "not found"})
+            return
+        version = self.headers.get("X-Bundle-Version") or ""
+        data = self._read_raw_body(1024 * 1024)
+        if data is None:
+            return
+        try:
+            info = store.store_capture(machine_id, version, data)
+        except Exception as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        self._send_json(200, {"ok": True, "capture": info})
 
     def _handle_fleet_report(self) -> None:
         store = self.server.fleet_store
