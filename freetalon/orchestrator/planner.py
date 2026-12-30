@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import sys
 import hashlib
 import heapq
 import textwrap
@@ -9906,6 +9907,83 @@ def _collect_plan_errors(
     return [record.message for record in records], cheap
 
 
+
+def _stdlib_shadowing_create_errors(
+    nodes: list[PlanNode],
+    repo_root: str | Path | None = None,
+    index: Any | None = None,
+    goal_text: str | None = None,
+) -> list[str]:
+    """Reject scaffold creates whose top-level segment shadows stdlib.
+
+    QUEUE W W3-S4 (2026-12-29, from the W3 invented-files diagnosis):
+    create targets' names were judged nowhere before acceptance, so
+    both h3-p1 draws' accepted plans wrote a top-level
+    ``unittest/__main__.py`` / ``unittest/__init__.py`` -- a
+    worktree-root ``unittest`` package that shadows the stdlib module
+    every verifier command (``python -m unittest ...``) depends on.
+    No validator named it.
+
+    A scaffold/file_writer create is rejected when ALL of these hold:
+    its repo-relative target's top-level segment (the first path
+    component, or the file stem for a top-level ``<name>.py``) is a
+    stdlib module name (``sys.stdlib_module_names`` -- the same
+    runtime list tool_loop._module_exists consults, not a hand-typed
+    list); that top-level segment does not already exist at the repo
+    root (an existing project package/dir is not a NEW shadowing
+    package); and the goal text does not name the target path (a goal
+    or contract that names the path makes the create grounded, per
+    the diagnosis). Creates nested under a non-shadowing top level
+    (``freetalon/unittest/...``, ``tests/...``) are not judged: only
+    the top-level segment can shadow an import from the repo root.
+    Bash writes are out of scope -- this judges scaffold creates,
+    the shape the diagnosis measured.
+    """
+    root = index.root if index is not None else resolve_repo_root(repo_root)
+    errors: list[str] = []
+    for node in nodes:
+        if (node.assigned_claw or "") not in ("scaffold", "file_writer"):
+            continue
+        for target in sorted(_node_written_paths(node)):
+            candidate = Path(target)
+            if candidate.is_absolute():
+                try:
+                    rel = candidate.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+            else:
+                rel = candidate.as_posix()
+                if rel.startswith("./"):
+                    rel = rel[2:]
+            parts = [part for part in rel.split("/") if part not in ("", ".")]
+            if not parts or ".." in parts:
+                continue
+            top = parts[0]
+            if len(parts) == 1:
+                if not top.endswith(".py"):
+                    continue
+                top = top[: -len(".py")]
+            if top not in sys.stdlib_module_names:
+                continue
+            if (root / parts[0]).exists():
+                continue
+            if goal_text and rel in goal_text:
+                continue
+            errors.append(
+                f"Planner node '{node.id}' creates {target!r}, whose "
+                f"top-level segment {top!r} shadows the Python standard "
+                f"library module of the same name: a new top-level "
+                f"{parts[0]!r} package/file at the repo root takes "
+                f"precedence over the stdlib {top!r} for every import "
+                f"run from the repo root, including the verifier "
+                f"commands this plan depends on. Rename the top-level "
+                f"segment or place the file under an existing project "
+                f"package (for example 'freetalon/...') or under "
+                f"'tests/' instead."
+            )
+    return errors
+
+
 def _collect_plan_error_records(
     nodes: list[PlanNode],
     repo_root: str | Path | None = None,
@@ -10169,6 +10247,18 @@ def _collect_plan_error_records(
         _error_records(
             "unittest_module",
             _unittest_module_errors(nodes, repo_root, index, extra_written),
+        )
+    )
+    # QUEUE W W3-S4: judge scaffold create targets' top-level
+    # segment against the stdlib -- the one invented-path shape
+    # that previously reached the tree unjudged (top-level
+    # unittest/__main__.py in h3-p1 draw 2's accepted plan).
+    records.extend(
+        _error_records(
+            "stdlib_shadowing_create",
+            _stdlib_shadowing_create_errors(
+                nodes, repo_root, index, goal_text=goal_text
+            ),
         )
     )
     suite_criterion_records = _error_records(
