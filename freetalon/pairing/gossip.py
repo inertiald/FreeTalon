@@ -51,6 +51,8 @@ _TARGET_MAX_AGE_S = 60.0  # broadcast-target cache lifetime (QUEUE N D2)
 MAX_DATAGRAM_BYTES = MAX_CHIRP_BYTES  # over the v2 bound: dropped unread
 DEFAULT_INTERVAL_S = 5.0
 JITTER_FRACTION = 0.4
+CHIRP_INTERVAL_S = 2.0      # design §3.1/§6 slice 3: 2 s cadence
+CHIRP_JITTER_FRACTION = 0.10  # ±10 % — v1's ±40 % would swamp lag (§7.2)
 
 DIGEST_WINDOW_S = 600.0   # how far back a digest still names a peer
 FRESH_S = 20.0            # direct word this young is "fresh"
@@ -635,6 +637,10 @@ class GossipService:
         rng: random.Random | None = None,
         now_fn: Callable[[], float] = time.time,
         mono_fn: Callable[[], float] = time.monotonic,
+        chirp_cache: Any = None,
+        chirp_sample_fn: Callable[[], dict[str, Any] | None] | None = None,
+        chirp_interval_s: float = CHIRP_INTERVAL_S,
+        chirp_cadence_ms: int | None = None,
     ) -> None:
         self._table = table
         self._keyring_fn = keyring_fn
@@ -664,6 +670,23 @@ class GossipService:
         self._last_error: str | None = None
         self._mute_reason: str | None = None
         self._last_send_ok_mono: float | None = None
+        # Chirp v2 wiring (slice 3): a sibling emitter/listener on the
+        # SAME socket. The cache is a chirp_derive.ChirpCache (kept
+        # duck-typed here so gossip.py never imports the derive module
+        # — nodes whose bundle predates it still gossip v1). The
+        # sample fn is the console's _chirp_sample. Key material path
+        # is UNCHANGED: the same keyring_fn feeds both packet types
+        # (the §7.4 bootstrap wart stays, named in the design).
+        self._chirp_cache = chirp_cache
+        self._chirp_sample_fn = chirp_sample_fn
+        self._chirp_interval_s = float(chirp_interval_s)
+        self._chirp_cadence_ms = int(chirp_cadence_ms) if chirp_cadence_ms \
+            else int(round(self._chirp_interval_s * 1000))
+        self._chirp_seq = 0
+        self._chirp_sent_ok = 0
+        self._chirp_sent_fail = 0
+        self._chirp_last_error: str | None = None
+        self._chirp_last_send_ok_mono: float | None = None
 
     def stats(self) -> dict[str, Any]:
         """Send-path health: counters, the standing mute reason
@@ -672,12 +695,20 @@ class GossipService:
         age = None
         if self._last_send_ok_mono is not None:
             age = max(0.0, self._mono_fn() - self._last_send_ok_mono)
+        chirp_age = None
+        if self._chirp_last_send_ok_mono is not None:
+            chirp_age = max(0.0, self._mono_fn() - self._chirp_last_send_ok_mono)
         return {
             "sent_ok": self._sent_ok,
             "sent_fail": self._sent_fail,
             "last_error": self._last_error,
             "mute": self._mute_reason,
             "last_send_age_s": age,
+            "chirp_sent_ok": self._chirp_sent_ok,
+            "chirp_sent_fail": self._chirp_sent_fail,
+            "chirp_last_error": self._chirp_last_error,
+            "chirp_last_send_age_s": chirp_age,
+            "chirp_enabled": self._chirp_sample_fn is not None,
         }
 
     def stop(self) -> None:
@@ -713,6 +744,79 @@ class GossipService:
             self._target_at = self._mono_fn()
         return self._target
 
+    def _targets(self) -> list[tuple[str, int]]:
+        """Send destinations, normalised to a list. Production's
+        target is the single broadcast address; tests cross-wire
+        several loopback unicast targets so a mesh of services hears
+        every peer (a target_fn may return one tuple or a list)."""
+        target = self._broadcast_target()
+        if isinstance(target, list):
+            return list(target)
+        return [target]
+
+    def _send_chirp_once(self, sock: socket.socket) -> bool:
+        """Emit one chirp v2 packet (§3.2) on the shared socket.
+
+        Returns False without counting a failure when chirp is not
+        configured on this service (v1-only nodes stay v1-only). A
+        configured-but-keyless service is chirp-mute under the same
+        named mute reason as v1 — there is no unauthenticated mode."""
+        if self._chirp_sample_fn is None:
+            return False
+        keyring = self._keyring_fn() or {}
+        if not keyring:
+            self._mute_reason = "no-key"
+            self._chirp_sent_fail += 1
+            return False
+        epoch = max(keyring)
+        try:
+            sample = self._chirp_sample_fn()
+        except Exception:
+            sample = None
+        self._chirp_seq += 1
+        packet = build_chirp_packet(
+            machine_id=self._self_id,
+            seq=self._chirp_seq,
+            wall_ms=int(self._now_fn() * 1000),
+            mono_ms=int(self._mono_fn() * 1000),
+            cadence_ms=self._chirp_cadence_ms,
+            sample=sample,
+            console_version=self._version_fn(),
+            digest=self._table.digest() if self._table is not None else {},
+            key=keyring[epoch],
+            epoch=epoch,
+        )
+        if packet is None:
+            self._chirp_sent_fail += 1
+            self._chirp_last_error = "chirp: over-bound, refused"
+            return False
+        data = packet_to_bytes(packet)
+        try:
+            for target in self._targets():
+                sock.sendto(data, target)
+        except OSError as exc:
+            self._chirp_sent_fail += 1
+            self._chirp_last_error = "chirp send: %s" % exc
+            self._target = None  # re-derive on the next attempt
+            return False
+        self._chirp_sent_ok += 1
+        self._chirp_last_error = None
+        self._chirp_last_send_ok_mono = self._mono_fn()
+        return True
+
+    def _record_datagram(self, packet: dict[str, Any]) -> None:
+        """Route one parsed datagram: v1 state to the PeerTable, v2
+        chirp to the ChirpCache — alongside each other, on one socket.
+        Chirp packets are verified HERE (ChirpCache.record's contract
+        is already-verified packets only); unverified chirp leaves the
+        cache untouched, exactly as unverified v1 leaves the table."""
+        if packet.get("t") == PACKET_TYPE_CHIRP:
+            if self._chirp_cache is not None and \
+                    verify_packet(packet, self._keyring_fn() or {}):
+                self._chirp_cache.record(packet)
+            return
+        self._table.record(packet, self._keyring_fn() or {})
+
     def _send_once(self, sock: socket.socket) -> bool:
         keyring = self._keyring_fn() or {}
         if not keyring:
@@ -739,7 +843,8 @@ class GossipService:
             epoch=epoch,
         )
         try:
-            sock.sendto(packet_to_bytes(packet), self._broadcast_target())
+            for target in self._targets():
+                sock.sendto(packet_to_bytes(packet), target)
         except OSError as exc:
             self._sent_fail += 1
             self._last_error = "send: %s" % exc
@@ -766,6 +871,7 @@ class GossipService:
             sock.close()
             return
         next_send = 0.0
+        next_chirp = 0.0
         last_persist = self._mono_fn()
         try:
             while not self._stop.is_set():
@@ -779,7 +885,7 @@ class GossipService:
                     packet = parse_packet(data)
                     if packet is not None:
                         try:
-                            self._table.record(packet, self._keyring_fn() or {})
+                            self._record_datagram(packet)
                         except Exception:
                             pass  # a hostile packet meets silence
                 now = self._mono_fn()
@@ -792,6 +898,20 @@ class GossipService:
                     spread = self._interval_s * JITTER_FRACTION
                     next_send = now + max(
                         0.2, self._interval_s + self._rng.uniform(-spread, spread)
+                    )
+                if self._chirp_sample_fn is not None and now >= next_chirp:
+                    try:
+                        self._send_chirp_once(sock)
+                    except Exception as exc:
+                        self._chirp_sent_fail += 1
+                        self._chirp_last_error = "chirp build: %s" % exc
+                    # §3.1: 2 s ±10 % in production; the interval is
+                    # injectable so tests run the same loop faster
+                    # with a matching declared cadence.
+                    spread = self._chirp_interval_s * CHIRP_JITTER_FRACTION
+                    next_chirp = now + max(
+                        0.05, self._chirp_interval_s
+                        + self._rng.uniform(-spread, spread)
                     )
                 if self._persist_path and \
                         now - last_persist >= self._persist_interval_s:

@@ -1710,6 +1710,7 @@ def updater_thread():
 # --------------------------------------------------------------------------
 
 _GOSSIP_TABLE = None
+_CHIRP_CACHE = None
 
 
 def _load_gossip_module():
@@ -1723,6 +1724,26 @@ def _load_gossip_module():
         return gossip
     except Exception:
         return None
+
+
+def _load_chirp_derive_module():
+    try:
+        from freetalon.pairing import chirp_derive
+        return chirp_derive
+    except Exception:
+        pass
+    try:
+        import chirp_derive
+        return chirp_derive
+    except Exception:
+        return None
+
+
+def _chirp_cache():
+    """The slice-2 ChirpCache this console's gossip service records
+    verified v2 packets into (slice 3 wiring), or None when the
+    derive module is absent (a bundle that predates chirp)."""
+    return _CHIRP_CACHE
 
 
 def _note_gossip_material(material):
@@ -1795,6 +1816,72 @@ def _gossip_health():
     return {"ok": True, "note": "gossip ok - %d sent" % st["sent_ok"]}
 
 
+def _chirp_health():
+    """This node's chirp v2 state, for its own screen — the same
+    named-not-silent discipline as _gossip_health. The §7.4 key wart
+    rides here honestly: with no key material the service is chirp-
+    mute under the shared "no-key" reason, because key material still
+    arrives via the central report path in this slice (noted, not
+    fixed — design §7.4)."""
+    svc = _GOSSIP_SERVICE
+    cache = _CHIRP_CACHE
+    if cache is None:
+        return {"ok": False, "note": "chirp off"}
+    if svc is None:
+        return {"ok": False, "note": "chirp off"}
+    try:
+        st = svc.stats()
+    except Exception:
+        return {"ok": False, "note": "chirp unknown"}
+    if not st.get("chirp_enabled"):
+        return {"ok": False, "note": "chirp off"}
+    if st.get("mute"):
+        return {"ok": False, "note": "chirp mute: %s" % st["mute"]}
+    age = st.get("chirp_last_send_age_s")
+    if age is None or age > 10.0:
+        return {"ok": False, "note": "chirp not sending"}
+    if st.get("chirp_last_error"):
+        return {"ok": False, "note": "chirp send failing"}
+    return {"ok": True,
+            "note": "chirp ok - %d sent, %d peers heard"
+                    % (st["chirp_sent_ok"], len(cache))}
+
+
+def _build_gossip_service(mod, table, server_host, persist_path):
+    """Assemble the gossip service with chirp slice-3 wiring: the
+    same service/socket also emits v2 chirp at the design cadence
+    (2 s ±10 %, the gossip module's defaults) from this console's
+    _chirp_sample, and records verified chirp packets into a fresh
+    ChirpCache alongside the v1 PeerTable. Key material path is
+    UNCHANGED (§7.4): _gossip_keyring feeds both packet types. When
+    the derive module is absent the service is v1-only, never an
+    error."""
+    global _CHIRP_CACHE
+    cache = _CHIRP_CACHE  # survives a supervised service restart
+    if cache is None:
+        dmod = _load_chirp_derive_module()
+        if dmod is not None:
+            try:
+                cache = dmod.ChirpCache(_machine_id())
+            except Exception:
+                cache = None
+        _CHIRP_CACHE = cache
+    return mod.GossipService(
+        table=table,
+        keyring_fn=_gossip_keyring,
+        self_id=_machine_id(),
+        hostname_fn=node_name,
+        metrics_fn=_metrics_sample,
+        version_fn=lambda: CONSOLE_VERSION,
+        port=int(os.environ.get("FREETALON_GOSSIP_PORT",
+                                str(mod.DEFAULT_PORT))),
+        server_host=server_host,
+        persist_path=persist_path,
+        chirp_cache=cache,
+        chirp_sample_fn=_chirp_sample if cache is not None else None,
+    )
+
+
 def gossip_thread():
     """Background peer gossip, alongside the updater and the beacon.
     Weather rules: never raises, never touches the screen. A node
@@ -1818,18 +1905,7 @@ def gossip_thread():
         server_host = UPDATE_BASE.split("://", 1)[-1].split(":")[0] \
             .split("/")[0] or "10.50.0.1"
         while True:
-            service = mod.GossipService(
-                table=table,
-                keyring_fn=_gossip_keyring,
-                self_id=_machine_id(),
-                hostname_fn=node_name,
-                metrics_fn=_metrics_sample,
-                version_fn=lambda: CONSOLE_VERSION,
-                port=int(os.environ.get("FREETALON_GOSSIP_PORT",
-                                        str(mod.DEFAULT_PORT))),
-                server_host=server_host,
-                persist_path=path,
-            )
+            service = _build_gossip_service(mod, table, server_host, path)
             _GOSSIP_SERVICE = service
             try:
                 service.run()
