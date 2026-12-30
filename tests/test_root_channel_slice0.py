@@ -150,7 +150,7 @@ class ConsoleKindRefusalTests(unittest.TestCase):
 class CanonicalCopyPinTests(unittest.TestCase):
     def test_repo_console_is_canonical_and_carries_slice0(self) -> None:
         text = CONSOLE_PATH.read_text(encoding="utf-8")
-        self.assertIn('CONSOLE_VERSION = "3.27"', text)
+        self.assertIn('CONSOLE_VERSION = "3.29"', text)
         self.assertIn("ADMIN_OPS", text)
         self.assertIn("bundle kind is not understood", text)
         self.assertIn('"admin_ops": admin_ops()', text)
@@ -158,7 +158,7 @@ class CanonicalCopyPinTests(unittest.TestCase):
     @unittest.skipUnless(PROVISIONING_CONSOLE.exists(),
                          "provisioning-served console not present")
     def test_provisioning_copy_carries_same_slice0_markers(self) -> None:
-        # The two copies still diverge in body (3.9 vs canonical 3.27);
+        # The two copies still diverge in body (3.9 vs canonical 3.29);
         # Slice 0 edits BOTH for the bridge behaviours and pins the
         # shared markers here so a future edit to one copy is caught.
         text = PROVISIONING_CONSOLE.read_text(encoding="utf-8")
