@@ -20219,6 +20219,68 @@ def _fill_dispatch_contract_block(
     return "\n".join(lines) + "\n"
 
 
+#: QUEUE W W3-S5: the dedicated steering marker for the
+#: create-intent edits-on-nonexistent form error. The diagnosis
+#: (queue-w-w3-invented-files-diagnosis-2026-12-29, h3-t1 draw 2):
+#: a fill for a 'create' node emitted scoped edits for a file that
+#: does not exist yet; the existence check fired correctly, but the
+#: form error was treated as a stall instead of a correctable form
+#: mismatch. The marker leads the wrapped error so the retry prompt
+#: (which carries the error verbatim) and the fill loop's stall
+#: fingerprinting can both recognize the shape deterministically.
+CREATE_FORM_ERROR_STEERING = (
+    "fill form error (QUEUE W W3-S5) \u2014 this node's declared "
+    "intent is 'create' and its target does not exist yet, so a "
+    "scoped 'edits' payload is the wrong FORM, not a wrong answer: "
+)
+
+
+def _is_edits_on_nonexistent_error(error: str) -> bool:
+    """True for the scoped-edits-on-nonexistent rejection text."""
+    return (
+        "has scoped edits for" in error
+        and "which does not exist" in error
+        and "scoped edits change an existing file" in error
+    )
+
+
+def _is_create_edits_on_nonexistent_errors(
+    errors: list[str], intent: str | None
+) -> bool:
+    """Sole-error form-error predicate (QUEUE W W3-S5).
+
+    Only a candidate rejected SOLELY with the
+    edits-on-nonexistent error, for a node whose declared intent
+    is 'create', is the form error the diagnosis names. Any other
+    intent, or any additional error alongside it, is judged
+    exactly as before.
+    """
+    return (
+        intent == "create"
+        and len(errors) == 1
+        and _is_edits_on_nonexistent_error(errors[0])
+    )
+
+
+def _create_form_error(error: str) -> str:
+    """Wrap the edits-on-nonexistent rejection as a form error.
+
+    The original rejection text is preserved verbatim (it already
+    names the scaffold-'content' fix); the dedicated steering
+    block leads it and restates the required form explicitly.
+    """
+    if CREATE_FORM_ERROR_STEERING in error:
+        return error
+    return (
+        CREATE_FORM_ERROR_STEERING
+        + error
+        + " FORM FIX: answer with the scaffold form: "
+        + '{"content": "<the complete file content>"}'
+        + " -- with no 'edits' key at all. Do not repeat the "
+        "scoped-edits payload."
+    )
+
+
 def _filled_candidate_errors(
     candidate: dict[str, Any],
     prior_dicts: list[dict[str, Any]],
@@ -20226,6 +20288,7 @@ def _filled_candidate_errors(
     goal_text: str | None,
     plan_written: Collection[str] | None = None,
     clauses: Collection[dict[str, Any]] | None = None,
+    intent: str | None = None,
 ) -> list[str]:
     """Per-node validators over one filled candidate node.
 
@@ -20248,13 +20311,27 @@ def _filled_candidate_errors(
     """
     import copy as _copy
 
+    # QUEUE W W3-S5: the node's declared intent -- the caller's
+    # explicit ``intent`` wins; otherwise the candidate's own
+    # declared content_intent (the fill loop pops it from the
+    # candidate it builds, so its call sites pass it explicitly).
+    effective_intent = intent
+    if effective_intent is None:
+        raw_intent = (candidate.get("inputs") or {}).get("content_intent")
+        if isinstance(raw_intent, str) and raw_intent.strip():
+            effective_intent = raw_intent.strip()
     dicts = [_copy.deepcopy(item) for item in prior_dicts]
     candidate_copy = _copy.deepcopy(candidate)
     dicts.append(candidate_copy)
     try:
         _materialize_plan_edits(dicts, repo_root)
     except LLMResponseError as exc:
-        return [str(exc)]
+        message = str(exc)
+        if _is_create_edits_on_nonexistent_errors(
+            [message], effective_intent
+        ):
+            return [_create_form_error(message)]
+        return [message]
     try:
         node = PlanNode.model_validate(candidate_copy)
     except ValidationError as exc:
@@ -22048,6 +22125,7 @@ def _fill_prose_node_payload_chunked(
         goal_text,
         plan_written=plan_written,
         clauses=clauses,
+        intent=intent,
     )
     if validation_errors:
         record_fill_outcome(
@@ -22376,6 +22454,9 @@ def _fill_node_payload(
         else None
     )
     anchor_retry_used = False
+    # QUEUE W W3-S5: whether this fill's one form-error retry
+    # (see the fingerprinting below) has been spent.
+    create_form_retry_used = False
     anchor_note_pending = False
     attempt_cap = _CONTENT_FILL_MAX_ATTEMPTS
     attempt = 0
@@ -22497,6 +22578,7 @@ def _fill_node_payload(
                 goal_text,
                 plan_written=plan_written,
                 clauses=clauses,
+                intent=intent,
             )
         if repair_patch and not last_errors:
             # Campaign build #30: the net-effect net. Validation
@@ -22570,7 +22652,30 @@ def _fill_node_payload(
         # the FIRST stall under the current strategy -- the fill
         # then changes strategy instead of aborting (below).
         strategy_switch: tuple[str, str] | None = None
-        if fill_stagnation_tracker is not None:
+        # QUEUE W W3-S5: a create-intent fill rejected SOLELY
+        # with the edits-on-nonexistent form error gets one
+        # genuinely re-steered retry: its first fingerprint is
+        # excluded from the materially-identical stall count.
+        # The attempt is still recorded as rejected (above/below)
+        # with the form-error steering in its errors; a second
+        # identical form error counts toward the stall normally.
+        create_form_error = _is_create_edits_on_nonexistent_errors(
+            last_errors, intent
+        )
+        if (
+            fill_stagnation_tracker is not None
+            and create_form_error
+            and not create_form_retry_used
+        ):
+            create_form_retry_used = True
+            fill_notes = [
+                *fill_notes,
+                "w3_s5_create_form_retry: first create-intent "
+                "edits-on-nonexistent form error excluded from "
+                "the fill stagnation count for one re-steered "
+                "retry (QUEUE W W3-S5)",
+            ]
+        elif fill_stagnation_tracker is not None:
             fill_fp = repair_fingerprint(
                 response_text, (), last_errors
             )
