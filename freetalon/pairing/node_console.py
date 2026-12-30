@@ -62,14 +62,21 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.29"
+CONSOLE_VERSION = "3.30"
 
 # Root-channel capability table (root-channel design 2026-12-29, Slice 0):
 # op name -> minimum CONSOLE_VERSION that implements it. Capability is a
-# pure function of this table + CONSOLE_VERSION; Slice 0 ships no ops yet
-# (the executor lands in Slice 1+), so the table is empty and every node
-# reports an empty admin_ops list until an op actually exists in-console.
-ADMIN_OPS = {}
+# pure function of this table + CONSOLE_VERSION. Slice 1 (2026-12-30)
+# lands the executor for the four state ops below; capture-framebuffer
+# is deliberately NOT listed — it is Slice 3's action op with its own
+# return path, and advertising it before it exists would be a lie the
+# publisher could act on.
+ADMIN_OPS = {
+    "install-dropin": "3.30",
+    "install-unit": "3.30",
+    "set-flag": "3.30",
+    "enable-linger": "3.30",
+}
 
 
 def _version_tuple(text):
@@ -93,6 +100,91 @@ def admin_ops():
         op for op, minimum in ADMIN_OPS.items()
         if _version_tuple(minimum) <= running
     )
+
+
+# ---------------------------------------------------------------------------
+# Root-channel Slice 1: node-admin executor constants (design SS2.2/SS2.3)
+# ---------------------------------------------------------------------------
+
+# admin_id -> the ONLY ExecStart lines an install-unit step under that
+# admin_id may carry, as anchored regexes matched against the unit's
+# single ExecStart value. A .service step whose admin_id has no profile
+# here is REFUSED at verify time (design Risk R2: a unit is an exec
+# channel, so install-unit without a profile would be arbitrary root
+# exec with extra steps). Slice 1 ships the one profile the design
+# names (SS3.2, pool-rpc system unit); Slice 2 exercises it live.
+EXECSTART_PROFILES = {
+    "pool-rpc-system-unit-v1": [
+        r"^/home/node/rpc-stage/ggml-rpc-server"
+        r" -H (?:10\.50\.0|10\.99\.0)\.\d{1,3} -p 50052$",
+    ],
+}
+
+_ADMIN_ID_RE = r"^[a-z][a-z0-9_-]{0,63}$"
+
+# Keys a step object may carry, per op. Anything else — above all a
+# command line, argv, env, or shell string — is refused: steps are
+# declarations the console maps to fixed argv templates, never code.
+_STEP_KEYS = {
+    "install-unit": {"op", "path"},
+    "install-dropin": {"op", "path"},
+    "set-flag": {"op", "path"},
+    "enable-linger": {"op"},
+}
+
+# Drop-in directories an install-dropin step may target: the two that
+# already existed on the allowlist plus the timesyncd dirs Slice 1
+# adds (design SS2.2 op 2).
+_DROPIN_PREFIXES = (
+    "/etc/sysctl.d/",
+    "/etc/systemd/system.conf.d/",
+    "/etc/systemd/timesyncd.conf.d/",
+    "/etc/systemd/system/systemd-timesyncd.service.d/",
+)
+_TIMESYNCD_PREFIXES = (
+    "/etc/systemd/timesyncd.conf.d/",
+    "/etc/systemd/system/systemd-timesyncd.service.d/",
+)
+
+# Named health probes (design SS2.1): no other probe shapes exist.
+_HEALTH_PROBE_RES = (
+    r"^(?:unit-active:[A-Za-z0-9_.@-]+"
+    r"|listener:(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}"
+    r"|timedate-synced"
+    r"|file-present:/[A-Za-z0-9_./-]+)$"
+)
+
+
+def _rollback_seconds(manifest):
+    """Rollback timer for a bundle (design SS2.3): 90 s baseline, as
+    today; 300 s when the bundle carries a health_check or an
+    enable-linger step — service start + first sync cannot be judged
+    in 90 s. Chosen by op set, never a free manifest field."""
+    if manifest.get("health_check"):
+        return 300
+    for step in manifest.get("steps") or []:
+        if isinstance(step, dict) and step.get("op") == "enable-linger":
+            return 300
+    return 90
+
+
+def _parse_iso8601_utc(text):
+    """Epoch seconds for an ISO-8601 UTC timestamp, or None when the
+    text does not parse. Accepts the trailing-Z form and explicit
+    offsets; a naive timestamp is read as UTC."""
+    if not isinstance(text, str) or not text:
+        return None
+    import datetime
+    candidate = text.strip()
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        moment = datetime.datetime.fromisoformat(candidate)
+    except ValueError:
+        return None
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)
+    return moment.timestamp()
 
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
@@ -947,6 +1039,15 @@ def _allowed_target(path):
     if path.startswith("/etc/systemd/system.conf.d/"):
         rest = path[len("/etc/systemd/system.conf.d/"):]
         return rest.endswith(".conf") and "/" not in rest
+    # Root-channel Slice 1 (design SS2.2 op 2): the timesyncd drop-in
+    # dirs for the NTP leg. Narrower than the generic dirs above: the
+    # filename must carry the freetalon- prefix, so a signed bundle
+    # still cannot rewrite another tool's timesyncd configuration.
+    for prefix in _TIMESYNCD_PREFIXES:
+        if path.startswith(prefix):
+            rest = path[len(prefix):]
+            return (rest.startswith("freetalon-")
+                    and rest.endswith(".conf") and "/" not in rest)
     if path.startswith("/etc/systemd/system/"):
         rest = path[len("/etc/systemd/system/"):]
         return (rest.startswith("freetalon-")
@@ -1000,6 +1101,190 @@ def _verify_signature(canonical_bytes, signature):
         raise ValueError("bundle signature does not verify")
 
 
+def _validate_admin_shape(manifest):
+    """Stage-0 validation of a node-admin manifest (design SS2.1/SS2.3),
+    run BEFORE any file or signature work is trusted for apply: kind
+    bookkeeping, requires_console, expiry, admin_id, health_check
+    shape, and the steps list's shape/op/target rules. Content checks
+    that need file bytes live in _validate_admin_content. Raises
+    ValueError on any refusal; every refusal is final for that bundle
+    version (reported as rejected, never retried)."""
+    admin_id = manifest.get("admin_id")
+    if not isinstance(admin_id, str) \
+            or not re.fullmatch(_ADMIN_ID_RE, admin_id):
+        raise ValueError("node-admin bundle must carry a valid admin_id")
+    required = manifest.get("requires_console")
+    if required is not None:
+        if not isinstance(required, str) or not required:
+            raise ValueError("requires_console must be a version string")
+        if _version_tuple(required) > _version_tuple(CONSOLE_VERSION):
+            raise ValueError(
+                "requires-console %s > running %s"
+                % (required, CONSOLE_VERSION))
+    expires = manifest.get("expires_at")
+    if expires is not None:
+        expiry = _parse_iso8601_utc(expires)
+        if expiry is None:
+            raise ValueError("expires_at is not an ISO-8601 timestamp")
+        if time.time() > expiry:
+            raise ValueError("expired: bundle expired at %s" % (expires,))
+    health = manifest.get("health_check")
+    if health is not None:
+        if not isinstance(health, dict):
+            raise ValueError("health_check must be an object")
+        probe = health.get("probe")
+        if not isinstance(probe, str) \
+                or not re.fullmatch(_HEALTH_PROBE_RES, probe):
+            raise ValueError("health_check probe is not a named probe: %r"
+                             % (probe,))
+        timeout = health.get("timeout_s", 60)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) \
+                or timeout < 1 or timeout > 600:
+            raise ValueError("health_check timeout_s out of range")
+    steps = manifest.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("node-admin bundle must carry steps")
+    file_paths = {entry.get("path") for entry in manifest.get("files") or []
+                  if isinstance(entry, dict)}
+    claimed = set()
+    has_install_unit = False
+    for step in steps:
+        if not isinstance(step, dict):
+            raise ValueError("admin step is malformed")
+        op = step.get("op")
+        if op not in ADMIN_OPS:
+            raise ValueError("unknown op: %s" % (op,))
+        if op not in admin_ops():
+            raise ValueError(
+                "op %s needs a newer console than %s" % (op, CONSOLE_VERSION))
+        extra = set(step) - _STEP_KEYS[op]
+        if extra:
+            raise ValueError(
+                "step %s carries forbidden keys: %s"
+                % (op, ",".join(sorted(extra))))
+        if op == "enable-linger":
+            continue
+        path = step.get("path")
+        if not isinstance(path, str) or path not in file_paths:
+            raise ValueError(
+                "step %s target is not a bundle file: %s" % (op, path))
+        claimed.add(path)
+        if op == "install-unit":
+            has_install_unit = True
+            if not (path.startswith("/etc/systemd/system/")
+                    and os.path.basename(path).startswith("freetalon-")
+                    and (path.endswith(".service")
+                         or path.endswith(".timer"))):
+                raise ValueError(
+                    "install-unit target is not a freetalon unit: %s" % path)
+        elif op == "install-dropin":
+            if not path.startswith(_DROPIN_PREFIXES):
+                raise ValueError(
+                    "install-dropin target is not a drop-in dir: %s" % path)
+        elif op == "set-flag":
+            if not path.startswith("/etc/freetalon/"):
+                raise ValueError(
+                    "set-flag target is not under /etc/freetalon: %s" % path)
+    for step in steps:
+        if step.get("op") == "enable-linger" and not has_install_unit:
+            raise ValueError(
+                "enable-linger refused without an install-unit step")
+    unclaimed = file_paths - claimed
+    if unclaimed:
+        raise ValueError(
+            "node-admin files not claimed by any step: %s"
+            % ",".join(sorted(p for p in unclaimed if p)))
+
+
+def _validate_timesyncd_dropin(path, data):
+    """A timesyncd drop-in must parse as INI with only a [Time] section
+    whose NTP/FallbackNTP values name fleet-segment addresses only
+    (design SS2.3 stage-time validation)."""
+    import configparser
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read_string(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError("timesyncd drop-in %s does not parse: %s"
+                         % (path, exc))
+    if parser.sections() != ["Time"]:
+        raise ValueError(
+            "timesyncd drop-in %s must carry only a [Time] section" % path)
+    for key, value in parser.items("Time"):
+        if key.lower() not in ("ntp", "fallbackntp"):
+            raise ValueError(
+                "timesyncd drop-in %s carries forbidden key %s" % (path, key))
+        for token in value.split():
+            if not token.startswith("10.50.0."):
+                raise ValueError(
+                    "timesyncd drop-in %s names an off-segment server: %s"
+                    % (path, token))
+
+
+def _validate_unit_content(admin_id, path, data):
+    """Stage-time unit-content check (design SS3.2 / Risk R2). A
+    .service must carry exactly one ExecStart and it must match an
+    ExecStart profile registered for the bundle's admin_id; no
+    profile for that admin_id means install-unit is refused, full
+    stop. A .timer carries no ExecStart and must carry a [Timer]
+    section. Other Exec* directives are refused in both."""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ValueError("unit %s is not UTF-8 text" % path)
+    exec_starts = []
+    has_timer_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if line == "[Timer]":
+            has_timer_section = True
+        if line.startswith("Exec"):
+            key = line.split("=", 1)[0].strip()
+            if key != "ExecStart":
+                raise ValueError(
+                    "unit %s carries forbidden directive %s" % (path, key))
+            exec_starts.append(line.split("=", 1)[1].strip())
+    if path.endswith(".timer"):
+        if exec_starts:
+            raise ValueError("timer unit %s must not carry ExecStart" % path)
+        if not has_timer_section:
+            raise ValueError("timer unit %s has no [Timer] section" % path)
+        return
+    if len(exec_starts) != 1:
+        raise ValueError(
+            "unit %s must carry exactly one ExecStart" % path)
+    profiles = EXECSTART_PROFILES.get(admin_id)
+    if not profiles:
+        raise ValueError(
+            "no ExecStart profile for admin_id %s: install-unit refused"
+            % (admin_id,))
+    if not any(re.fullmatch(pattern, exec_starts[0])
+               for pattern in profiles):
+        raise ValueError(
+            "unit %s ExecStart does not match the profile for %s"
+            % (path, admin_id))
+
+
+def _validate_admin_content(manifest, files):
+    """Content validation for a node-admin bundle, run once the file
+    bytes are hash-verified (design SS2.3: a bundle that fails any
+    stage-time check swaps nothing)."""
+    by_path = {}
+    for entry in manifest.get("files") or []:
+        if isinstance(entry, dict):
+            by_path[entry.get("path")] = files.get(entry.get("name"), b"")
+    admin_id = manifest.get("admin_id")
+    for step in manifest.get("steps") or []:
+        op = step.get("op")
+        path = step.get("path")
+        if op == "install-unit":
+            _validate_unit_content(admin_id, path, by_path.get(path, b""))
+        elif op == "install-dropin" \
+                and isinstance(path, str) \
+                and path.startswith(_TIMESYNCD_PREFIXES):
+            _validate_timesyncd_dropin(path, by_path.get(path, b""))
+
+
 def verify_update_bundle(bundle):
     """Return (manifest, {name: bytes}) for a bundle that passes every
     check, or raise ValueError. Checks, in order: shape, addressing
@@ -1024,10 +1309,16 @@ def verify_update_bundle(bundle):
     # plain file swap and silently skip its steps. A "files" bundle
     # must not carry steps either (design SS2.1: no smuggling admin
     # semantics into the legacy shape).
+    # Root-channel Slice 1 (2026-12-30): "node-admin" is now understood
+    # — it is the ONLY other kind, and it goes through the admin shape
+    # validation before file checks and the content validation after
+    # them. Any other kind is still refused exactly as Slice 0 left it.
     kind = manifest.get("kind")
-    if kind is not None and kind != "files":
+    if kind is not None and kind not in ("files", "node-admin"):
         raise ValueError("bundle kind is not understood: %s" % (kind,))
-    if "steps" in manifest:
+    if kind == "node-admin":
+        _validate_admin_shape(manifest)
+    elif "steps" in manifest:
         raise ValueError("files bundle must not carry steps")
     entries = manifest.get("files")
     if not isinstance(entries, list) or not entries:
@@ -1052,6 +1343,8 @@ def verify_update_bundle(bundle):
         if hashlib.sha256(data).hexdigest() != entry.get("sha256"):
             raise ValueError("file %s hash mismatch" % name)
         files[name] = data
+    if kind == "node-admin":
+        _validate_admin_content(manifest, files)
     _verify_signature(canonical.encode("utf-8"), signature)
     return manifest, files
 
@@ -1100,14 +1393,14 @@ def _validate_netplan(staged_by_target):
                          % (proc.stderr.strip()[:200]))
 
 
-def _arm_rollback_timer():
+def _arm_rollback_timer(seconds=90):
     if _UPDATE_SANDBOXED:
         _record_intent(_load_update_state(), "arm-rollback")
         return
     import subprocess
     try:
         subprocess.run(
-            ["systemd-run", "--on-active=90s", ROLLBACK_SCRIPT],
+            ["systemd-run", "--on-active=%ds" % seconds, ROLLBACK_SCRIPT],
             capture_output=True, timeout=15)
     except Exception:
         _update_log("WARNING: could not arm the rollback timer")
@@ -1255,6 +1548,275 @@ def _run_recovery_install_steps(written_targets):
         if path.startswith("/etc/systemd/system/") \
                 and path.endswith(".timer"):
             _enable_timer(os.path.basename(path))
+
+
+# ---------------------------------------------------------------------------
+# Root-channel Slice 1: the node-admin step executor (design SS2.3)
+#
+# Steps run IN MANIFEST ORDER, after the file swap, each mapped to a
+# fixed argv template — a step never carries its own command. Every
+# step that runs leaves a compensation record in pending.json BEFORE
+# it runs (built at backup time, below), so both rollback paths — the
+# armed update-rollback.sh timer and the inline health-failure path —
+# can undo it: the script executes the same records after restoring
+# files. Sandboxed, every action lands as a recorded intent instead,
+# exactly like the recovery steps above.
+# ---------------------------------------------------------------------------
+
+def _run_admin_command(argv):
+    """Run one fixed argv template for an admin step/compensation.
+    Returns True on success. Sandboxed: records the intent and reports
+    success — the sandbox harness inspects intents, never the system."""
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(),
+                       "admin-cmd:" + " ".join(argv))
+        return True
+    import subprocess
+    try:
+        proc = subprocess.run(argv, capture_output=True, text=True,
+                              timeout=60)
+    except Exception as exc:
+        _update_log("admin command errored (%s): %r"
+                    % (" ".join(argv), exc))
+        return False
+    if proc.returncode != 0:
+        _update_log("admin command failed (%s): %s"
+                    % (" ".join(argv), proc.stderr.strip()[:200]))
+        return False
+    return True
+
+
+def _linger_was_enabled():
+    """Probe linger state for the node user (recorded at arm time so a
+    rollback only disables linger the bundle itself enabled)."""
+    if _UPDATE_SANDBOXED:
+        return False
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["loginctl", "show-user", NODE_USER, "-p", "Linger",
+             "--value"],
+            capture_output=True, text=True, timeout=15)
+        return proc.returncode == 0 and proc.stdout.strip() == "yes"
+    except Exception:
+        return False
+
+
+def _compensation_for_step(step, existed_before, linger_before):
+    """The fixed compensation record for one step (design SS2.3):
+    argv templates that undo the step, run in reverse step order by
+    whichever rollback path fires. File restoration itself is the
+    rollback script's existing job and is not repeated here."""
+    op = step.get("op")
+    path = step.get("path")
+    if op == "install-unit":
+        unit = os.path.basename(path)
+        if existed_before:
+            actions = [["systemctl", "daemon-reload"],
+                       ["systemctl", "restart", unit]]
+        else:
+            actions = [["systemctl", "disable", "--now", unit],
+                       ["systemctl", "daemon-reload"]]
+        return {"op": op, "unit": unit, "existed_before": existed_before,
+                "actions": actions}
+    if op == "install-dropin":
+        if path.startswith(_TIMESYNCD_PREFIXES):
+            actions = [["systemctl", "restart", "systemd-timesyncd"]]
+        elif path.startswith("/etc/sysctl.d/"):
+            actions = [["sysctl", "-p", path]]
+        else:
+            actions = [["systemctl", "daemon-reload"]]
+        return {"op": op, "path": path, "actions": actions}
+    if op == "enable-linger":
+        actions = [] if linger_before else [
+            ["loginctl", "disable-linger", NODE_USER]]
+        return {"op": op, "linger_was_enabled": linger_before,
+                "actions": actions}
+    # set-flag: the flag's consumer is a console cycle hook; restoring
+    # the file (the rollback script's job) IS the compensation.
+    return {"op": op, "path": path, "actions": []}
+
+
+def _build_compensations(manifest, backup_index, linger_before):
+    existed = {entry["path"]: bool(entry.get("existed"))
+               for entry in backup_index}
+    return [
+        _compensation_for_step(
+            step, existed.get(step.get("path"), False), linger_before)
+        for step in manifest.get("steps") or []
+    ]
+
+
+def _run_compensations(compensations):
+    """Execute compensation records in REVERSE step order, best
+    effort: a failing compensation is logged, never a reason to stop
+    unwinding the rest."""
+    for record in reversed(compensations or []):
+        for argv in record.get("actions") or []:
+            _run_admin_command(list(argv))
+
+
+def _run_admin_steps(manifest):
+    """Run a node-admin bundle's steps in manifest order. Raises
+    ValueError on the first step whose fixed actions fail — the
+    caller rolls the whole bundle back; there is no partial state."""
+    for step in manifest.get("steps") or []:
+        op = step.get("op")
+        path = step.get("path")
+        if op == "install-unit":
+            unit = os.path.basename(path)
+            for argv in (["systemctl", "daemon-reload"],
+                         ["systemctl", "enable", unit],
+                         ["systemctl", "restart", unit]):
+                if not _run_admin_command(argv):
+                    raise ValueError(
+                        "install-unit step failed for %s" % unit)
+        elif op == "install-dropin":
+            if path.startswith("/etc/sysctl.d/"):
+                argv_list = [["sysctl", "-p", path]]
+            elif path.startswith(_TIMESYNCD_PREFIXES):
+                argv_list = [["systemctl", "restart", "systemd-timesyncd"],
+                             ["timedatectl", "set-ntp", "true"]]
+            else:  # /etc/systemd/system.conf.d/
+                argv_list = [["systemctl", "daemon-reload"]]
+            for argv in argv_list:
+                if not _run_admin_command(argv):
+                    raise ValueError(
+                        "install-dropin step failed for %s" % path)
+        elif op == "enable-linger":
+            if not _run_admin_command(
+                    ["loginctl", "enable-linger", NODE_USER]):
+                raise ValueError("enable-linger step failed")
+        elif op == "set-flag":
+            _update_log("node-admin set-flag: %s in place" % path)
+        else:  # pragma: no cover - verify refuses unknown ops first
+            raise ValueError("unknown op: %s" % (op,))
+
+
+def _probe_unit_active(unit):
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(), "health:unit-active:" + unit)
+        return True
+    import subprocess
+    try:
+        proc = subprocess.run(["systemctl", "is-active", unit],
+                              capture_output=True, text=True, timeout=15)
+        return proc.returncode == 0 and proc.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def _probe_listener(addr, port):
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(),
+                       "health:listener:%s:%d" % (addr, port))
+        return True
+    try:
+        with socket.create_connection((addr, port), timeout=3):
+            return True
+    except OSError:
+        return False
+
+
+def _probe_timedate_synced():
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(), "health:timedate-synced")
+        return True
+    import subprocess
+    try:
+        proc = subprocess.run(
+            ["timedatectl", "show", "-p", "NTPSynchronized", "--value"],
+            capture_output=True, text=True, timeout=15)
+        return proc.returncode == 0 and proc.stdout.strip() == "yes"
+    except Exception:
+        return False
+
+
+def _probe_file_present(path):
+    return os.path.exists(_target_path(path))
+
+
+def _health_probe_once(probe):
+    if probe.startswith("unit-active:"):
+        return _probe_unit_active(probe.split(":", 1)[1])
+    if probe.startswith("listener:"):
+        addr, _, port = probe[len("listener:"):].rpartition(":")
+        return _probe_listener(addr, int(port))
+    if probe == "timedate-synced":
+        return _probe_timedate_synced()
+    if probe.startswith("file-present:"):
+        return _probe_file_present(probe.split(":", 1)[1])
+    return False
+
+
+def _run_health_check(health_check):
+    """Evaluate the bundle's named health probe (design SS2.1/SS2.3),
+    polling until timeout_s. Sandboxed probes resolve on the first
+    pass (their intents are the record)."""
+    probe = health_check.get("probe")
+    timeout = health_check.get("timeout_s", 60)
+    deadline = time.time() + timeout
+    while True:
+        if _health_probe_once(probe):
+            return True
+        if _UPDATE_SANDBOXED or time.time() >= deadline:
+            return False
+        time.sleep(min(2, max(0, deadline - time.time())))
+
+
+def _restore_backups(pending):
+    """Restore every file a bundle touched from its backup dir — the
+    in-console mirror of update-rollback.sh's file section, used by
+    the inline health/step-failure rollback path."""
+    backup_dir = pending.get("backup_dir") or ""
+    netplan_touched = False
+    for entry in pending.get("files") or []:
+        target = entry.get("path")
+        if not target:
+            continue
+        live = _target_path(target)
+        if target.startswith("/etc/netplan/"):
+            netplan_touched = True
+        if entry.get("existed"):
+            mirror = os.path.join(backup_dir, target.lstrip("/"))
+            if os.path.exists(mirror):
+                os.makedirs(os.path.dirname(live), exist_ok=True)
+                tmp = live + ".freetalon-tmp"
+                shutil.copy2(mirror, tmp)
+                os.replace(tmp, live)
+        else:
+            try:
+                os.unlink(live)
+            except OSError:
+                pass
+    if netplan_touched:
+        _netplan_apply()
+
+
+def _rollback_admin_apply(pending, reason):
+    """Inline rollback for a node-admin bundle whose steps or health
+    check failed AFTER the swap (design SS2.3: health failure is a
+    rollback, not a refusal): compensations in reverse, files
+    restored, the version marked rolled-back so it is never retried,
+    and the outcome reported with the admin_id prefix."""
+    _run_compensations(pending.get("compensations"))
+    _restore_backups(pending)
+    version = pending.get("version")
+    admin_id = pending.get("admin_id")
+    state = _load_update_state()
+    state["rolled_back_version"] = version
+    state["last_result"] = "rolled-back"
+    state["last_detail"] = "node-admin %s: rolled back (%s)" % (
+        admin_id, reason)
+    state.pop("pending_confirm", None)
+    _save_update_state(state)
+    try:
+        os.unlink(PENDING_FILE)
+    except OSError:
+        pass
+    _update_log(state["last_detail"])
+    report_update_state("rolled-back", version)
+    return "rolled-back"
 
 
 def _load1():
@@ -1429,6 +1991,11 @@ def _confirm_applied(state, pending, result):
     version = pending["version"]
     state["applied_version"] = version
     state.pop("pending_confirm", None)
+    if pending.get("admin_id"):
+        # Design SS2.3: admin outcomes are reported with the admin_id
+        # prefix so the action is identifiable across re-issues.
+        state["last_detail"] = "node-admin %s: applied" % (
+            pending["admin_id"],)
     _save_update_state(state)
     try:
         os.unlink(PENDING_FILE)
@@ -1493,6 +2060,13 @@ def apply_update_bundle(manifest, files):
             backup_index.append({"path": target, "existed": True})
         else:
             backup_index.append({"path": target, "existed": False})
+    is_admin = manifest.get("kind") == "node-admin"
+    linger_before = False
+    if is_admin and any(step.get("op") == "enable-linger"
+                        for step in manifest.get("steps") or []):
+        # Probed and recorded at arm time (design SS2.3): a rollback
+        # disables linger only when THIS bundle enabled it.
+        linger_before = _linger_was_enabled()
     pending = {
         "version": version,
         "console_version": manifest.get("console_version"),
@@ -1501,9 +2075,20 @@ def apply_update_bundle(manifest, files):
         "reboot_after_apply": bool(manifest.get("reboot_after_apply")),
         "armed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
+    if is_admin:
+        # Slice 1: the admin record rides pending.json — steps,
+        # per-step compensation records (executed by either rollback
+        # path), and the health check that gates confirmation.
+        pending["admin_id"] = manifest.get("admin_id")
+        pending["steps"] = manifest.get("steps") or []
+        pending["compensations"] = _build_compensations(
+            manifest, backup_index, linger_before)
+        if manifest.get("health_check"):
+            pending["health_check"] = manifest["health_check"]
+        pending["rollback_seconds"] = _rollback_seconds(manifest)
     with open(PENDING_FILE, "w") as fh:
         json.dump(pending, fh, indent=2)
-    _arm_rollback_timer()
+    _arm_rollback_timer(pending.get("rollback_seconds", 90))
     console_in_bundle = False
     netplan_changed = False
     for target, staged in targets:
@@ -1538,6 +2123,19 @@ def apply_update_bundle(manifest, files):
         _netplan_apply()
     _run_recovery_install_steps(
         {path for path, staged in targets if staged is not None})
+    if is_admin:
+        # Steps run in manifest order, then the health check gates
+        # confirmation (design SS2.3). Either failing rolls the whole
+        # bundle back inline — compensations + file restore — rather
+        # than leaving partial admin state for the timer to find.
+        try:
+            _run_admin_steps(manifest)
+        except ValueError as exc:
+            return _rollback_admin_apply(pending, str(exc))
+        health = manifest.get("health_check")
+        if health and not _run_health_check(health):
+            return _rollback_admin_apply(
+                pending, "health check failed: %s" % health.get("probe"))
     if console_in_bundle:
         state = _load_update_state()
         state["pending_confirm"] = version
@@ -1608,6 +2206,14 @@ def confirm_pending_at_startup():
             pass
         _update_log(state["last_detail"])
         report_update_state("rolled-back", pending.get("version"))
+        return
+    health = pending.get("health_check")
+    if health and not _run_health_check(health):
+        # A swapped-in admin bundle still has to pass its health check
+        # in the new process before it may confirm (design SS2.3).
+        _rollback_admin_apply(
+            pending, "health check failed at startup: %s"
+            % health.get("probe"))
         return
     _confirm_applied(state, pending, "applied")
 

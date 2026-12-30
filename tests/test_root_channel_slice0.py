@@ -92,10 +92,15 @@ class ConsoleKindRefusalTests(unittest.TestCase):
         self.console._verify_signature = lambda *a, **k: None
 
     def test_unknown_kind_refused(self) -> None:
+        # Slice 1 supersedes the Slice 0 expectation for this shape:
+        # node-admin is now an UNDERSTOOD kind, so an empty-steps,
+        # admin_id-less node-admin bundle is refused by the admin
+        # shape validation instead of the kind refusal. Unknown kinds
+        # are still refused as not understood (next test).
         with self.assertRaises(ValueError) as ctx:
             self.console.verify_update_bundle(
                 _bundle(self.console, {"kind": "node-admin", "steps": []}))
-        self.assertIn("kind is not understood", str(ctx.exception))
+        self.assertIn("valid admin_id", str(ctx.exception))
 
     def test_arbitrary_kind_refused(self) -> None:
         with self.assertRaises(ValueError) as ctx:
@@ -122,12 +127,19 @@ class ConsoleKindRefusalTests(unittest.TestCase):
         self.assertIn("must not carry steps", str(ctx.exception))
 
     def test_admin_ops_pure_function_of_version(self) -> None:
-        self.assertEqual(self.console.ADMIN_OPS, {})
-        self.assertEqual(self.console.admin_ops(), [])
+        # Slice 1 (2026-12-30) populated the table: the four state ops
+        # land at 3.30; capture-framebuffer stays absent until Slice 3.
+        self.assertEqual(self.console.ADMIN_OPS, {
+            "install-dropin": "3.30", "install-unit": "3.30",
+            "set-flag": "3.30", "enable-linger": "3.30"})
+        self.assertEqual(self.console.admin_ops(), [
+            "enable-linger", "install-dropin", "install-unit",
+            "set-flag"])
         with mock.patch.dict(
                 self.console.ADMIN_OPS,
                 {"past-op": "3.0", "future-op": "99.0"}):
-            self.assertEqual(self.console.admin_ops(), ["past-op"])
+            self.assertIn("past-op", self.console.admin_ops())
+            self.assertNotIn("future-op", self.console.admin_ops())
 
     def test_report_carries_admin_ops(self) -> None:
         captured = {}
@@ -144,13 +156,15 @@ class ConsoleKindRefusalTests(unittest.TestCase):
                 mock.patch.object(self.console, "_load_update_state",
                                   lambda: {}):
             self.assertTrue(self.console.report_update_state())
-        self.assertEqual(captured.get("admin_ops"), [])
+        self.assertEqual(captured.get("admin_ops"), [
+            "enable-linger", "install-dropin", "install-unit",
+            "set-flag"])
 
 
 class CanonicalCopyPinTests(unittest.TestCase):
     def test_repo_console_is_canonical_and_carries_slice0(self) -> None:
         text = CONSOLE_PATH.read_text(encoding="utf-8")
-        self.assertIn('CONSOLE_VERSION = "3.29"', text)
+        self.assertIn('CONSOLE_VERSION = "3.30"', text)
         self.assertIn("ADMIN_OPS", text)
         self.assertIn("bundle kind is not understood", text)
         self.assertIn('"admin_ops": admin_ops()', text)
@@ -158,7 +172,7 @@ class CanonicalCopyPinTests(unittest.TestCase):
     @unittest.skipUnless(PROVISIONING_CONSOLE.exists(),
                          "provisioning-served console not present")
     def test_provisioning_copy_carries_same_slice0_markers(self) -> None:
-        # The two copies still diverge in body (3.9 vs canonical 3.29);
+        # The two copies still diverge in body (3.9 vs canonical 3.30);
         # Slice 0 edits BOTH for the bridge behaviours and pins the
         # shared markers here so a future edit to one copy is caught.
         text = PROVISIONING_CONSOLE.read_text(encoding="utf-8")

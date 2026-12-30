@@ -1,8 +1,9 @@
 #!/bin/bash
 # FreeTalon M6 — fleet update rollback (DESIGN.md §13).
 #
-# Armed by the node console's updater (systemd-run, 90s) before it
-# swaps in a signed bundle. If the new console confirms its apply at
+# Armed by the node console's updater (systemd-run, 90s — 300s for a
+# node-admin bundle carrying a health check or an enable-linger step,
+# root-channel Slice 1) before it swaps in a signed bundle. If the new console confirms its apply at
 # startup, it deletes pending.json and this script is a no-op. If
 # pending.json is still there when the timer fires, the new build did
 # not come back clean: restore every file the bundle touched from the
@@ -65,6 +66,58 @@ echo "$PARSED" | tail -n +2 | while IFS="$(printf '\t')" read -r existed target;
     log "removed $target (did not exist before the bundle)"
   fi
 done
+
+# Root-channel Slice 1 (2026-12-30): node-admin compensation records.
+# pending.json may carry "compensations" — fixed argv templates the
+# console recorded per step BEFORE running it (design SS2.3). After
+# the file restore above, execute them in REVERSE step order: disable
+# a unit the bundle newly installed, restart a restored one, restart
+# timesyncd on its restored drop-in, disable linger only if the bundle
+# enabled it. Legacy bundles carry no records and skip this section.
+# Sandboxed: the records are counted and logged, never executed —
+# the harness inspects files + the marker instead.
+COMP_COUNT="$(python3 - "$PENDING" <<'PYEOF'
+import json, sys
+with open(sys.argv[1]) as fh:
+    pending = json.load(fh)
+print(sum(len(r.get("actions") or [])
+          for r in pending.get("compensations") or []))
+PYEOF
+)" || COMP_COUNT="unparseable"
+if [ "$COMP_COUNT" != "0" ] && [ "$COMP_COUNT" != "unparseable" ]; then
+  if [ "$SANDBOXED" = "0" ]; then
+    python3 - "$PENDING" "$LOG" <<'PYEOF'
+import json, subprocess, sys, time
+pending_path, log_path = sys.argv[1], sys.argv[2]
+def log(msg):
+    try:
+        with open(log_path, "a") as fh:
+            fh.write("%s rollback: %s\n" % (
+                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), msg))
+    except OSError:
+        pass
+with open(pending_path) as fh:
+    pending = json.load(fh)
+for record in reversed(pending.get("compensations") or []):
+    for argv in record.get("actions") or []:
+        if not isinstance(argv, list) or not argv:
+            continue
+        try:
+            proc = subprocess.run([str(a) for a in argv],
+                                  capture_output=True, timeout=60)
+            if proc.returncode != 0:
+                log("compensation failed (%s): exit %d"
+                    % (" ".join(str(a) for a in argv), proc.returncode))
+            else:
+                log("compensation ran: %s" % " ".join(str(a) for a in argv))
+        except Exception as exc:
+            log("compensation errored (%s): %r"
+                % (" ".join(str(a) for a in argv), exc))
+PYEOF
+  else
+    log "compensations recorded ($COMP_COUNT actions); not executed (sandbox)"
+  fi
+fi
 
 if [ "$SANDBOXED" = "0" ]; then
   # The while loop above runs in a subshell (pipe), so NETPLAN_TOUCHED
