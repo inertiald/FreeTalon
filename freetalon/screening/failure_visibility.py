@@ -98,6 +98,7 @@ _TIMEOUT_TEXT_MARKERS = (
 LABEL_FLAG_MISLABELLED = "MISLABELLED"
 
 FAILURE_CLASSIFICATION_BLOCKED = "blocked"
+FAILURE_CLASSIFICATION_REPLAN_BUDGET_SPENT = "replan_budget_spent"
 FAILURE_CLASSIFICATION_TIMEOUT = "timeout_retries_exhausted"
 FAILURE_CLASSIFICATION_TEST_FAILURE = "test-failure"
 FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE = "judge-inconclusive"
@@ -455,6 +456,15 @@ PROCESS_TERMINAL_CLASSIFICATIONS = frozenset(
         # classified blocked; without this entry the seam never
         # gave its tree the verification pass.
         FAILURE_CLASSIFICATION_BLOCKED,
+        # W4 Slice B (2026-12-30): a run-wide re-plan budget
+        # spent ending is process-terminal exactly like a
+        # blocked ending -- it names how the run ended (the
+        # judge closed branches because no re-plans remained),
+        # not what the shipped tree does. Run 238's node-5
+        # closed replan_budget_spent; without this entry a
+        # PARTIAL verdict carrying only that classification
+        # never reaches the verification pass.
+        FAILURE_CLASSIFICATION_REPLAN_BUDGET_SPENT,
     }
 )
 

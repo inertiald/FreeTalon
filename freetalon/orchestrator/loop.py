@@ -3371,7 +3371,20 @@ class LoopRunner:
         # tree ever getting the verification pass. A gate-unresolved
         # finish is exempt: its INCONCLUSIVE is forced below, by
         # design, because verification never ran at all.
-        if goal_verdict == VERDICT_INCONCLUSIVE and not any(
+        # W4 Slice B (2026-12-30): the gate also fires on
+        # VERDICT_PARTIAL. Runs 236/240 ended PARTIAL -- one
+        # clause failed in-loop, the rest verified/unverified --
+        # over a process-terminal escalation, and the
+        # INCONCLUSIVE-only gate stranded them one step before
+        # the seam (no loop.verdict_seam.* event in either audit
+        # log; PARTIAL mapped straight to PlanStatus.FAILED over
+        # a 17/17 suite). verdict_seam_resolution itself decides
+        # whether the ending is process-terminal (_is_process_
+        # terminal: PARTIAL counts only with a process-terminal
+        # failure classification); a non-terminal PARTIAL comes
+        # back with verification_invoked False and the standing
+        # verdict untouched, so genuine partials are unchanged.
+        if goal_verdict in (VERDICT_INCONCLUSIVE, VERDICT_PARTIAL) and not any(
             n.status == PlanStatus.AWAITING_APPROVAL for n in plan.nodes
         ):
             goal_verdict, goal_detail = self._resolve_verdict_seam(

@@ -245,7 +245,8 @@ def _clause_has_probes(clause: dict[str, Any]) -> bool:
     """
     return bool(clause.get("declared_files")) or bool(
         clause.get("method_surface")
-    ) or _notes_clause_key(clause) is not None
+    ) or _notes_clause_key(clause) is not None \
+        or _notes_baseline_clause_key(clause) is not None
 
 
 def _node_is_presence_only(node: "PlanNode") -> bool:
@@ -4638,11 +4639,215 @@ def _notes_behavior_records(
 
 # The registered live-probe runners, in run order. A new contract
 # family appends its runner here (see the section header).
+
+
+# ── Notes baseline-contract probes (W4 Slice B) ─────────────────
+#
+# The notes family's FIRST contract (CONTRACT.md, the baseline)
+# yields three clauses with no mechanically checkable surface
+# under the pre-Slice-B probe set: C01 record-fields, C02
+# clock-seam and C04 persistence carry declared_files=[] and
+# method_surface=false, and the #171 live runner above keys on
+# the CHANGE_REQUEST.md identity, so it stays silent for them.
+# Run 238 (Task B, 0d8e540 batch) reached the verdict seam and
+# still got no_verdict_yet for exactly this reason: the seam's
+# pass requires EVERY clause probed-and-green, and these three
+# produced no records at all. This runner is the missing probe:
+# it exercises the tree's real notes store (loaded from the tree
+# under test, in a temp dir) against the baseline contract's own
+# pinned shapes -- record fields and validation caps, the
+# now_fn clock seam, and single-file persistence semantics.
+
+_NOTES_BASELINE_SPEC = "freetalon/notes/CONTRACT.md"
+_NOTES_BASELINE_CLAUSE_SLUGS = {
+    "record_fields": "record-fields",
+    "clock_seam": "clock-seam",
+    "persistence": "persistence",
+}
+_NOTES_BASELINE_CLAUSE_NUMBERS = {
+    "C01": "record_fields",
+    "C02": "clock_seam",
+    "C04": "persistence",
+}
+
+
+def _notes_baseline_clause_key(clause: dict[str, Any]) -> str | None:
+    """The baseline-probe key for a clause, or None.
+
+    Identity is the spec: only a clause extracted from the notes
+    CONTRACT.md is a baseline clause. The section slug in the id
+    (record-fields / clock-seam / persistence) selects the flow;
+    the clause-number map is the fallback for a re-slugged id,
+    mirroring _notes_clause_key. C03/C05/C06 of the same contract
+    keep their declared_files / method_surface probes and are
+    deliberately not claimed here.
+    """
+    if str(clause.get("spec") or "") != _NOTES_BASELINE_SPEC:
+        return None
+    clause_id = str(clause.get("id") or "")
+    for key, slug in _NOTES_BASELINE_CLAUSE_SLUGS.items():
+        if clause_id.endswith("-" + slug):
+            return key
+    match = _CLAUSE_NUMBER_RE.search(clause_id)
+    if match:
+        return _NOTES_BASELINE_CLAUSE_NUMBERS.get(
+            f"C{int(match.group(1)):02d}"
+        )
+    return None
+
+
+def _notes_flow_record_fields(store_mod: Any, workdir: Path):
+    invalid = getattr(store_mod, "InvalidNote", None)
+    if invalid is None:
+        return False, "store module does not export InvalidNote"
+    path = workdir / "record-fields.json"
+    store = store_mod.NoteStore(path, now_fn=lambda: 1000.0)
+    view = store.create("  Alpha  ", body=" body ")
+    if view.get("id") != "note-000001":
+        return False, f"first note id is {view.get('id')!r}, expected 'note-000001'"
+    if view.get("title") != "Alpha" or view.get("body") != "body":
+        return False, f"text fields not stripped before storage: {view!r}"
+    if view.get("created_at") != 1000.0 or view.get("updated_at") != 1000.0:
+        return False, f"record timestamps are not the store clock: {view!r}"
+    for field in ("id", "title", "body", "created_at", "updated_at"):
+        if field not in view:
+            return False, f"public view is missing record field {field!r}"
+    second = store.create("Beta")
+    if second.get("id") != "note-000002":
+        return False, f"second note id is {second.get('id')!r}, expected 'note-000002'"
+    if not _notes_raises(invalid, lambda: store.create("   ")):
+        return False, "a title empty after stripping did not raise InvalidNote"
+    if not _notes_raises(invalid, lambda: store.create("x" * 201)):
+        return False, "a title over the 200-char cap did not raise InvalidNote"
+    if not _notes_raises(invalid, lambda: store.create("ok", body="x" * 10001)):
+        return False, "a body over the 10000-char cap did not raise InvalidNote"
+    on_disk = json.loads(path.read_text(encoding="utf-8"))
+    if on_disk.get("version") != 1 or on_disk.get("next_id") != 3:
+        return False, f"store file header changed: version={on_disk.get('version')!r} next_id={on_disk.get('next_id')!r}"
+    if sorted((on_disk.get("notes") or {}).keys()) != ["note-000001", "note-000002"]:
+        return False, "store file notes are not keyed by note id"
+    return True, "record fields, id counter, stripping and length caps match the baseline contract"
+
+
+def _notes_flow_clock_seam(store_mod: Any, workdir: Path):
+    import inspect
+
+    params = inspect.signature(store_mod.NoteStore.__init__).parameters
+    if "now_fn" not in params:
+        return False, "NoteStore does not accept the now_fn clock seam"
+    clock = [10.0]
+    store = store_mod.NoteStore(str(workdir / "clock-str.json"), now_fn=lambda: clock[0])
+    view = store.create("Alpha")
+    if view.get("created_at") != 10.0:
+        return False, f"create did not read the injected clock: {view!r}"
+    clock[0] = 20.0
+    updated = store.update(view["id"], body="new")
+    if updated.get("created_at") != 10.0 or updated.get("updated_at") != 20.0:
+        return False, f"update timestamps do not both go through now_fn: {updated!r}"
+    other = store_mod.NoteStore(workdir / "clock-path.json", now_fn=lambda: 999.0)
+    if other.create("Beta").get("created_at") != 999.0:
+        return False, "a second store with a different now_fn did not use its own clock"
+    return True, "NoteStore(path as str or Path, now_fn=...) -- every time read goes through now_fn"
+
+
+def _notes_flow_persistence_baseline(store_mod: Any, workdir: Path):
+    corrupt_error = getattr(store_mod, "StoreCorruptError", None)
+    if corrupt_error is None:
+        return False, "store module does not export StoreCorruptError"
+    path = workdir / "persistence.json"
+    store = store_mod.NoteStore(path, now_fn=lambda: 100.0)
+    if store.list_notes() != []:
+        return False, "a missing store file did not read as an empty store"
+    view = store.create("Alpha", body="kept")
+    reloaded = store_mod.NoteStore(path, now_fn=lambda: 100.0)
+    if reloaded.get(view["id"]).get("body") != "kept":
+        return False, "a mutation did not persist across a store reload"
+    if path.stat().st_mode & 0o777 != 0o600:
+        return False, f"saved store file mode is {oct(path.stat().st_mode & 0o777)}, expected 0o600"
+    bad = workdir / "persistence-corrupt.json"
+    garbage = b"{ this is not a store file "
+    bad.write_bytes(garbage)
+    if not _notes_raises(corrupt_error, lambda: store_mod.NoteStore(bad)):
+        return False, "a corrupt store file did not raise StoreCorruptError"
+    if bad.read_bytes() != garbage:
+        return False, "the corrupt store file was modified by the construction attempt"
+    return True, "single JSON file: missing is empty, mutations persist across reload, saves are 0600, corrupt raises StoreCorruptError untouched"
+
+
+def _notes_baseline_behavior_records(
+    clauses: list[dict[str, Any]], root: Path
+) -> list[dict[str, Any]]:
+    """Baseline notes-contract behavior probe (W4 Slice B).
+
+    Engages only for the CONTRACT.md clauses C01/C02/C04; silent
+    for every other family. When the family is present but the
+    notes store is missing or unimportable, the records FAIL --
+    these clauses have no other probe, so silence would cap
+    every seam pass at no_verdict_yet again.
+    """
+    targets: dict[str, dict[str, Any]] = {}
+    for clause in clauses:
+        key = _notes_baseline_clause_key(clause)
+        if key is not None and key not in targets:
+            targets[key] = clause
+    if not targets:
+        return []
+    records: list[dict[str, Any]] = []
+
+    def emit(key: str, flow: str, ok: bool, detail: str) -> None:
+        clause = targets.get(key)
+        if clause is not None:
+            records.append({
+                "clause_id": str(clause["id"]),
+                "probe": "notes_baseline_behavior",
+                "ok": ok, "detail": detail, "flow": flow,
+                "file": _NOTES_STORE_PATH,
+            })
+
+    if not (root / _NOTES_STORE_PATH).is_file():
+        for key in targets:
+            emit(key, "notes_store_missing", False,
+                 "the notes store module is missing from the tree: "
+                 "no clause evidence can be produced")
+        return records
+    try:
+        store_mod, _server_mod = _load_notes_modules(root)
+        load_error = None
+    except Exception as exc:  # noqa: BLE001 - reported as records
+        store_mod = None
+        load_error = f"the notes modules could not be imported: {type(exc).__name__}: {exc}"
+    try:
+        if load_error is not None:
+            for key in targets:
+                emit(key, "notes_load", False, load_error)
+            return records
+        flows = {
+            "record_fields": [("record_fields", _notes_flow_record_fields)],
+            "clock_seam": [("clock_seam", _notes_flow_clock_seam)],
+            "persistence": [("persistence", _notes_flow_persistence_baseline)],
+        }
+        with tempfile.TemporaryDirectory(prefix="freetalon-notes-baseline-probe-") as tmp:
+            workdir = Path(tmp)
+            for key, key_flows in flows.items():
+                if key not in targets:
+                    continue
+                for name, flow in key_flows:
+                    try:
+                        ok, detail = flow(store_mod, workdir)
+                    except Exception as exc:  # noqa: BLE001 - reported
+                        ok, detail = False, f"the flow errored: {type(exc).__name__}: {exc}"
+                    emit(key, name, ok, detail)
+        return records
+    finally:
+        for name in [n for n in sys.modules if n == "_freetalon_notes_probe" or n.startswith("_freetalon_notes_probe.")]:
+            sys.modules.pop(name, None)
+
 _LIVE_PROBE_RUNNERS = (
     _pairing_http_smoke_records,
     _pairing_store_behavior_records,
     _jobqueue_method_matrix_records,
     _notes_behavior_records,
+    _notes_baseline_behavior_records,
 )
 
 

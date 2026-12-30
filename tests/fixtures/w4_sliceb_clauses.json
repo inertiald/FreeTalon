@@ -1,0 +1,89 @@
+[
+ {
+  "id": "change-request-C01-1-tags-on-notes",
+  "spec": "freetalon/notes/CHANGE_REQUEST.md",
+  "heading": "1. Tags on notes",
+  "text": "## 1. Tags on notes\n\nEvery note gains a `tags` field: a list of tag strings, always present\nin the public view (`[]` when the note has no tags).\n\n- `create(title, body=\"\", tags=None)` and `update(note_id, title=None,\n  body=None, tags=None)` accept an optional `tags`. On `create`,\n  `tags=None` means `[]`. On `update`, `tags=None` means *leave the\n  tags unchanged*; a provided list (including `[]`) replaces them.\n- A tag is normalized before storage: stripped of surrounding\n  whitespace and lowercased. After normalization a tag must match\n  `^[a-z0-9][a-z0-9-]{0,31}$`. A tag that fails this \u2192 `InvalidNote`\n  (HTTP `400`). A `tags` value that is not a list, or a list containing\n  a non-string \u2192 `InvalidNote`.\n- Duplicate tags (after normalization) are removed, preserving\n  first-occurrence order. At most 10 tags per note after\n  deduplication; more \u2192 `InvalidNote`.\n- **Migration:** store files written by the baseline version have no\n  `tags` key on their notes. Loading such a file must succeed, and\n  those notes read back with `tags: []`. Saving afterwards writes\n  `tags` on every note.",
+  "declared_files": [],
+  "method_surface": false
+ },
+ {
+  "id": "change-request-C02-2-filtered-listing",
+  "spec": "freetalon/notes/CHANGE_REQUEST.md",
+  "heading": "2. Filtered listing",
+  "text": "## 2. Filtered listing\n\n`list_notes(tag=None)`: with `tag`, only notes carrying that tag are\nreturned (creation order, as before). The filter value is normalized\nthe same way as a stored tag (stripped, lowercased) before matching;\na filter value that is not a valid tag after normalization \u2192\n`InvalidNote`.\n\nOver HTTP, `GET /notes?tag=<value>` applies the filter; an invalid\n`tag` value \u2192 `400 {\"error\": \"invalid tag\"}`. `GET /notes` with no\n`tag` parameter is unchanged. Other query parameters are ignored.",
+  "declared_files": [],
+  "method_surface": false
+ },
+ {
+  "id": "change-request-C03-3-bulk-create",
+  "spec": "freetalon/notes/CHANGE_REQUEST.md",
+  "heading": "3. Bulk create",
+  "text": "## 3. Bulk create\n\n`create_many(items)` on the store, where `items` is a list of dicts\nwith keys `title` (required), `body` (optional), `tags` (optional) \u2014\nthe same validation as `create` per item. Returns the list of created\npublic views, in input order.\n\n- **All-or-nothing:** every item is validated before any note is\n  created. If any item is invalid, `create_many` raises `InvalidNote`\n  and the store is unchanged \u2014 no notes created, and the id counter\n  does not advance.\n- An empty list \u2192 `InvalidNote`. More than 50 items \u2192 `InvalidNote`.\n  A non-list, or an item that is not a dict \u2192 `InvalidNote`.\n\nOver HTTP: `POST /notes/bulk` with body `{\"notes\": [ <item>, ... ]}`:\n\n| route              | success | errors |\n|--------------------|---------|--------|\n| `POST /notes/bulk` | `201` `{\"notes\": [public views]}` | `400` any item invalid, empty list, more than 50 items, or body not an object with a `notes` list |\n\n`/notes/bulk` is a distinct route, not a note id: `POST /notes/bulk`\nmust reach the bulk handler (a `POST` to any other `/notes/<id>` is\nstill `405`, per the baseline contract).",
+  "declared_files": [],
+  "method_surface": true
+ },
+ {
+  "id": "change-request-C04-4-what-does-not-change",
+  "spec": "freetalon/notes/CHANGE_REQUEST.md",
+  "heading": "4. What does not change",
+  "text": "## 4. What does not change\n\n- Note ids, the store file shape (beyond notes carrying `tags`), the\n  clock seam, atomic persistence, and every baseline route, status\n  code, and error body not named above.\n- `create` / `get` / `update` / `delete` signatures only gain the\n  optional `tags` parameter where \u00a71 names it; existing callers\n  passing no `tags` see baseline behavior, with `tags: []` in views.",
+  "declared_files": [],
+  "method_surface": false
+ },
+ {
+  "id": "contract-C01-record-fields",
+  "spec": "freetalon/notes/CONTRACT.md",
+  "heading": "Record fields",
+  "text": "## Record fields\n\nStored per note in one JSON file: `{\"version\": 1, \"next_id\": <int>,\n\"notes\": {...}}`, notes keyed by id.\n\n| field        | type  | notes                                             |\n|--------------|-------|---------------------------------------------------|\n| `id`         | str   | `note-NNNNNN` (`note-` + zero-padded 6-digit counter from 1, persisted, never reused) |\n| `title`      | str   | required, non-empty after stripping, \u2264 200 chars  |\n| `body`       | str   | may be empty, \u2264 10000 chars                       |\n| `created_at` | float | epoch seconds, store clock                        |\n| `updated_at` | float | epoch seconds of the last mutation, store clock   |\n\n**Public view**: all record fields above.\n\nText fields are stripped of surrounding whitespace before validation\nand storage: a required field that is empty after stripping is\ninvalid, and the length cap applies to the stripped text. `body` is\nalso stripped.",
+  "declared_files": [],
+  "method_surface": false
+ },
+ {
+  "id": "contract-C02-clock-seam",
+  "spec": "freetalon/notes/CONTRACT.md",
+  "heading": "Clock seam",
+  "text": "## Clock seam\n\n`NoteStore(path, now_fn=time.time)` \u2014 `path` may be a `str` or a\n`pathlib.Path`. Every time read in the store goes through `now_fn`.",
+  "declared_files": [],
+  "method_surface": false
+ },
+ {
+  "id": "contract-C03-store-api-store-py-and-exceptions",
+  "spec": "freetalon/notes/CONTRACT.md",
+  "heading": "Store API (`store.py`) and exceptions",
+  "text": "## Store API (`store.py`) and exceptions\n\nAll errors derive from `NoteError`. `store.py` exports `NoteStore`\nand every exception named here; `freetalon.notes` re-exports all of\nthem from the package root.\n\n- `create(title, body=\"\")` \u2192 public view. Bad input \u2192 `InvalidNote`\n  (also a `ValueError`).\n- `get(note_id)` \u2192 public view. Unknown id \u2192 `NoteNotFound` (raised,\n  never a dict).\n- `list_notes()` \u2192 list of public views in creation order (ascending\n  id).\n- `update(note_id, title=None, body=None)` \u2192 public view. A `None`\n  field is left unchanged; a provided field is validated as in\n  `create`. Unknown id \u2192 `NoteNotFound`; bad input \u2192 `InvalidNote`.\n- `delete(note_id)` \u2192 `None`. Unknown id \u2192 `NoteNotFound`.",
+  "declared_files": [
+   "freetalon/notes/store.py"
+  ],
+  "method_surface": false
+ },
+ {
+  "id": "contract-C04-persistence",
+  "spec": "freetalon/notes/CONTRACT.md",
+  "heading": "Persistence",
+  "text": "## Persistence\n\nSingle JSON file, one writer process. Every mutation is written\natomically: temp file in the same directory opened with mode `0600`,\n`fsync`, `os.replace`. A missing file is an empty store; a corrupt\nfile raises `StoreCorruptError` (never silently reset). All\noperations hold one lock.",
+  "declared_files": [],
+  "method_surface": false
+ },
+ {
+  "id": "contract-C05-http-api-server-py",
+  "spec": "freetalon/notes/CONTRACT.md",
+  "heading": "HTTP API (`server.py`)",
+  "text": "## HTTP API (`server.py`)\n\nStdlib `http.server`, threaded. Request bodies are capped at 65536\nbytes (`413` above that); unparseable JSON is `400`. Responses are\nJSON. The server logs method/path/status only.\n\n| route                 | success | errors |\n|-----------------------|---------|--------|\n| `POST /notes`         | `201` \u2192 public view | `400` invalid |\n| `GET /notes`          | `200` `{\"notes\": [public views]}` | \u2014 |\n| `GET /notes/<id>`     | `200` \u2192 public view | `404` unknown id |\n| `PUT /notes/<id>`     | `200` \u2192 public view | `400` invalid, `404` unknown id |\n| `DELETE /notes/<id>`  | `204` (no body) | `404` unknown id |\n\nUnknown routes \u2192 `404 {\"error\": \"not found\"}` (including an unknown\nnote id). A known path with the wrong method \u2192 `405 {\"error\": \"method\nnot allowed\"}`.",
+  "declared_files": [
+   "freetalon/notes/server.py"
+  ],
+  "method_surface": true
+ },
+ {
+  "id": "contract-C06-server-construction-server-py",
+  "spec": "freetalon/notes/CONTRACT.md",
+  "heading": "Server construction (`server.py`)",
+  "text": "## Server construction (`server.py`)\n\n- `make_server(store, host=\"127.0.0.1\", port=0)` \u2192 a threaded\n  `http.server` instance, already bound. The caller runs\n  `serve_forever()` and stops it with `shutdown()` + `server_close()`;\n  `port=0` binds an ephemeral port, read back from `server_address`.\n- `python -m freetalon.notes` runs `server.main()`: configuration\n  from the environment only \u2014 `FREETALON_NOTES_STORE_PATH` (default\n  `/home/seeker/freetalon-workspace/notes-store.json`),\n  `FREETALON_NOTES_HOST` (default `127.0.0.1`), `FREETALON_NOTES_PORT`\n  (default `8082`).",
+  "declared_files": [
+   "freetalon/notes/server.py",
+   "freetalon/notes/__main__.py"
+  ],
+  "method_surface": false
+ }
+]
