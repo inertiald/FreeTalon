@@ -75,6 +75,25 @@ _METRIC_KEYS = (
 )
 
 
+_ADMIN_OP_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_ADMIN_OPS_MAX = 64
+
+
+def _clean_admin_ops(raw: Any) -> list[str] | None:
+    """Whitelist + type-check a report's admin_ops list (root-channel
+    Slice 0): the ops the node's console says it can accept. Returns
+    None when the report carries no usable list at all (pre-Slice-0
+    consoles); malformed entries are dropped individually, duplicates
+    removed, order normalised by sorting."""
+    if not isinstance(raw, list):
+        return None
+    out = sorted({
+        item for item in raw[:_ADMIN_OPS_MAX]
+        if isinstance(item, str) and _ADMIN_OP_RE.fullmatch(item)
+    })
+    return out
+
+
 def _clean_metrics(raw: Any) -> dict[str, Any] | None:
     """Whitelist + type-check a report's metrics object.
 
@@ -218,6 +237,12 @@ def build_bundle(
     reboot_after_apply: bool = False,
     notes: str = "",
     console_version: str | None = None,
+    kind: str | None = None,
+    steps: list[dict[str, Any]] | None = None,
+    requires_console: str | None = None,
+    admin_id: str | None = None,
+    health_check: dict[str, Any] | None = None,
+    expires_at: str | None = None,
     now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
     """Assemble + sign one bundle record (the shape the server serves).
@@ -255,6 +280,46 @@ def build_bundle(
     }
     if console_version is not None:
         manifest["console_version"] = console_version
+    # Root-channel Slice 0 (design 2026-12-29 SS2.1): the publisher
+    # accepts and passes through the new optional manifest fields,
+    # validated here so a bad admin bundle fails at publish time, not
+    # at ten nodes. Slice 0 does NOT emit or apply node-admin bundles
+    # in any run; this is pass-through plumbing only.
+    if kind is not None:
+        if kind not in ("files", "node-admin"):
+            raise InvalidBundle("kind must be 'files' or 'node-admin'")
+        if kind == "node-admin" and not steps:
+            raise InvalidBundle("a node-admin bundle must carry steps")
+        if kind == "files" and steps is not None:
+            raise InvalidBundle("a files bundle must not carry steps")
+        manifest["kind"] = kind
+    elif steps is not None:
+        raise InvalidBundle("steps require kind='node-admin'")
+    if steps is not None:
+        if not isinstance(steps, list) or any(
+            not isinstance(step, dict)
+            or not isinstance(step.get("op"), str)
+            or not step.get("op")
+            for step in steps
+        ):
+            raise InvalidBundle("steps must be a list of {op, ...} objects")
+        manifest["steps"] = steps
+    if requires_console is not None:
+        if not isinstance(requires_console, str) or not requires_console:
+            raise InvalidBundle("requires_console must be a version string")
+        manifest["requires_console"] = requires_console
+    if admin_id is not None:
+        if not isinstance(admin_id, str) or not _ADMIN_OP_RE.fullmatch(admin_id):
+            raise InvalidBundle("admin_id must be a short [a-z0-9_-] token")
+        manifest["admin_id"] = admin_id
+    if health_check is not None:
+        if not isinstance(health_check, dict):
+            raise InvalidBundle("health_check must be an object")
+        manifest["health_check"] = health_check
+    if expires_at is not None:
+        if not isinstance(expires_at, str) or not expires_at:
+            raise InvalidBundle("expires_at must be an ISO timestamp string")
+        manifest["expires_at"] = expires_at
     canonical = canonical_manifest_bytes(manifest)
     return {
         "manifest": manifest,
@@ -432,6 +497,7 @@ class FleetStore:
             raise InvalidBundle("machine_id must be 32 lowercase hex characters")
         metrics = _clean_metrics(report.get("metrics"))
         hardware = _clean_hardware(report.get("hardware"))
+        admin_ops = _clean_admin_ops(report.get("admin_ops"))
         entry = {
             "machine_id": machine_id,
             "hostname": report.get("hostname"),
@@ -456,6 +522,11 @@ class FleetStore:
                 # inventory.
                 hardware = node.get("hardware")
             entry["hardware"] = hardware
+            if admin_ops is None:
+                # Same rule: a report with no admin_ops (pre-Slice-0
+                # consoles) must not erase the last known capability.
+                admin_ops = node.get("admin_ops")
+            entry["admin_ops"] = admin_ops
             # The identity index anchor: stamped on the node's first
             # report (or derived once from its recorded history) and
             # never rewritten by later reports.
@@ -488,7 +559,7 @@ class FleetStore:
                 "machine_id", "hostname", "mac", "console_version",
                 "bundle_version", "last_result", "last_detail",
                 "reported_at", "received_at", "metrics", "hardware",
-                "first_seen_at",
+                "admin_ops", "first_seen_at",
             )
         }
         view["index"] = index

@@ -62,6 +62,37 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # --------------------------------------------------------------------------
 
 CONSOLE_VERSION = "3.27"
+
+# Root-channel capability table (root-channel design 2026-12-29, Slice 0):
+# op name -> minimum CONSOLE_VERSION that implements it. Capability is a
+# pure function of this table + CONSOLE_VERSION; Slice 0 ships no ops yet
+# (the executor lands in Slice 1+), so the table is empty and every node
+# reports an empty admin_ops list until an op actually exists in-console.
+ADMIN_OPS = {}
+
+
+def _version_tuple(text):
+    parts = []
+    for piece in str(text).split("."):
+        digits = ""
+        for ch in piece:
+            if ch.isdigit():
+                digits += ch
+            else:
+                break
+        parts.append(int(digits) if digits else 0)
+    return tuple(parts)
+
+
+def admin_ops():
+    """Ops this console can accept: ADMIN_OPS entries whose minimum
+    version is <= CONSOLE_VERSION. Pure function of the two constants."""
+    running = _version_tuple(CONSOLE_VERSION)
+    return sorted(
+        op for op, minimum in ADMIN_OPS.items()
+        if _version_tuple(minimum) <= running
+    )
+
 # The fleet segment address of the control side. The pairing base is the
 # provisioning segment (pre-join); updates are a post-join concern and
 # live on the fleet segment, which has no gateway — the control side is
@@ -985,6 +1016,18 @@ def verify_update_bundle(bundle):
     recomputed = json.dumps(manifest, sort_keys=True, separators=(",", ":"))
     if recomputed != canonical:
         raise ValueError("manifest does not match its canonical form")
+    # Root-channel Slice 0 (design 2026-12-29 SS2.4): a bundle whose
+    # manifest kind is present and not "files" is REFUSED here, before
+    # any file check or signature work is trusted for apply. Without
+    # this, a pre-Slice-0 console would treat a node-admin bundle as a
+    # plain file swap and silently skip its steps. A "files" bundle
+    # must not carry steps either (design SS2.1: no smuggling admin
+    # semantics into the legacy shape).
+    kind = manifest.get("kind")
+    if kind is not None and kind != "files":
+        raise ValueError("bundle kind is not understood: %s" % (kind,))
+    if "steps" in manifest:
+        raise ValueError("files bundle must not carry steps")
     entries = manifest.get("files")
     if not isinstance(entries, list) or not entries:
         raise ValueError("manifest names no files")
@@ -1356,6 +1399,7 @@ def report_update_state(result=None, bundle_version=None):
         "hostname": node_name(),
         "mac": node_mac(),
         "console_version": CONSOLE_VERSION,
+        "admin_ops": admin_ops(),
         "bundle_version": (bundle_version if bundle_version is not None
                            else state.get("applied_version")),
         "last_result": (result if result is not None
