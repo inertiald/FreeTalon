@@ -193,6 +193,54 @@ install_recovery_asset 49-freetalon-reboot.rules /etc/polkit-1/rules.d/49-freeta
 # config -- nothing reads it at runtime, it proves what was installed.
 install_recovery_asset recovery-checklist.json /etc/freetalon/recovery-checklist.json 0644
 
+# --- 6b. Root-channel provisioning parity (Slice 4, 2026-12-30) ---------------
+# Whatever the landed root-channel legs install by signed bundle, a
+# new node is born with (design SS4 Slice 4; the parity plan is
+# freetalon.recovery.parity, pinned by tests):
+#   * Leg 1 (NTP): the timesyncd drop-in naming seeker7, installed
+#     for EVERY node, plus the console executor's own live steps
+#     (restart systemd-timesyncd, timedatectl set-ntp true) -- the
+#     same steps a retrofit bundle runs post-swap.
+#   * Leg 2 (pool-rpc): the per-node rendered system unit, ONLY on
+#     the named pool nodes (9c00 / 9c2c) and ONLY when the rpc
+#     binary is already staged in place at /home/node/rpc-stage
+#     (the Slice 2 precondition -- provisioning does not deliver
+#     binaries). Any other node, or a pool node without the binary,
+#     logs the deferral; the signed bundle remains the retrofit.
+install_recovery_asset freetalon-fleet.conf /etc/systemd/timesyncd.conf.d/freetalon-fleet.conf 0644
+if [ -f /etc/systemd/timesyncd.conf.d/freetalon-fleet.conf ]; then
+  systemctl restart systemd-timesyncd 2>/dev/null \
+    && echo "parity: systemd-timesyncd restarted on the fleet NTP drop-in" \
+    || echo "parity: timesyncd restart failed; drop-in applies at next service start"
+  timedatectl set-ntp true 2>/dev/null \
+    && echo "parity: NTP enabled (timedatectl set-ntp true)" \
+    || echo "parity: timedatectl set-ntp failed; deferred"
+else
+  echo "parity: NTP drop-in not installed; node will sync via the retrofit bundle"
+fi
+case "$NAME" in
+  9c00|9c2c)
+    if [ -x /home/node/rpc-stage/ggml-rpc-server ]; then
+      # Per-node rendered assets (Slice 2 render, pinned byte-for-byte):
+      # freetalon-pool-rpc.9c00.service / freetalon-pool-rpc.9c2c.service
+      install_recovery_asset "freetalon-pool-rpc.$NAME.service" /etc/systemd/system/freetalon-pool-rpc.service 0644
+      if [ -f /etc/systemd/system/freetalon-pool-rpc.service ]; then
+        systemctl daemon-reload 2>/dev/null || true
+        systemctl enable freetalon-pool-rpc.service \
+          && echo "parity: freetalon-pool-rpc.service enabled (born-current pool node $NAME)" \
+          || echo "parity: pool-rpc enable failed; deferred"
+        systemctl restart freetalon-pool-rpc.service 2>/dev/null \
+          || echo "parity: pool-rpc start failed; unit enabled, starts at boot"
+      fi
+    else
+      echo "parity: $NAME is a named pool node but /home/node/rpc-stage/ggml-rpc-server is not staged; pool-rpc unit deferred (Slice 2 precondition)"
+    fi
+    ;;
+  *)
+    echo "parity: not a named pool node (9c00/9c2c only); no pool-rpc unit installed"
+    ;;
+esac
+
 # --- 7. Console on, marker down ------------------------------------------------
 systemctl enable freetalon-node-console.service 2>/dev/null || true
 touch "$FT_VAR/firstboot.done"

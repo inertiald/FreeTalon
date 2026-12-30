@@ -198,6 +198,14 @@ autoinstall:
     - chmod 0755 /target/usr/local/lib/freetalon/update-rollback.sh
     - curl -fsS http://10.40.0.1/fleet/fleet-pubkey -o /target/etc/freetalon/fleet-pubkey
     - chmod 0644 /target/etc/freetalon/fleet-pubkey
+    # Root-channel provisioning parity (Slice 4): the NTP leg drop-in
+    # is installed at image time, so the node is born synced even
+    # before firstboot runs (firstboot re-installs it and runs the
+    # live timesyncd steps). No FallbackNTP: off-segment servers are
+    # unreachable by design (design SS3.1).
+    - mkdir -p /target/etc/systemd/timesyncd.conf.d
+    - curl -fsS http://10.40.0.1/console/freetalon-fleet.conf -o /target/etc/systemd/timesyncd.conf.d/freetalon-fleet.conf
+    - chmod 0644 /target/etc/systemd/timesyncd.conf.d/freetalon-fleet.conf
     - curl -fsS http://10.40.0.1/console/freetalon-node-console.service -o /target/etc/systemd/system/freetalon-node-console.service
     - curl -fsS http://10.40.0.1/firstboot/firstboot.sh -o /target/usr/local/lib/freetalon/firstboot.sh
     - chmod 0755 /target/usr/local/lib/freetalon/firstboot.sh

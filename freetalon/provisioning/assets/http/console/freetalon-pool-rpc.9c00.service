@@ -1,0 +1,13 @@
+[Unit]
+Description=FreeTalon pool RPC server
+
+[Service]
+User=node
+WorkingDirectory=/home/node/rpc-stage
+Environment=LD_LIBRARY_PATH=/home/node/rpc-stage
+ExecStart=/home/node/rpc-stage/ggml-rpc-server -H 10.99.0.10 -p 50052
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

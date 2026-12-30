@@ -118,6 +118,38 @@ mkdir -p "$T/etc/systemd/system/timers.target.wants"
 ln -sf /etc/systemd/system/freetalon-boot-confirm.timer "$T/etc/systemd/system/timers.target.wants/freetalon-boot-confirm.timer" \
   && echo "recovery pack: freetalon-boot-confirm.timer enabled (offline symlink); sysctls apply on next boot via systemd-sysctl"
 
+# --- root-channel provisioning parity (Slice 4, 2026-12-30) -------------------
+# Same parity plan firstboot executes (freetalon.recovery.parity),
+# against the target root. Leg 1 (NTP): the timesyncd drop-in is
+# installed for every node; this script runs on the installer
+# kernel, so it does NOT restart the node timesyncd service -- the
+# drop-in takes effect when systemd-timesyncd starts on the node
+# next boot, and this script says so. Leg 2 (pool-rpc): the
+# per-node rendered system unit lands ONLY on the named pool nodes
+# (node-name in the target root) and ONLY when the rpc binary is
+# already staged in the target; it is enabled offline via the
+# multi-user.target.wants symlink, the way systemctl enable does it.
+fetch "$BASE/console/freetalon-fleet.conf" "$T/etc/systemd/timesyncd.conf.d/freetalon-fleet.conf" 0644
+echo "parity: timesyncd drop-in installed; systemd-timesyncd reads it at service start on next boot"
+NODE_NAME="$(cat "$T/$ETC_REL/node-name" 2>/dev/null || true)"
+case "$NODE_NAME" in
+  9c00|9c2c)
+    if [ -x "$T/home/node/rpc-stage/ggml-rpc-server" ]; then
+      # Per-node rendered assets (Slice 2 render, pinned byte-for-byte):
+      # freetalon-pool-rpc.9c00.service / freetalon-pool-rpc.9c2c.service
+      fetch "$BASE/console/freetalon-pool-rpc.$NODE_NAME.service" "$T/etc/systemd/system/freetalon-pool-rpc.service" 0644
+      mkdir -p "$T/etc/systemd/system/multi-user.target.wants"
+      ln -sf /etc/systemd/system/freetalon-pool-rpc.service "$T/etc/systemd/system/multi-user.target.wants/freetalon-pool-rpc.service" \
+        && echo "parity: freetalon-pool-rpc.service enabled (offline symlink) for pool node $NODE_NAME"
+    else
+      echo "parity: $NODE_NAME is a named pool node but rpc-stage binary not staged in target; pool-rpc unit NOT installed"
+    fi
+    ;;
+  *)
+    echo "parity: not a named pool node (9c00/9c2c only); no pool-rpc unit installed"
+    ;;
+esac
+
 # --- prove the installed console runs -----------------------------------------
 VERSION="$(FREETALON_ETC="$(mktemp -d)" FREETALON_VAR="$(mktemp -d)" FREETALON_APPLY=0 \
   python3 "$T/$LIB_REL/node_console.py" --version 2>/dev/null)" \
