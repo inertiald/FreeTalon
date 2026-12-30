@@ -78,6 +78,81 @@ _METRIC_KEYS = (
 _ADMIN_OP_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _ADMIN_OPS_MAX = 64
 
+# Root-channel Slice 1 (2026-12-30): the publisher mirrors the node's
+# closed op vocabulary and named-probe shapes, so a malformed admin
+# bundle fails HERE, at publish time — not at ten nodes. The
+# vocabulary is the design's (SS2.2), including capture-framebuffer,
+# which is reserved at the publisher and implemented in-console by
+# Slice 3; a console without it refuses the op, by design.
+_ADMIN_VOCABULARY = frozenset({
+    "install-dropin", "install-unit", "set-flag", "enable-linger",
+    "capture-framebuffer",
+})
+_ADMIN_STEP_KEYS = {
+    "install-unit": {"op", "path"},
+    "install-dropin": {"op", "path"},
+    "set-flag": {"op", "path"},
+    "enable-linger": {"op"},
+    "capture-framebuffer": {"op"},
+}
+_HEALTH_PROBE_RE = re.compile(
+    r"^(?:unit-active:[A-Za-z0-9_.@-]+"
+    r"|listener:(?:\d{1,3}\.){3}\d{1,3}:\d{1,5}"
+    r"|timedate-synced"
+    r"|file-present:/[A-Za-z0-9_./-]+)$")
+_CONSOLE_VERSION_RE = re.compile(r"^\d+(?:\.\d+)*$")
+
+
+def _validate_admin_publish(
+    *,
+    steps: list[dict[str, Any]] | None,
+    admin_id: str | None,
+    health_check: dict[str, Any] | None,
+    expires_at: str | None,
+    requires_console: str | None,
+) -> None:
+    """Publish-time mirror of the console's Slice 1 admin validation.
+    Raises InvalidBundle on anything the node would refuse."""
+    if steps is not None:
+        for step in steps:
+            op = step.get("op")
+            if op not in _ADMIN_VOCABULARY:
+                raise InvalidBundle("unknown admin op: %r" % (op,))
+            extra = set(step) - _ADMIN_STEP_KEYS[op]
+            if extra:
+                raise InvalidBundle(
+                    "step %s carries forbidden keys: %s"
+                    % (op, ",".join(sorted(extra))))
+        ops = [step.get("op") for step in steps]
+        if "enable-linger" in ops and "install-unit" not in ops:
+            raise InvalidBundle(
+                "enable-linger requires an install-unit step")
+        if admin_id is None:
+            raise InvalidBundle("a node-admin bundle must carry admin_id")
+    if health_check is not None:
+        probe = health_check.get("probe")
+        if not isinstance(probe, str) or not _HEALTH_PROBE_RE.fullmatch(probe):
+            raise InvalidBundle(
+                "health_check probe is not a named probe: %r" % (probe,))
+        timeout = health_check.get("timeout_s", 60)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) \
+                or timeout < 1 or timeout > 600:
+            raise InvalidBundle("health_check timeout_s out of range")
+    if expires_at is not None:
+        import datetime
+
+        candidate = expires_at.strip()
+        if candidate.endswith("Z"):
+            candidate = candidate[:-1] + "+00:00"
+        try:
+            datetime.datetime.fromisoformat(candidate)
+        except ValueError:
+            raise InvalidBundle(
+                "expires_at must be an ISO-8601 timestamp") from None
+    if requires_console is not None \
+            and not _CONSOLE_VERSION_RE.fullmatch(requires_console):
+        raise InvalidBundle("requires_console must be a version string")
+
 
 def _clean_admin_ops(raw: Any) -> list[str] | None:
     """Whitelist + type-check a report's admin_ops list (root-channel
@@ -320,6 +395,11 @@ def build_bundle(
         if not isinstance(expires_at, str) or not expires_at:
             raise InvalidBundle("expires_at must be an ISO timestamp string")
         manifest["expires_at"] = expires_at
+    if kind == "node-admin" or steps is not None \
+            or health_check is not None or expires_at is not None:
+        _validate_admin_publish(
+            steps=steps, admin_id=admin_id, health_check=health_check,
+            expires_at=expires_at, requires_console=requires_console)
     canonical = canonical_manifest_bytes(manifest)
     return {
         "manifest": manifest,
