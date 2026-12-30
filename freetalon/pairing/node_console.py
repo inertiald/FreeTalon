@@ -33,6 +33,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -2730,6 +2731,324 @@ class _FieldSampler:
         return dict(rates=dict(self.rates), load1=load1,
                     mem_used_pct=mem_used, temp_c=self._temp_c(),
                     cpu_busy_pct=self._cpu_busy())
+
+
+# --------------------------------------------------------------------------
+# Chirp v2 sender sampler (design 2026-12-30 §3.2/§3.3): source-stamped
+# cumulative facts about THIS node only, for gossip.build_chirp_packet.
+# Assembled from _metrics_sample's fields, the fleet runner's
+# _read_counters per-interface/disk/cpu reads (moved sender-side), and
+# _FieldSampler's temperature discipline. No rates are computed here —
+# a rate is a comparison between two packets, and only a listener
+# holds two packets (§3.4). Every field degrades independently.
+# --------------------------------------------------------------------------
+
+_CHIRP_MAX_IFACES = 4
+_CHIRP_MAX_GPUS = 2
+_CHIRP_WHOLE_DISK = re.compile(r"^(sd[a-z]+|hd[a-z]+|vd[a-z]+|nvme\d+n\d+"
+                               r"|mmcblk\d+)$")
+_CHIRP_NET_ROOT = "/sys/class/net"
+
+
+def _chirp_net_counters(path="/proc/net/dev"):
+    """{iface: (rx_bytes, tx_bytes)} cumulative counters, loopback
+    excluded — the runner's parse (fleet-job-runner.py _read_counters),
+    kept per-interface instead of summed away."""
+    out = {}
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except OSError:
+        return out
+    for line in lines:
+        if ":" not in line:
+            continue  # /proc/net/dev header lines carry no colon
+        name, _, rest = line.partition(":")
+        name = name.strip()
+        if not name or name == "lo":
+            continue
+        nums = rest.split()
+        if len(nums) < 9:
+            continue
+        try:
+            out[name] = (int(nums[0]), int(nums[8]))
+        except ValueError:
+            continue
+    return out
+
+
+def _chirp_disk_counters(path="/proc/diskstats"):
+    """Cumulative (read_bytes, write_bytes) over whole disks only —
+    the runner's _WHOLE_DISK rule; partition rows would double-count."""
+    read_b = write_b = 0
+    try:
+        with open(path) as fh:
+            lines = fh.readlines()
+    except OSError:
+        return (0, 0)
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 14 or not _CHIRP_WHOLE_DISK.match(parts[2]):
+            continue
+        try:
+            read_b += int(parts[5]) * 512   # sectors read
+            write_b += int(parts[9]) * 512  # sectors written
+        except ValueError:
+            continue
+    return (read_b, write_b)
+
+
+def _chirp_cpu_jiffies(path="/proc/stat"):
+    """(busy, total) cumulative jiffies — the runner's rule: busy is
+    total minus idle and iowait. Busy % is listener-derived (§4.3)."""
+    try:
+        with open(path) as fh:
+            for line in fh:
+                if line.startswith("cpu "):
+                    vals = [int(x) for x in line.split()[1:]]
+                    total = sum(vals)
+                    busy = total - vals[3] - (vals[4] if len(vals) > 4 else 0)
+                    return (busy, total)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _chirp_mem(path="/proc/meminfo"):
+    """(total MiB, MemAvailable %) from /proc/meminfo, or (None, None)."""
+    total_kb = avail_kb = None
+    try:
+        with open(path) as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 2 and parts[0] == "MemTotal:":
+                    total_kb = int(parts[1])
+                elif len(parts) >= 2 and parts[0] == "MemAvailable:":
+                    avail_kb = int(parts[1])
+    except (OSError, ValueError):
+        return (None, None)
+    if not total_kb:
+        return (None, None)
+    avail_pct = round(100.0 * avail_kb / total_kb, 1) \
+        if avail_kb is not None else None
+    return (total_kb // 1024, avail_pct)
+
+
+def _chirp_root_fs(path="/"):
+    """[used_bytes, total_bytes] for the root filesystem, statvfs —
+    the same source _disk_pct reads."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    total = st.f_blocks * st.f_frsize
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    if total <= 0:
+        return None
+    return [used, total]
+
+
+def _chirp_iface_ipv4(name):
+    """This node's IPv4 address on one interface, or None."""
+    import fcntl
+    import struct
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        packed = fcntl.ioctl(sock.fileno(), 0x8915,  # SIOCGIFADDR
+                             struct.pack("256s", name[:15].encode()))
+        return socket.inet_ntoa(packed[20:24])
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def _chirp_iface_flags(name, root=_CHIRP_NET_ROOT):
+    """IFF flags for an interface from sysfs, or 0 when unreadable."""
+    try:
+        with open(os.path.join(root, name, "flags")) as fh:
+            return int(fh.read().strip(), 16)
+    except (OSError, ValueError):
+        return 0
+
+
+def _chirp_iface_speed(name, root=_CHIRP_NET_ROOT):
+    """Link speed in Mb/s from sysfs; -1/unreadable becomes 0 —
+    unknown, never invented (§3.3)."""
+    try:
+        with open(os.path.join(root, name, "speed")) as fh:
+            speed = int(fh.read().strip())
+    except (OSError, ValueError):
+        return 0
+    return speed if speed > 0 else 0
+
+
+def _chirp_iface_physical(name, root=_CHIRP_NET_ROOT):
+    """Physical interfaces only (§3.3): a device symlink, or a VLAN /
+    bonded lower-device link (the fleet and fabric VLAN interfaces
+    are explicitly kept by role). A bridge also carries lower_ links
+    (its enslaved veth ports) but is virtual, and sysfs says so: it
+    has a bridge/ directory, which a VLAN never does. Veth and
+    docker interfaces have neither mark and are excluded."""
+    base = os.path.join(root, name)
+    if os.path.exists(os.path.join(base, "device")):
+        return True
+    if os.path.exists(os.path.join(base, "bridge")):
+        return False
+    try:
+        return any(entry.startswith("lower_") for entry in os.listdir(base))
+    except OSError:
+        return False
+
+
+def _chirp_fleet_ipv4():
+    """The address this node sources traffic to the fleet control
+    side from — by construction, its address on the fleet segment
+    (the gossip _broadcast_target derivation). None when unknown."""
+    host = UPDATE_BASE.split("://", 1)[-1].split(":")[0].split("/")[0] \
+        or "10.50.0.1"
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect((host, 47847))
+        return probe.getsockname()[0]
+    except OSError:
+        return None
+    finally:
+        probe.close()
+
+
+def _chirp_iface_entries(counters, root=_CHIRP_NET_ROOT, addr_fn=None,
+                         fleet_ip=None):
+    """Per-interface chirp entries [role, rx, tx, speed_mbps] (§3.3).
+
+    Interfaces are classified BY ROLE, not by name: role 0 is the
+    fleet segment (the /24 of the address the broadcast itself
+    leaves on), role 1 is fabric (any other point-to-point or
+    >=10 Gb/s subnet), role 2 is management/other. Only physical,
+    carrier-up interfaces ride, at most _CHIRP_MAX_IFACES, priority
+    fleet, fabric, mgmt, then by counter volume."""
+    if addr_fn is None:
+        addr_fn = _chirp_iface_ipv4
+    if fleet_ip is None:
+        fleet_ip = _chirp_fleet_ipv4()
+    fleet_net = None
+    if fleet_ip:
+        fleet_net = fleet_ip.rsplit(".", 1)[0]
+    entries = []
+    for name, (rx, tx) in counters.items():
+        if not _chirp_iface_physical(name, root):
+            continue
+        try:
+            with open(os.path.join(root, name, "carrier")) as fh:
+                if fh.read().strip() != "1":
+                    continue  # no carrier: not an interface in use
+        except OSError:
+            continue
+        addr = addr_fn(name)
+        speed = _chirp_iface_speed(name, root)
+        flags = _chirp_iface_flags(name, root)
+        if addr and fleet_net and addr.rsplit(".", 1)[0] == fleet_net:
+            role = 0
+        elif flags & 0x10 or speed >= 10000:  # IFF_POINTOPOINT / fabric
+            role = 1
+        else:
+            role = 2
+        entries.append((role, rx + tx, [role, rx, tx, speed]))
+    entries.sort(key=lambda item: (item[0], -item[1]))
+    return [entry for _role, _vol, entry in entries[:_CHIRP_MAX_IFACES]]
+
+
+def _chirp_gpu_entries(runner=None, drm_root="/sys/class/drm"):
+    """GPU entries [util_pct, mem_used_mib, mem_total_mib, temp_c,
+    power_w, cap_w], at most _CHIRP_MAX_GPUS (§3.3). Sources are
+    capability-probed: NVIDIA via nvidia-smi (the cap is READ from
+    the card, not assumed), AMD-style via sysfs gpu_busy_percent.
+    Any unreadable subfield rides as None in place; a wholly
+    unreadable GPU is omitted — absent means no GPU readable,
+    never zero-filled."""
+    import subprocess
+    run = runner or subprocess.run
+    entries = []
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            proc = run([smi, "--query-gpu=utilization.gpu,memory.used,"
+                             "memory.total,temperature.gpu,power.draw,"
+                             "power.limit",
+                        "--format=csv,noheader,nounits"],
+                       capture_output=True, text=True, timeout=5)
+            for line in (proc.stdout or "").splitlines():
+                fields = [f.strip() for f in line.split(",")]
+                if len(fields) != 6:
+                    continue
+                entry = []
+                for raw in fields:
+                    try:
+                        entry.append(int(round(float(raw))))
+                    except ValueError:
+                        entry.append(None)  # "N/A": null in place
+                entries.append(entry)
+        except Exception:
+            pass
+    if not entries:
+        for card in sorted(glob.glob(os.path.join(drm_root, "card*"))):
+            try:
+                with open(os.path.join(card, "device",
+                                       "gpu_busy_percent")) as fh:
+                    util = int(fh.read().strip())
+            except (OSError, ValueError):
+                continue  # not an AMD-style readable GPU
+            entry = [util, None, None, None, None, None]
+            for sysfs_name, idx, scale in (
+                    ("mem_info_vram_used", 1, 1.0 / (1024 * 1024)),
+                    ("mem_info_vram_total", 2, 1.0 / (1024 * 1024))):
+                try:
+                    with open(os.path.join(card, "device",
+                                           sysfs_name)) as fh:
+                        entry[idx] = int(int(fh.read().strip()) * scale)
+                except (OSError, ValueError):
+                    pass
+            entries.append(entry)
+    return entries[:_CHIRP_MAX_GPUS]
+
+
+def _chirp_sample():
+    """One chirp sample of this node: the §3.2 field dict for
+    gossip.build_chirp_packet. Counters are cumulative; the wall +
+    monotonic millisecond pair is stamped by the caller at packet
+    build (the pair is the whole clock story, §4.2)."""
+    sample = {}
+    up = _uptime_s()
+    if up is not None:
+        sample["up"] = int(up)
+    cpus = os.cpu_count()
+    if cpus:
+        sample["nc"] = int(cpus)
+    ram_mib, avail_pct = _chirp_mem()
+    if ram_mib is not None:
+        sample["ram"] = ram_mib
+    if avail_pct is not None:
+        sample["mp"] = avail_pct
+    load1 = _load1()
+    if load1 is not None:
+        sample["ld"] = round(float(load1), 2)
+    jiffies = _chirp_cpu_jiffies()
+    if jiffies is not None:
+        sample["cj"] = [jiffies[0], jiffies[1]]
+    temp = _FieldSampler._temp_c()
+    if temp is not None:
+        sample["tmp"] = float(temp)
+    root_fs = _chirp_root_fs()
+    if root_fs is not None:
+        sample["dsk"] = root_fs
+    sample["dio"] = list(_chirp_disk_counters())
+    ifaces = _chirp_iface_entries(_chirp_net_counters())
+    if ifaces:
+        sample["if"] = ifaces
+    gpus = _chirp_gpu_entries()
+    if gpus:
+        sample["gpu"] = gpus
+    return sample
 
 
 def _field_build_nodes(doc, doc_fetched_at, local, self_name, now):

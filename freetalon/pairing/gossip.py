@@ -36,10 +36,19 @@ from typing import Any, Callable
 GOSSIP_VERSION = 1
 PACKET_TYPE_STATE = "s"
 
+# Chirp v2 (design 2026-12-30, §3): a self-describing sender packet on
+# the same port, discriminated by t="c". Its bound is 1,024 B — v1's
+# 512 B cannot hold per-interface cumulative counters plus GPU entries
+# (§7.1) — while v1 state packets keep the 512 B bound exactly.
+CHIRP_VERSION = 2
+PACKET_TYPE_CHIRP = "c"
+MAX_CHIRP_BYTES = 1024
+CHIRP_CADENCE_MS = 2000  # declared cadence; the packet carries it (cad)
+
 DEFAULT_PORT = 47847
 MAX_PACKET_BYTES = 512
 _TARGET_MAX_AGE_S = 60.0  # broadcast-target cache lifetime (QUEUE N D2)
-MAX_DATAGRAM_BYTES = MAX_PACKET_BYTES  # over the bound: not gossip, dropped
+MAX_DATAGRAM_BYTES = MAX_CHIRP_BYTES  # over the v2 bound: dropped unread
 DEFAULT_INTERVAL_S = 5.0
 JITTER_FRACTION = 0.4
 
@@ -182,6 +191,139 @@ def packet_to_bytes(packet: dict[str, Any]) -> bytes:
     return json.dumps(packet, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+# ----------------------------------------------------------------------
+# Chirp v2 codec (design §3.2/§3.3/§3.5)
+# ----------------------------------------------------------------------
+
+def _chirp_num(value: Any, digits: int | None = None) -> float | int | None:
+    """A finite sampler number, rounded when asked, or None. Bools are
+    not numbers here (the v1 metrics rule, kept)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if value != value or value in (float("inf"), float("-inf")):
+        return None
+    if digits is not None:
+        value = round(value, digits)
+    return value
+
+
+def _chirp_ints(value: Any, count: int) -> list | None:
+    """Exactly ``count`` entries, each an int or None (an unreadable
+    subfield rides as null in place, §3.3), or None when the shape is
+    wrong — a malformed group is omitted whole, never half-sent."""
+    if not isinstance(value, (list, tuple)) or len(value) != count:
+        return None
+    out: list = []
+    for item in value:
+        if item is None:
+            out.append(None)
+        elif isinstance(item, bool) or not isinstance(item, (int, float)):
+            return None
+        else:
+            out.append(int(item))
+    return out
+
+
+def build_chirp_packet(
+    *,
+    machine_id: str,
+    seq: int,
+    wall_ms: int,
+    mono_ms: int,
+    cadence_ms: int = CHIRP_CADENCE_MS,
+    sample: dict[str, Any] | None,
+    console_version: str | None,
+    digest: dict[str, float] | None,
+    svc: tuple[int, int] | list | None = None,
+    key: bytes,
+    epoch: int,
+) -> dict[str, Any] | None:
+    """Assemble and sign one chirp packet (§3.2), or None when the
+    packet cannot be made to fit the 1,024 B bound whole.
+
+    ``sample`` is the sender sampler's dict (node_console
+    ``_chirp_sample``): source-stamped cumulative facts about this
+    node only — no rates, no hostname, no peer metrics (§3.4). The
+    bound is enforced by shedding, never truncation (§3.5): digest
+    entries go first (oldest first), then ``svc`` is dropped, then
+    the packet is refused — a packet is whole or it is not sent."""
+    packet: dict[str, Any] = {
+        "v": CHIRP_VERSION,
+        "t": PACKET_TYPE_CHIRP,
+        "id": machine_id,
+        "seq": int(seq),
+        "ts": int(wall_ms),
+        "mo": int(mono_ms),
+        "cad": int(cadence_ms),
+        "ke": int(epoch),
+        "cv": (console_version or "")[:8],
+    }
+    sample = sample if isinstance(sample, dict) else {}
+    for name in ("up", "nc", "ram"):
+        value = sample.get(name)
+        if isinstance(value, int) and not isinstance(value, bool):
+            packet[name] = value
+    ld = _chirp_num(sample.get("ld"), 2)
+    if ld is not None:
+        packet["ld"] = ld
+    mp = _chirp_num(sample.get("mp"), 1)
+    if mp is not None:
+        packet["mp"] = mp
+    tmp = _chirp_num(sample.get("tmp"), 1)
+    if tmp is not None:
+        packet["tmp"] = tmp
+    cj = _chirp_ints(sample.get("cj"), 2)
+    if cj is not None and None not in cj:
+        packet["cj"] = cj
+    for name in ("dsk", "dio"):
+        pair = _chirp_ints(sample.get(name), 2)
+        if pair is not None and None not in pair:
+            packet[name] = pair
+    ifaces = sample.get("if")
+    if isinstance(ifaces, (list, tuple)):
+        entries = []
+        for entry in ifaces:
+            shaped = _chirp_ints(entry, 4)
+            if shaped is not None and None not in shaped:
+                entries.append(shaped)
+        if entries:
+            packet["if"] = entries
+    gpus = sample.get("gpu")
+    if isinstance(gpus, (list, tuple)):
+        entries = []
+        for entry in gpus:
+            shaped = _chirp_ints(entry, 6)
+            if shaped is not None:
+                entries.append(shaped)
+        if entries:
+            packet["gpu"] = entries
+    svc_pair = _chirp_ints(svc, 2) if svc is not None else None
+    if svc_pair is not None and None not in svc_pair:
+        packet["svc"] = svc_pair
+    # Shedding, in §3.5's order, as a single pass: digest entries
+    # first (oldest first), then svc, then refusal. The digest's
+    # framing bytes count against the bound like every other field's.
+    shed: dict[str, int] = {}
+    packet["dg"] = shed
+    if digest:
+        for mid8, age in sorted(digest.items(), key=lambda kv: kv[1]):
+            trial = dict(shed)
+            trial[str(mid8)[:_DIGEST_KEY_LEN]] = max(0, int(age))
+            packet["dg"] = trial
+            if _wire_len(packet) > MAX_CHIRP_BYTES:
+                break
+            shed = trial
+        packet["dg"] = shed
+    if _wire_len(packet) > MAX_CHIRP_BYTES:
+        packet.pop("svc", None)
+        packet["dg"] = {}
+        if _wire_len(packet) > MAX_CHIRP_BYTES:
+            return None
+    packet["sig"] = _signature(packet, key)
+    return packet
+
+
 def parse_packet(data: bytes) -> dict[str, Any] | None:
     """Parse one datagram. Returns the packet dict, or None when the
     datagram is not a gossip envelope at all. Tolerant by design:
@@ -196,6 +338,8 @@ def parse_packet(data: bytes) -> dict[str, Any] | None:
         return None
     if not isinstance(packet, dict):
         return None
+    if packet.get("t") != PACKET_TYPE_CHIRP and len(data) > MAX_PACKET_BYTES:
+        return None  # the 1,024 B bound is for t="c" only (§7.1)
     if not isinstance(packet.get("v"), int):
         return None
     if not isinstance(packet.get("id"), str):
