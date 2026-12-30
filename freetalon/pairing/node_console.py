@@ -2337,13 +2337,13 @@ FLOWS = {
 # fleet is not the fleet. The field view draws no pictures:
 #
 #   * Identity is morphology. Each node's body plan comes from what
-#     it IS (design §1): the switch is a 48-tooth comb, compute nodes
-#     are colonies whose satellite count is threads/2, GPU hosts grow
-#     a second thermal heart, a harvested node wears its empty-socket
-#     notch. Vendor is surface hue; a hash of the stable identity is
-#     the individual variation. Layout IS the measured topology:
-#     nodes ring the switch, DAC links are drawn as tendrils, spokes
-#     land on the switch's tooth row.
+#     the node itself claims in its chirp packets (chirp design
+#     §5.2): colonies whose satellite count is claimed-threads/2, a
+#     thermal heart iff the node's own packets carry a GPU entry.
+#     Layout carries no topology claim: angle is a pure hash of the
+#     machine-id, radius is the age of the node's word, self sits
+#     at the centre, and a fabric tendril is drawn only where §4.4
+#     inferred the link from both endpoints' counters.
 #   * Signal is rendered, never simulated (design v2 §4.2 — the
 #     B3/S23 Life layer of 3.25 was rejected by Pat 2026-12-26 as the
 #     generic attractor, "classic LLM interpretation"). Network
@@ -2359,21 +2359,24 @@ FLOWS = {
 #     0.2+(log2(mbps)-1)*0.331 clamped [0.2, 3.5], so 5->600 mbps is
 #     a leap and 700->1000 a nudge.
 #   * Degradation is by word age (§5): past 30 s a node's hue warms
-#     toward red, at 300 s it is steady red and hollow — a gap in
-#     the field, never a frozen lie painted fresh. Stale nodes seed
-#     nothing from frozen metrics.
+#     toward red, and at the 120 s silent horizon it leaves the
+#     field entirely — a named gap in the overlay, never a frozen
+#     lie painted fresh. Stale nodes seed nothing from frozen
+#     metrics.
 #   * The default face is all graphical. [L] overlays the raw
 #     numbers, the chirp strings and the key; [T] hides the name
 #     tags. Any other key wakes the console.
 #
-# Data, honestly sourced (the slice-1 prototype's discipline):
-# this node is live /proc counters at 1 Hz, banded host-side by
-# _FieldSampler; peers are the jobs server's /fleet telemetry doc
-# (the same _fleet_endpoint/_fleet_fetch read the previous views
-# used) — identity, freshness, coarse bands. seeker7, seeker88 and
-# the switch have no telemetry source yet and render identity-only,
-# dim, labelled as such in the overlay. Per-port switch measurement
-# is a later slice; the overlay says so.
+# Data, honestly sourced (chirp design 2026-12-30 §5, slice 4):
+# the field renders ONLY what this console has heard in chirp v2
+# packets — the slice-3 ChirpCache plus the slice-2 derivations in
+# chirp_derive.py. No server doc, no stored identity map, no
+# synthetic host: a node appears iff it chirps, its position is a
+# pure function of its machine-id and its word's age, and a node
+# that stops chirping leaves the field and becomes a named gap in
+# the overlay — never a frozen frame. This node's own word enters
+# the same way (§4.11): its sampler output fed to the derivations
+# as a packet sequence heard at build instant.
 #
 # The renderer core below (_field_* / _Field) began as the slice-1
 # prototype (field renderer, first run on 9c00 2026-12-24); v2
@@ -2535,40 +2538,6 @@ def _checkin_stage(now, ok_at, ref_at, interval_s):
     return 3
 
 
-# --------------------------------------------------------------------------
-# The /fleet doc: roster, telemetry and topology from the fleet job
-# server — the same channel the myco map read. The token is the job
-# channel's own, read from the node user's file (the console runs
-# privileged). No token, no doc: the board runs on gossip + self
-# and the footer says so.
-# --------------------------------------------------------------------------
-
-def _fleet_endpoint():
-    """(url, token) for the fleet job server's /fleet read, or
-    (None, None) when no token is readable."""
-    url = os.environ.get("FREETALON_SAVER_FLEET_URL", "").strip() \
-        or "http://10.50.0.1:8801"
-    path = os.environ.get("FREETALON_SAVER_TOKEN_FILE", "").strip() \
-        or "/home/node/.fleet-jobs-token"
-    try:
-        with open(path) as fh:
-            return url, fh.read().strip()
-    except OSError:
-        return None, None
-
-
-def _fleet_fetch(url, token, node):
-    """GET /fleet from the job server; parsed JSON or None."""
-    req = urllib.request.Request(url.rstrip("/") + "/fleet")
-    req.add_header("X-Jobs-Token", token)
-    req.add_header("X-Jobs-Node", node)
-    try:
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception:
-        return None
-
-
 def _short_name(name):
     return name[len("freetalon-"):] if name.startswith("freetalon-") \
         else name
@@ -2583,29 +2552,7 @@ def _ip_key(ip):
         return (999, 999, 999, 999)
 
 
-_FIELD_IDENTITY = {
-    "306e":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
-    "77fa":    dict(cls="compute",  vendor="intel",    gpu_gib=0,
-                    dongle=True),
-    "792b":    dict(cls="gpu-host", vendor="intel",    gpu_gib=5),
-    "8abf":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
-    "9c00":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
-    "9c2c":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
-    "9c42":    dict(cls="gpu-host", vendor="intel",    gpu_gib=4),
-    "9e06":    dict(cls="compute",  vendor="intel",    gpu_gib=0),
-    "ccb0":    dict(cls="compute",  vendor="intel",    gpu_gib=0,
-                    empty_socket=True),
-    "cdb1":    dict(cls="compute",  vendor="intel",    gpu_gib=0,
-                    empty_socket=True),
-    "seeker7": dict(cls="host",     vendor="host",     gpu_gib=24,
-                    cores=32, ram_gib=128),
-    "seeker88": dict(cls="host",    vendor="host",     gpu_gib=8,
-                     cores=16, ram_gib=64, outside=True),
-    "switch":  dict(cls="switch",   vendor="ubiquiti", gpu_gib=0, ports=48),
-}
-
-
-_FIELD_VENDOR_HUE = {"intel": 39, "ubiquiti": 110, "host": 141, "unknown": 245}
+_FIELD_VENDOR_HUE = {"unknown": 245}
 
 
 def _field_hash01(text, salt=""):
@@ -3127,99 +3074,258 @@ def _chirp_sample():
     return sample
 
 
-def _field_build_nodes(doc, doc_fetched_at, local, self_name, now):
-    """Node records: identity + bands + age + source. Honest sources."""
-    nodes = {}
-    census = (doc or {}).get("nodes") or {}
-    telem = (doc or {}).get("telemetry") or {}
-    doc_age = now - doc_fetched_at if doc else None
+# --------------------------------------------------------------------------
+# Chirp field re-feed (design 2026-12-30 §5, slice 4): the field's
+# ONLY input is the v2 ChirpCache (slice 3) plus the slice-2
+# derivations. Membership is exactly the machine-ids heard directly
+# (§5.1) plus digest silhouettes (§5.3); position is a pure function
+# of identity and word age (§5.2); a node past the silent horizon
+# leaves the field and is reported by _field_gap_list, never drawn
+# frozen (§5.3/§5.5).
+# --------------------------------------------------------------------------
 
-    for full, info in census.items():
-        name = full[len("freetalon-"):] if full.startswith("freetalon-") \
-            else full
-        ident = dict(_FIELD_IDENTITY.get(name, dict(cls="compute", vendor="intel",
-                                             gpu_gib=0)))
-        cores = info.get("cores") or 8
-        ram_gib = (info.get("ram_mib") or 16384) / 1024.0
-        tel = telem.get(full) or {}
-        if name == self_name and local:
-            r = local["rates"]
-            bands = _field_make_bands(r["net_in"], r["net_out"], r["disk_r"],
-                               r["disk_w"], local["load1"] / max(1, cores),
-                               local["mem_used_pct"], local["temp_c"], None,
-                               cpu_busy_pct=local.get("cpu_busy_pct"))
-            nodes[name] = dict(
-                name=name, ident=ident, cores=cores, ram_gib=ram_gib,
-                bands=bands, age_s=0.0, source="live-proc",
-                raw=dict(net_in=r["net_in"], net_out=r["net_out"],
-                         fabric_in=r["fabric_in"], fabric_out=r["fabric_out"],
-                         disk_r=r["disk_r"], disk_w=r["disk_w"],
-                         load1=local["load1"], temp_c=local["temp_c"]))
+_FIELD_SILENT_HORIZON_S = 120.0     # §5.2/§5.3: radius reaches the rim
+
+
+def _field_angle01(identity):
+    """H(identity): first 32 bits of SHA-256(identity) / 2^32 (§5.2).
+
+    A pure function of identity — identical on every console that
+    has heard the same packets, stable when peers join or leave."""
+    digest = hashlib.sha256(str(identity).encode()).digest()
+    return int.from_bytes(digest[:4], "big") / 2**32
+
+
+def _field_radius_frac(age_s):
+    """Freshness is centrality (§5.2): 0.25 at age 0, 1.0 at the
+    silent horizon, linear in between."""
+    if age_s is None:
+        return 1.0
+    return 0.25 + 0.75 * min(1.0, max(0.0, age_s) / _FIELD_SILENT_HORIZON_S)
+
+
+def _heard_packet(heard):
+    """The packet dict of a HeardPacket (or a plain mapping shaped
+    like one, which is how replay tooling hands packets over)."""
+    packet = getattr(heard, "packet", None)
+    if isinstance(packet, dict):
+        return packet
+    if isinstance(heard, dict) and isinstance(heard.get("packet"), dict):
+        return heard["packet"]
+    return {}
+
+
+def _field_node_record(dmod, mid, entries, derived, is_self=False):
+    """One field node record from a peer's heard packets + its §4
+    derivations. Every displayed value traces to the newest packet's
+    own claims or to a derivation over the packet stream — nothing
+    is looked up, stored, or invented."""
+    latest = _heard_packet(entries[-1]) if entries else {}
+    name = mid[:8]
+    ifaces = derived.get("ifaces") or []
+
+    def _mbps(rx_bps, tx_bps):
+        return ((rx_bps or 0) * 8 / 1e6, (tx_bps or 0) * 8 / 1e6)
+
+    net_in = net_out = fleet_in = fleet_out = fabric_in = fabric_out = 0.0
+    for entry in ifaces:
+        rx, tx = _mbps(entry.get("rx_bps"), entry.get("tx_bps"))
+        net_in += rx
+        net_out += tx
+        if entry.get("role") == 0:
+            fleet_in, fleet_out = rx, tx
+        elif entry.get("role") == 1:
+            fabric_in, fabric_out = rx, tx
+    dio = derived.get("dio_bps") or {}
+    disk_r = (dio.get("read_bps") or 0) / 1e6
+    disk_w = (dio.get("write_bps") or 0) / 1e6
+    temp = (derived.get("temp") or {}).get("value_c")
+    gpu_claims = latest.get("gpu") if isinstance(latest.get("gpu"), list) \
+        else []
+    gpu_plaus = derived.get("gpu") or []
+    gpu_pct = None
+    gpu_gib = 0.0
+    for idx, entry in enumerate(gpu_claims):
+        if not isinstance(entry, (list, tuple)) or len(entry) != 6:
             continue
-        rx = tx = 0.0
-        for pair in (tel.get("ifaces") or {}).values():
-            if isinstance(pair, (list, tuple)) and len(pair) == 2:
-                rx += pair[0] or 0
-                tx += pair[1] or 0
-        age = None
-        if tel.get("age_s") is not None and doc_age is not None:
-            age = tel["age_s"] + doc_age
-        bands = _field_make_bands(rx * 8 / 1e6, tx * 8 / 1e6,
-                           (tel.get("disk_r_bps") or 0) / 1e6,
-                           (tel.get("disk_w_bps") or 0) / 1e6,
-                           (tel.get("load1") or 0) / max(1, cores),
-                           (100 - tel["mem_avail_pct"])
-                           if tel.get("mem_avail_pct") is not None else None,
-                           None, tel.get("gpu_pct"),
-                           cpu_busy_pct=tel.get("cpu_busy_pct"))
-        nodes[name] = dict(
-            name=name, ident=ident, cores=cores, ram_gib=ram_gib,
-            bands=bands, age_s=age,
-            source="fleet-telemetry" if tel else "census-only",
-            raw=dict(net_in=rx * 8 / 1e6, net_out=tx * 8 / 1e6,
-                     disk_r=(tel.get("disk_r_bps") or 0) / 1e6,
-                     disk_w=(tel.get("disk_w_bps") or 0) / 1e6,
-                     load1=tel.get("load1"), temp_c=None))
+        if isinstance(entry[2], (int, float)):
+            gpu_gib += entry[2] / 1024.0
+        if idx == 0 and isinstance(entry[0], (int, float)) \
+                and (idx >= len(gpu_plaus) or gpu_plaus[idx]["plausible"]):
+            gpu_pct = entry[0]
+    cores = latest.get("nc") if isinstance(latest.get("nc"), int) else 0
+    ram_gib = (latest.get("ram") or 0) / 1024.0
+    load1 = latest.get("ld") if isinstance(latest.get("ld"), (int, float)) \
+        else None
+    mem_used = (100.0 - latest["mp"]) \
+        if isinstance(latest.get("mp"), (int, float)) else None
+    bands = _field_make_bands(
+        net_in, net_out, disk_r, disk_w,
+        (load1 / cores) if (load1 is not None and cores) else None,
+        mem_used, temp, gpu_pct,
+        cpu_busy_pct=derived.get("cpu_busy_pct"))
+    boots = derived.get("boot_events") or []
+    age_s = derived.get("age_s")
+    return dict(
+        name=name, mid=mid,
+        ident=dict(cls="compute", vendor="unknown", gpu_gib=gpu_gib),
+        cores=cores, ram_gib=ram_gib, bands=bands, age_s=age_s,
+        source="chirp-self" if is_self else "chirp",
+        stage=derived.get("stage"), derived=derived, claims=latest,
+        angle01=_field_angle01(mid),
+        radius_frac=0.0 if is_self else _field_radius_frac(age_s),
+        self=is_self, silhouette=False,
+        boot_flash=bool(boots and boots[-1] == len(entries) - 1
+                        and derived.get("stage") == "fresh"),
+        raw=dict(net_in=net_in, net_out=net_out,
+                 fleet_in=fleet_in, fleet_out=fleet_out,
+                 fabric_in=fabric_in, fabric_out=fabric_out,
+                 disk_r=disk_r, disk_w=disk_w,
+                 load1=load1, temp_c=temp))
 
-    for name in ("seeker7", "seeker88", "switch"):
-        ident = dict(_FIELD_IDENTITY[name])
-        nodes[name] = dict(
-            name=name, ident=ident, cores=ident.get("cores", 0),
-            ram_gib=ident.get("ram_gib", 0),
-            bands=_field_make_bands(0, 0, 0, 0, 0, None, None, None),
-            age_s=None, source="identity-only",
-            raw=dict(net_in=0, net_out=0, disk_r=0, disk_w=0,
+
+def _field_silhouettes(cache, nodes, now_mono_ms, self_id=None):
+    """Second-hand word (§5.3): a peer known only through another
+    peer's packet digest renders as an outline — existence and a
+    via-age only, no metrics, no bands, no temp. The digest rides
+    inside the v2 packets themselves, so the cache is still the
+    only input."""
+    via = {}
+    if cache is None:
+        return
+    for mid in cache.peers():
+        entries = cache.packets(mid)
+        if not entries:
+            continue
+        latest = _heard_packet(entries[-1])
+        digest = latest.get("dg")
+        if not isinstance(digest, dict):
+            continue
+        heard_ago = max(0.0, (now_mono_ms - entries[-1].recv_mono_ms)
+                        / 1000.0)
+        for prefix, age in digest.items():
+            if not isinstance(prefix, str) or \
+                    not isinstance(age, (int, float)):
+                continue
+            via_age = float(age) + heard_ago
+            if prefix not in via or via_age < via[prefix]:
+                via[prefix] = via_age
+    known = {node["mid"] for node in nodes.values()}
+    for prefix in sorted(via):
+        via_age = via[prefix]
+        if via_age > _FIELD_SILENT_HORIZON_S:
+            continue            # nobody has fresh word: not even a shape
+        if any(mid.startswith(prefix) for mid in known):
+            continue            # heard directly: the real node stands
+        if self_id and self_id.startswith(prefix):
+            continue            # our own echo in a peer's digest
+        nodes[prefix] = dict(
+            name=prefix, mid=prefix,
+            ident=dict(cls="compute", vendor="unknown", gpu_gib=0),
+            cores=0, ram_gib=0,
+            bands=_field_make_bands(0, 0, 0, 0, None, None, None, None),
+            age_s=via_age, source="chirp-digest", stage="partitioned",
+            derived=None, claims={}, angle01=_field_angle01(prefix),
+            radius_frac=_field_radius_frac(via_age),
+            self=False, silhouette=True, boot_flash=False,
+            raw=dict(net_in=0.0, net_out=0.0, fleet_in=0.0, fleet_out=0.0,
+                     fabric_in=0.0, fabric_out=0.0, disk_r=0.0, disk_w=0.0,
                      load1=None, temp_c=None))
-    links = []
-    for link in (doc or {}).get("links") or []:
-        a, b = link.get("a", ""), link.get("b", "")
-        a = a[len("freetalon-"):] if a.startswith("freetalon-") else a
-        links.append((a, b, link.get("kind", "")))
+
+
+def _field_build_nodes(cache, now_mono_ms=None, self_id=None,
+                       self_entries=None):
+    """Node records + inferred fabric links, from the chirp cache
+    and the slice-2 derivations ONLY (§5). Returns (nodes, links):
+    nodes keyed by 8-hex machine-id prefix, links as (a, b, kind)
+    name tuples for the fabric tendrils §4.4 actually inferred."""
+    dmod = _load_chirp_derive_module()
+    nodes, links = {}, []
+    if dmod is None:
+        return nodes, links
+    if now_mono_ms is None:
+        now_mono_ms = int(time.monotonic() * 1000)
+    entries_by_mid = {}
+    if cache is not None:
+        for mid in cache.peers():
+            entries = cache.packets(mid)
+            if not entries:
+                continue
+            derived = dmod.derive_peer(entries, now_mono_ms)
+            age = derived.get("age_s")
+            if age is None or age > _FIELD_SILENT_HORIZON_S:
+                continue        # silent: a gap (§5.3), never a frozen node
+            entries_by_mid[mid] = entries
+            record = _field_node_record(dmod, mid, entries, derived)
+            nodes[record["name"]] = record
+    if self_entries:
+        self_mid = self_id or _heard_packet(self_entries[-1]).get("id") \
+            or ""
+        if self_mid:
+            derived = dmod.derive_peer(list(self_entries), now_mono_ms)
+            record = _field_node_record(dmod, self_mid,
+                                        list(self_entries), derived,
+                                        is_self=True)
+            entries_by_mid[self_mid] = list(self_entries)
+            nodes[record["name"]] = record
+    # fabric links: drawn iff §4.4 infers them from both endpoints'
+    # own counters — agreement is a measurement, not a diagram.
+    mids = sorted(entries_by_mid)
+    for i, mid_a in enumerate(mids):
+        for mid_b in mids[i + 1:]:
+            metrics = dmod.link_metrics(entries_by_mid[mid_a],
+                                        entries_by_mid[mid_b])
+            if not metrics.get("inferred"):
+                continue
+            name_a, name_b = mid_a[:8], mid_b[:8]
+            links.append((name_a, name_b, "fabric"))
+            for name in (name_a, name_b):
+                if name in nodes:
+                    nodes[name]["link_agree"] = metrics.get("agree")
+                    nodes[name]["link_speed_mbps"] = \
+                        metrics.get("link_speed_mbps")
+    _field_silhouettes(cache, nodes, now_mono_ms, self_id=self_id)
     return nodes, links
+
+
+def _field_gap_list(cache, now_mono_ms=None):
+    """The honest residue of silence (§5.3): directly-heard peers
+    past the silent horizon, as {prefix, age_s, stage} sorted by
+    prefix. A gap is named by id prefix and age — nothing else is
+    claimed about a node nobody has heard from."""
+    dmod = _load_chirp_derive_module()
+    gaps = []
+    if dmod is None or cache is None:
+        return gaps
+    if now_mono_ms is None:
+        now_mono_ms = int(time.monotonic() * 1000)
+    for mid in cache.peers():
+        entries = cache.packets(mid)
+        if not entries:
+            continue
+        derived = dmod.derive_peer(entries, now_mono_ms)
+        age = derived.get("age_s")
+        if age is not None and age > _FIELD_SILENT_HORIZON_S:
+            gaps.append(dict(prefix=mid[:8], age_s=age,
+                             stage=derived.get("stage") or "silent"))
+    gaps.sort(key=lambda gap: gap["prefix"])
+    return gaps
 
 
 def _field_morphology(node):
     """Identity cells relative to node centre: {(dx,dy): kind}.
 
-    kind: core / satellite / thermal / tooth / spine / stalk / notch.
-    Deterministic in stable identity; individual variation from hash.
+    kind: core / satellite / thermal. Morphology is sender-claimed
+    (§5.2): body radius from the RAM the node itself reported,
+    satellites = claimed logical CPUs / 2, a GPU thermal heart iff
+    the node's own packets carry a gpu entry. Nothing here is
+    looked up or stored — a node that claims nothing renders as a
+    plain body.
     """
     name, ident = node["name"], node["ident"]
     cells = {}
-    if ident["cls"] == "switch":
-        ports = ident.get("ports", 48)
-        half = ports // 4                      # 24 rows, teeth both sides
-        for dy in range(-half, half):
-            cells[(0, dy)] = "spine"
-            cells[(-2, dy)] = "tooth"
-            cells[(2, dy)] = "tooth"
-            cells[(-1, dy)] = "spine"
-            cells[(1, dy)] = "spine"
-        return cells
     ram = node.get("ram_gib") or 16
     r = 3 if ram <= 17 else 4 if ram <= 40 else 5
-    if ident["cls"] == "host":
-        r = 5 if name == "seeker7" else 4
     # solid body (§9.3.3): the v2 checkerboard interior read as
     # speckle at console scale; identity is a filled form, and the
     # disk-write quota lights a ranked prefix of the interior
@@ -3230,7 +3336,7 @@ def _field_morphology(node):
                 continue
             cells[(dx, dy)] = "core"
     cells[(0, 0)] = "core"
-    # satellite clusters: count scales with threads (9c00: 16t -> 8)
+    # satellite clusters: count scales with claimed threads
     sats = max(2, min(10, (node.get("cores") or 8) // 2))
     for i in range(sats):
         ang = 2 * math.pi * (i / sats + 0.13 * _field_hash01(name, "sat%d" % i))
@@ -3246,13 +3352,6 @@ def _field_morphology(node):
             for dx in range(-tr, tr + 1):
                 if dx * dx + dy * dy <= tr * tr + 1:
                     cells[(ox + dx, oy + dy)] = "thermal"
-    if ident.get("dongle"):
-        for i in range(1, 6):                  # thin improvised stalk
-            cells[(r + i, r - i // 2)] = "stalk"
-    if ident.get("empty_socket"):
-        for dy in (-1, 0, 1):                  # harvested-card notch
-            cells.pop((r, dy), None)
-            cells[(r + 1, dy)] = "notch"
     return cells
 
 
@@ -3307,8 +3406,11 @@ class _Field:
         self.nodes = {}
         self.membrane = (0, 0, 0, 0)
 
-    # layout: measured topology — switch spine centre, seeker7 hub above,
-    # fleet nodes around the membrane by stable-hash order, seeker88 out.
+    # layout (§5.2): position from identity, distance from age. Self
+    # sits at the centre; every other node's angle is the pure
+    # SHA-256 hash of its machine-id and its radius grows with the
+    # age of its word, so two consoles that heard the same packets
+    # draw the same field and nobody moves when a peer joins.
     def layout(self, nodes, links):
         self.nodes, self.links = nodes, links
         self.identity, self.centres = {}, {}
@@ -3317,19 +3419,22 @@ class _Field:
         self.fill_pool, self.rim_rank, self.paths = {}, {}, {}
         self.pulses, self.flares = [], {}
         W, H = self.w, self.h
-        fleet = [n for n in nodes
-                 if n not in ("seeker7", "seeker88", "switch")]
-        fleet.sort(key=lambda n: _field_hash01(n, "ring"))
-        cx, cy = W * 0.50, H * 0.55
-        rx, ry = W * 0.40, H * 0.36
-        pos = {"switch": (cx, cy), "seeker7": (cx, H * 0.10),
-               "seeker88": (W * 0.94, H * 0.08)}
-        # fleet ring leaves the top sector to the hub
-        span = 2 * math.pi * 0.86
-        start = -math.pi / 2 + (2 * math.pi - span) / 2
-        for i, name in enumerate(fleet):
-            ang = start + span * (i + 0.5) / max(1, len(fleet))
-            pos[name] = (cx + rx * math.cos(ang), cy + ry * math.sin(ang))
+        cx, cy = W * 0.50, H * 0.50
+        rx, ry = W * 0.42, H * 0.40
+        self.centre_name = None
+        pos = {}
+        for name, node in nodes.items():
+            if node.get("self"):
+                pos[name] = (cx, cy)
+                self.centre_name = name
+                continue
+            ang = 2 * math.pi * node.get(
+                "angle01", _field_angle01(node.get("mid") or name))
+            frac = node.get("radius_frac")
+            if frac is None:
+                frac = _field_radius_frac(node.get("age_s"))
+            pos[name] = (cx + rx * frac * math.cos(ang),
+                         cy + ry * frac * math.sin(ang))
         for name, node in nodes.items():
             px, py = pos[name]
             self.centres[name] = (int(px), int(py))
@@ -3373,14 +3478,16 @@ class _Field:
                 outline, key=lambda c: _field_hash01(
                     name, "rim%d,%d" % (c[0], c[1])))
         self.membrane = (cx, cy, rx + W * 0.055, ry + H * 0.075)
-        # oriented paths — pulses ride exactly the lines render draws
-        sx, sy = self.centres.get("switch", (W // 2, H // 2))
+        # oriented paths — pulses ride exactly the lines render
+        # draws. A spoke is the fleet segment itself: node <-> field
+        # centre (the segment every node is on by construction,
+        # §5.2). A tendril exists only for a §4.4-inferred link.
+        centre = self.centres.get(self.centre_name, (int(cx), int(cy)))
         for name in nodes:
-            if name in ("switch", "seeker88"):
+            if name == self.centre_name:
                 continue
             x0, y0 = self.centres[name]
-            tooth_y = max(sy - 23, min(sy + 23, y0))
-            fwd = _field_path(x0, y0, sx, tooth_y)
+            fwd = _field_path(x0, y0, centre[0], centre[1])
             self.paths[("spoke", name, "out")] = fwd
             self.paths[("spoke", name, "in")] = list(reversed(fwd))
         for a, b, _kind in links:
@@ -3390,6 +3497,11 @@ class _Field:
                 fwd = _field_path(x0, y0, x1, y1)
                 self.paths[("dac", a, b)] = fwd
                 self.paths[("dac", b, a)] = list(reversed(fwd))
+        # a boot event flashes the node's ring once (§5.2)
+        for name, node in nodes.items():
+            if node.get("boot_flash"):
+                for cell in self.outlines.get(name, ()):
+                    self.flares[cell] = (226, 2)
 
     # ------------------------------------------------------------ dynamics
     def _arrive(self, p):
@@ -3424,9 +3536,9 @@ class _Field:
             self.births[name] = self.births.get(name, 0) + 1
 
     def queue_chirp(self, path, dest, delay=0):
-        """A measured arrival event (design §9.3.2): a telemetry
-        report reaching the fleet, or the hub answering a doc
-        fetch. Queued by the view at refresh; fired by advance."""
+        """A measured arrival event (design §9.3.2): a chirp packet
+        heard from a peer, its age dropping at refresh. Queued by
+        the view at refresh; fired by advance."""
         if path and len(path) >= 4:
             self._chirp_queue.append((delay, path, dest))
 
@@ -3459,26 +3571,31 @@ class _Field:
             else:
                 live.append(p)
         self.pulses = live
+        centre = self.centre_name or "centre"
         for name, node in self.nodes.items():
-            if name in ("switch", "seeker88"):
-                continue
+            if node.get("silhouette"):
+                continue      # existence only: a silhouette has no signal
             if node["age_s"] is not None and node["age_s"] > 60:
                 continue      # stale word: frozen metrics spawn nothing
             raw = node["raw"]
-            self._spawn(name, "net_out", raw["net_out"],
+            # fleet-segment traffic: pulses between the node and the
+            # field-centre membrane at the node's role-0 rate (§5.2)
+            self._spawn(name, "net_out", raw.get("fleet_out", 0.0),
                         self.paths.get(("spoke", name, "out")),
-                        "out", "switch", dt)
-            self._spawn(name, "net_in", raw["net_in"],
+                        "out", centre, dt)
+            self._spawn(name, "net_in", raw.get("fleet_in", 0.0),
                         self.paths.get(("spoke", name, "in")),
                         "in", name, dt)
-            if raw.get("fabric_out"):
-                self._spawn(name, "fabric_out", raw["fabric_out"],
-                            self.paths.get(("dac", name, "seeker7")),
-                            "out", "seeker7", dt, speed=_FIELD_DAC_SPEED)
-            if raw.get("fabric_in"):
-                self._spawn(name, "fabric_in", raw["fabric_in"],
-                            self.paths.get(("dac", "seeker7", name)),
-                            "in", name, dt, speed=_FIELD_DAC_SPEED)
+            # fabric traffic rides only §4.4-inferred tendrils
+            for a, b, _kind in self.links:
+                if a == name and raw.get("fabric_out"):
+                    self._spawn(name, "fabric_out", raw["fabric_out"],
+                                self.paths.get(("dac", a, b)),
+                                "out", b, dt, speed=_FIELD_DAC_SPEED)
+                if b == name and raw.get("fabric_in"):
+                    self._spawn(name, "fabric_in", raw["fabric_in"],
+                                self.paths.get(("dac", a, b)),
+                                "in", name, dt, speed=_FIELD_DAC_SPEED)
         self.signal = {}
         for p in self.pulses:
             for cell, _head in self._pulse_cells(p):
@@ -3510,11 +3627,12 @@ class _Field:
         node = self.nodes[name]
         hue = _FIELD_VENDOR_HUE.get(node["ident"]["vendor"], 245)
         age = node["age_s"]
-        if node["source"] == "identity-only":
+        if node.get("silhouette"):
             return 240 if kind != "thermal" else 244
         if age is not None and age > 30:
-            # warming gradient 30s -> steady red at 300s, never flashing
-            frac = min(1.0, (age - 30) / 270.0)
+            # warming gradient 30s -> steady red at the 120s silent
+            # horizon, never flashing (§4.1/§5.2)
+            frac = min(1.0, (age - 30) / 90.0)
             return [hue, 178, 214, 208, 202, 196][min(5, int(frac * 6))]
         temp = node["raw"].get("temp_c")
         if temp is not None and temp > 65:
@@ -3541,7 +3659,8 @@ class _Field:
             x, y = int(cx + rx * math.cos(ang)), int(cy + ry * math.sin(ang))
             if 0 <= x < self.w and 0 <= y < self.h:
                 cells[(x, y)] = 238
-        # spokes node -> switch tooth row, on the stored paths
+        # spokes node -> field centre (the fleet segment), on the
+        # stored paths
         for name in self.nodes:
             path = self.paths.get(("spoke", name, "out"))
             if not path:
@@ -3562,7 +3681,7 @@ class _Field:
         # state quotas: disk-write interior density, disk-read outline
         # shimmer, load sparks — pure functions of the current bands
         for name, node in self.nodes.items():
-            if name == "switch":
+            if node.get("silhouette"):
                 continue
             bands = node["bands"]
             hue = self.node_colour(name, "core", now)
@@ -3570,13 +3689,20 @@ class _Field:
             lit = int(round(bands["disk_w"] / 7.0 * len(pool)))
             for cell in pool[:lit]:
                 cells[cell] = 255   # body filling with light (§9.3.3)
-        # identity (hollow when stale past silent threshold)
+        # identity (hollow when the word is past the horizon, when
+        # the node is a digest silhouette, or when §4.5 says it is
+        # lagging without being loaded: rim only, never a full body
+        # painted on stale or unexplained word)
         for (x, y), (name, kind) in self.identity.items():
             node = self.nodes[name]
             age = node["age_s"]
-            if age is not None and age > 300 and \
-                    (x, y) not in self.outlines.get(name, ()):
-                continue          # stale ghost: rim only (§9.3.4)
+            derived = node.get("derived") or {}
+            hollow = node.get("silhouette") \
+                or derived.get("lagging_not_loaded") \
+                or (age is not None
+                    and age > _FIELD_SILENT_HORIZON_S)
+            if hollow and (x, y) not in self.outlines.get(name, ()):
+                continue          # rim only (§5.2/§5.3)
             cells[(x, y)] = self.node_colour(name, kind, now)
         # outline shimmer + load sparks ride the rim itself, over
         # the identity colour (the rim IS identity cells, so this
@@ -3584,7 +3710,7 @@ class _Field:
         # recolours a prefix of the rim ranking, breathing through
         # the load ramp; sparks take rim cells outside the prefix
         for name, node in self.nodes.items():
-            if name == "switch":
+            if node.get("silhouette"):
                 continue
             bands = node["bands"]
             rim = self.rim_rank.get(name) or []
@@ -3619,6 +3745,8 @@ class _Field:
         if tags:
             for name, (x, y) in self.centres.items():
                 label = name
+                if self.nodes.get(name, {}).get("silhouette"):
+                    label = "?" + name
                 if name == self_name:
                     label = "THIS NODE · " + name
                 tag_list.append((x - len(label) // 2,
@@ -3663,40 +3791,176 @@ def _field_cells_to_rows(cells, tags, width, height, identity=None):
     return rows
 
 
-def _field_overlay_lines(nodes, links, self_name):
-    lines = ["L — raw numbers + key (slice 1 sources labelled)",
-             "bands: net 12 doubling from 0.01mbps; "
-             "impact scale across 0.005..1000mbps -> 0.15..3.5 "
-             "events/s; band0 = silence (zero measured, zero shown)",
-             "pulses ride the drawn links: amber = out of the node, "
-             "cyan = into it; arrival flares the rim, then dies",
-             "disk 8 doubling from 0.005MB/s; write=interior white "
-             "quota, read=outline shimmer quota; load=cpu busy; "
-             "age>30s warms, 300s steady red ghost outline",
-             "pale chirp = a telemetry report arriving; the hub "
-             "chirps on the DAC tendrils when the fleet doc refreshes",
-             "_field_morphology: class=body plan (switch comb / compute colony / "
-             "gpu-host two-hearted / host), vendor=surface hue, "
-             "hash=individual; satellites=threads/2",
+def _fmt_ms(value):
+    return "—" if value is None else "%dms" % round(value)
+
+
+def _fmt_signed_ms(value):
+    return "?" if value is None else "%+dms" % round(value)
+
+
+def _fmt_clock(age_s):
+    """mm:ss (or h:mm:ss) — the gap list's age spelling (§5.3)."""
+    total = int(max(0.0, age_s or 0))
+    if total >= 3600:
+        return "%d:%02d:%02d" % (total // 3600, (total % 3600) // 60,
+                                 total % 60)
+    return "%02d:%02d" % (total // 60, total % 60)
+
+
+def _fmt_uptime(seconds):
+    if seconds is None:
+        return "—"
+    total = int(seconds)
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    if days:
+        return "%dd%02dh" % (days, hours)
+    if hours:
+        return "%dh%02dm" % (hours, rem // 60)
+    return "%dm" % (rem // 60)
+
+
+def _fmt_eta(seconds):
+    if seconds is None:
+        return "—"
+    total = int(seconds)
+    if total >= 86400:
+        return "%dd" % round(total / 86400.0)
+    if total >= 3600:
+        return "%dh" % round(total / 3600.0)
+    return "%dm" % max(1, round(total / 60.0))
+
+
+def _fmt_spd(mbps):
+    if not mbps:
+        return "—"
+    if mbps >= 1000:
+        return "%gG" % (mbps / 1000.0)
+    return "%dM" % mbps
+
+
+def _fmt_mbps(bytes_per_s):
+    if bytes_per_s is None:
+        return "—"
+    mbps = bytes_per_s * 8 / 1e6
+    return "%.0f" % mbps if mbps >= 100 else "%.1f" % mbps
+
+
+def _field_overlay_lines(nodes, links, self_name, gaps=None, footer=None):
+    """The [L] overlay (§5.4): per node, one block of derived
+    numbers, every column a §4 derivation with its provenance.
+    A pure function of the node records + gap list + footer lines —
+    replay the same packet log into two listeners and these lines
+    are byte-identical."""
+    lines = ["L — chirp field: every number derived on THIS listener "
+             "from packets heard (design §5.4)",
+             "age from local monotonic receipt (§4.1); lag/off/jit "
+             "from the packet timing pair (§4.2); all rates are "
+             "listener diffs of cumulative counters (§4.3)",
+             "position: angle = sha256(machine-id), radius = word "
+             "age (§5.2); pulses amber out / cyan in ride measured "
+             "paths only; pale chirp = a packet heard",
+             "a node that stops chirping leaves the field and is a "
+             "gap below — never a frozen frame (§5.3/§5.5)",
              ""]
     for name in sorted(nodes):
         n = nodes[name]
+        if n.get("silhouette"):
+            lines.append("?%-8s silhouette via %s — existence only, "
+                         "no metrics (digest word, §5.3)"
+                         % (name, _fmt_clock(n["age_s"])))
+            continue
+        d = n.get("derived") or {}
+        c = n.get("claims") or {}
         raw = n["raw"]
         lines.append("%-9s %s" % (name, _field_chirp_string(n)))
-        lines.append("          net %.2f/%.2f mbps disk %.2f/%.2f MB/s "
-                     "load %s temp %s cores %s ram %.0fGiB cls %s" % (
+        jitter = d.get("jitter_ms") or []
+        jit = "±%dms" % max(abs(v) for v in jitter[-8:]) if jitter \
+            else "—"
+        off = _fmt_signed_ms(d.get("theta_ms"))
+        if d.get("theta_ms") is not None:
+            off += " (≥)"      # min-filter estimate: a lower bound (§4.2)
+        lines.append(
+            "      age %.1fs  lag %s  off %s  jit %s  gap %d" % (
+                n["age_s"] if n["age_s"] is not None else float("nan"),
+                _fmt_ms(d.get("lag_ms")), off, jit,
+                (d.get("seq_gaps") or {}).get("total", 0)))
+        load_core = None
+        if isinstance(c.get("ld"), (int, float)) and n["cores"]:
+            load_core = c["ld"] / n["cores"]
+        rho = d.get("load_lag_rho")
+        temp = d.get("temp") or {}
+        tmp = "—"
+        if temp.get("value_c") is not None:
+            tmp = "%.0f°C @%.0fs" % (temp["value_c"],
+                                     temp.get("age_s") or 0)
+            if temp.get("stale_sensor"):
+                tmp += " [sensor frozen]"
+        cpu = d.get("cpu_busy_pct")
+        lines.append(
+            "      ld %s  ρ(lag,ld) %s  tmp %s  cpu %s%s" % (
+                ("%.2f/core" % load_core) if load_core is not None
+                else "—",
+                ("%+.2f" % rho) if rho is not None else "—",
+                tmp,
+                ("%.0f%%" % cpu) if cpu is not None else "—",
+                "  lagging≠loaded" if d.get("lagging_not_loaded")
+                else ""))
+        iface_bits = []
+        for entry in d.get("ifaces") or []:
+            iface_bits.append("if%d ↓%s ↑%s Mb/s spd %s" % (
+                entry.get("role"), _fmt_mbps(entry.get("rx_bps")),
+                _fmt_mbps(entry.get("tx_bps")),
+                _fmt_spd(entry.get("speed_mbps"))))
+        agree = n.get("link_agree")
+        lines.append("      %s%s" % (
+            "  ".join(iface_bits) if iface_bits else "if —",
+            ("  agree %.2f" % agree) if agree is not None else ""))
+        dsk = c.get("dsk")
+        fill = None
+        if isinstance(dsk, (list, tuple)) and len(dsk) == 2 and dsk[1]:
+            fill = 100.0 * dsk[0] / dsk[1]
+        eta = (d.get("disk") or {}).get("fill_eta_s")
+        boots = d.get("boot_events") or []
+        gpu_bits = "gpu —"
+        gpu_claims = c.get("gpu") if isinstance(c.get("gpu"), list) \
+            else []
+        plaus = d.get("gpu") or []
+        if gpu_claims:
+            entry = gpu_claims[0]
+            if isinstance(entry, (list, tuple)) and len(entry) == 6:
+                if plaus and not plaus[0]["plausible"]:
+                    gpu_bits = "gpu struck: %s" % (
+                        "; ".join(plaus[0]["reasons"]) or "implausible")
+                else:
+                    gpu_bits = "gpu %s %s" % (
+                        ("%d%%" % entry[0]) if entry[0] is not None
+                        else "—",
+                        ("%.0f°C" % entry[3]) if entry[3] is not None
+                        else "—")
+        svc = d.get("svc_frozen")
+        lines.append(
+            "      dsk %s fill ETA %s  up %s  boot %s  %s  svc %s" % (
+                ("%.0f%%" % fill) if fill is not None else "—",
+                _fmt_eta(eta), _fmt_uptime(c.get("up")),
+                ("×%d" % len(boots)) if boots else "—",
+                gpu_bits,
+                "FROZEN" if svc else ("ok" if svc is not None
+                                       else "—")))
+        lines.append("      net %.2f/%.2f mbps disk %.2f/%.2f MB/s "
+                     "cores %s ram %.0fGiB src=%s" % (
                          raw["net_in"], raw["net_out"], raw["disk_r"],
-                         raw["disk_w"],
-                         ("%.2f" % raw["load1"]) if raw["load1"] is not None
-                         else "-",
-                         ("%.0fC" % raw["temp_c"]) if raw["temp_c"]
-                         else "-",
-                         n["cores"], n["ram_gib"], n["ident"]["cls"]))
-    lines.append("measured DAC links: %s" %
+                         raw["disk_w"], n["cores"], n["ram_gib"],
+                         n["source"]))
+    lines.append("measured fabric links: %s" %
                  (", ".join("%s-%s" % (a, b) for a, b, _ in links)
                   or "none"))
-    lines.append("switch spoke teeth: hash-ordered, port unmeasured "
-                 "(slice 3 = switch chirps)")
+    for gap in gaps or []:
+        lines.append("?%s silent %s" % (gap["prefix"],
+                                        _fmt_clock(gap["age_s"])))
+    for line in footer or []:
+        lines.append(line)
     return lines
 
 
@@ -3739,62 +4003,70 @@ def _field_base_colour(idx):
 
 
 class _FieldView:
-    """The field view's live driver: the jobs-server /fleet doc
-    (the same fetch the views before this one used) for peers,
-    _FieldSampler for this node, _Field for the world. Start/stop
-    own the doc thread; refresh() rebuilds the node records at
-    1 Hz and re-lays-out when the terminal size or the fleet's
-    membership changes — the slice-1 prototype laid out once, but
-    a console runs for days and must not trip over a node that
-    joins the census later."""
+    """The field view's live driver (chirp §5, slice 4): peers come
+    from this console's own ChirpCache — packets this node heard
+    itself, recorded by the gossip service (slice 3) — and this
+    node's own word enters as a §4.11 self packet sequence built
+    from _chirp_sample at each refresh. There is no fetch and no
+    doc thread: kill every server and the picture is unchanged,
+    because the picture was never fetched. refresh() rebuilds the
+    node records at 1 Hz and re-lays-out when the terminal size or
+    the field's membership changes."""
 
     def __init__(self, win):
         import curses
         self.win = win
         self.curses = curses
-        self.me = _field_self_name()
-        self.sampler = _FieldSampler()
-        self.doc = None
-        self._doc_stop = False
-        self._doc_thread = None
+        self.me_id = _machine_id()
+        self.me = self.me_id[:8]
         self.field = None
         self._size = None
         self._names = None
         self.nodes = {}
         self.links = []
+        self.gaps = []
         self.tags = True
         self._prev_ages = None
-        self._prev_fetched = None
+        self._self_entries = []
+        self._self_seq = 0
         self._pairs = {}
         self._colours_ready = False
 
-    # -- inputs (the fetch discipline of the views before this) -----
-
-    def _fetch_doc(self):
-        url, token = _fleet_endpoint()
-        if not url:
-            return
-        doc = _fleet_fetch(url, token, node_name())
-        if doc is not None:
-            doc["_fetched_at"] = time.time()
-            self.doc = doc
-
-    def _doc_loop(self):
-        while not self._doc_stop:
-            self._fetch_doc()
-            for _ in range(40):
-                if self._doc_stop:
-                    return
-                time.sleep(0.5)
+    # -- inputs: what this console has heard, and its own word ------
 
     def start(self):
-        self._fetch_doc()          # the first frame already has a fleet
-        self._doc_thread = threading.Thread(target=self._doc_loop,
-                                            daemon=True)
-        self._doc_thread.start()
+        pass            # hearing is the gossip thread's job (slice 3)
 
     def stop(self):
-        self._doc_stop = True
+        pass
+
+    def _sample_self(self, now):
+        """Feed this node's own sampler output to the derivations
+        as a packet sequence heard at build instant (§4.11)."""
+        dmod = _load_chirp_derive_module()
+        if dmod is None:
+            return
+        try:
+            sample = _chirp_sample()
+        except Exception:
+            return
+        self._self_seq += 1
+        wall_ms = int(now * 1000)
+        mono_ms = int(time.monotonic() * 1000)
+        packet = dict(sample)
+        packet.update({"v": 2, "t": "c", "id": self.me_id,
+                       "seq": self._self_seq, "ts": wall_ms,
+                       "mo": mono_ms, "cad": 2000,
+                       "cv": CONSOLE_VERSION})
+        try:
+            ring = _gossip_keyring()
+            if ring:
+                packet["ke"] = max(ring)
+        except Exception:
+            pass
+        self._self_entries.append(dmod.HeardPacket(
+            packet=packet, recv_wall_ms=wall_ms, recv_mono_ms=mono_ms))
+        del self._self_entries[:-64]
 
     # -- palette ------------------------------------------------------
 
@@ -3845,11 +4117,13 @@ class _FieldView:
     # -- model ----------------------------------------------------------
 
     def refresh(self, now):
-        local = self.sampler.sample()
-        doc = self.doc
-        fetched = doc.get("_fetched_at") if doc else None
-        nodes, links = _field_build_nodes(doc, fetched, local,
-                                          self.me, now)
+        self._sample_self(now)
+        cache = _chirp_cache()
+        now_mono_ms = int(time.monotonic() * 1000)
+        nodes, links = _field_build_nodes(
+            cache, now_mono_ms, self_id=self.me_id,
+            self_entries=self._self_entries)
+        self.gaps = _field_gap_list(cache, now_mono_ms)
         rows, cols = self.win.getmaxyx()
         if self.field is None or (rows, cols) != self._size \
                 or set(nodes) != self._names:
@@ -3859,9 +4133,8 @@ class _FieldView:
             self._names = set(nodes)
         self.field.nodes, self.field.links = nodes, links
         self.nodes, self.links = nodes, links
-        # chirp events (§9.3.2): a node's age dropping means its
-        # report just arrived; the doc's fetched_at advancing means
-        # the hub just answered — both are measured events
+        # chirp events (§9.3.2): a node's age dropping means a
+        # packet from it just arrived — a measured event
         prev_ages = self._prev_ages or {}
         for name, node in nodes.items():
             age = node["age_s"]
@@ -3874,15 +4147,27 @@ class _FieldView:
                     self.field.paths.get(("spoke", name, "out")),
                     name, delay)
         self._prev_ages = {n: nd["age_s"] for n, nd in nodes.items()}
-        if fetched and self._prev_fetched \
-                and fetched != self._prev_fetched:
-            for (a, b, kind) in links:
-                if kind.startswith("dac"):
-                    self.field.queue_chirp(
-                        self.field.paths.get(("dac", a, b)), b, 0)
-                    self.field.queue_chirp(
-                        self.field.paths.get(("dac", b, a)), a, 8)
-        self._prev_fetched = fetched
+
+    def _overlay_footer(self):
+        """The listener's own state (§5.4 footer): packets heard,
+        own lag, key epoch, and — when true — the mute/quiet notes
+        from the service health counters, surfaced, never silent."""
+        cache = _chirp_cache()
+        heard = 0
+        if cache is not None:
+            heard = sum(len(cache.packets(mid)) for mid in cache.peers())
+        own = self.nodes.get(self.me) or {}
+        own_derived = own.get("derived") or {}
+        health = _chirp_health()
+        try:
+            ring = _gossip_keyring()
+            epoch = max(ring) if ring else None
+        except Exception:
+            epoch = None
+        return ["listener: %d packets heard · own lag %s · key epoch "
+                "%s · %s" % (heard, _fmt_ms(own_derived.get("lag_ms")),
+                             epoch if epoch is not None else "?",
+                             health["note"])]
 
     def step(self, dt):
         if self.field is not None:
@@ -3928,7 +4213,8 @@ class _FieldView:
         rows_n, _cols = self.win.getmaxyx()
         self.win.erase()
         for i, line in enumerate(_field_overlay_lines(
-                self.nodes, self.links, self.me)):
+                self.nodes, self.links, self.me, gaps=self.gaps,
+                footer=self._overlay_footer())):
             if i >= rows_n - 1:
                 break
             self._put(i, 0, line)
