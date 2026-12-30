@@ -141,8 +141,15 @@ class ConsoleAdminVerifyTests(unittest.TestCase):
             steps=[{"op": "run-shell", "path": NTP_PATH}])), "unknown op")
 
     def test_reserved_capture_op_refused_until_slice3(self) -> None:
+        # Superseded by Slice 3 (2026-12-30): capture-framebuffer is
+        # now implemented at console 3.32, so this Slice 1 shape --
+        # capture mixed into an NTP bundle whose files it does not
+        # claim -- is refused by the unclaimed-files check instead
+        # of as an unknown op. The lone action-only shape is
+        # pinned by the Slice 3 tests.
         self._refused(_bundle(_ntp_extra(
-            steps=[{"op": "capture-framebuffer"}])), "unknown op")
+            steps=[{"op": "capture-framebuffer"}])),
+            "not claimed by any step")
 
     def test_step_command_key_refused(self) -> None:
         self._refused(_bundle(_ntp_extra(steps=[
@@ -458,7 +465,7 @@ class PublisherMirrorTests(unittest.TestCase):
 class CanonicalCopyPinTests(unittest.TestCase):
     def test_repo_console_carries_slice1(self) -> None:
         text = CONSOLE_PATH.read_text(encoding="utf-8")
-        self.assertIn('CONSOLE_VERSION = "3.31"', text)
+        self.assertIn('CONSOLE_VERSION = "3.32"', text)
         self.assertIn("EXECSTART_PROFILES", text)
         self.assertIn("_run_admin_steps", text)
         self.assertIn("_build_compensations", text)

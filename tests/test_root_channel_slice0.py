@@ -127,14 +127,16 @@ class ConsoleKindRefusalTests(unittest.TestCase):
         self.assertIn("must not carry steps", str(ctx.exception))
 
     def test_admin_ops_pure_function_of_version(self) -> None:
-        # Slice 1 (2026-12-30) populated the table: the four state ops
-        # land at 3.30; capture-framebuffer stays absent until Slice 3.
+        # Slice 1 populated the table (four state ops at 3.30);
+        # Slice 3 (2026-12-30) supersedes the capture absence: the
+        # action op lands at 3.32 and is now advertised.
         self.assertEqual(self.console.ADMIN_OPS, {
             "install-dropin": "3.30", "install-unit": "3.30",
-            "set-flag": "3.30", "enable-linger": "3.30"})
+            "set-flag": "3.30", "enable-linger": "3.30",
+            "capture-framebuffer": "3.32"})
         self.assertEqual(self.console.admin_ops(), [
-            "enable-linger", "install-dropin", "install-unit",
-            "set-flag"])
+            "capture-framebuffer", "enable-linger", "install-dropin",
+            "install-unit", "set-flag"])
         with mock.patch.dict(
                 self.console.ADMIN_OPS,
                 {"past-op": "3.0", "future-op": "99.0"}):
@@ -157,14 +159,14 @@ class ConsoleKindRefusalTests(unittest.TestCase):
                                   lambda: {}):
             self.assertTrue(self.console.report_update_state())
         self.assertEqual(captured.get("admin_ops"), [
-            "enable-linger", "install-dropin", "install-unit",
-            "set-flag"])
+            "capture-framebuffer", "enable-linger", "install-dropin",
+            "install-unit", "set-flag"])
 
 
 class CanonicalCopyPinTests(unittest.TestCase):
     def test_repo_console_is_canonical_and_carries_slice0(self) -> None:
         text = CONSOLE_PATH.read_text(encoding="utf-8")
-        self.assertIn('CONSOLE_VERSION = "3.31"', text)
+        self.assertIn('CONSOLE_VERSION = "3.32"', text)
         self.assertIn("ADMIN_OPS", text)
         self.assertIn("bundle kind is not understood", text)
         self.assertIn('"admin_ops": admin_ops()', text)
@@ -172,7 +174,7 @@ class CanonicalCopyPinTests(unittest.TestCase):
     @unittest.skipUnless(PROVISIONING_CONSOLE.exists(),
                          "provisioning-served console not present")
     def test_provisioning_copy_carries_same_slice0_markers(self) -> None:
-        # The two copies still diverge in body (3.9 vs canonical 3.31);
+        # The two copies still diverge in body (3.9 vs canonical 3.32);
         # Slice 0 edits BOTH for the bridge behaviours and pins the
         # shared markers here so a future edit to one copy is caught.
         text = PROVISIONING_CONSOLE.read_text(encoding="utf-8")

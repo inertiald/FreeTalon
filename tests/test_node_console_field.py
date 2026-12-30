@@ -622,7 +622,7 @@ class EntryPointTests(unittest.TestCase):
     def test_entry_points_and_version(self):
         self.assertTrue(callable(self.c.screensaver))
         self.assertTrue(hasattr(self.c, "_FieldView"))
-        self.assertEqual(self.c.CONSOLE_VERSION, "3.31")
+        self.assertEqual(self.c.CONSOLE_VERSION, "3.32")
 
     def test_forms_are_gone(self):
         self.assertFalse(hasattr(self.c, "_DerivedView"))
@@ -656,7 +656,7 @@ class GlyphCoverageTests(unittest.TestCase):
         "§°±·×ρ—↑↓≠≥█")
 
     def test_console_version_is_329(self):
-        self.assertEqual(_load_console().CONSOLE_VERSION, "3.31")
+        self.assertEqual(_load_console().CONSOLE_VERSION, "3.32")
 
     def test_emitted_glyphs_within_uni2_fixed16(self):
         import ast

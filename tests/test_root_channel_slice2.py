@@ -257,7 +257,7 @@ class PublisherPlanTests(unittest.TestCase):
 class CanonicalCopyPinTests(unittest.TestCase):
     def test_repo_console_carries_slice2(self) -> None:
         text = CONSOLE_PATH.read_text(encoding="utf-8")
-        self.assertIn('CONSOLE_VERSION = "3.31"', text)
+        self.assertIn('CONSOLE_VERSION = "3.32"', text)
         self.assertIn("_validate_pool_rpc_unit", text)
         self.assertIn('"install-unit": "3.30"', text)
 

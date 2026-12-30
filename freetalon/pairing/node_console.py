@@ -62,20 +62,20 @@ AUTHORIZED_KEYS_PATH = os.path.join(NODE_HOME, ".ssh", "authorized_keys")
 # Fleet update channel constants (DESIGN.md §13)
 # --------------------------------------------------------------------------
 
-CONSOLE_VERSION = "3.31"
+CONSOLE_VERSION = "3.32"
 
 # Root-channel capability table (root-channel design 2026-12-29, Slice 0):
 # op name -> minimum CONSOLE_VERSION that implements it. Capability is a
 # pure function of this table + CONSOLE_VERSION. Slice 1 (2026-12-30)
-# lands the executor for the four state ops below; capture-framebuffer
-# is deliberately NOT listed — it is Slice 3's action op with its own
-# return path, and advertising it before it exists would be a lie the
-# publisher could act on.
+# lands the executor for the four state ops below. Slice 3
+# (2026-12-30) adds capture-framebuffer, its action op with its own
+# return path (SS3.3) -- advertised only now that it exists.
 ADMIN_OPS = {
     "install-dropin": "3.30",
     "install-unit": "3.30",
     "set-flag": "3.30",
     "enable-linger": "3.30",
+    "capture-framebuffer": "3.32",
 }
 
 
@@ -131,7 +131,17 @@ _STEP_KEYS = {
     "install-dropin": {"op", "path"},
     "set-flag": {"op", "path"},
     "enable-linger": {"op"},
+    "capture-framebuffer": {"op"},
 }
+
+# Root-channel Slice 3 (design SS3.3): framebuffer capture constants.
+# Paths are module globals so tests can point them at a fixture
+# sysfs/fb tree; production reads the real device. Captures are
+# capped at 1 MiB, downscaled (never upscaled) until they fit.
+FB_DEVICE_PATH = "/dev/fb0"
+FB_SYSFS_ROOT = "/sys/class/graphics/fb0"
+CAPTURE_MAX_BYTES = 1024 * 1024
+CAPTURE_ADMIN_ID = "fb-capture-v1"
 
 # Drop-in directories an install-dropin step may target: the two that
 # already existed on the allowlist plus the timesyncd dirs Slice 1
@@ -1163,7 +1173,9 @@ def _validate_admin_shape(manifest):
             raise ValueError(
                 "step %s carries forbidden keys: %s"
                 % (op, ",".join(sorted(extra))))
-        if op == "enable-linger":
+        if op in ("enable-linger", "capture-framebuffer"):
+            # capture-framebuffer is an ACTION op (design SS3.3): it
+            # carries no file target at all.
             continue
         path = step.get("path")
         if not isinstance(path, str) or path not in file_paths:
@@ -1373,8 +1385,17 @@ def verify_update_bundle(bundle):
     elif "steps" in manifest:
         raise ValueError("files bundle must not carry steps")
     entries = manifest.get("files")
-    if not isinstance(entries, list) or not entries:
+    if not isinstance(entries, list):
         raise ValueError("manifest names no files")
+    if not entries:
+        # Design SS3.3: an action-only node-admin bundle (a lone
+        # capture-framebuffer step) legitimately carries no files;
+        # the Slice 1 choice to relax this here, not with a dummy
+        # file. Every other shape still requires >=1 file.
+        _ops = [s.get("op") for s in manifest.get("steps") or []
+                if isinstance(s, dict)]
+        if kind != "node-admin" or _ops != ["capture-framebuffer"]:
+            raise ValueError("manifest names no files")
     files = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -1684,6 +1705,11 @@ def _compensation_for_step(step, existed_before, linger_before):
             ["loginctl", "disable-linger", NODE_USER]]
         return {"op": op, "linger_was_enabled": linger_before,
                 "actions": actions}
+    if op == "capture-framebuffer":
+        # An action op has no state to undo; a capture already
+        # returned cannot be un-returned, and must never roll back
+        # unrelated state (design SS3.3).
+        return {"op": op, "path": None, "actions": []}
     # set-flag: the flag's consumer is a console cycle hook; restoring
     # the file (the rollback script's job) IS the compensation.
     return {"op": op, "path": path, "actions": []}
@@ -1706,6 +1732,186 @@ def _run_compensations(compensations):
     for record in reversed(compensations or []):
         for argv in record.get("actions") or []:
             _run_admin_command(list(argv))
+
+
+# ---------------------------------------------------------------------------
+# Root-channel Slice 3: framebuffer capture (design SS3.3)
+#
+# An ACTION op, not a state op: read /dev/fb0 geometry from sysfs,
+# copy the frame TWICE 250 ms apart and keep the second (a capture
+# taken while curses is mid-draw can tear), convert to PNG in pure
+# stdlib (zlib + struct -- no Pillow on a bare node; the console is
+# stdlib-only), downscale until the PNG fits the 1 MiB cap, and return
+# it on the NEW return path POST /fleet/capture/<machine_id>. A
+# missing/unreadable framebuffer degrades to a reported
+# "no-framebuffer" result -- never a failed bundle, never a rollback
+# of unrelated state. Deduplicated by (admin_id, bundle version):
+# the same pair never captures twice.
+# ---------------------------------------------------------------------------
+
+def _fb_geometry(sysfs_root=None):
+    """(width, height, bits_per_pixel, stride) from fb sysfs, or
+    None when the framebuffer is absent or its geometry is unusable."""
+    root = sysfs_root or FB_SYSFS_ROOT
+    try:
+        with open(os.path.join(root, "virtual_size")) as fh:
+            w_text, h_text = fh.read().strip().split(",")[:2]
+        with open(os.path.join(root, "bits_per_pixel")) as fh:
+            bpp = int(fh.read().strip())
+        try:
+            with open(os.path.join(root, "stride")) as fh:
+                stride = int(fh.read().strip())
+        except (OSError, ValueError):
+            stride = 0
+        width, height = int(w_text), int(h_text)
+    except (OSError, ValueError):
+        return None
+    if width <= 0 or height <= 0 or bpp not in (16, 24, 32):
+        return None
+    bytes_per_px = bpp // 8
+    if stride < width * bytes_per_px:
+        stride = width * bytes_per_px
+    return width, height, bpp, stride
+
+
+def _encode_png_rgb(width, height, rows):
+    """Encode RGB rows (list of bytes, width*3 each) as a PNG using
+    only zlib + struct. Filter type 0 per scanline."""
+    import struct
+    import zlib
+    def chunk(tag, data):
+        out = struct.pack(">I", len(data)) + tag + data
+        out += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+        return out
+    raw = b"".join(b"\x00" + row for row in rows)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(raw, 6))
+            + chunk(b"IEND", b""))
+
+
+def _frame_to_png(raw, width, height, bpp, stride):
+    """Convert one raw frame to (png_bytes, out_w, out_h), downscaling
+    by integer factors until the PNG fits CAPTURE_MAX_BYTES."""
+    bytes_per_px = bpp // 8
+    factor = 1
+    while True:
+        out_w = max(1, width // factor)
+        out_h = max(1, height // factor)
+        rows = []
+        for oy in range(out_h):
+            src_y = oy * factor
+            base = src_y * stride
+            row = bytearray()
+            for ox in range(out_w):
+                off = base + (ox * factor) * bytes_per_px
+                px = raw[off:off + bytes_per_px]
+                if len(px) < bytes_per_px:
+                    px = px + b"\x00" * (bytes_per_px - len(px))
+                if bpp == 32:
+                    # fb32 is typically BGRA/XRGB on little-endian.
+                    b, g, r = px[0], px[1], px[2]
+                elif bpp == 24:
+                    b, g, r = px[0], px[1], px[2]
+                else:  # 16 bpp RGB565, little-endian
+                    val = px[0] | (px[1] << 8)
+                    r = ((val >> 11) & 0x1F) * 255 // 31
+                    g = ((val >> 5) & 0x3F) * 255 // 63
+                    b = (val & 0x1F) * 255 // 31
+                row += bytes((r, g, b))
+            rows.append(bytes(row))
+        png = _encode_png_rgb(out_w, out_h, rows)
+        if len(png) <= CAPTURE_MAX_BYTES or (out_w == 1 and out_h == 1):
+            return png, out_w, out_h
+        factor *= 2
+
+
+def _read_framebuffer_png():
+    """Capture the framebuffer as (png, w, h), or None for
+    no-framebuffer. Reads the device twice, 250 ms apart, and keeps
+    the second frame (design SS3.3 anti-tearing rule). Sandboxed:
+    still reads the (possibly fixture) device, so sandbox tests
+    exercise the real conversion; only the upload is an intent."""
+    geom = _fb_geometry()
+    if geom is None:
+        return None
+    width, height, bpp, stride = geom
+    need = stride * height
+    frames = []
+    for idx in range(2):
+        try:
+            with open(FB_DEVICE_PATH, "rb") as fh:
+                frames.append(fh.read(need))
+        except OSError:
+            return None
+        if idx == 0 and not _UPDATE_SANDBOXED:
+            time.sleep(0.25)
+    raw = frames[-1]
+    if len(raw) < need:
+        return None
+    return _frame_to_png(raw, width, height, bpp, stride)
+
+
+def _upload_capture(png, version):
+    """POST one PNG on the capture return path. Returns True on a
+    200. Sandboxed: records the intent and reports success -- the
+    sandbox harness inspects intents, never the network."""
+    if _UPDATE_SANDBOXED:
+        _record_intent(_load_update_state(),
+                       "capture-upload:%s:%s"
+                       % (version, hashlib.sha256(png).hexdigest()))
+        return True
+    url = "%s/fleet/capture/%s" % (UPDATE_BASE.rstrip("/"), _machine_id())
+    req = urllib.request.Request(
+        url, data=png, method="POST",
+        headers={"Content-Type": "image/png",
+                 "X-Bundle-Version": str(version or ""),
+                 "User-Agent": "freetalon-node-console"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return resp.status == 200
+    except Exception as exc:
+        _update_log("capture upload failed: %r" % (exc,))
+        return False
+
+
+def _do_capture_framebuffer(manifest):
+    """Execute the capture-framebuffer action op. NEVER raises: every
+    outcome is a reported detail string (design SS3.3). Returns the
+    detail the bundle report must carry. Records the dedup pair in
+    update state before returning, whatever the outcome was."""
+    admin_id = manifest.get("admin_id") or CAPTURE_ADMIN_ID
+    version = manifest.get("version") or ""
+    state = _load_update_state()
+    done = state.get("captures_done") or []
+    pair = "%s@%s" % (admin_id, version)
+    if pair in done:
+        detail = "node-admin %s: capture deduplicated %s" % (
+            admin_id, version)
+        _update_log(detail)
+        return detail
+    result = _read_framebuffer_png()
+    if result is None:
+        detail = "node-admin %s: no-framebuffer" % (admin_id,)
+    else:
+        png, out_w, out_h = result
+        digest = hashlib.sha256(png).hexdigest()
+        if _upload_capture(png, version):
+            detail = ("node-admin %s: captured %dx%d sha256 %s"
+                      % (admin_id, out_w, out_h, digest))
+        else:
+            detail = ("node-admin %s: capture-upload-failed %dx%d "
+                      "sha256 %s" % (admin_id, out_w, out_h, digest))
+    state = _load_update_state()
+    done = state.get("captures_done") or []
+    if pair not in done:
+        done.append(pair)
+    state["captures_done"] = done[-64:]
+    state["capture_detail"] = detail
+    _save_update_state(state)
+    _update_log(detail)
+    return detail
+
 
 
 def _run_admin_steps(manifest):
@@ -1739,6 +1945,10 @@ def _run_admin_steps(manifest):
             if not _run_admin_command(
                     ["loginctl", "enable-linger", NODE_USER]):
                 raise ValueError("enable-linger step failed")
+        elif op == "capture-framebuffer":
+            # Action op: its own result IS the outcome; it never
+            # raises and never rolls the bundle back (SS3.3).
+            _do_capture_framebuffer(manifest)
         elif op == "set-flag":
             _update_log("node-admin set-flag: %s in place" % path)
         else:  # pragma: no cover - verify refuses unknown ops first
@@ -2043,7 +2253,11 @@ def _confirm_applied(state, pending, result):
     version = pending["version"]
     state["applied_version"] = version
     state.pop("pending_confirm", None)
-    if pending.get("admin_id"):
+    if pending.get("capture_detail"):
+        # Slice 3 (SS3.3): a capture bundle reports the capture
+        # outcome itself, not the generic applied line.
+        state["last_detail"] = pending["capture_detail"]
+    elif pending.get("admin_id"):
         # Design SS2.3: admin outcomes are reported with the admin_id
         # prefix so the action is identifiable across re-issues.
         state["last_detail"] = "node-admin %s: applied" % (
@@ -2188,6 +2402,9 @@ def apply_update_bundle(manifest, files):
         if health and not _run_health_check(health):
             return _rollback_admin_apply(
                 pending, "health check failed: %s" % health.get("probe"))
+        _cap_state = _load_update_state()
+        if _cap_state.get("capture_detail"):
+            pending["capture_detail"] = _cap_state["capture_detail"]
     if console_in_bundle:
         state = _load_update_state()
         state["pending_confirm"] = version
