@@ -229,16 +229,17 @@ def _partial_plan(tree: Path, probe_results) -> ExecutionPlan:
     )
 
 
-def _finish(runner, store, plan, run_id="run-w4b"):
+def _finish(runner, store, plan, run_id="run-w4b", *, version=1, shipping=None):
     contract = GoalContract(objective="w4 sliceb demo")
     runner._run_store.run_dir(run_id).mkdir(parents=True, exist_ok=True)
     store.save(plan)
     return runner._finish_run(
         run_id, plan, contract,
-        version=1, attempts=[], decision_history=[],
+        version=version, attempts=[], decision_history=[],
         escalation=ESCALATION,
         started=time.monotonic(),
         started_at="2026-12-30T00:00:00-08:00",
+        shipping=shipping,
     )
 
 
@@ -288,6 +289,37 @@ class FinishRunPartialSeamTests(unittest.TestCase):
             self.assertEqual(result.goal_verdict, "PASS")
             self.assertIn("verdict seam", result.goal_detail)
             self.assertEqual(result.plan.status, PlanStatus.COMPLETED)
+
+
+    def test_partial_restored_shipping_seam_does_not_overwrite(self):
+        # Build18 shape at _finish_run level: PARTIAL for the
+        # final version (v2), shipping restored v1 green tree.
+        # Seam must not probe the restored tree and flip to PASS.
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = _tree(tmp, with_main=True)
+            stale = [
+                r for r in run_contract_probes(CLAUSES, tree)
+                if r["clause_id"]
+                != "contract-C06-server-construction-server-py"
+            ]
+            stale.append({
+                "clause_id": "contract-C06-server-construction-server-py",
+                "probe": "declared_files", "ok": False,
+                "detail": "declared files missing: "
+                          "freetalon/notes/__main__.py",
+            })
+            runner, store = _make_runner(tmp)
+            shipping = {
+                "restored": True, "shipped_version": 1,
+                "final_version": 2, "versions": [],
+            }
+            result = _finish(
+                runner, store, _partial_plan(tree, stale),
+                version=2, shipping=shipping,
+            )
+            self.assertEqual(result.goal_verdict, "PARTIAL")
+            self.assertNotIn("verdict seam", result.goal_detail)
+            self.assertEqual(result.shipped_version, 1)
 
 
 if __name__ == "__main__":

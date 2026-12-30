@@ -3384,8 +3384,25 @@ class LoopRunner:
         # failure classification); a non-terminal PARTIAL comes
         # back with verification_invoked False and the standing
         # verdict untouched, so genuine partials are unchanged.
-        if goal_verdict in (VERDICT_INCONCLUSIVE, VERDICT_PARTIAL) and not any(
-            n.status == PlanStatus.AWAITING_APPROVAL for n in plan.nodes
+        # W4 Slice B fix (2026-12-30): exempt a PARTIAL whose
+        # shipping restored an earlier version. _shipped_version
+        # is set only when shipping recorded a restore and the
+        # shipped version differs from the final version, so a
+        # PARTIAL with _shipped_version set describes the final
+        # version while the shipped tree is the earlier one --
+        # probing that restored (all-green) tree must not
+        # overwrite the PARTIAL with PASS (build18 pin). Seam on
+        # PARTIAL applies only when the shipped tree is the
+        # final version tree (runs 236/240 shape).
+        _partial_restored = (
+            goal_verdict == VERDICT_PARTIAL and _shipped_version is not None
+        )
+        if (
+            goal_verdict in (VERDICT_INCONCLUSIVE, VERDICT_PARTIAL)
+            and not _partial_restored
+            and not any(
+                n.status == PlanStatus.AWAITING_APPROVAL for n in plan.nodes
+            )
         ):
             goal_verdict, goal_detail = self._resolve_verdict_seam(
                 run_id,
