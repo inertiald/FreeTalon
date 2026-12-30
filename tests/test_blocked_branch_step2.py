@@ -378,6 +378,11 @@ class TestLoopRunStateKillMidRun(unittest.TestCase):
                 Path(tmp) / "runs" / "run-state-kill" / "run_state.json"
             )
             try:
+                # Belt-and-braces (2026-12-30): wait for the charged
+                # boundary (replans_used == 1), not merely the replan
+                # decision entry, before killing -- the production fix
+                # publishes both in one write, and this poll must not
+                # be satisfiable by a pre-charge snapshot.
                 deadline = time.time() + 60
                 seen_replan = False
                 while time.time() < deadline:
@@ -390,9 +395,15 @@ class TestLoopRunStateKillMidRun(unittest.TestCase):
                             )
                         except json.JSONDecodeError:
                             snapshot = None
-                        if snapshot and any(
-                            entry.get("decision") == "replan"
-                            for entry in snapshot["loop"]["decision_history"]
+                        if (
+                            snapshot
+                            and snapshot["judge"]["replans_used"] == 1
+                            and any(
+                                entry.get("decision") == "replan"
+                                for entry in snapshot["loop"][
+                                    "decision_history"
+                                ]
+                            )
                         ):
                             seen_replan = True
                             break

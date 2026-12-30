@@ -242,8 +242,17 @@ class LiveMeshTests(unittest.TestCase):
             self.assertIn(seen[0], ("fresh", "stale"))
             self.assertEqual(seen[-1], "silent")
             self.assertIn("fading", seen)
-            # B and C are unaffected: C still hears B fresh.
-            self.assertEqual(caches[2].derive(NODE_B)["stage"], "fresh")
+            # B and C are unaffected: C still hears B fresh. Use the
+            # file's wait_for idiom (2026-12-30): a single-shot sample
+            # of the 250 ms freshness window races thread scheduling
+            # on both sender and receiver and fails ~half the time
+            # unloaded; B is alive and emitting, so fresh recurs.
+            self.assertTrue(
+                wait_for(
+                    lambda: caches[2].derive(NODE_B)["stage"] == "fresh",
+                    timeout=5.0,
+                )
+            )
         finally:
             for svc in services:
                 svc.stop()

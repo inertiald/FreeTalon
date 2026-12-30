@@ -2550,15 +2550,6 @@ class LoopRunner:
                     for _bd in branch_decisions
                 ],
             )
-            _persist_state(decision=aggregate)
-            self._record_experiments(
-                run_id,
-                goal_key,
-                domain,
-                ran,
-                version_measurements,
-                aggregate.decision.value.upper(),
-            )
             # Retries re-execute this same plan: every retrying
             # branch's nodes reset together, as the whole-plan
             # RETRY reset its set.
@@ -2570,25 +2561,46 @@ class LoopRunner:
                     _retry_overrides.update(
                         _bd.decision.retry_command_overrides
                     )
+            # Timing-race fix (2026-12-30): charge every re-plan
+            # branch BEFORE the decision is persisted. The decision
+            # write is the boundary a kill can land on; it must
+            # carry the post-charge counters (replans_used /
+            # replans_by_branch) in the same atomic replace, not a
+            # second write after experiment recording and brief
+            # construction. A retry pass charges nothing: its
+            # reset re-runs this pass, as before.
+            _charged = False
+            if not _retry_ids:
+                for _bd in branch_decisions:
+                    if _bd.decision.decision != Decision.REPLAN:
+                        continue
+                    judge.charge_branch_replan(_bd.branch_id)
+                    judge.progress.note_branch_replan(
+                        _bd.branch_id,
+                        branch_progressed.get(_bd.branch_id, False),
+                    )
+                    _charged = True
+            _persist_state(decision=aggregate)
+            self._record_experiments(
+                run_id,
+                goal_key,
+                domain,
+                ran,
+                version_measurements,
+                aggregate.decision.value.upper(),
+            )
             if _retry_ids:
                 self._reset_nodes(plan, _retry_ids, _retry_overrides)
                 continue
-            # Queue this pass's branch re-plans. The charge lands at
-            # decision time — the branch's own ledger, its own stall
-            # note — so each brief is built against its post-charge
-            # budget, exactly as the whole-plan path built its brief
-            # after charging. Production below pops the queue in
-            # decision order, one version per branch.
-            _charged = False
+            # Queue this pass's branch re-plans. The charge
+            # landed above, before the decision was persisted,
+            # so each brief is built against its post-charge
+            # budget, exactly as the whole-plan path built its
+            # brief after charging. Production below pops the
+            # queue in decision order, one version per branch.
             for _bd in branch_decisions:
                 if _bd.decision.decision != Decision.REPLAN:
                     continue
-                judge.charge_branch_replan(_bd.branch_id)
-                judge.progress.note_branch_replan(
-                    _bd.branch_id,
-                    branch_progressed.get(_bd.branch_id, False),
-                )
-                _charged = True
                 _brief = _make_brief(
                     _bd.branch_id,
                     list(_bd.failed_node_ids),
