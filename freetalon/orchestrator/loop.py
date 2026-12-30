@@ -183,6 +183,41 @@ def _replan_failure_class(escalation: str | None) -> str:
         return "blocked"
     return "replan_failed"
 
+
+def _blocked_closure_applies(plan: ExecutionPlan, branch_id: str) -> bool:
+    """Whether a blocked closure may close ``branch_id`` (QUEUE W
+    W2 second sub-slice, 2026-12-29 -- the blocked-ledger blast
+    radius follow-up named at the c9ae8b7 landing).
+
+    The localized-recovery ledger is RUN-scoped: once any route
+    blocks, the planner raises LocalizedRecoveryBlockedError at
+    the head of every later planning call in the run, whatever
+    branch that call serves (RunStagnationBudget.recovery_blocked).
+    The error therefore carries no evidence about the branch whose
+    re-plan it interrupted -- the actually-blocked scope is the
+    route that blocked, elsewhere. Mechanism 3 of the verdict-layer
+    record (2026-12-27): the ledger "closed the branch containing
+    three PASS work nodes" -- a branch whose work all passed, closed
+    because an unrelated scope blocked.
+
+    So a blocked closure applies only to a branch that carries
+    non-passed work of its own: a FAILED / NEEDS_TOOL node (the
+    blocked node and its scope), or un-run / unfinished members
+    stranded behind one. A branch whose members all stand
+    COMPLETED has no blocked scope in it -- the closure does not
+    apply, its record stands completed, and the run's terminal
+    escalation is whatever actually belongs to that branch (a
+    failing contract clause, judged on its own evidence). An
+    unknown branch id keeps the historical closure: no passed
+    branch is being protected by guessing.
+    """
+    members = build_registry(plan).branch_members(plan, branch_id)
+    if not members:
+        return True
+    return not all(
+        node.status == PlanStatus.COMPLETED for node in members
+    )
+
 # Campaign build #18: a produced file larger than this is not
 # snapshotted into the run record (its version simply cannot be
 # shipped back to). Source files the loop writes sit far below it;
@@ -998,7 +1033,28 @@ class LoopRunner:
             branch_causes stamp is set, and its un-run dependents
             in the current plan are swept to SKIPPED naming the
             closing ancestor and cause. Sibling branches are
-            untouched."""
+            untouched.
+
+            QUEUE W W2 (2026-12-29): a BLOCKED closure is scoped
+            to the actually-blocked scope (see
+            _blocked_closure_applies). The run-scoped ledger's
+            blocked error reaches re-plans for branches it never
+            judged; a branch whose work nodes all stand COMPLETED
+            is not closed by it -- the closure is logged as
+            scoped-out and the branch's record, cause, and nodes
+            are left exactly as they stand."""
+            if failure_class == "blocked" and not _blocked_closure_applies(
+                sweep_plan, branch_id
+            ):
+                self._log(
+                    "loop.branch.blocked_closure_scoped_out",
+                    run_id=run_id,
+                    plan_id=sweep_plan.plan_id,
+                    version=version,
+                    branch_id=branch_id,
+                    escalation=escalation_text,
+                )
+                return
             closed_branches[branch_id] = {
                 "failure_class": failure_class,
                 "escalation": escalation_text,
