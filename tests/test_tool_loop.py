@@ -6653,3 +6653,127 @@ class ToolLoopRoundNplus7Test(unittest.TestCase):
         self.assertEqual(
             runner._edit_only_file, "freetalon/logstream/store.py")
         self.assertEqual(len(runner.restriction_coherence_events), 1)
+
+class ToolLoopH4D4ProbeSalienceTest(unittest.TestCase):
+    """H4-D4 (draw-2 diagnosis slice 4): a machinery probe that
+    records a connection drop (RemoteDisconnected -- the server
+    accepted the connection and closed it without responding)
+    must be surfaced to the model as a NAMED defect signal in the
+    probe note text, not left as one generic FAIL line among many.
+    Draw-2 evidence: h4-t2's wire probe P1 recorded
+    RemoteDisconnected from turn 9 onward and the model never
+    acted on it for 16 turns.
+
+    Fail-before (at 0a569c9): no _connection_drop_probe_note
+    exists and neither _tool_probe nor _auto_probe renders a
+    connection-drop signal. Pass-after: the signal names the
+    dropped probe(s), says handler crash / not a status mismatch,
+    and ordinary probe failures get no such signal (negative
+    control)."""
+
+    GOAL = ToolLoopRoundGTest.GOAL
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        package = self.root / "freetalon" / "logstream"
+        package.mkdir(parents=True)
+        (self.root / "freetalon" / "__init__.py").write_text("")
+        (package / "__init__.py").write_text("")
+        (self.root / "tests").mkdir()
+        (self.root / "tests" / "__init__.py").write_text("")
+        (self.root / "SPEC.md").write_text(_LOGSTREAM_SPEC)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _runner(self, turns, **kw):
+        return ToolLoopRunner(
+            self.root, self.GOAL,
+            settings=LLMSettings(model="stub"),
+            chat_fn=kw.pop("chat_fn", None) or _scripted(turns),
+            trace_path=Path(self._tmp.name + "-trace") / "trace.jsonl",
+            **kw,
+        )
+
+    _DROP_OUTCOME = {
+        "id": "P1", "method": "GET", "path": "/stats",
+        "outcome": "fail",
+        "detail": "probe execution error: RemoteDisconnected: "
+                  "Remote end closed connection without response",
+    }
+
+    def test_connection_drop_note_names_defect(self):
+        runner = self._runner([])
+        note = runner._connection_drop_probe_note([self._DROP_OUTCOME])
+        self.assertIsNotNone(note)
+        self.assertIn("CONNECTION-DROP DEFECT SIGNAL", note)
+        self.assertIn("P1", note)
+        self.assertIn("RemoteDisconnected", note)
+        self.assertIn("dropped it without responding", note)
+        self.assertIn("handler crash", note)
+        self.assertIn("not a status mismatch", note)
+
+    def test_connection_drop_note_negative_control(self):
+        runner = self._runner([])
+        ordinary = [
+            {"id": "P1", "method": "GET", "path": "/stats",
+             "outcome": "fail", "detail": "status 500 != pinned 200"},
+            {"id": "P2", "method": "GET", "path": "/health",
+             "outcome": "fail",
+             "detail": "body.count: 1 != pinned 2"},
+            {"id": "P3", "method": "GET", "path": "/health",
+             "outcome": "pass", "detail": "status 200 as pinned"},
+        ]
+        self.assertIsNone(runner._connection_drop_probe_note(ordinary))
+        self.assertIsNone(runner._connection_drop_probe_note([]))
+
+    def _stub_auto_probe(self, runner, outcomes):
+        def fake_wire(args):
+            runner._probe_last_outcomes = outcomes
+            runner._probe_last_passed = 0
+            runner._probe_last_failed = len(outcomes)
+            lines = ["Machinery contract probes -- stubbed wire text"]
+            for o in outcomes:
+                if o["outcome"] != "pass":
+                    lines.append(
+                        f"FAIL {o['id']} {o['method']} {o['path']} "
+                        f"-- {o['detail']}")
+            return "\n".join(lines)
+        runner._tool_probe = fake_wire
+        runner._tool_store_probe = lambda: "Machinery store probes -- ok"
+        runner._store_probe_last_passed = 0
+        runner._store_probe_last_failed = 0
+        runner._post_probe_hook = lambda source: None
+
+    def test_auto_probe_surfaces_connection_drop_signal(self):
+        runner = self._runner([])
+        self._stub_auto_probe(runner, [dict(self._DROP_OUTCOME)])
+        text = runner._auto_probe("first_test")
+        self.assertIn("CONNECTION-DROP DEFECT SIGNAL", text)
+        self.assertIn("handler crash", text)
+
+    def test_auto_probe_no_signal_for_ordinary_failure(self):
+        runner = self._runner([])
+        ordinary = [{"id": "P1", "method": "GET", "path": "/stats",
+                     "outcome": "fail",
+                     "detail": "status 500 != pinned 200"}]
+        self._stub_auto_probe(runner, ordinary)
+        text = runner._auto_probe("first_test")
+        self.assertNotIn("CONNECTION-DROP", text)
+
+    def test_tool_probe_end_to_end_handler_crash(self):
+        package = self.root / "freetalon" / "logstream"
+        (package / "store.py").write_text(_LOGSTREAM_STORE)
+        crashing = _LOGSTREAM_SERVER.replace(
+            "        def do_GET(self):\n",
+            "        def do_GET(self):\n"
+            "            if self.path != '/health':\n"
+            "                raise RuntimeError('handler boom')\n")
+        self.assertNotEqual(crashing, _LOGSTREAM_SERVER)
+        (package / "server.py").write_text(crashing)
+        runner = self._runner([])
+        text = runner._tool_probe({})
+        self.assertIn("RemoteDisconnected", text)
+        self.assertIn("CONNECTION-DROP DEFECT SIGNAL", text)
+        self.assertIn("not a status mismatch", text)

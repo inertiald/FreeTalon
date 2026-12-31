@@ -6576,6 +6576,9 @@ class ToolLoopRunner:
             # Round N+1: wire-side ACTS machinery -- N+1.1
             # wire-signature gate, N+1.3 ingest/text shape gate,
             # N+1.2 mid-battery disconnect containment.
+            drop_note = self._connection_drop_probe_note(outcomes)
+            if drop_note:
+                lines.append(drop_note)
             wire_note = self._note_wire_signature_repeat(outcomes)
             if wire_note:
                 lines.append(wire_note)
@@ -7346,6 +7349,64 @@ class ToolLoopRunner:
             lines.append(injected)
         return "\n".join(lines)
 
+    # H4-D4 (draw-2 diagnosis slice 4): transport markers meaning
+    # the server accepted a connection and dropped it without
+    # responding -- a handler crash, not a wrong status.
+    _CONNECTION_DROP_MARKERS = (
+        "RemoteDisconnected",
+        "Remote end closed connection without response",
+        "ConnectionResetError",
+        "Connection reset by peer",
+        "BrokenPipeError",
+    )
+
+    def _connection_drop_probe_note(
+        self, outcomes: list[dict[str, Any]]
+    ) -> str | None:
+        """H4-D4: surface a connection-drop probe outcome as a
+        named defect signal for the model. Draw-2 h4-t2's wire
+        probe recorded RemoteDisconnected from turn 9 onward and
+        the model never acted on it -- the fact sat buried as one
+        generic FAIL line. A drop means the handler died
+        mid-request; naming it distinctly (handler crash, not a
+        status mismatch) is a salience fix, not a gate: probes
+        remain information. Ordinary probe failures (wrong status,
+        wrong body) get no signal -- returns None for them."""
+        drops = [
+            o for o in outcomes
+            if o.get("outcome") != "pass"
+            and any(
+                marker in str(o.get("detail", ""))
+                for marker in self._CONNECTION_DROP_MARKERS
+            )
+        ]
+        if not drops:
+            return None
+        labels = ", ".join(
+            "{} {} {}".format(
+                o.get("id"), o.get("method") or "", o.get("path") or ""
+            ).strip()
+            for o in drops
+        )
+        self._trace(
+            "connection_drop_probe_signal",
+            turn=self.turn,
+            probe_ids=[str(o.get("id")) for o in drops],
+        )
+        return (
+            "CONNECTION-DROP DEFECT SIGNAL -- machinery probe(s) "
+            + labels
+            + " recorded RemoteDisconnected: your server accepted "
+            "the connection and dropped it without responding. "
+            "This is a handler crash, not a status mismatch: the "
+            "request handler died mid-request (for example an "
+            "exception the handler does not catch, raised on the "
+            "server thread -- a shared store or other cross-thread "
+            "resource error is a common cause). Fix the crash so "
+            "the handler returns a response; do not treat this "
+            "probe as a wrong-status failure."
+        )
+
     def _note_mid_battery_disconnect(
         self, outcomes: list[dict[str, Any]]
     ) -> tuple[str, str] | None:
@@ -7745,6 +7806,11 @@ class ToolLoopRunner:
             "tool call of yours was used.]\n"
             + wire_text + "\n" + store_text
         )
+        if "CONNECTION-DROP DEFECT SIGNAL" not in text:
+            drop_note = self._connection_drop_probe_note(
+                list(self._probe_last_outcomes))
+            if drop_note:
+                text += "\n" + drop_note
         submit_note = self._post_probe_hook("auto")
         if submit_note:
             text += "\n" + submit_note
