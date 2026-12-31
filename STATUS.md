@@ -58,7 +58,7 @@
 ## Doing
 
 - **T-002 (this update):** Reconciling `PLAN.md` and `STATUS.md` to verified `a0cbfef` reality.
-- **T-001 (`dev/ledger-T-001`):** Lifting `freetalon/api.py`'s 12-def pin and refactoring `do_GET`/`do_POST` into named route handlers per Pat's 2026-12-29 option (b) decision (core refactor committed; test-file handoff pending transport-filter workaround).
+- **T-001 (`dev/ledger-T-001`):** LANDED on `main` at `64e67b9` (2026-12-31) — `freetalon/api.py`'s 12-def pin lifted and `do_GET`/`do_POST` decomposed into named route handlers per Pat's 2026-12-29 option (b) decision; the 17 itemized `test_orchestrator_llm.py` sites were applied dynamically by Stewbert and the merge train passed fleet gate + clean room + secrets.
 - **W4 Slice C re-measure:** Staged at `a0cbfef` (`idx 241–252`), awaiting serving-pool slot.
 
 ---
