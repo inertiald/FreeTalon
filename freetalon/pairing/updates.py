@@ -818,13 +818,16 @@ def _publish(args: argparse.Namespace) -> int:
         steps = json.loads(Path(args.steps).read_text(encoding="utf-8"))
     health_check = None
     if getattr(args, "health_check", None):
-        probe, _, timeout = args.health_check.partition(":")
         # spec form is probe[:timeout_s]; probe itself may contain
         # colons (listener:addr:port) -- the timeout, when present,
-        # is a trailing :<digits> segment.
+        # is a trailing :<digits> segment. Split it only when the
+        # remaining candidate is itself a valid named probe: that
+        # admits colon-less probes (timedate-synced:300) and keeps a
+        # bare listener:addr:port from losing its port as a timeout.
         health_check = {"probe": args.health_check}
         parts = args.health_check.rsplit(":", 1)
-        if len(parts) == 2 and parts[1].isdigit() and ":" in parts[0]:
+        if len(parts) == 2 and parts[1].isdigit() \
+                and _HEALTH_PROBE_RE.fullmatch(parts[0]):
             health_check = {"probe": parts[0],
                             "timeout_s": int(parts[1])}
     bundle = build_bundle(

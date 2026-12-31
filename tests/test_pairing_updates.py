@@ -31,6 +31,7 @@ from freetalon.pairing.updates import (
     build_bundle,
     canonical_manifest_bytes,
 )
+from freetalon.pairing.updates import main as updates_main
 
 MACHINE = "380ba450743e4e1eab75b10c222f892d"
 OTHER_MACHINE = "9f2c1e7ab4d84c0aa123456789abcdef"
@@ -616,6 +617,64 @@ class FleetHttpTests(unittest.TestCase):
         status, body = self.request("GET", "/pairing/KESTREL-4821")
         self.assertEqual(status, 404)
         self.assertEqual(body["status"], "pending")
+
+
+@unittest.skipUnless(SSH_KEYGEN, "ssh-keygen not available")
+class FleetPublishCliHealthCheckTests(unittest.TestCase):
+    # CLI-level pin: --health-check spec is probe[:timeout_s]; the
+    # trailing :<digits> timeout must split even when the probe name
+    # itself contains no colon (timedate-synced:300, filed 2026-12-30
+    # after the NTP publish failed with
+    # "health_check probe is not a named probe: 'timedate-synced:300'").
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.key = _make_keypair(self.root)
+        self.source = self.root / "payload.txt"
+        self.source.write_text("hello fleet\n", encoding="utf-8")
+
+    def _publish_cli(self, health_check):
+        fleet_dir = self.root / "fleet-cli"
+        rc = updates_main([
+            "publish",
+            "--fleet-dir", str(fleet_dir),
+            "--key", str(self.key),
+            "--machine-id", MACHINE,
+            "--version", "2026.12.30-test1",
+            "--file", "payload=/etc/freetalon/payload.txt=%s" % self.source,
+            "--health-check", health_check,
+        ])
+        if rc != 0:
+            return rc, None
+        bundle = json.loads(
+            (fleet_dir / "bundles" / ("%s.json" % MACHINE)).read_text(
+                encoding="utf-8"))
+        return rc, bundle["manifest"].get("health_check")
+
+    def test_timedate_synced_with_timeout(self) -> None:
+        rc, health = self._publish_cli("timedate-synced:300")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            health, {"probe": "timedate-synced", "timeout_s": 300})
+
+    def test_bare_timedate_synced(self) -> None:
+        rc, health = self._publish_cli("timedate-synced")
+        self.assertEqual(rc, 0)
+        self.assertEqual(health, {"probe": "timedate-synced"})
+
+    def test_colon_probe_with_timeout_still_splits(self) -> None:
+        rc, health = self._publish_cli("listener:10.99.0.14:50052:120")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            health,
+            {"probe": "listener:10.99.0.14:50052", "timeout_s": 120})
+
+    def test_colon_probe_without_timeout_keeps_port(self) -> None:
+        rc, health = self._publish_cli("listener:10.99.0.14:50052")
+        self.assertEqual(rc, 0)
+        self.assertEqual(health, {"probe": "listener:10.99.0.14:50052"})
 
 
 class FleetDisabledTests(unittest.TestCase):
