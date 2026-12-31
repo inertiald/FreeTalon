@@ -2402,9 +2402,17 @@ def apply_update_bundle(manifest, files):
         if health and not _run_health_check(health):
             return _rollback_admin_apply(
                 pending, "health check failed: %s" % health.get("probe"))
-        _cap_state = _load_update_state()
-        if _cap_state.get("capture_detail"):
-            pending["capture_detail"] = _cap_state["capture_detail"]
+        # Only a bundle that actually ran a capture step in THIS
+        # apply may report the capture detail. Copying any stale
+        # capture_detail left in state by an earlier capture bundle
+        # made every later admin bundle misreport that old detail
+        # (2026-12-31: the NTP drop-in bundle on 8abf/9c00 reported
+        # the previous fb-capture detail and was recorded FAILED).
+        if any(step.get("op") == "capture-framebuffer"
+               for step in manifest.get("steps") or []):
+            _cap_state = _load_update_state()
+            if _cap_state.get("capture_detail"):
+                pending["capture_detail"] = _cap_state["capture_detail"]
     if console_in_bundle:
         state = _load_update_state()
         state["pending_confirm"] = version

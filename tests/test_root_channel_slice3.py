@@ -246,6 +246,78 @@ class CaptureExecutionTests(unittest.TestCase):
             state.get("last_detail"))
 
 
+class StaleCaptureDetailRegressionTests(unittest.TestCase):
+    """Regression (2026-12-31): a capture bundle leaves
+    state["capture_detail"] behind; a later non-capture admin bundle
+    must report its OWN applied detail, not the stale capture detail
+    (the NTP rollout recorded applied+synced nodes as FAILED)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        tmp = Path(self._tmp.name)
+        self.root = tmp / "root"
+        env = {
+            "FREETALON_VAR": str(tmp / "var"),
+            "FREETALON_ETC": str(tmp / "etc"),
+            "FREETALON_APPLY": "0",
+            "FREETALON_MACHINE_ID": MACHINE,
+            "FREETALON_ROOT_PREFIX": str(self.root),
+        }
+        patcher = mock.patch.dict(os.environ, env)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.console = _load_console(
+            "node_console_slice3_stale%d" % id(self))
+        self.console._verify_signature = lambda *a, **k: None
+        self._report = mock.patch.object(
+            self.console, "report_update_state", lambda *a, **k: True)
+        self._report.start()
+        self.addCleanup(self._report.stop)
+        self.tmp = tmp
+
+    def _dropin_bundle(self):
+        data = b"[Time]\nNTP=10.50.0.1\n"
+        path = "/etc/systemd/timesyncd.conf.d/freetalon-fleet.conf"
+        manifest = {
+            "version": "2099.01.01-ntp-fleet-v1-1",
+            "machine_id": MACHINE,
+            "files": [{"name": "dropin", "path": path,
+                       "sha256": hashlib.sha256(data).hexdigest(),
+                       "size": len(data)}],
+            "kind": "node-admin",
+            "admin_id": "ntp-fleet-v1",
+            "steps": [{"op": "install-dropin", "path": path}],
+        }
+        return {
+            "manifest": manifest,
+            "manifest_canonical": json.dumps(
+                manifest, sort_keys=True, separators=(",", ":")),
+            "signature": "dummy",
+            "files": {"dropin": base64.b64encode(data).decode()},
+        }
+
+    def test_dropin_after_capture_reports_own_detail(self) -> None:
+        sysfs, dev = _fake_fb(self.tmp / "fbreg", 4, 2, 32)
+        self.console.FB_SYSFS_ROOT = str(sysfs)
+        self.console.FB_DEVICE_PATH = str(dev)
+        manifest, files = self.console.verify_update_bundle(
+            _capture_bundle())
+        self.assertEqual(
+            self.console.apply_update_bundle(manifest, files), "applied")
+        state = self.console._load_update_state()
+        self.assertTrue(state["last_detail"].startswith(
+            "node-admin fb-capture-v1: captured 4x2 sha256 "),
+            state.get("last_detail"))
+        manifest, files = self.console.verify_update_bundle(
+            self._dropin_bundle())
+        self.assertEqual(
+            self.console.apply_update_bundle(manifest, files), "applied")
+        state = self.console._load_update_state()
+        self.assertEqual(state["last_detail"],
+                         "node-admin ntp-fleet-v1: applied")
+
+
 class FleetStoreCaptureTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
