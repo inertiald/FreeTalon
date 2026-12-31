@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..measure import VERDICT_UNMEASURABLE
-from ..models import PlanNode, PlanStatus
+from ..models import ExecutionPlan, PlanNode, PlanStatus
 
 
 def _is_timeout(node: PlanNode) -> bool:
