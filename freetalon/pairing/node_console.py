@@ -16,6 +16,7 @@ Utility entry points (non-interactive, used by firstboot.sh):
   node_console.py --show-code      print the current pairing code
   node_console.py --version        print the console version
   node_console.py --check-updates  run one fleet update cycle, print outcome
+  node_console.py --chirp-peers    query local live CHIRP peer table JSON
 
 The console also carries the fleet update channel (DESIGN.md §13): it
 runs as root, so it is the one component that can update the node —
@@ -2797,6 +2798,371 @@ def gossip_thread():
             time.sleep(30.0)
     except Exception:
         return
+
+
+# --------------------------------------------------------------------------
+# CHIRP peer-state observability (Finding 2C, 2026-12-31): a read-only
+# local Unix domain socket serving the live peer table, monotonic
+# last-seen ages, and send/receive counters directly from the console's
+# in-memory gossip/chirp state — no central server, no dashboard
+# connection, no job data, no TCP listener.
+#
+# BOUNDARY (GOSSIP.md): the returned peer table is display/diagnostic
+# hearsay only. Never feed it to a control decision.
+# --------------------------------------------------------------------------
+
+CHIRP_STATE_SOCKET = (
+    os.environ.get("FREETALON_CHIRP_SOCKET")
+    or os.path.join(VAR, "chirp.sock")
+)
+
+_CHIRP_STAGE_RANK = {
+    "fresh": 0,
+    "stale": 1,
+    "fading": 2,
+    "partitioned": 3,
+    "silent": 4,
+}
+
+
+def _round_opt(value, digits=3):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return round(float(value), digits)
+
+
+def _empty_chirp_counters():
+    return {
+        "v1_sent_ok": None,
+        "v1_sent_fail": None,
+        "v1_recv_ok": None,
+        "v1_recv_drop": None,
+        "v1_last_send_age_s": None,
+        "v1_last_recv_age_s": None,
+        "chirp_sent_ok": None,
+        "chirp_sent_fail": None,
+        "chirp_recv_ok": None,
+        "chirp_recv_drop": None,
+        "chirp_last_send_age_s": None,
+        "chirp_last_recv_age_s": None,
+        "parse_drop": None,
+    }
+
+
+def _chirp_service_summary(service, keyring_fn=None):
+    """Build the service status + counters block. Absent/unknown values
+    stay None (never fabricated zeros)."""
+    if keyring_fn is None:
+        keyring_fn = _gossip_keyring
+    try:
+        ring = keyring_fn() or {}
+        key_epoch = max(ring) if ring else None
+    except Exception:
+        key_epoch = None
+    if service is None:
+        return {
+            "running": False,
+            "chirp_enabled": None,
+            "status": "off",
+            "mute": None,
+            "last_error": None,
+            "chirp_last_error": None,
+            "key_epoch": key_epoch,
+            "counters": _empty_chirp_counters(),
+        }
+    try:
+        st = service.stats()
+    except Exception:
+        return {
+            "running": True,
+            "chirp_enabled": None,
+            "status": "unknown",
+            "mute": None,
+            "last_error": None,
+            "chirp_last_error": None,
+            "key_epoch": key_epoch,
+            "counters": _empty_chirp_counters(),
+        }
+    chirp_enabled = bool(st.get("chirp_enabled"))
+    mute = st.get("mute")
+    last_error = st.get("last_error")
+    chirp_last_error = st.get("chirp_last_error")
+    send_age = st.get("last_send_age_s")
+    chirp_send_age = st.get("chirp_last_send_age_s")
+    if mute:
+        status = "mute"
+    elif chirp_last_error or last_error:
+        status = "failing"
+    elif chirp_enabled and (chirp_send_age is None or chirp_send_age > 10.0):
+        status = "quiet"
+    elif (not chirp_enabled) and (send_age is None or send_age > 30.0):
+        status = "quiet"
+    else:
+        status = "ok"
+    return {
+        "running": True,
+        "chirp_enabled": chirp_enabled,
+        "status": status,
+        "mute": mute,
+        "last_error": last_error,
+        "chirp_last_error": chirp_last_error,
+        "key_epoch": key_epoch,
+        "counters": {
+            "v1_sent_ok": st.get("sent_ok"),
+            "v1_sent_fail": st.get("sent_fail"),
+            "v1_recv_ok": st.get("recv_ok"),
+            "v1_recv_drop": st.get("recv_drop"),
+            "v1_last_send_age_s": _round_opt(send_age),
+            "v1_last_recv_age_s": _round_opt(st.get("last_recv_age_s")),
+            "chirp_sent_ok": st.get("chirp_sent_ok"),
+            "chirp_sent_fail": st.get("chirp_sent_fail"),
+            "chirp_recv_ok": st.get("chirp_recv_ok"),
+            "chirp_recv_drop": st.get("chirp_recv_drop"),
+            "chirp_last_send_age_s": _round_opt(chirp_send_age),
+            "chirp_last_recv_age_s": _round_opt(st.get("chirp_last_recv_age_s")),
+            "parse_drop": st.get("parse_drop"),
+        },
+    }
+
+
+def chirp_state_snapshot(
+    table=None,
+    cache=None,
+    service=None,
+    *,
+    _use_globals=False,
+    self_id=None,
+    hostname=None,
+    now_wall_s=None,
+    now_mono_ms=None,
+    keyring_fn=None,
+):
+    """Assemble the live CHIRP peer-state document from the same
+    in-memory PeerTable, ChirpCache, and GossipService objects that
+    gossip_thread updates and tty1 renders.
+
+    BOUNDARY (GOSSIP.md): display/diagnostic hearsay only. Ages are
+    computed from the local monotonic clock, never foreign wall clocks.
+    """
+    if _use_globals:
+        table = _GOSSIP_TABLE
+        cache = _CHIRP_CACHE
+        service = _GOSSIP_SERVICE
+    if self_id is None:
+        self_id = _machine_id()
+    if hostname is None:
+        hostname = node_name()
+    if now_wall_s is None:
+        now_wall_s = time.time()
+    if now_mono_ms is None:
+        now_mono_ms = int(time.monotonic() * 1000)
+
+    merged = {}
+
+    if cache is not None:
+        for mid in cache.peers():
+            if self_id and mid == self_id:
+                continue
+            entries = cache.packets(mid)
+            derived = cache.derive(mid, now_mono_ms)
+            latest = entries[-1].packet if entries else {}
+            seq_gaps = derived.get("seq_gaps") or {}
+            boot_ev = derived.get("boot_events") or []
+            merged[mid] = {
+                "machine_id": mid,
+                "id_prefix": mid[:8],
+                "hostname": None,
+                "stage": derived.get("stage"),
+                "last_seen_age_s": _round_opt(derived.get("age_s")),
+                "second_hand": False,
+                "sources": {
+                    "chirp": {
+                        "cached_packets": derived.get("packets"),
+                        "age_s": _round_opt(derived.get("age_s")),
+                        "missed": derived.get("missed"),
+                        "stage": derived.get("stage"),
+                        "last_seq": latest.get("seq"),
+                        "cadence_ms": latest.get("cad"),
+                        "lag_ms": _round_opt(derived.get("lag_ms"), 2),
+                        "theta_ms": _round_opt(derived.get("theta_ms"), 2),
+                        "theta_warm": derived.get("theta_warm"),
+                        "drift_ppm": _round_opt(derived.get("drift_ppm"), 2),
+                        "seq_gaps_total": seq_gaps.get("total"),
+                        "boot_events_count": len(boot_ev),
+                    },
+                    "v1": None,
+                },
+            }
+
+    if table is not None:
+        self_prefix = self_id[:8] if self_id else None
+        for entry in table.view():
+            mid = entry.get("machine_id")
+            prefix = entry.get("id_prefix") or (mid[:8] if mid else "")
+            if self_id and mid == self_id:
+                continue
+            if self_prefix and not mid and prefix == self_prefix:
+                continue
+            target_key = mid if mid else prefix
+            if not mid and prefix:
+                for existing in merged:
+                    if existing.startswith(prefix):
+                        target_key = existing
+                        break
+            v1_info = {
+                "stage": entry.get("stage"),
+                "direct_age_s": _round_opt(entry.get("direct_age_s")),
+                "best_age_s": _round_opt(entry.get("best_age_s")),
+                "second_hand": bool(entry.get("second_hand")),
+                "via": list(entry.get("via") or []),
+                "seq": entry.get("seq"),
+                "console_version": entry.get("console_version"),
+            }
+            if target_key in merged:
+                rec = merged[target_key]
+                if not rec.get("hostname") and entry.get("hostname"):
+                    rec["hostname"] = entry.get("hostname")
+                rec["sources"]["v1"] = v1_info
+            else:
+                direct_age = v1_info["direct_age_s"]
+                age = direct_age if direct_age is not None \
+                    else v1_info["best_age_s"]
+                merged[target_key] = {
+                    "machine_id": mid,
+                    "id_prefix": prefix,
+                    "hostname": entry.get("hostname"),
+                    "stage": v1_info["stage"],
+                    "last_seen_age_s": age,
+                    "second_hand": v1_info["second_hand"],
+                    "sources": {
+                        "chirp": None,
+                        "v1": v1_info,
+                    },
+                }
+
+    peers = list(merged.values())
+    peers.sort(key=lambda p: (
+        _CHIRP_STAGE_RANK.get(p.get("stage"), 99),
+        p["last_seen_age_s"] if p.get("last_seen_age_s") is not None
+        else float("inf"),
+        p.get("id_prefix") or "",
+    ))
+    return {
+        "version": 1,
+        "boundary": "display-only hearsay; never a control input (GOSSIP.md)",
+        "generated_wall_s": round(float(now_wall_s), 3),
+        "self_id": self_id,
+        "hostname": hostname,
+        "console_version": CONSOLE_VERSION,
+        "service": _chirp_service_summary(service, keyring_fn=keyring_fn),
+        "peer_count": len(peers),
+        "peers": peers,
+    }
+
+
+def _safe_unlink_socket(path):
+    """Unlink `path` only if it is a Unix domain socket. Returns True
+    when the path is free to bind, False if a non-socket exists there."""
+    import stat
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if not stat.S_ISSOCK(st.st_mode):
+        return False
+    try:
+        os.unlink(path)
+    except OSError:
+        return False
+    return True
+
+
+def serve_chirp_socket(path=None, stop_event=None, snapshot_fn=None):
+    """Serve live CHIRP peer-state JSON on a local Unix domain socket
+    (mode 0600, read-only). Weather rules: never raises."""
+    if path is None:
+        path = CHIRP_STATE_SOCKET
+    if snapshot_fn is None:
+        snapshot_fn = lambda: chirp_state_snapshot(_use_globals=True)
+    try:
+        if len(os.fsencode(path)) > 107:
+            return
+        parent = os.path.dirname(path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        if not _safe_unlink_socket(path):
+            return
+    except OSError:
+        return
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    bound = False
+    try:
+        sock.bind(path)
+        bound = True
+        os.chmod(path, 0o600)
+        sock.listen(8)
+        sock.settimeout(0.25)
+        while stop_event is None or not stop_event.is_set():
+            try:
+                conn, _ = sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(1.0)
+                payload = json.dumps(snapshot_fn(), sort_keys=True) + "\n"
+                conn.sendall(payload.encode("utf-8"))
+            except Exception:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        if bound:
+            _safe_unlink_socket(path)
+
+
+def query_chirp_socket(path=None, timeout=2.0):
+    """Read one JSON snapshot from the local CHIRP peer-state socket.
+    Raises OSError / ValueError when unreachable or invalid — callers
+    must never substitute fabricated zeros."""
+    if path is None:
+        path = CHIRP_STATE_SOCKET
+    chunks = []
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(timeout)
+        sock.connect(path)
+        while True:
+            buf = sock.recv(8192)
+            if not buf:
+                break
+            chunks.append(buf)
+    raw = b"".join(chunks).decode("utf-8").strip()
+    if not raw:
+        raise ValueError("empty response from chirp socket")
+    return json.loads(raw)
+
+
+def chirp_socket_thread():
+    """Supervised daemon thread for the local CHIRP state socket.
+    Never raises, never touches the screen."""
+    while True:
+        try:
+            serve_chirp_socket()
+        except Exception:
+            pass
+        time.sleep(5.0)
 
 
 
@@ -5653,6 +6019,8 @@ def main():
                         help="print the console version")
     parser.add_argument("--check-updates", action="store_true",
                         help="run one fleet update cycle, print the outcome")
+    parser.add_argument("--chirp-peers", action="store_true",
+                        help="query the local live CHIRP peer table JSON")
     args = parser.parse_args()
     if args.ensure_state:
         print(ensure_state()["code"])
@@ -5665,6 +6033,14 @@ def main():
         return
     if args.check_updates:
         print(run_update_cycle())
+        return
+    if args.chirp_peers:
+        try:
+            print(json.dumps(query_chirp_socket(), indent=2, sort_keys=True))
+        except (OSError, ValueError) as exc:
+            print("chirp peer table unavailable (%s): %s"
+                  % (CHIRP_STATE_SOCKET, exc), file=sys.stderr)
+            raise SystemExit(1)
         return
     # A systemd stop sends SIGTERM: exit 0, not the default death by
     # signal and not ncurses' exit 1 (see handle_sigterm).
@@ -5683,6 +6059,7 @@ def main():
     # never raises into it (GOSSIP.md).
     if os.environ.get("FREETALON_GOSSIP", "1") != "0":
         threading.Thread(target=gossip_thread, daemon=True).start()
+        threading.Thread(target=chirp_socket_thread, daemon=True).start()
     # Kiosk rule (DESIGN.md §5): Ctrl+C on this screen is weather, not an
     # error. Ignore SIGINT outright, and belt-and-brace any stray
     # KeyboardInterrupt, so the console never prints a traceback.

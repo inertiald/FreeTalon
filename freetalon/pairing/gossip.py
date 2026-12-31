@@ -670,6 +670,13 @@ class GossipService:
         self._last_error: str | None = None
         self._mute_reason: str | None = None
         self._last_send_ok_mono: float | None = None
+        # Receive-path health (Finding 2C, 2026-12-31): accepted vs
+        # dropped counts and last-accepted monotonic receipt stamps
+        # so observers distinguish real traffic, idle, and bad keys.
+        self._recv_ok = 0
+        self._recv_drop = 0
+        self._last_recv_ok_mono: float | None = None
+        self._parse_drop = 0
         # Chirp v2 wiring (slice 3): a sibling emitter/listener on the
         # SAME socket. The cache is a chirp_derive.ChirpCache (kept
         # duck-typed here so gossip.py never imports the derive module
@@ -687,27 +694,44 @@ class GossipService:
         self._chirp_sent_fail = 0
         self._chirp_last_error: str | None = None
         self._chirp_last_send_ok_mono: float | None = None
+        self._chirp_recv_ok = 0
+        self._chirp_recv_drop = 0
+        self._chirp_last_recv_ok_mono: float | None = None
 
     def stats(self) -> dict[str, Any]:
-        """Send-path health: counters, the standing mute reason
-        (e.g. "no-key"), the last send error, and the age of the
-        last successful send. Display/diagnostic use only."""
+        """Send/receive-path health: counters, the standing mute
+        reason (e.g. "no-key"), the last send error, and the ages of
+        the last successful send/receive. Display/diagnostic use
+        only."""
         age = None
         if self._last_send_ok_mono is not None:
             age = max(0.0, self._mono_fn() - self._last_send_ok_mono)
+        recv_age = None
+        if self._last_recv_ok_mono is not None:
+            recv_age = max(0.0, self._mono_fn() - self._last_recv_ok_mono)
         chirp_age = None
         if self._chirp_last_send_ok_mono is not None:
             chirp_age = max(0.0, self._mono_fn() - self._chirp_last_send_ok_mono)
+        chirp_recv_age = None
+        if self._chirp_last_recv_ok_mono is not None:
+            chirp_recv_age = max(0.0, self._mono_fn() - self._chirp_last_recv_ok_mono)
         return {
             "sent_ok": self._sent_ok,
             "sent_fail": self._sent_fail,
             "last_error": self._last_error,
             "mute": self._mute_reason,
             "last_send_age_s": age,
+            "recv_ok": self._recv_ok,
+            "recv_drop": self._recv_drop,
+            "last_recv_age_s": recv_age,
+            "parse_drop": self._parse_drop,
             "chirp_sent_ok": self._chirp_sent_ok,
             "chirp_sent_fail": self._chirp_sent_fail,
             "chirp_last_error": self._chirp_last_error,
             "chirp_last_send_age_s": chirp_age,
+            "chirp_recv_ok": self._chirp_recv_ok,
+            "chirp_recv_drop": self._chirp_recv_drop,
+            "chirp_last_recv_age_s": chirp_recv_age,
             "chirp_enabled": self._chirp_sample_fn is not None,
         }
 
@@ -809,13 +833,28 @@ class GossipService:
         chirp to the ChirpCache — alongside each other, on one socket.
         Chirp packets are verified HERE (ChirpCache.record's contract
         is already-verified packets only); unverified chirp leaves the
-        cache untouched, exactly as unverified v1 leaves the table."""
-        if packet.get("t") == PACKET_TYPE_CHIRP:
-            if self._chirp_cache is not None and \
-                    verify_packet(packet, self._keyring_fn() or {}):
-                self._chirp_cache.record(packet)
+        cache untouched, exactly as unverified v1 leaves the table.
+        Self echoes and unknown packet types are ignored without
+        incrementing drop counters."""
+        if packet.get("id") == self._self_id:
             return
-        self._table.record(packet, self._keyring_fn() or {})
+        if packet.get("t") == PACKET_TYPE_CHIRP:
+            if self._chirp_cache is None:
+                return
+            if verify_packet(packet, self._keyring_fn() or {}) and \
+                    self._chirp_cache.record(packet):
+                self._chirp_recv_ok += 1
+                self._chirp_last_recv_ok_mono = self._mono_fn()
+            else:
+                self._chirp_recv_drop += 1
+            return
+        if packet.get("t") != PACKET_TYPE_STATE:
+            return
+        if self._table.record(packet, self._keyring_fn() or {}):
+            self._recv_ok += 1
+            self._last_recv_ok_mono = self._mono_fn()
+        else:
+            self._recv_drop += 1
 
     def _send_once(self, sock: socket.socket) -> bool:
         keyring = self._keyring_fn() or {}
@@ -888,6 +927,8 @@ class GossipService:
                             self._record_datagram(packet)
                         except Exception:
                             pass  # a hostile packet meets silence
+                    else:
+                        self._parse_drop += 1
                 now = self._mono_fn()
                 if now >= next_send:
                     try:
