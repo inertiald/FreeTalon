@@ -11970,6 +11970,19 @@ def _unittest_module_stem_pair(bad_module: str, candidate: str) -> bool:
     does not pair.
     """
     bad_stem = bad_module.rsplit(".", 1)[-1]
+    if bad_stem in ("tests", "test"):
+        # H4-D3 (2026-12-31, draw-2 p2): the invented module ends
+        # in a bare package segment -- ``freetalon.vinylshelf.tests``
+        # names no test file at all; the distinguishing stem is
+        # the package segment BEFORE it (``vinylshelf``), which
+        # the grounded module's stem carries
+        # (``tests.test_vinylshelf``). Pair on that segment
+        # instead; a lone ``tests`` with no package segment
+        # before it pairs with nothing.
+        parts = bad_module.split(".")
+        if len(parts) < 2:
+            return False
+        bad_stem = parts[-2]
     cand_stem = candidate.rsplit(".", 1)[-1]
     if bad_stem == cand_stem:
         return True
@@ -12036,8 +12049,10 @@ def _complete_unittest_module_delta(
     flagged dicts in place only after every rewrite is computed,
     and returns one record per completed module, so the transform
     is recorded, never silent. Callers: the delta merge path and
-    the re-plan skeleton consultation in _call_llm_with_repair,
-    both under their existing flag discipline.
+    the whole-plan consultations in _call_llm_with_repair (the
+    re-plan skeleton since 2026-12-23, the initial planning call
+    since H4-D3, 2026-12-31), under their existing flag
+    discipline.
     """
     records = list(error_records or [])
     if not records:
@@ -19149,18 +19164,29 @@ def _call_llm_with_repair(
                 # it cannot repair propagates unchanged to the
                 # except path below. Gated on the ledger existing
                 # (localized recovery on), mirroring the delta
-                # consultation's flag discipline, and scoped to
-                # the re-planning layer (replan_skeleton): every
-                # diagnosed death was a re-plan call's whole-
-                # fragment re-emission, while the initial planner's
-                # sole-unittest_module candidates already have
-                # their route -- the ledger's delta caller (runs
-                # 104/105 completed through it) -- and keep it
-                # byte-identically.
+                # consultation's flag discipline. Originally
+                # scoped to the re-planning layer (replan_skeleton):
+                # every then-diagnosed death was a re-plan call's
+                # whole-fragment re-emission, while the initial
+                # planner's sole-unittest_module candidates were
+                # believed to have their route -- the ledger's
+                # delta caller (runs 104/105 completed through
+                # it). H4-D3 (2026-12-31, draw-2 diagnosis): that
+                # belief was wrong for a fresh heldout planning
+                # call -- task p2 died in BOTH draws in the
+                # initial call, which has no delta attempt, so
+                # the delta route never existed for it and the
+                # repair loop re-asked the model into the stuck
+                # detector. The consultation therefore also fires
+                # on the initial planning call (plan_skeleton,
+                # the skeleton call plan_task_intent makes), under
+                # the same flag discipline. Other phases keep
+                # their existing routes byte-identically (the
+                # generic plan phase delta route included).
                 _consult_records: list[dict[str, Any]] = []
-                if (
-                    recovery_ledger is not None
-                    and attempt_phase == "replan_skeleton"
+                if recovery_ledger is not None and attempt_phase in (
+                    "replan_skeleton",
+                    "plan_skeleton",
                 ):
                     _consult_codes = {
                         _record.code
