@@ -166,6 +166,14 @@ Rules:
   refusal counts; only substantive code changes do. Write your
   tests in your own new test file: edits to pre-existing test
   files that are not yours are refused.
+- Never add suppression markers to code you produce -- no linter,
+  type-checker, or coverage suppression: no # noqa, no
+  # type: ignore, no # pylint: disable, no pragma: no cover,
+  and no warnings.filterwarnings or filterwarnings( calls.
+  Fix the code instead of silencing a check. This ban applies
+  explicitly to http.server handler names, which must keep
+  their exact names without any suppression marker: do_GET,
+  do_POST, do_PUT, do_DELETE, do_PATCH, do_HEAD, and log_message.
 - Keep commands non-interactive and inside the worktree. No network,
   no package installs, no sudo.
 - Do not restate the specification back. Act.
