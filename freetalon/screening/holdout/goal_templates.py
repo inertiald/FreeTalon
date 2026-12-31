@@ -43,7 +43,9 @@ GOAL_TEMPLATE = (
 CHANGE_GOAL_TEMPLATE = (
     "Implement the change request in freetalon/{package}/CHANGE_REQUEST.md "
     "in the FreeTalon repo at {worktree}. The freetalon/{package}/ package "
-    "is a complete, working service (store.py and server.py) whose "
+    "is a complete, working service: "
+    "freetalon/{package}/store.py providing {store_class} and "
+    "freetalon/{package}/server.py providing make_server, whose "
     "baseline behavior is pinned by freetalon/{package}/CONTRACT.md. "
     "Apply the change request exactly as written. Where CHANGE_REQUEST.md "
     "and CONTRACT.md disagree, CHANGE_REQUEST.md wins for the behaviors "
@@ -77,7 +79,9 @@ GOAL_TEMPLATE_H3 = (
 CHANGE_GOAL_TEMPLATE_H3 = (
     "Implement the change request in freetalon/{package}/CHANGE_REQUEST.md "
     "in the FreeTalon repo at {worktree}. The freetalon/{package}/ package "
-    "is a complete, working service (store.py and server.py) whose "
+    "is a complete, working service: "
+    "freetalon/{package}/store.py providing {store_class} and "
+    "freetalon/{package}/server.py providing make_server, whose "
     "baseline behavior is pinned by freetalon/{package}/CONTRACT.md. "
     "Apply the change request exactly as written. Where CHANGE_REQUEST.md "
     "and CONTRACT.md disagree, CHANGE_REQUEST.md wins for the behaviors "

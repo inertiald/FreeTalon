@@ -1650,6 +1650,14 @@ def _compile_probes(
 
     probes: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
+    # H4-A: get-one probes (a route parameter named id) are
+    # deferred until after the POST success probes and seeded
+    # with a battery-created record's id (see the runner's
+    # seeded_id handling); pinning the success status for the
+    # placeholder id on a fresh, empty store is unsatisfiable
+    # for prefixed ids (ob-%06d). Aggregate param routes (the
+    # window shape) keep their fresh-store placeholder pin.
+    deferred_seeded: list[dict[str, Any]] = []
 
     def add(probe: dict[str, Any]) -> None:
         probe["id"] = f"P{len(probes) + 1}"
@@ -1682,18 +1690,36 @@ def _compile_probes(
     for route in routes:
         if route["method"] != "GET" or route["success"] is None:
             continue
-        add(
-            {
-                "clause": clause_for(route),
-                "kind": "route_success",
-                "method": "GET",
-                "path": concrete_path(route),
-                "body": None,
-                "expect_status": route["success"],
-                "template": resolve_template(route),
-                "expect_values": None,
-            }
-        )
+        _get_probe = {
+            "clause": clause_for(route),
+            "kind": "route_success",
+            "method": "GET",
+            "path": concrete_path(route),
+            "body": None,
+            "expect_status": route["success"],
+            "template": resolve_template(route),
+            "expect_values": None,
+        }
+        _param_names = [
+            n.strip().lower()
+            for n in re.findall(r"<([\w-]+)>", route["path"])
+        ]
+        if (
+            route["shape"] != "aggregate"
+            and any(
+                n == "id" or n.endswith("_id")
+                for n in _param_names
+            )
+        ):
+            _get_probe["seeded_id"] = True
+            _get_probe["seeded_path"] = route["path"]
+            _get_probe["seeded_fallback_status"] = (
+                route["errors"][0] if route["errors"]
+                else route["success"]
+            )
+            deferred_seeded.append(_get_probe)
+        else:
+            add(_get_probe)
         param = query_param(route)
         if param:
             value = "10" if param in _NUMERIC_PARAM_NAMES else "probe"
@@ -1812,6 +1838,11 @@ def _compile_probes(
                 "expect_values": values,
             }
         )
+
+    # 2b. H4-A seeded get-one probes: run after the POST success
+    # probes have created a record whose id the runner seeds in.
+    for _seeded_probe in deferred_seeded:
+        add(_seeded_probe)
 
     # 3. POST error probes: unparseable body, missing envelope,
     # invalid record -- the wire shapes self-written tests invent.
@@ -2209,6 +2240,7 @@ def _probe_coverage_gaps(
 _PROBE_RUNNER_SOURCE = '''\
 import http.client
 import importlib
+import re
 import inspect
 import json
 import sys
@@ -2464,8 +2496,29 @@ def main():
         }
         print(json.dumps(out))
         return
+    created_id = None
     for probe in cfg["probes"]:
         result = {"id": probe["id"], "outcome": "fail", "detail": ""}
+        path = probe["path"]
+        expect_status = probe["expect_status"]
+        template = probe["template"]
+        expect_values = probe["expect_values"]
+        if probe.get("seeded_id"):
+            if created_id is not None:
+                _seeded = probe.get("seeded_path") or path
+                path = "/".join(
+                    created_id
+                    if seg.startswith("<") and seg.endswith(">")
+                    else seg
+                    for seg in _seeded.split("/"))
+            else:
+                # No battery-created record to seed from: the
+                # placeholder id names nothing on a fresh store,
+                # so pin the not-found status instead of 200.
+                expect_status = probe.get(
+                    "seeded_fallback_status", expect_status)
+                template = None
+                expect_values = None
         try:
             body = None
             headers = {}
@@ -2476,7 +2529,7 @@ def main():
                     body = probe["body"]["data"].encode()
                 headers["Content-Type"] = "application/json"
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            conn.request(probe["method"], probe["path"], body=body, headers=headers)
+            conn.request(probe["method"], path, body=body, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
             conn.close()
@@ -2486,18 +2539,18 @@ def main():
             except ValueError:
                 parsed = None
             problems = []
-            if status != probe["expect_status"]:
+            if status != expect_status:
                 problems.append(
-                    f"status {status} != pinned {probe['expect_status']}"
+                    f"status {status} != pinned {expect_status}"
                 )
-            if probe["template"] is not None and parsed is not None:
-                problems.extend(_mismatches(probe["template"], parsed))
-            elif probe["template"] is not None and parsed is None:
+            if template is not None and parsed is not None:
+                problems.extend(_mismatches(template, parsed))
+            elif template is not None and parsed is None:
                 problems.append(
                     f"body is not JSON: {_short(raw.decode('utf-8', 'replace'))}"
                 )
             for key, expected in (
-                (probe["expect_values"] or {}) if status == probe["expect_status"] else {}
+                (expect_values or {}) if status == expect_status else {}
             ).items():
                 if key == "rejected_lines":
                     lines = []
@@ -2512,6 +2565,19 @@ def main():
                     problems.append(
                         f"body.{key}: {_short(got)} != pinned {_short(expected)}"
                     )
+            if created_id is None and isinstance(parsed, dict) \
+                    and status == probe["expect_status"]:
+                cand = parsed.get("id")
+                if isinstance(cand, bool) or not isinstance(cand, (str, int)):
+                    cand = None
+                    for _v in parsed.values():
+                        if isinstance(_v, dict) and isinstance(
+                                _v.get("id"), (str, int)) and not isinstance(
+                                _v.get("id"), bool):
+                            cand = _v["id"]
+                            break
+                if cand is not None:
+                    created_id = str(cand)
             if problems:
                 result["detail"] = "; ".join(problems)[:400]
             else:
@@ -3439,6 +3505,7 @@ class ToolLoopRunner:
         self._probe_last_passed: int = 0
         self._probe_last_failed: int = 0
         self._probe_construction: dict[str, Any] | None = None
+        self._probe_target_failure: dict[str, Any] | None = None
         # Round G state (G1/G3): auto-probe invocations with their
         # triggers and pass trajectory; per-trigger arming state;
         # store-probe stamps from the most recent auto-probe.
@@ -6056,6 +6123,7 @@ class ToolLoopRunner:
         worktree. Returns None when neither pins a construction
         -- probing then reports why instead of guessing.
         """
+        self._probe_target_failure = None
         pairs = re.findall(
             r"([\w./-]+\.py)\s+providing\s+(\w+)", self.goal
         )
@@ -6086,6 +6154,34 @@ class ToolLoopRunner:
                     store = found["store_class"]
         if server is None or store is None:
             return None
+        # H4-A defence in depth: a server factory and a store
+        # class from DIFFERENT packages are a split signature,
+        # never a construction -- the factory that accepts any
+        # store object would otherwise report ok:true while
+        # serving none of the task's routes.
+        _server_pkg = (
+            server[0].rsplit(".", 1)[0] if "." in server[0] else ""
+        )
+        _store_pkg = (
+            store[0].rsplit(".", 1)[0] if "." in store[0] else ""
+        )
+        if _server_pkg != _store_pkg:
+            self._probe_target_failure = {
+                "ok": False,
+                "failure": "split_signature",
+                "error": (
+                    "split signature: server factory "
+                    f"{server[1]} resolved to {server[0]} but "
+                    f"store class {store[1]} resolved to "
+                    f"{store[0]} -- different packages; "
+                    "refusing a cross-package construction"
+                ),
+                "server_module": server[0],
+                "factory": server[1],
+                "store_module": store[0],
+                "store_class": store[1],
+            }
+            return None
         for dotted, _symbol in (server, store):
             module_path = self.worktree / (
                 dotted.replace(".", "/") + ".py"
@@ -6106,13 +6202,31 @@ class ToolLoopRunner:
         self, wanted: dict[str, str]
     ) -> dict[str, tuple[str, str]]:
         """AST-scan worktree modules for the wanted top-level
-        function/class names; first definition wins."""
-        found: dict[str, tuple[str, str]] = {}
+        function/class names. All definitions are collected;
+        selection prefers a factory in the same package as the
+        resolved store class over the global first match (H4-A:
+        a generic name like make_server is defined by several
+        packages, and sorted order put freetalon.installpath
+        first, splitting the construction)."""
+        candidates: dict[str, list[tuple[str, str]]] = {}
         names = {symbol: key for key, symbol in wanted.items()}
         scanned = 0
         for path in sorted(self.worktree.rglob("*.py")):
-            if scanned >= 600 or len(found) == len(wanted):
+            if scanned >= 600:
                 break
+            if len(candidates) == len(wanted):
+                # Keep scanning only while a same-package factory
+                # could still displace the first factory match.
+                _store_cands = candidates.get("store_class") or []
+                _factory_cands = candidates.get("factory") or []
+                if not _store_cands or not _factory_cands:
+                    break
+                _store_pkg = _store_cands[0][0].rsplit(".", 1)[0]
+                if any(
+                    c[0].rsplit(".", 1)[0] == _store_pkg
+                    for c in _factory_cands
+                ):
+                    break
             rel = path.relative_to(self.worktree)
             if any(
                 part in (".git", ".venv", "__pycache__")
@@ -6130,8 +6244,26 @@ class ToolLoopRunner:
             for node in tree.body:
                 if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
                     key = names.get(node.name)
-                    if key and key not in found:
-                        found[key] = (dotted, node.name)
+                    if key:
+                        entry = (dotted, node.name)
+                        bucket = candidates.setdefault(key, [])
+                        if entry not in bucket:
+                            bucket.append(entry)
+        found: dict[str, tuple[str, str]] = {}
+        store_pkg = None
+        if candidates.get("store_class"):
+            found["store_class"] = candidates["store_class"][0]
+            store_pkg = found["store_class"][0].rsplit(".", 1)[0]
+        for key, bucket in candidates.items():
+            if key in found:
+                continue
+            chosen = bucket[0]
+            if key == "factory" and store_pkg is not None:
+                for cand in bucket:
+                    if cand[0].rsplit(".", 1)[0] == store_pkg:
+                        chosen = cand
+                        break
+            found[key] = chosen
         return found
 
     def _tool_probe(self, args: dict[str, Any]) -> str:
@@ -6200,12 +6332,15 @@ class ToolLoopRunner:
             self._probe_last_outcomes = []
             self._probe_last_passed = 0
             self._probe_last_failed = 0
-            self._probe_construction = {
-                "ok": False,
-                "error": "the machinery could not locate the "
-                "server construction the specification pins "
-                "(store class + server factory)",
-            }
+            self._probe_construction = (
+                self._probe_target_failure
+                or {
+                    "ok": False,
+                    "error": "the machinery could not locate the "
+                    "server construction the specification pins "
+                    "(store class + server factory)",
+                }
+            )
             starvation_note = self._append_probe_history(
                 {
                     "turn": self.turn,
@@ -6230,6 +6365,12 @@ class ToolLoopRunner:
                 "the server construction the specification pins "
                 "(a store class and a server factory), so none "
                 "were executed."
+                + (
+                    f"\nNamed failure: "
+                    f"{self._probe_construction.get('error')}"
+                    if self._probe_target_failure
+                    else ""
+                )
                 + ("\n" + starvation_note if starvation_note else "")
             )
         tmp = Path(tempfile.mkdtemp(prefix="toolloop-probes-"))
