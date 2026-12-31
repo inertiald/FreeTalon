@@ -296,9 +296,15 @@ console). See section 6.
   chars) and the explanation goes in the body. Never commit
   local-only artefacts: *.bak, *.db, .env, Modelfile, models/,
   generated/, .venv, logs. (See .gitignore.)
-- Wall: freetalon/api.py's qualified-def inventory is hard-pinned at
-  exactly 12. Any change touching it must prove the count is
-  unchanged.
+- Wall (updated 2026-12-30, T-001): the former 12-def pin on
+  freetalon/api.py was deliberately lifted (option b) so do_GET /
+  do_POST could be decomposed into named route handlers. The
+  replacement guardrail is the route-table inventory check
+  (API_ROUTES + repo_index route coverage in tests/test_api.py),
+  while planner overwrite-guard tests derive the live definition count
+  dynamically. Note: the exam harness's separate no-touch rule on
+  freetalon/api.py during exam runs (diffaudit.py / goal_templates.py)
+  remains unchanged.
 
 ## 6. Fleet track
 
