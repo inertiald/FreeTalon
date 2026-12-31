@@ -5489,6 +5489,13 @@ def mode_screen(ui):
 
 def curses_main(win):
     import curses
+    # ncurses installs its own SIGTERM handler at initscr -- one that
+    # cleans up and exits 1, so a systemd stop looked like a failure
+    # (9c00, 2026-12-30 22:27:27Z: status=1/FAILURE on Stopping).
+    # curses.wrapper has already run initscr by the time this body
+    # executes, so re-install the clean-exit handler here, where it
+    # survives for the whole curses session (screensaver included).
+    install_sigterm_handler()
     try:
         curses.curs_set(0)
     except Exception:
@@ -5613,6 +5620,29 @@ def plain_main():
             input("Press Enter to go back.")
 
 
+def handle_sigterm(signum, frame):
+    """Turn SIGTERM (systemd stop / restart) into a clean exit 0.
+
+    Raises SystemExit(0) rather than returning a flag: the console's
+    main loops block in curses getkey / plain input() with no natural
+    place to poll a flag, and SystemExit is a BaseException, so the
+    ``except Exception: plain_main()`` fallback in main() cannot
+    swallow it and resurrect the console during shutdown. Inside
+    curses, curses.wrapper's finally still restores the terminal
+    before the SystemExit propagates."""
+    raise SystemExit(0)
+
+
+def install_sigterm_handler():
+    """Install handle_sigterm for SIGTERM; return the previous handler.
+
+    Called twice on the curses path by design: once in main() before
+    the UI starts (covers the plain fallback and the pre-curses
+    window) and once at the top of curses_main(), because ncurses
+    overwrites the SIGTERM handler when initscr runs."""
+    return signal.signal(signal.SIGTERM, handle_sigterm)
+
+
 def main():
     parser = argparse.ArgumentParser(description="FreeTalon Node Console")
     parser.add_argument("--ensure-state", action="store_true",
@@ -5636,6 +5666,9 @@ def main():
     if args.check_updates:
         print(run_update_cycle())
         return
+    # A systemd stop sends SIGTERM: exit 0, not the default death by
+    # signal and not ncurses' exit 1 (see handle_sigterm).
+    install_sigterm_handler()
     ensure_state()
     # If the last process swapped in an update and restarted into this
     # one, confirm it before anything else (DESIGN.md §13).
@@ -5660,6 +5693,7 @@ def main():
     except KeyboardInterrupt:
         return
     except Exception:
+        install_sigterm_handler()
         try:
             plain_main()
         except KeyboardInterrupt:
