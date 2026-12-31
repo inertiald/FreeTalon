@@ -30,6 +30,7 @@ from .contract_clauses import (
     clause_coverage_errors,
     clause_delta_errors,
     clauses_for_specs,
+    frozen_clause_preflight_warnings,
     clauses_from_metadata,
     delta_clause_coverage,
     landed_clause_ids,
@@ -10481,8 +10482,18 @@ def _collect_plan_error_records(
                 verify_only_ids=clause_verify_only,
                 clause_facts=clause_facts,
             )
-        else:
+        elif clauses:
             clause_errors = clause_coverage_errors(nodes, clauses)
+        else:
+            # H4-B (2026-12-31): an EMPTY supplied clause list counts
+            # as unsupplied. A heading-less goal-named spec extracts
+            # to [] (one clause per '## ' section); judging declared
+            # IDs against () rejected every declaration the model
+            # could make -- h4-p1 planning FAILED on clause_coverage
+            # x3 with no passing shape offered. The other delta-mode
+            # validators above still run; only the coverage rule,
+            # which has no list to judge against, is skipped.
+            clause_errors = []
         if localized_recovery_enabled():
             # Attribution fix (2026-12-18): flag on, per-node
             # clause records are attributed to the node their
@@ -24418,6 +24429,22 @@ def _plan_task_intent(
     # plan's metadata carries the list itself (system-owned, below)
     # for the loop's probes, briefs, and verdict gate.
     clauses = clauses_for_specs(specs)
+    if specs and not clauses:
+        # H4-B freeze-gate warning (2026-12-31): the goal-named
+        # spec(s) extract to a zero-length frozen list -- see
+        # frozen_clause_preflight_warnings in contract_clauses.
+        # Planning continues clause-less (the empty list counts as
+        # unsupplied at parse time, below); the warning names the
+        # authoring mismatch instead of trapping the draw.
+        for _warning in frozen_clause_preflight_warnings(specs):
+            print(f"WARNING: {_warning}")
+    # Parse-time clause argument: an empty list counts as
+    # unsupplied (H4-B), so None -- parse_planner_response's own
+    # unsupplied value, which it converts to the sentinel for the
+    # collector -- rides instead of []. (The raw sentinel object
+    # itself is NOT safe here: _call_llm_with_repair and the fill
+    # helpers iterate a truthy clauses argument.)
+    parse_clauses = clauses if clauses else None
     clauses_section = ""
     if clauses:
         clauses_section = f"\n\n{format_clauses_block(clauses)}"
@@ -24488,7 +24515,7 @@ def _plan_task_intent(
         goal_text=intent.goal,
         workspace=workspace,
         repo_root=repo_root,
-        clauses=clauses,
+        clauses=parse_clauses,
         formatter=formatter_settings_from_env(),
         skeleton=True,
         attempt_phase="plan_skeleton",
@@ -24522,7 +24549,7 @@ def _plan_task_intent(
             goal_text=intent.goal,
             workspace=workspace,
             repo_root=repo_root,
-            clauses=clauses,
+            clauses=parse_clauses,
             # The skeleton parse's own relocation records: the
             # relocated nodes this parse re-judges regain their
             # system stamp from them (see

@@ -183,6 +183,64 @@ def clauses_for_specs(specs: list["SpecDocument"]) -> list[dict[str, Any]]:
     return clauses
 
 
+class FrozenClausePreflightError(ValueError):
+    """A planner-family freeze/preflight found a zero-length frozen list."""
+
+
+def frozen_clause_preflight_warnings(
+    specs: list["SpecDocument"], *, planner_family: bool = True
+) -> list[str]:
+    """Freeze-gate check (H4-B, 2026-12-31): run the real extractor
+    (``clauses_for_specs`` -> ``extract_clauses``) over the goal-named
+    specs a planner-family task will be judged against, and warn on
+    a zero-length frozen list.
+
+    A heading-less spec (h4-p1: a numbered list, no ``## `` headings)
+    extracts to ``[]``; before H4-B the planner treated that empty
+    list as supplied and rejected every clause ID the model declared
+    against it -- an unwinnable planning trap, diagnosed in
+    stewbert/tracking/h4-followup-b-empty-clause-list-diagnosis-2026-12-31.md.
+    The product guard now treats ``[]`` as unsupplied, so this check
+    is a warning for authoring/freeze time, not a planning gate: it
+    names the mismatch while there is still time to re-author the
+    spec with ``## `` headings. Non-planner families and tasks with
+    no goal-named specs have no frozen list to check and warn never.
+    """
+    if not planner_family or not specs:
+        return []
+    if clauses_for_specs(specs):
+        return []
+    named = ", ".join(spec.path for spec in specs)
+    return [
+        "frozen clause preflight: goal-named spec(s) "
+        f"{named} extract to 0 contract clauses (no '## ' section "
+        "headings) for a planner-family task; the plan will run "
+        "without clause coverage -- re-author the spec with '## ' "
+        "headings per obligation if clause coverage is intended"
+    ]
+
+
+def require_nonempty_frozen_clauses(
+    specs: list["SpecDocument"],
+    *,
+    planner_family: bool = True,
+    task_label: str = "",
+) -> list[dict[str, Any]]:
+    """The refusing form of the freeze-gate check: return the frozen
+    list, or raise FrozenClausePreflightError on a zero-length list
+    for a planner-family task. Cohort freeze tooling that requires
+    clause coverage calls this; a zero-length list there is an
+    authoring defect, not a task the cohort should spend draws on.
+    """
+    warnings = frozen_clause_preflight_warnings(
+        specs, planner_family=planner_family
+    )
+    if warnings:
+        label = f"{task_label}: " if task_label else ""
+        raise FrozenClausePreflightError(label + warnings[0])
+    return clauses_for_specs(specs)
+
+
 def clauses_from_metadata(metadata: dict[str, Any] | None) -> list[dict[str, Any]]:
     """The frozen clause list a plan's metadata carries, or [].
 
