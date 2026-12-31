@@ -8117,23 +8117,60 @@ class ToolLoopRunner:
                     self._probe_core_failed - (wm_failed - 1))
         return self._probe_core_passed, self._probe_core_failed
 
+    @staticmethod
+    def _arming_threshold(
+        wire_passed: int, wire_failed: int,
+        store_passed: int, store_failed: int,
+    ) -> bool:
+        """H4-D1: the submit-point arming bar, RELATIVE to the
+        generated probe set. At least one wire probe generated;
+        the wire leg passes when every generated wire probe
+        passes, or -- at large-battery scale (wire_total >= 23,
+        the old floor) -- when it is within one of its own
+        total, exactly the old large-battery rule. The store
+        leg is satisfied when either no store probes were
+        generated at all, or every generated store probe
+        passes. The old absolute 23-wire / 16-store floors made
+        the bar unreachable for small generated sets (H4: 3-5
+        wire, 0 store). NOTE on the within-one tolerance: the
+        diagnosis (h4-draw2-diagnosis-2026-12-31.md, Slice 1)
+        states both the within-one formula AND the negative
+        control that wire 4/5 (the t2 shape, one real failure)
+        must NOT arm -- at 4/5 the bare formula arms, so the
+        two statements only reconcile with the tolerance scoped
+        to large batteries: a small set with a failing probe is
+        not a passing state, a large battery within one is.
+        Single shared helper: _probe_state_at_threshold, the
+        submit-point check in _post_probe_hook, and (through
+        _probe_state_at_threshold) _check_verdict_divergence
+        all read this one definition."""
+        wire_total = wire_passed + wire_failed
+        store_total = store_passed + store_failed
+        wire_ok = wire_total > 0 and (
+            wire_passed == wire_total
+            or (wire_total >= 23
+                and wire_passed >= wire_total - 1))
+        return (
+            wire_ok
+            and (store_total == 0
+                 or (store_passed == store_total
+                     and store_failed == 0))
+        )
+
     def _probe_state_at_threshold(self) -> bool:
         """The G6a passing state, Round N (N1): wire within one
         of the RECONCILED CORE battery (unreconciled kinds are
         excluded from the total; run 120's scorer-21/22 state --
         core 26/27 + store 16/16 -- arms under this bar, where
         the full-29 bar rejected it on two unreconciled pins)
-        AND store 16/16."""
+        AND the store leg satisfied. H4-D1: the bar itself is
+        relative to the generated probe set -- see
+        _arming_threshold."""
         wire_passed, wire_failed = self._core_wire_counts()
-        wire_total = wire_passed + wire_failed
-        store_total = (
-            self._store_probe_last_passed + self._store_probe_last_failed)
-        return (
-            wire_total >= 23
-            and wire_passed >= wire_total - 1
-            and store_total >= 16 and self._store_probe_last_passed >= 16
-            and self._store_probe_last_failed == 0
-        )
+        return self._arming_threshold(
+            wire_passed, wire_failed,
+            self._store_probe_last_passed,
+            self._store_probe_last_failed)
 
     def _execute_machinery_second_completion(self) -> str | None:
         """Round N+5 (N+5.2): the machinery executes the
@@ -8221,11 +8258,8 @@ class ToolLoopRunner:
         store_failed = self._store_probe_last_failed
         wire_total = wire_passed + wire_failed
         store_total = store_passed + store_failed
-        at_threshold = (
-            wire_total >= 23 and wire_passed >= wire_total - 1
-            and store_total >= 16 and store_passed >= 16
-            and store_failed == 0
-        )
+        at_threshold = self._arming_threshold(
+            wire_passed, wire_failed, store_passed, store_failed)
         self._trace(
             "submit_point_check",
             source=source,

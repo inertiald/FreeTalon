@@ -2283,7 +2283,14 @@ class ToolLoopRoundFTest(unittest.TestCase):
         result = runner.run()
         s = result.summary
         self.assertEqual(result.model_terminal, "submit")
-        self.assertEqual(s["probe_invocations"], 1)
+        # H4-D1: this fixture's generated set (17 wire, 0 store,
+        # all passing) now reaches the relative arming bar, so
+        # the machinery schedules and executes its own second
+        # completion (one extra auto-probe) and submits itself --
+        # pre-D1 the absolute 23/16 bar left probe_invocations
+        # at 1 and the model submitted on its own turns.
+        self.assertEqual(s["probe_invocations"], 2)
+        self.assertEqual(s["machinery_submit_count"], 1)
         self.assertGreaterEqual(s["probe_generated_count"], 10)
         self.assertEqual(s["probe_last_failed"], 0)
         self.assertEqual(
@@ -2297,7 +2304,9 @@ class ToolLoopRoundFTest(unittest.TestCase):
                  Path(self._tmp.name + "-trace", "trace.jsonl")
                  .read_text().splitlines()]
         events = [e["event"] for e in trace]
-        self.assertEqual(events.count("probe_run"), 1)
+        # H4-D1: model probe run + machinery second-completion
+        # auto-probe run.
+        self.assertEqual(events.count("probe_run"), 2)
 
     # -- execution: the invented-envelope disease is caught -----
 
@@ -5789,6 +5798,52 @@ class ToolLoopRoundNplus4Test(unittest.TestCase):
         runner = self._arming_runner(outcomes, 25, 2)
         self.assertEqual(runner._core_wire_counts(), (25, 1))
         self.assertTrue(runner._probe_state_at_threshold())
+
+    # -- H4-D1: relative submit-point arming bar ----------------
+
+    def _threshold_runner(self, wire_passed, wire_failed,
+                          store_passed, store_failed):
+        runner = self._runner([])
+        runner._probe_last_outcomes = []
+        runner._probe_last_passed = wire_passed
+        runner._probe_last_failed = wire_failed
+        runner._store_probe_last_passed = store_passed
+        runner._store_probe_last_failed = store_failed
+        return runner
+
+    def test_h4d1_wire3_store0_arms(self):
+        # r3 shape from H4 draw 2: wire 3/3, no store probes
+        # generated. The absolute 23/16 bar returned False.
+        runner = self._threshold_runner(3, 0, 0, 0)
+        self.assertTrue(runner._probe_state_at_threshold())
+
+    def test_h4d1_wire4_of5_does_not_arm(self):
+        # t2 negative control: wire 4/5 must NOT arm.
+        runner = self._threshold_runner(4, 1, 0, 0)
+        self.assertFalse(runner._probe_state_at_threshold())
+
+    def test_h4d1_large_set_still_arms(self):
+        runner = self._threshold_runner(23, 0, 16, 0)
+        self.assertTrue(runner._probe_state_at_threshold())
+        runner = self._threshold_runner(22, 1, 16, 0)
+        self.assertTrue(runner._probe_state_at_threshold())
+
+    def test_h4d1_failing_store_blocks_arming(self):
+        runner = self._threshold_runner(23, 0, 15, 1)
+        self.assertFalse(runner._probe_state_at_threshold())
+        runner = self._threshold_runner(3, 0, 2, 1)
+        self.assertFalse(runner._probe_state_at_threshold())
+
+    def test_h4d1_zero_wire_does_not_arm(self):
+        runner = self._threshold_runner(0, 0, 0, 0)
+        self.assertFalse(runner._probe_state_at_threshold())
+
+    def test_h4d1_submit_point_hook_arms_small_set(self):
+        runner = self._runner([])
+        runner._tests_since_write = 1
+        note = runner._maybe_arm_submit_point(3, 0, 0, 0)
+        self.assertIsNotNone(note)
+        self.assertEqual(len(runner.submit_point_events), 1)
 
     def test_nplus43_second_failing_test_still_blocks(self):
         outcomes = (
