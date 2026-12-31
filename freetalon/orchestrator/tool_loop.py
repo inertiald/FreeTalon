@@ -7639,7 +7639,8 @@ class ToolLoopRunner:
             + "]")
         return "budget", detail
 
-    def _note_stagnation(self, core_total: int, at_threshold: bool) -> bool:
+    def _note_stagnation(self, core_total: int, at_threshold: bool,
+                         generated_total: int | None = None) -> bool:
         """Round N+1 (N+1.6): stagnation termination. The core
         count (reconciled wire passed + store passed) flat
         across 3 consecutive probe points at DISTINCT turns and
@@ -7648,13 +7649,27 @@ class ToolLoopRunner:
         burned 60 turns). The machinery terminates the run and
         banks the partial state; it does not wait for budget
         exhaustion. Points at the same turn (joint re-probes,
-        mechanics stamps) are one point."""
+        mechanics stamps) are one point.
+
+        H4-D2 (diagnosis h4-draw2-diagnosis-2026-12-31.md
+        Slice 2): a point whose core count EQUALS the generated
+        probe set's total (generated_total > 0 and every
+        generated core probe passing) is completion-shaped, not
+        stuck -- flat-at-maximum is the steady state of a
+        finished task, so such a point is exempt from
+        termination exactly as an at-threshold point is. Flat
+        BELOW the maximum still terminates as before. Callers
+        that do not pass generated_total keep the pre-H4-D2
+        behaviour unchanged."""
         if self._core_count_history and (
                 self._core_count_history[-1]["turn"] == self.turn):
             return self._stagnation_terminated
         self._core_count_history.append(
             {"turn": self.turn, "core_total": core_total})
-        if at_threshold or len(self._core_count_history) < 3:
+        at_maximum = (
+            generated_total is not None and generated_total > 0
+            and core_total == generated_total)
+        if at_threshold or at_maximum or len(self._core_count_history) < 3:
             return self._stagnation_terminated
         last3 = [e["core_total"] for e in self._core_count_history[-3:]]
         if len(set(last3)) == 1 and not self._stagnation_terminated:
@@ -8275,7 +8290,9 @@ class ToolLoopRunner:
         )
         # Round N+1 (N+1.6): stagnation accounting on every
         # probe completion (distinct-turn points only).
-        self._note_stagnation(wire_passed + store_passed, at_threshold)
+        self._note_stagnation(
+            wire_passed + store_passed, at_threshold,
+            generated_total=wire_total + store_total)
         if not at_threshold:
             self._submit_point_consecutive = 0
             self._submit_point_armed = False

@@ -4905,6 +4905,55 @@ class ToolLoopRoundNPlus1Test(unittest.TestCase):
             self.assertFalse(runner._note_stagnation(total, False))
         self.assertIsNone(runner._stagnation_terminal())
 
+    # -- H4-D2: stagnation exemption at flat-at-maximum -----------
+    # Diagnosis h4-draw2-diagnosis-2026-12-31.md Slice 2: for a
+    # finished small task, flat-at-maximum (core_total == the
+    # generated probe set's total, every generated core probe
+    # passing) is the steady state, not stuck. The terminator
+    # must exempt it exactly as it exempts at_threshold; flat
+    # BELOW the maximum still terminates.
+
+    def test_h4d2_flat_at_maximum_all_green_does_not_terminate(self):
+        runner = self._runner([])
+        for turn in (5, 9, 14):
+            runner.turn = turn
+            fired = runner._note_stagnation(5, False, generated_total=5)
+            self.assertFalse(fired)
+        self.assertIsNone(runner._stagnation_terminal())
+        self.assertEqual(runner.stagnation_events, [])
+
+    def test_h4d2_flat_below_maximum_still_terminates(self):
+        runner = self._runner([])
+        for turn in (5, 9, 14):
+            runner.turn = turn
+            fired = runner._note_stagnation(4, False, generated_total=5)
+        self.assertTrue(fired)
+        terminal = runner._stagnation_terminal()
+        self.assertIsNotNone(terminal)
+        self.assertEqual(terminal[0], "budget")
+        self.assertIn("flat at 4", terminal[1])
+
+    def test_h4d2_flat_at_zero_with_no_generated_probes_still_terminates(self):
+        # An empty generated set (0 == 0) is not "all probes
+        # passing": there is nothing to be finished with, so the
+        # exemption must not apply.
+        runner = self._runner([])
+        for turn in (5, 9, 14):
+            runner.turn = turn
+            fired = runner._note_stagnation(0, False, generated_total=0)
+        self.assertTrue(fired)
+
+    def test_h4d2_exemption_not_sticky_after_drop_below_maximum(self):
+        runner = self._runner([])
+        for turn in (5, 9, 14):
+            runner.turn = turn
+            self.assertFalse(
+                runner._note_stagnation(5, False, generated_total=5))
+        for turn in (18, 22, 26):
+            runner.turn = turn
+            fired = runner._note_stagnation(4, False, generated_total=5)
+        self.assertTrue(fired)
+
 
 
 class ToolLoopRoundNPlus2Test(unittest.TestCase):
