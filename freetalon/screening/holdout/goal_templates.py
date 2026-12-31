@@ -13,6 +13,12 @@ tests are never a criterion and never the plan's executing verifier.
 Selecting H3 requires an explicit H3 cohort / variant marker — the
 seen A/B/C protocols and the H2 templates are unchanged by default.
 
+Cohort H4 (design 2026-12-30 section 9, prerequisite slice) selects
+the same H3 variants via an explicit H4 cohort / variant marker:
+GOAL_TEMPLATE_H4 / CHANGE_GOAL_TEMPLATE_H4 are aliases of the H3
+variants, not new strings, so the two cohorts share S1 wording
+exactly and cannot drift apart.
+
 The heldout driver (tools/heldout/exam_holdout.py) mirrors these
 strings; keep the two copies in sync.
 """
@@ -87,11 +93,17 @@ CHANGE_GOAL_TEMPLATE_H3 = (
 )
 
 
+# H4 aliases: the H3 variants under the H4 cohort marker (design
+# 2026-12-30 section 2.3 S1 / section 9 slice 1).
+GOAL_TEMPLATE_H4 = GOAL_TEMPLATE_H3
+CHANGE_GOAL_TEMPLATE_H4 = CHANGE_GOAL_TEMPLATE_H3
+
+
 def goal_template_for(cohort=None, is_change=False, template_variant=None):
-    """Select a goal template; H3 only on an explicit H3 marker."""
+    """Select a goal template; H3/H4 only on an explicit marker."""
     is_h3 = (
-        str(cohort or "").upper() == "H3"
-        or str(template_variant or "").lower() == "h3"
+        str(cohort or "").upper() in ("H3", "H4")
+        or str(template_variant or "").lower() in ("h3", "h4")
     )
     if is_change:
         return CHANGE_GOAL_TEMPLATE_H3 if is_h3 else CHANGE_GOAL_TEMPLATE
@@ -109,8 +121,10 @@ def render_goal(cohort=None, is_change=False, template_variant=None, **fmt):
 __all__ = [
     "CHANGE_GOAL_TEMPLATE",
     "CHANGE_GOAL_TEMPLATE_H3",
+    "CHANGE_GOAL_TEMPLATE_H4",
     "GOAL_TEMPLATE",
     "GOAL_TEMPLATE_H3",
+    "GOAL_TEMPLATE_H4",
     "goal_template_for",
     "render_goal",
 ]

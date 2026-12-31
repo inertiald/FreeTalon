@@ -23,8 +23,10 @@ from .diffaudit import (
 from .goal_templates import (
     CHANGE_GOAL_TEMPLATE,
     CHANGE_GOAL_TEMPLATE_H3,
+    CHANGE_GOAL_TEMPLATE_H4,
     GOAL_TEMPLATE,
     GOAL_TEMPLATE_H3,
+    GOAL_TEMPLATE_H4,
     goal_template_for,
     render_goal,
 )
@@ -48,9 +50,11 @@ __all__ = [
     "AuditResult",
     "CHANGE_GOAL_TEMPLATE",
     "CHANGE_GOAL_TEMPLATE_H3",
+    "CHANGE_GOAL_TEMPLATE_H4",
     "Computed",
     "GOAL_TEMPLATE",
     "GOAL_TEMPLATE_H3",
+    "GOAL_TEMPLATE_H4",
     "SUPPRESSION_ONLY_FAILURE_CLASS",
     "Field",
     "LatencyClause",

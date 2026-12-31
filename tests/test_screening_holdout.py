@@ -250,5 +250,53 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(dist["none"], 1)
 
 
+class GoalTemplateH4Tests(unittest.TestCase):
+    """H4 cohort marker (design 2026-12-30 section 9 slice 1).
+
+    Cohort H4 / variant h4 must select the H3 (S1) template variants:
+    no candidate-test requirement. Legacy and H3 selection unchanged.
+    """
+
+    def test_h4_cohort_selects_h3_variants(self):
+        from freetalon.screening.holdout.goal_templates import (
+            CHANGE_GOAL_TEMPLATE_H3, GOAL_TEMPLATE_H3, goal_template_for)
+        self.assertIs(goal_template_for(cohort="H4"), GOAL_TEMPLATE_H3)
+        self.assertIs(goal_template_for(cohort="H4", is_change=True),
+                      CHANGE_GOAL_TEMPLATE_H3)
+        self.assertIs(goal_template_for(cohort="h4"), GOAL_TEMPLATE_H3)
+
+    def test_h4_variant_selects_h3_variants(self):
+        from freetalon.screening.holdout.goal_templates import (
+            GOAL_TEMPLATE_H3, goal_template_for)
+        self.assertIs(goal_template_for(template_variant="h4"),
+                      GOAL_TEMPLATE_H3)
+
+    def test_h4_templates_carry_no_candidate_test_requirement(self):
+        from freetalon.screening.holdout.goal_templates import (
+            goal_template_for)
+        for is_change in (False, True):
+            text = goal_template_for(cohort="H4", is_change=is_change)
+            self.assertNotIn("Include tests", text)
+
+    def test_h4_aliases_are_the_h3_variants(self):
+        from freetalon.screening.holdout.goal_templates import (
+            CHANGE_GOAL_TEMPLATE_H3, CHANGE_GOAL_TEMPLATE_H4,
+            GOAL_TEMPLATE_H3, GOAL_TEMPLATE_H4)
+        self.assertIs(GOAL_TEMPLATE_H4, GOAL_TEMPLATE_H3)
+        self.assertIs(CHANGE_GOAL_TEMPLATE_H4, CHANGE_GOAL_TEMPLATE_H3)
+
+    def test_legacy_and_h3_selection_unchanged(self):
+        from freetalon.screening.holdout.goal_templates import (
+            CHANGE_GOAL_TEMPLATE, CHANGE_GOAL_TEMPLATE_H3,
+            GOAL_TEMPLATE, GOAL_TEMPLATE_H3, goal_template_for)
+        self.assertIs(goal_template_for(), GOAL_TEMPLATE)
+        self.assertIs(goal_template_for(is_change=True),
+                      CHANGE_GOAL_TEMPLATE)
+        self.assertIs(goal_template_for(cohort="H3"), GOAL_TEMPLATE_H3)
+        self.assertIs(goal_template_for(cohort="H3", is_change=True),
+                      CHANGE_GOAL_TEMPLATE_H3)
+        self.assertIn("Include tests", goal_template_for())
+
+
 if __name__ == "__main__":
     unittest.main()
