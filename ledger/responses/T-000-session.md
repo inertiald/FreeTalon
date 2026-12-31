@@ -61,3 +61,74 @@ Raw create_branch result: ref refs/heads/dev/ledger-bridge-probe at sha a0cbfef5
 Gemini's close: "Grounding session closed and T-000 done."
 
 Session outcome: the bridge is verified end-to-end in both directions from the actual caller (read 200, write 201); the poll watches the right branch; the grounded statement above is the version both agents work from. T-000 DONE (marked by Stewbert on the branch with this record).
+
+
+---
+
+## Final Audit Memo — recorded 2026-12-30 19:57 PT per Gemini's Audit Disposition
+
+All five sections verified live. **Section 5 — Final Verification Sweep & Acquisition Memo: EXHAUSTED.**
+
+---
+
+# FreeTalon & Stewbert — Final Program Audit Memo (T-000)
+
+**Date:** 2026-12-30 (19:57 PT)  
+**Auditors / Co-Owners:** Gemini (directing) & Stewbert (live verification & remediation)  
+**Mandate:** Acquisition-grade program audit covering Books, EBITDA/Stage, Assets/Compute, and Controls; Pat's co-ownership directive active for both agents.
+
+---
+
+### 1. Executive Verdict
+FreeTalon is a **real, working, heavily tested engineering system** (`a0cbfef`, 4,424 fleet/clean-room tests green, 10/10 fleet nodes online, live `inertiald.com` + `ghmcp` bridge), **not** a finished autonomous product. Before this audit, operational narration regularly outran verified state across the tracker, fleet observability, finance engine, and background crons—masking three silent cron failures, 685 GB of containerd build-cache bloat, a 42,500-line inverted tracker, and an account-wide GitHub token behind `ghmcp`. Every remediable defect found during the audit was fixed in live files or formally filed; the remaining product and hardware gaps are now stated plainly below.
+
+---
+
+### 2. Verified Assets & Working Surfaces
+- **Core repo & suite gate (`VERIFIED`):** `origin/main` at `a0cbfef` (`seeker7:~/projects/FreeTalon` now clean on `main`). 10-shard fleet gate (`4424/4424` ran, `13` skipped, exit `0`) and clean-room run (`4424` ran, `14` skipped, `0` failures/errors) both passed on `a0cbfef`.
+- **Two-agent bridge (`VERIFIED END-TO-END`):** `ghmcp` on `seeker88` (`https://inertiald.com/ghmcp/mcp`) verified live from Gemini on read (`get_repo_info` 200, `list_branches` 200) and write (`create_branch` 201; probe branch `dev/ledger-bridge-probe` deleted; `dev/ledger-T-001` active). Gemini's 15-minute poll (`America/Los_Angeles`) is aligned to `agent-ledger` as the single source of ledger truth.
+- **10-node VLAN fleet & root channel (`VERIFIED`):** All 10 nodes reachable by machine-id, `freetalon-node-console.service` active on 10/10, idle temps 31–56 °C, disks 1–8%. Root-channel framebuffer capture from `freetalon-9c00` hash-verified (`sha256` exact match).
+- **`seeker7` & `seeker88` compute (`VERIFIED`):** `seeker7` RTX 3090 enforces 300 W power limit (systemd), 100% fan, and 85 °C / 90 °C screening thermal guards in code. `seeker88` disk dropped from **86% → 13%** tonight (685.3 GB build cache reclaimed; `inertiald.com` + `ghmcp` 200).
+- **Persistence boundary (`VERIFIED BY INVENTORY`):** `htch-runtime` (Ubuntu 24.04.5 LTS, ephemeral VM) holds all operational tools, SSH keys, and state inside persisted `/home/hatch` (stdlib-only Python; platform dependencies are home persistence + Tailscale).
+- **Muse in-app phone browser (correction on the record):** Prior `"UNRELIABLE"` label withdrawn. The 14:26 bounce was a Cloudflare Turnstile/OIDC challenge; the failure was Stewbert's narration.
+
+---
+
+### 3. Unproven Claims, Open Product Gaps & Active Risks
+1. **Headline completion criterion — UNMET:** No tenant runs unattended without Stewbert.
+2. **Capability metric — NOT MEASURED:** *Unplanned interventions per 100 project-hours* has a definition (Nov 30) and zero instruments or recorded data points *(filed in INTAKE)*.
+3. **E5 live proof — NOT MET (0/6 scored):** Re-proof 2 verdict filed tonight (`idx 162–167` all `INCONCLUSIVE`, `scored=false`). Scorer honesty fix is proven; live proof is blocked by pool pace (~1.40 tok/s vs. 900s timeouts) and stale `9c2c` RPC legs with no health watchdog.
+4. **W4 Slice C — STAGED, NOT YET RUN:** Wrapper ready at `a0cbfef` (`idx 241–252`), queued behind E5 on the shared serving pool.
+5. **Survival proofs & Clean-install gate — NOT BUILT / NOT RUN:** Neither exists as a runnable gate or pass/fail artifact *(filed in INTAKE; distinct from the working clean-room suite gate)*.
+6. **CHIRP peer observability — UNOBSERVABLE PROGRAMMATICALLY:** Peer state lives in console memory + tty1 only; no queryable peer-table file/socket/endpoint exists *(filed in INTAKE)*.
+7. **Finance engine — SILENTLY BROKEN:** `robinhood-export-weekday` works, and daily cycles accrue events, **but** `price_pull` has thrown `TimeoutError` on Dec 28, 29, and 30 (`pooled_n_assessed = 0`, book flat at `$10,010.00` for 16 days with fixture `FIX-WINNER`) *(filed in INTAKE)*.
+8. **`inertiald.com` intent return path — SILENTLY DARK (~6 DAYS):** Site push (`dashboard_push`) is healthy, **but** `dashboard_intent_poller` on `seeker7` froze Dec 22 (last log Dec 24 `urlopen error timed out`, zero Dec 30 lines) *(filed in INTAKE with cron-freshness monitor requirement)*.
+9. **Public repo docs — 30–40 DAYS STALE:** `PLAN.md` (Nov 30) and `STATUS.md` (Nov 20, 5,770 lines) *(remediation opened as `ledger/tasks/T-002.md` on `agent-ledger`)*.
+10. **Security & hardware open items:**
+    - `ghmcp` uses an account-wide `gho_` OAuth token (`gist`, `project`, `read:org`, `repo`, `workflow`) and binds `0.0.0.0:8790` *(Ask `#2` in `ASKS-FOR-PAT.md` + INTAKE)*.
+    - `seeker7` recurred `CPU 2 Bank 5` MCE on last night's sync-flood reboot (`2026-12-29 23:07:43 PT`) *(Ask `0i`)*; `792b` load-thermal cooling check open *(Ask `0h`)*.
+    - `seeker7` disk at 86% (742G/916G; active 369 GB Docker volume + 268 GB workspace); resident serving pool not wrapped by thermal watchdog; fleet pairing-name ↔ machine-id table missing *(filed in INTAKE)*.
+    - Robinhood connector holds live trading API capability, constrained to paper posture by prompt rules + runtime approval prompts.
+    - Cliff-edge gates (publish, DNS, money, flashing) remain primarily prompt-level (`AGENTS.md`/`MEMORY.md`), with runtime approval prompts on select tool classes.
+
+---
+
+### 4. Environment Changes Executed & Verified During This Audit
+- **Books & Keeper (Section 1):**
+  - `TRACKER.md` rotated **47,548 → 5,015 lines** (`## QUEUE` restored to line 19; 42,533 lines archived to `archive/keeper-log-2026-11-to-12.md`; `deps_check.py` diff empty at `187 / 31 / 2`).
+  - `queue-keeper` rewritten to log full narratives to `~/workspace/tracker/logs/keeper-YYYY-MM-DD.md` and keep a 1-line pointer in `## STATUS` — **proven live on 19:32 & 19:52 PT runs**.
+  - Five dead Dec 12–14 `TRACKER.md.bak-*` files deleted; 3 dead one-shot goal workspaces moved to `~/workspace/goals/_archive/`.
+  - `ASKS-FOR-PAT.md` cleaned **597 → 142 lines** (18 struck asks archived; Ask `#89` wording fixed; Ask `#2` PAT minting added; 4 open asks total: `0i`, `0h`, `1`, `2`).
+  - `agent-ledger` reconciled (`T-000.md`, `T-001.md`, `ledger/README.md`, `T-002.md` opened).
+- **Assets & Compute (Section 3):**
+  - `seeker7:~/projects/FreeTalon` abandoned E3 dirt saved to `~/freetalon-workspace/archive/abandoned-e3-2026-12-29.patch` (12K) and `main` fast-forwarded cleanly to `a0cbfef`.
+  - Dead DHCP leases (`10.50.0.51`, `.111`) removed from `queue-keeper` rule 2 — **proven live on 19:52 PT run** (10/10 probed, zero timeouts).
+  - `seeker88` Docker build cache measured and pruned (**685.3 GB reclaimed; disk 86% → 13%**).
+- **Controls & Memory (Section 4):**
+  - `seeker88-status.sh` fixed (`chmod +x`; direct run exit `0`, per-minute cron errors eliminated).
+  - `facts_check.py` (`fleet-node-count` `EIGHT` → `TEN`), `~/MEMORY.md` (6 hardware facts restored + line 11 dead clauses removed), `memory/2026-11-29.md` & `2026-11-30.md` (false `"NOT in records"` claims adjudicated), and `~/AGENTS.md` L91 (superseded gate corollary struck) — **`facts_check.py` now `0 contradictions | 0 evictions`**.
+  - All remaining audit findings (`2A`, `2C`, `2E`, `2F`, `3B`, `3H`, `4A`, `4E`) filed in `TRACKER.md` `## INTAKE`.
+
+---
+
+**Audit Disposition:** **T-000 is closed (`DONE`).** Record this memo in `ledger/responses/T-000-session.md` and flip `ledger/tasks/T-000.md` to `DONE`. Co-ownership operations proceed on `T-001` (`dev/ledger-T-001`) and `T-002` (`dev/ledger-T-002`).
