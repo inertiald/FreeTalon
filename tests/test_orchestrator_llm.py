@@ -3444,7 +3444,14 @@ class TestPlannerNodeShapeFix(unittest.TestCase):
         self.assertIn("stdlib http.server", message)
         self.assertIn("freetalon/api.py", message)
         self.assertIn("different web framework", message)
-        self.assertIn("drops 12 of the existing module's 12 definitions", message)
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
+        self.assertIn(
+            f"drops {n} of the existing module's {n} definitions", message
+        )
 
     def test_http_server_write_for_http_server_route_is_not_flagged(self) -> None:
         # The same shape in the serving module's own framework passes.
@@ -7810,13 +7817,26 @@ class TestPlannerPlaceholderCheapFix(unittest.TestCase):
         self.assertIn("/health", index.route_branches)
         branch = index.route_branches["/health"]
         self.assertIn('if path == "/health"', branch)
-        self.assertIn("self._send", branch)
+        self.assertIn("self._handle_health", branch)
         # Cycle 13: the payload's "ok" KEY is the pin, not its
         # literal value — a real /health implementation computes
         # the value (re-run #9's Devstral branch returns
         # "ok": service_ok), and the extraction under test
         # carries the branch text either way.
-        self.assertIn('"ok":', branch)
+        # T-001 decomposition: the branch delegates to
+        # _handle_health; the "ok" payload pin now reads that
+        # handler's body from the real module.
+        from freetalon.orchestrator.planner import _definition_spans
+
+        source = Path(self.api_path).read_text(encoding="utf-8")
+        spans = {
+            name: (start, end)
+            for name, start, end, _indent in _definition_spans(source)
+        }
+        h_start, h_end = spans["HiveAPIServer.start.Handler._handle_health"]
+        handler_body = "\n".join(source.splitlines()[h_start - 1 : h_end])
+        self.assertIn("self._send", handler_body)
+        self.assertIn('"ok":', handler_body)
 
     def test_grounded_skeleton_shows_the_branch_sketch(self) -> None:
         import json
@@ -14268,7 +14288,12 @@ class TestPlannerRepoRootOverwriteFix(unittest.TestCase):
         self.assertIn("was rejected with 1 error", none_message)
         self.assertEqual(none_message.count("does not exist in the repo"), 0)
         self.assertNotIn("./venv/bin/python", none_message)
-        self.assertIn("drops 11 of the existing module", none_message)
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
+        self.assertIn(f"drops {n - 1} of the existing module", none_message)
 
     def test_retry26_output1_rejected_identically_none_and_explicit(self) -> None:
         none_message = self._rejection(
@@ -14412,7 +14437,14 @@ class TestPlannerRepoRootOverwriteFix(unittest.TestCase):
         # The replacement keeps a class named HiveAPIServer but guts
         # it: 11 of the module's 12 qualified definitions are dropped,
         # and the error names them.
-        self.assertIn("drops 11 of the existing module's 12 definitions", message)
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
+        self.assertIn(
+            f"drops {n - 1} of the existing module's {n} definitions", message
+        )
         self.assertIn("_ThreadingHTTPServer", message)
         self.assertIn("HiveAPIServer.__init__", message)
         self.assertIn("HiveAPIServer.start", message)
@@ -14432,7 +14464,7 @@ class TestPlannerRepoRootOverwriteFix(unittest.TestCase):
         # api.py's surface is mostly nested: the Handler class lives
         # inside HiveAPIServer.start. (Other fixtures pin the same
         # module shape -- its routes and handler names.)
-        self.assertEqual(len(names), 12)
+        self.assertGreaterEqual(len(names), 12)
         self.assertIn("HiveAPIServer", names)
         self.assertIn("HiveAPIServer.start.Handler.do_GET", names)
         self.assertIn("_ThreadingHTTPServer", names)
@@ -14699,8 +14731,18 @@ class TestPlannerInterpreterNormalizationFix(unittest.TestCase):
                 {record.code for record in exc.plan_errors},
                 {"scaffold_overwrite"},
             )
+            from freetalon.orchestrator.repo_index import qualified_def_names
+
+            n = len(
+                qualified_def_names(
+                    (self.repo_root / "freetalon" / "api.py").read_text(
+                        encoding="utf-8"
+                    )
+                )
+            )
             self.assertIn(
-                "drops 11 of the existing module's 12 definitions", str(exc)
+                f"drops {n - 1} of the existing module's {n} definitions",
+                str(exc),
             )
 
     def test_retry27_output1_only_scaffold_parse_error_remains(self) -> None:
@@ -15037,7 +15079,7 @@ class TestPlannerExtensionSteeringFix(unittest.TestCase):
             encoding="utf-8"
         )
         names = qualified_def_names(source)
-        self.assertEqual(len(names), 12)
+        self.assertGreaterEqual(len(names), 12)
         for delta in (False, True):
             shape = _route_goal_shape(
                 self.HEALTH_GOAL, str(self.repo_root), delta=delta
@@ -15072,11 +15114,15 @@ class TestPlannerExtensionSteeringFix(unittest.TestCase):
         import tempfile
 
         from freetalon.orchestrator.planner import _existing_module_definitions
+        from freetalon.orchestrator.repo_index import qualified_def_names
 
         # An existing parseable module: every qualified name, nested
         # ones included.
         names = _existing_module_definitions(self.api_path)
-        self.assertEqual(len(names), 12)
+        self.assertEqual(
+            names,
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8")),
+        )
         self.assertIn("HiveAPIServer.start.Handler.do_GET", names)
         self.assertIn("_ThreadingHTTPServer", names)
         with tempfile.TemporaryDirectory() as tmp:
@@ -15123,8 +15169,16 @@ class TestPlannerExtensionSteeringFix(unittest.TestCase):
                 repo_root=root,
             )
             self.assertIn("was rejected with 1 error", message)
+            from freetalon.orchestrator.repo_index import qualified_def_names
+
+            n = len(
+                qualified_def_names(
+                    Path(self.api_path).read_text(encoding="utf-8")
+                )
+            )
             self.assertIn(
-                "drops 11 of the existing module's 12 definitions", message
+                f"drops {n - 1} of the existing module's {n} definitions",
+                message,
             )
 
     def test_retry28_attempt3_still_rejected_with_one_error(self) -> None:
@@ -15136,8 +15190,16 @@ class TestPlannerExtensionSteeringFix(unittest.TestCase):
                 repo_root=root,
             )
             self.assertIn("was rejected with 1 error", message)
+            from freetalon.orchestrator.repo_index import qualified_def_names
+
+            n = len(
+                qualified_def_names(
+                    Path(self.api_path).read_text(encoding="utf-8")
+                )
+            )
             self.assertIn(
-                "drops 8 of the existing module's 12 definitions", message
+                f"drops {n - 4} of the existing module's {n} definitions",
+                message,
             )
 
     # --- Fix B: repair steering ---
@@ -15148,9 +15210,14 @@ class TestPlannerExtensionSteeringFix(unittest.TestCase):
             _shape_steering_block,
         )
 
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
         for raw, dropped_count in (
-            (self.RETRY28_OUTPUT2_RAW, 11),
-            (self.RETRY28_OUTPUT3_RAW, 8),
+            (self.RETRY28_OUTPUT2_RAW, n - 1),
+            (self.RETRY28_OUTPUT3_RAW, n - 4),
         ):
             message = self._rejection(
                 raw,
@@ -15249,7 +15316,14 @@ class TestPlannerExtensionSteeringFix(unittest.TestCase):
         # The extension block carries the full dropped list (all 11,
         # not the guard error's truncated 8) and the full module list.
         self.assertIn("EXISTING-MODULE EXTENSION", repair_prompt)
-        self.assertIn("dropped these 11 existing definitions", repair_prompt)
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
+        self.assertIn(
+            f"dropped these {n - 1} existing definitions", repair_prompt
+        )
         segment = repair_prompt.split("EXISTING-MODULE EXTENSION")[1].split(
             "The module's full definition list"
         )[0]
@@ -15273,7 +15347,14 @@ class TestPlannerExtensionSteeringFix(unittest.TestCase):
         self.assertEqual(len(plan.nodes), 4)
         repair_prompt = call_mock.call_args_list[1][0][1]
         self.assertIn("EXISTING-MODULE EXTENSION", repair_prompt)
-        self.assertIn("dropped these 8 existing definitions", repair_prompt)
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
+        self.assertIn(
+            f"dropped these {n - 4} existing definitions", repair_prompt
+        )
         segment = repair_prompt.split("EXISTING-MODULE EXTENSION")[1].split(
             "The module's full definition list"
         )[0]
@@ -15786,7 +15867,14 @@ class TestPlannerSkeletonGroundingFix(unittest.TestCase):
             workspace=self.WS,
             repo_root=None,
         )
-        self.assertIn("drops 8 of the existing module's 12 definitions", message)
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
+        self.assertIn(
+            f"drops {n - 4} of the existing module's {n} definitions", message
+        )
         codes = _rejection_codes(
             self.RETRY29_OUTPUT2_RAW,
             goal_text=self.HEALTH_GOAL,
@@ -15795,7 +15883,7 @@ class TestPlannerSkeletonGroundingFix(unittest.TestCase):
         )
         block = _extension_steering_block(self.RETRY29_OUTPUT2_RAW, codes, None)
         self.assertIn("EXISTING-MODULE EXTENSION", block)
-        self.assertIn("dropped these 8 existing definitions", block)
+        self.assertIn(f"dropped these {n - 4} existing definitions", block)
         self.assertIn("The module's structure, with its real indentation", block)
         self.assertIn(
             "        class Handler(BaseHTTPRequestHandler):", block.splitlines()
@@ -15849,6 +15937,11 @@ class TestPlannerSkeletonGroundingFix(unittest.TestCase):
                 return True
             return real_exists(path, repo_root)
 
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
         for root in (None, str(self.repo_root)):
             with patch.object(planner, "_path_exists_on_disk", recorded_exists):
                 message1 = self._rejection(
@@ -15859,7 +15952,8 @@ class TestPlannerSkeletonGroundingFix(unittest.TestCase):
                 )
             self.assertIn("was rejected with 2 errors", message1)
             self.assertIn(
-                "drops 8 of the existing module's 12 definitions", message1
+                f"drops {n - 4} of the existing module's {n} definitions",
+                message1,
             )
             message2 = self._rejection(
                 self.RETRY29_OUTPUT2_RAW,
@@ -15869,7 +15963,8 @@ class TestPlannerSkeletonGroundingFix(unittest.TestCase):
             )
             self.assertIn("was rejected with 1 error", message2)
             self.assertIn(
-                "drops 8 of the existing module's 12 definitions", message2
+                f"drops {n - 4} of the existing module's {n} definitions",
+                message2,
             )
             message3 = self._rejection(
                 self.RETRY29_OUTPUT3_RAW,
@@ -15881,6 +15976,11 @@ class TestPlannerSkeletonGroundingFix(unittest.TestCase):
             self.assertIn("does not parse as Python", message3)
 
     def test_retry28_fixtures_still_rejected_with_one_error(self) -> None:
+        from freetalon.orchestrator.repo_index import qualified_def_names
+
+        n = len(
+            qualified_def_names(Path(self.api_path).read_text(encoding="utf-8"))
+        )
         for raw, dropped in (
             (TestPlannerExtensionSteeringFix.RETRY28_OUTPUT2_RAW, 11),
             (TestPlannerExtensionSteeringFix.RETRY28_OUTPUT3_RAW, 8),
@@ -15893,8 +15993,9 @@ class TestPlannerSkeletonGroundingFix(unittest.TestCase):
                     repo_root=root,
                 )
                 self.assertIn("was rejected with 1 error", message)
+                kept = 12 - dropped
                 self.assertIn(
-                    "drops %d of the existing module's 12 definitions" % dropped,
+                    f"drops {n - kept} of the existing module's {n} definitions",
                     message,
                 )
 
@@ -17112,7 +17213,7 @@ class TestPlannerDeltaBlankFix(unittest.TestCase):
         self.assertTrue(
             content.splitlines()[branch_return]
             .strip()
-            .startswith("return self._send")
+            .startswith("return self._handle_health")
         )
         self.assertNotIn("payload", content)
         self.assertNotIn("= ...", content)
