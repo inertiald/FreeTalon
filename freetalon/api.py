@@ -20,21 +20,10 @@ from .security import authorize
 
 # Authoritative route inventory served by HiveAPIServer.
 # Replaces the former 12-def qualified-definition pin (T-001).
-API_ROUTES: tuple[tuple[str, str], ...] = (
-    ("GET", "/health"),
-    ("GET", "/status"),
-    ("GET", "/metrics"),
-    ("GET", "/tasks"),
-    ("GET", "/tasks/{task_id}"),
-    ("GET", "/resources"),
-    ("GET", "/gates"),
-    ("GET", "/gates/{packet_id}"),
-    ("POST", "/shutdown"),
-    ("POST", "/tasks"),
-    ("POST", "/tasks/{task_id}/cancel"),
-    ("POST", "/gates/{packet_id}/approve"),
-    ("POST", "/gates/{packet_id}/deny"),
-)
+# Single-line declarations keep _module_skeleton() AST-parseable (no open '(').
+_GET_ROUTES = ("/health", "/status", "/metrics", "/tasks", "/tasks/{task_id}", "/resources", "/gates", "/gates/{packet_id}")
+_POST_ROUTES = ("/shutdown", "/tasks", "/tasks/{task_id}/cancel", "/gates/{packet_id}/approve", "/gates/{packet_id}/deny")
+API_ROUTES: tuple[tuple[str, str], ...] = tuple(("GET", p) for p in _GET_ROUTES) + tuple(("POST", p) for p in _POST_ROUTES)
 
 
 class _ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
