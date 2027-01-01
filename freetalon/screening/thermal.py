@@ -63,9 +63,12 @@ code change.
 from __future__ import annotations
 
 import json
+import os
+import re
 import shlex
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Mapping, Optional, Sequence
@@ -74,6 +77,7 @@ from .host_profile import ScreeningHostProfile, load_host_profile
 
 GPU_CAPABILITIES = ("nvidia", "none")
 FAN_CAPABILITIES = ("nvidia-settings", "none")
+DEFAULT_FAN_READBACK_TIMEOUT_S: float = 15.0
 
 # env key -> ScreeningHostProfile field name (thermal layer only; the
 # S1 PROFILE_ENV_KEYS map carries the same keys for profile files).
@@ -162,6 +166,31 @@ class FanAction:
     kind: str  # "apply" | "waived" | "unavailable"
     mode: str
     detail: str
+
+
+class FanReadbackState(str, Enum):
+    """Outcome of a bounded-timeout fan-control state query."""
+
+    OK = "ok"
+    TIMEOUT = "timeout"
+    UNAVAILABLE = "unavailable"
+    WAIVED = "waived"
+    NO_CONTROL = "no_control"
+
+
+@dataclass(frozen=True)
+class FanReadback:
+    """Result of querying GPUFanControlState under a bounded timeout.
+
+    ``proceed`` is always ``True``: an unknown or timed-out fan state must
+    be recorded visibly but must NEVER block or abort a screening batch.
+    """
+
+    state: FanReadbackState
+    control_state: Optional[int] = None
+    proceed: bool = True
+    elapsed_s: float = 0.0
+    detail: str = ""
 
 
 def policy_from_profile(profile: ScreeningHostProfile) -> ThermalPolicy:
@@ -334,6 +363,156 @@ def fan_action(profile: ScreeningHostProfile, mode: str) -> FanAction:
     )
 
 
+_FAN_STATE_ATTR_RE = re.compile(r"GPUFanControlState[^\n]*?:\s*([01])\.?(?:\s|$)")
+_FAN_STATE_TERSE_RE = re.compile(r"^\s*([01])\.?\s*$")
+
+TimedRunner = Callable[[Sequence[str], float], "subprocess.CompletedProcess[str]"]
+
+
+def _parse_fan_control_state(stdout: str) -> Optional[int]:
+    """Parse ``nvidia-settings -q [gpu:N]/GPUFanControlState`` output."""
+    text = (stdout or "").strip()
+    if not text:
+        return None
+    m = _FAN_STATE_ATTR_RE.search(text)
+    if m:
+        return int(m.group(1))
+    m_terse = _FAN_STATE_TERSE_RE.match(text.splitlines()[0])
+    if m_terse:
+        return int(m_terse.group(1))
+    return None
+
+
+def probe_fan_control_state(
+    profile: ScreeningHostProfile,
+    *,
+    timeout_s: float = DEFAULT_FAN_READBACK_TIMEOUT_S,
+    display: str = ":0",
+    xauthority: str = "/var/run/lightdm/root/:0",
+    use_sudo: bool = True,
+    gpu_index: int = 0,
+    nvidia_settings_bin: str = "nvidia-settings",
+    runner: Optional[TimedRunner] = None,
+) -> FanReadback:
+    """Query ``GPUFanControlState`` under a strict bounded timeout.
+
+    Closes the 2027-01-01 screening-batch hang defect where an unbounded
+    ``sudo nvidia-settings -q [gpu:0]/GPUFanControlState`` readback stalled
+    a Task B batch for hours. On timeout, missing tool, or query failure,
+    returns a named :class:`FanReadback` with ``proceed=True`` so callers
+    log the unknown state and continue without blocking the batch.
+    """
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be positive, got {timeout_s!r}")
+    validate_capabilities(profile)
+
+    if profile.fan_capability == "none":
+        if profile.fan_waived:
+            return FanReadback(
+                state=FanReadbackState.WAIVED,
+                proceed=True,
+                detail="fan discipline explicitly waived on this host (fan_capability=none)",
+            )
+        return FanReadback(
+            state=FanReadbackState.NO_CONTROL,
+            proceed=True,
+            detail="no fan control declared on this host (fan_capability=none)",
+        )
+
+    query = f"[gpu:{gpu_index}]/GPUFanControlState"
+    if use_sudo:
+        argv = [
+            "sudo",
+            "-n",
+            f"DISPLAY={display}",
+            f"XAUTHORITY={xauthority}",
+            nvidia_settings_bin,
+            "-q",
+            query,
+        ]
+    else:
+        argv = [nvidia_settings_bin, "-q", query]
+
+    if runner is None:
+        if shutil.which(nvidia_settings_bin) is None:
+            return FanReadback(
+                state=FanReadbackState.UNAVAILABLE,
+                proceed=True,
+                detail=f"fan probe tool {nvidia_settings_bin!r} not found; proceeding",
+            )
+        if use_sudo and shutil.which("sudo") is None:
+            return FanReadback(
+                state=FanReadbackState.UNAVAILABLE,
+                proceed=True,
+                detail="sudo not found for fan readback; proceeding",
+            )
+
+    def _run_bounded(cmd: Sequence[str], limit_s: float) -> "subprocess.CompletedProcess[str]":
+        env = os.environ.copy()
+        if not use_sudo:
+            env["DISPLAY"] = display
+            env["XAUTHORITY"] = xauthority
+        return subprocess.run(
+            list(cmd),
+            capture_output=True,
+            text=True,
+            timeout=limit_s,
+            env=env,
+        )
+
+    exec_fn = runner or _run_bounded
+    t0 = time.monotonic()
+    try:
+        proc = exec_fn(argv, timeout_s)
+    except subprocess.TimeoutExpired:
+        elapsed = time.monotonic() - t0
+        return FanReadback(
+            state=FanReadbackState.TIMEOUT,
+            control_state=None,
+            proceed=True,
+            elapsed_s=round(elapsed, 4),
+            detail=(
+                f"nvidia-settings query timed out after {timeout_s:g}s; "
+                "fan state unknown, proceeding without blocking batch"
+            ),
+        )
+    except (FileNotFoundError, OSError) as exc:
+        elapsed = time.monotonic() - t0
+        return FanReadback(
+            state=FanReadbackState.UNAVAILABLE,
+            control_state=None,
+            proceed=True,
+            elapsed_s=round(elapsed, 4),
+            detail=f"nvidia-settings query error ({exc}); proceeding",
+        )
+
+    elapsed = time.monotonic() - t0
+    if proc.returncode != 0:
+        return FanReadback(
+            state=FanReadbackState.UNAVAILABLE,
+            control_state=None,
+            proceed=True,
+            elapsed_s=round(elapsed, 4),
+            detail=f"nvidia-settings query failed (rc={proc.returncode}); proceeding",
+        )
+    parsed = _parse_fan_control_state(proc.stdout or "")
+    if parsed is None:
+        return FanReadback(
+            state=FanReadbackState.UNAVAILABLE,
+            control_state=None,
+            proceed=True,
+            elapsed_s=round(elapsed, 4),
+            detail="nvidia-settings output unparseable; fan state unknown, proceeding",
+        )
+    return FanReadback(
+        state=FanReadbackState.OK,
+        control_state=parsed,
+        proceed=True,
+        elapsed_s=round(elapsed, 4),
+        detail=f"GPUFanControlState={parsed}",
+    )
+
+
 class ThermalMonitor:
     """The one thermal policy, as a pure state machine.
 
@@ -418,7 +597,9 @@ class ThermalMonitor:
 
 
 def run_record_fragment(
-    profile: ScreeningHostProfile, reading: Optional[GpuReading] = None
+    profile: ScreeningHostProfile,
+    reading: Optional[GpuReading] = None,
+    fan_readback: Optional[FanReadback] = None,
 ) -> dict[str, object]:
     """What a run record should carry about this host's thermal layer:
     the declared capabilities and whether the fan discipline was
@@ -451,6 +632,14 @@ def run_record_fragment(
         fragment["gpu_temp_c"] = reading.temp_c
         fragment["gpu_power_limit_w"] = reading.power_limit_w
         fragment["gpu_junction_c"] = reading.junction_c
+    if fan_readback is not None:
+        fragment["fan_readback"] = {
+            "state": fan_readback.state.value,
+            "control_state": fan_readback.control_state,
+            "proceed": fan_readback.proceed,
+            "elapsed_s": fan_readback.elapsed_s,
+            "detail": fan_readback.detail,
+        }
     return fragment
 
 
