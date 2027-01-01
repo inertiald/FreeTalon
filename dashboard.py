@@ -1151,6 +1151,217 @@ def index() -> None:
                         "text-xs italic"
                     ).style("color:#ef4444;")
 
+            # ============================================================= #
+            # INSTALL PANEL & CLAIMED DEVICES (install pathway, slice 2)    #
+            # ============================================================= #
+            # Design: docs/install-pathway-design.md (§1, §3, §4, §6, §8).
+            # Desktop dashboard stays localhost-only; per-OS media commands
+            # never execute destructive disk writes automatically.
+            try:
+                from freetalon.installpath.panel import (
+                    INSTALL_QUESTION,
+                    TARGET_ANOTHER_COMPUTER,
+                    TARGET_KEEP_OS,
+                    TARGET_LABELS,
+                    VALID_HOST_OSES,
+                    InstallPanelError,
+                    ProvisioningWindowController,
+                    build_install_plan,
+                    detect_host_os,
+                    list_claimed_devices,
+                    revoke_claimed_device,
+                )
+                from freetalon.installpath.tokens import (
+                    MobileTokenStore as _Slice2TokenStore,
+                    default_store_path as _slice2_store_path,
+                )
+
+                _slice2_store = _Slice2TokenStore(_slice2_store_path())
+                _prov_ctrl = ProvisioningWindowController()
+
+                # -- Claimed mobile devices (list + revoke) ----------------
+                with ui.row().classes("w-full px-4 pt-3 pb-1 items-center gap-2"):
+                    ui.icon("devices").style("color:#38bdf8;font-size:1.1rem;")
+                    ui.label("Paired Mobile Devices").classes(
+                        "text-sm font-semibold"
+                    ).style("color:#38bdf8;")
+                devices_box = ui.column().classes("w-full px-4 gap-1")
+
+                def _render_devices() -> None:
+                    devices_box.clear()
+                    with devices_box:
+                        devices = list_claimed_devices(_slice2_store)
+                        if not devices:
+                            ui.label("No paired mobile devices").classes(
+                                "text-xs italic"
+                            ).style("color:#475569;")
+                            return
+                        for dev in devices:
+                            dev_id = str(dev["id"])
+                            dev_label = dev.get("label") or dev_id
+                            with ui.row().classes(
+                                "w-full items-center justify-between gap-2"
+                            ):
+                                ui.label(f"{dev_label} ({dev_id})").classes(
+                                    "text-xs font-mono truncate"
+                                ).style("color:#cbd5e1;")
+
+                                def _revoke(_id: str = dev_id) -> None:
+                                    if revoke_claimed_device(_slice2_store, _id):
+                                        ui.notify(
+                                            f"Revoked device {_id}",
+                                            type="warning",
+                                            position="top-right",
+                                        )
+                                        _render_devices()
+
+                                ui.button("Revoke", on_click=_revoke).props(
+                                    "flat dense"
+                                ).style("color:#ef4444;font-size:0.7rem;")
+
+                _render_devices()
+                ui.timer(5.0, _render_devices)
+
+                # -- Install panel ("Is this the computer…?") --------------
+                ui.element("div").classes("w-full").style(
+                    "border-top:1px solid #1e293b;margin:0.5rem 0;"
+                )
+                with ui.row().classes("w-full px-4 py-2 items-center gap-2"):
+                    ui.icon("install_desktop").style("color:#10b981;font-size:1.3rem;")
+                    ui.label("Install Pathway").classes("text-lg font-semibold").style(
+                        "color:#10b981;"
+                    )
+
+                with ui.column().classes("w-full px-4 pb-4 gap-2"):
+                    ui.label(INSTALL_QUESTION).classes(
+                        "text-xs font-semibold"
+                    ).style("color:#f1f5f9;")
+
+                    target_select = ui.select(
+                        options=TARGET_LABELS,
+                        value=TARGET_KEEP_OS,
+                        label="Install target",
+                    ).classes("w-full").props("dense outlined dark")
+
+                    os_select = ui.select(
+                        options={os_id: os_id for os_id in VALID_HOST_OSES},
+                        value=detect_host_os(),
+                        label="Host OS",
+                    ).classes("w-full").props("dense outlined dark")
+
+                    mac_input = ui.input(
+                        "Target MAC (optional, fleet node)",
+                        placeholder="aa:bb:cc:dd:ee:ff",
+                    ).classes("w-full").props("dense outlined dark")
+
+                    plan_box = ui.column().classes("w-full gap-2")
+                    prov_status_lbl = ui.label("Provisioning window: stopped").classes(
+                        "text-xs font-mono"
+                    ).style("color:#94a3b8;")
+
+                    def _render_install_plan() -> None:
+                        plan_box.clear()
+                        target_val = str(target_select.value or TARGET_KEEP_OS)
+                        os_val = str(os_select.value or detect_host_os())
+                        raw_mac = (mac_input.value or "").strip() or None
+                        try:
+                            plan_view = build_install_plan(
+                                target_val,
+                                host_os=os_val,
+                                expected_mac=raw_mac,
+                            )
+                        except InstallPanelError as exc:
+                            with plan_box:
+                                ui.label(str(exc)).classes("text-xs").style(
+                                    "color:#ef4444;"
+                                )
+                            return
+                        with plan_box:
+                            ui.label(plan_view.summary).classes("text-xs").style(
+                                "color:#94a3b8;"
+                            )
+                            for warn in plan_view.warnings:
+                                ui.label(f"⚠ {warn}").classes("text-xs").style(
+                                    "color:#fbbf24;"
+                                )
+                            for step in plan_view.steps:
+                                with ui.card().classes("w-full p-2").style(
+                                    "background:#1e293b;"
+                                ):
+                                    ui.label(step.title).classes(
+                                        "text-xs font-semibold"
+                                    ).style("color:#f1f5f9;")
+                                    if step.command:
+                                        ui.label(step.command).classes(
+                                            "text-xs font-mono break-all"
+                                        ).style("color:#34d399;")
+                                    ui.label(step.note).classes("text-xs").style(
+                                        "color:#94a3b8;"
+                                    )
+                            for rej in plan_view.rejected_alternatives:
+                                ui.label(f"Note: {rej}").classes("text-xs italic").style(
+                                    "color:#64748b;"
+                                )
+
+                    def _update_prov_status() -> None:
+                        st = _prov_ctrl.status()
+                        if st.active:
+                            prov_status_lbl.set_text(
+                                f"Provisioning window: ACTIVE ({int(st.remaining_seconds)}s left, "
+                                f"seed {st.seed_key_prefix}…)"
+                            )
+                        else:
+                            prov_status_lbl.set_text("Provisioning window: stopped")
+
+                    def _start_prov() -> None:
+                        raw_mac = (mac_input.value or "").strip()
+                        macs = [raw_mac] if raw_mac else []
+                        try:
+                            _, seed_key = _prov_ctrl.start(
+                                mode="compute",
+                                expected_macs=macs,
+                            )
+                        except InstallPanelError as exc:
+                            _notify_error(str(exc))
+                            return
+                        _update_prov_status()
+                        ui.notify(
+                            f"Provisioning window opened (seed: {seed_key[:10]}…)",
+                            type="positive",
+                            position="top-right",
+                        )
+
+                    def _stop_prov() -> None:
+                        _prov_ctrl.stop()
+                        _update_prov_status()
+                        ui.notify(
+                            "Provisioning window stopped",
+                            type="warning",
+                            position="top-right",
+                        )
+
+                    with ui.row().classes("w-full gap-2"):
+                        ui.button(
+                            "Start Window",
+                            icon="wifi_tethering",
+                            on_click=_start_prov,
+                        ).props("dense").style("background:#059669;color:#fff;")
+                        ui.button(
+                            "Stop",
+                            icon="stop_circle",
+                            on_click=_stop_prov,
+                        ).props("flat dense").style("color:#f59e0b;")
+
+                    target_select.on_value_change(lambda _: _render_install_plan())
+                    os_select.on_value_change(lambda _: _render_install_plan())
+                    mac_input.on_value_change(lambda _: _render_install_plan())
+                    _render_install_plan()
+                    ui.timer(5.0, _update_prov_status)
+            except Exception as _panel_exc:  # never break the page
+                logging.getLogger(__name__).warning(
+                    "install panel unavailable: %s", _panel_exc
+                )
+
     # ====================================================================== #
     # FLOATING UPLOAD PANEL                                                  #
     # ====================================================================== #
