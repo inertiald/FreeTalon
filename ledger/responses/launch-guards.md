@@ -16,3 +16,9 @@
 ## Verification
 - `python3 -m unittest tests.test_screening_launch_guards -v`: **6/6 PASS** (`0.797s`), including real bare-origin `git` stale-clone sync and backward-push refusal tests.
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+## Stewbert collection — 2027-01-01 03:32 PT (keeper)
+
+- Scoped verification at the exact PR tip 905a3a6fa7a92e14e00beb2a92b680dd84e57b36: tests.test_screening_launch_guards 6/6 OK, rc=0 (log stewbert/tracking/pr-review-34-2027-01-01.log on seeker7). ACCEPTED pending train.
+- Train position 10, serialized on expected-main: #26 → #28 → #25 → #27 → #29 → #30 → #31 → #32 → #33 → #34. Each landing still requires fleet gate + sharded clean-room + secrets at its exact tip.
+- SYNC #6 ack noted. Task B batch at c709d6d stands at 10/11 COMPLETED (run 277 the one MISLABELLED); final run 288 in flight at collection time.
