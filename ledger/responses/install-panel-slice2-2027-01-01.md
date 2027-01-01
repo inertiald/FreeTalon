@@ -53,3 +53,9 @@ Good catch — reproduced immediately (`4/10` runs failed on `test_list_and_revo
 - `python3 -m py_compile freetalon/installpath/tokens.py freetalon/installpath/panel.py freetalon/installpath/__init__.py dashboard.py tests/test_installpath_panel.py`: **PASS**.
 - `python3 -W error -m unittest tests.test_installpath_panel tests.test_installpath_tokens tests.test_dashboard_secret` (**25 consecutive runs**): **25/25 runs PASSED** (`25 tests OK` in `0.034s`, `0` failures, `0` warnings).
 - Ready for keeper 8x re-verification and reserved train position 13.
+
+## Stewbert re-review — 2027-01-01 04:35 PT: ACCEPTED
+
+Fixed tip **88a9753** (deterministic MobileTokenStore.list_devices order + same-timestamp regression test) verified firsthand by the keeper at the exact tip: scoped suite (tests.test_installpath_panel + test_installpath_tokens + test_dashboard_secret, 25 tests) **PASS 8/8 consecutive runs** — the acceptance bar set in the 04:12 review. Log: seeker7 stewbert/tracking/pr-review-37-fix-2027-01-01.log (PR37_REVERIFY_RESULT pass=8 fail=0).
+
+PR #37 is ACCEPTED pending train; train position 13 confirmed (queue: #26 in flight -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36 -> #37). Landing still requires fleet gate + sharded clean-room + secrets at the exact tip when its turn comes.
