@@ -147,6 +147,80 @@ def measurement_timed_out_only(measurement: dict[str, Any] | None) -> bool:
     return all(_timed_out(r) for r in failures)
 
 
+# QUEUE W5 (2027-01-01): a verifier command that is invalid as
+# authored fails BEFORE exercising the clause it was meant to
+# check -- wrong-arity calls, plan-invented modules, imports of
+# names that do not exist, attribute references on a module that
+# has no such attribute. Its exit_code 1 is evidence about the
+# COMMAND, not about the tree: Task B run 277 (HEAD c709d6d)
+# shipped a 17/17 tree whose final version's C06 verifier ran
+# `s.make_server()` with no argument and raised
+# "TypeError: make_server() missing 1 required positional
+# argument: 'store'"; clause accounting read that as a FAILED
+# clause, the goal verdict went PARTIAL, and the restored-tree
+# seam exemption (build18 pin) then blocked the correction pass.
+# The patterns are deliberately narrow: they name interpreter
+# errors in the verifier's own invocation, never an assertion or
+# a test outcome. A tests_pass failure is a suite that actually
+# ran and exercised behaviour -- it is never verifier-invalid,
+# however its output reads.
+_VERIFIER_INVALID_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"TypeError: .*missing \d+ required positional arguments?\b"), "wrong-arity call"),
+    (re.compile(r"TypeError: .*got an unexpected keyword argument\b"), "unexpected keyword argument"),
+    (re.compile(r"TypeError: .*takes \d+ positional arguments? but \d+ (?:was|were) given\b"), "wrong-arity call"),
+    (re.compile(r"ModuleNotFoundError: No module named\b"), "module not found"),
+    (re.compile(r"ImportError: cannot import name\b"), "import of a name that does not exist"),
+    (re.compile(r"AttributeError: module '[^']+' has no attribute\b"), "attribute that does not exist on the module"),
+)
+
+
+def verifier_invalid_kind(measurement: dict[str, Any] | None) -> str | None:
+    """The verifier-invalid class of a measurement, or None.
+
+    Reads the failing node's preserved stderr tail (``stderr_tail``
+    on the measurement record; ``stderr`` accepted for records
+    built by hand in tests/fixtures). Returns None when the
+    measurement is not a failure, when any measured failure is a
+    tests_pass suite result (the suite ran and exercised the
+    clause), when the failure is timeout-only (that class has its
+    own predicate above), or when no invalid-as-authored pattern
+    matches.
+    """
+    if not measurement:
+        return None
+    results = measurement.get("results") or []
+    failures = [
+        r for r in results if isinstance(r, dict) and not r.get("passed") and r.get("measured")
+    ]
+    if not failures:
+        return None
+    if measurement_timed_out_only(measurement):
+        return None
+    for result in failures:
+        criterion = result.get("criterion") or {}
+        if isinstance(criterion, dict) and criterion.get("type") == "tests_pass":
+            return None
+    text = str(measurement.get("stderr_tail") or measurement.get("stderr") or "")
+    if not text:
+        return None
+    for pattern, kind in _VERIFIER_INVALID_PATTERNS:
+        if pattern.search(text):
+            return kind
+    return None
+
+
+def measurement_verifier_invalid(measurement: dict[str, Any] | None) -> bool:
+    """True when the verifier command itself was invalid as authored.
+
+    Such a measurement carries no evidence against the tree: the
+    check never exercised the clause. Clause accounting treats it
+    exactly like a timeout for failure purposes -- the clause is
+    UNVERIFIED, never FAILED -- while a genuine assertion/exit
+    failure from a command that actually ran still fails.
+    """
+    return verifier_invalid_kind(measurement) is not None
+
+
 def _eval_exit_code(
     criterion: dict[str, Any], envelope: dict[str, Any], workdir: Path | None = None
 ) -> dict[str, Any]:
@@ -634,6 +708,12 @@ def measure_node(
         "metrics": dict(envelope.get("metrics") or {}),
         "envelope_status": envelope.get("status"),
         "measured_at": datetime.now(UTC).isoformat(),
+        # W5: the tail of the node's own stderr, preserved on the
+        # record so clause accounting can tell a verifier command
+        # that was invalid as authored (its traceback lives here)
+        # from a genuine failure of the work. Bounded tail: the
+        # traceback's final lines are the ones that name the error.
+        "stderr_tail": str(envelope.get("stderr") or "")[-4000:],
     }
 
 

@@ -5011,6 +5011,13 @@ def clause_states(
       operator/system record; the loop never writes one).
     unverified — everything else: no coverage, or coverage whose
       verification has not (yet) passed.
+    verifier-invalid — QUEUE W5 (2027-01-01): a verification
+      node whose command was invalid as authored (wrong-arity
+      call, plan-invented module, import/attribute error in the
+      verifier itself) failed BEFORE exercising the clause; it
+      produces no evidence, so the clause is unverified, never
+      failed — the timeout rule's sibling. Genuine assertion/exit
+      failures from a command that actually ran still fail.
     scoped fallback — QUEUE W W2 (2026-12-29): a clause whose
       probes all pass and whose non-passing in-scope executing
       verifiers are all timed-out-only is verified by those probes
@@ -5077,9 +5084,28 @@ def clause_states(
         # #96 rule stands), but a 900s auxiliary suite timeout
         # no longer manufactures a failed clause over a passing
         # tree (h3-t1 draw 1: probes 4/4, tree 22/22, FAILED).
-        from .measure import measurement_timed_out_only
+        from .measure import measurement_timed_out_only, measurement_verifier_invalid
 
-        return not measurement_timed_out_only(node.measurement)
+        # QUEUE W5 (2027-01-01): a verifier whose command was
+        # invalid as authored (wrong-arity call, plan-invented
+        # module, import/attribute error in the verifier itself)
+        # likewise produced no evidence about the tree -- it
+        # failed BEFORE exercising the clause. It cannot fail the
+        # clause either; the clause stays unverified. Run 277:
+        # v4 node-5's `make_server()` TypeError manufactured the
+        # C06 failure that turned a 17/17 run PARTIAL -> FAILED.
+        return not measurement_timed_out_only(
+            node.measurement
+        ) and not measurement_verifier_invalid(node.measurement)
+
+    def node_verifier_invalid(node_id: str) -> str | None:
+        """The W5 verifier-invalid kind for a failed node, or None."""
+        node = by_id.get(node_id)
+        if node is None or node.status != PlanStatus.FAILED:
+            return None
+        from .measure import verifier_invalid_kind
+
+        return verifier_invalid_kind(node.measurement)
 
     # BACKLOG #162: how many clauses each verify node serves --
     # the attribution fact #147's shared-partial rule and A2's
@@ -5227,6 +5253,18 @@ def clause_states(
                 "to this clause alone, but a passing sibling does "
                 "not excuse it (BACKLOG #162)"
             )
+        # QUEUE W5: name the verifier-invalid nodes in the
+        # clause's reasons, so the unverified state is explained
+        # by the record rather than looking like missing coverage.
+        for _nid in in_scope_verify_ids:
+            _kind = node_verifier_invalid(_nid)
+            if _kind is not None:
+                reasons.append(
+                    f"verification node {_nid} failed with a "
+                    f"verifier command invalid as authored ({_kind}); "
+                    "it produced no evidence about this clause -- "
+                    "the clause is unverified, not failed (QUEUE W5)"
+                )
         if failed_probes or veto_failed_ids or (
             all_verify_failed and not shared_partial
         ):
