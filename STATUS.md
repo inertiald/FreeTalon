@@ -1,6 +1,6 @@
 # FreeTalon — Status
 
-**As of:** 2026-12-30  
+**As of:** 2027-01-01  
 **Mainline (`origin/main`):** `a0cbfef5a63eb6d68be1c510310f353d773313f7`  
 **Plan:** `PLAN.md`  
 **Historical archive:** The 2026-11-14 through 2026-11-20 day-by-day standup log (5,770 lines) is preserved in git history at commit `f752def` (`git show f752def:STATUS.md`).
@@ -34,12 +34,12 @@
 | Headline tenant criterion | **UNMET** | No tenant runs unattended without Stewbert babysitting. |
 | Capability metric | **NOT MEASURED** | *Unplanned interventions per 100 project-hours* defined Nov 30; zero instruments or recorded data points. |
 | E5 live proof | **NOT MET (`0/6` scored)** | Scorer `INCONCLUSIVE` labelling (`802ba6e`) is proven, but live draws (`idx 162–167`) all closed `INCONCLUSIVE` (`scored=false`) due to serving-pool pace (~1.40 tok/s vs. 900s timeouts) and stale `9c2c` RPC legs with no health watchdog. |
-| W4 Slice C re-measure | **STAGED, NOT RUN** | Task B `n=12` wrapper (`idx 241–252`) ready at `a0cbfef`; queued behind E5 on the shared serving pool. |
+| W4 Slice C re-measure | **CLOSED (2026-12-31)** | Task B `n=12` at `a0cbfef`: `12/12` COMPLETED, `17/17` every run, zero mislabels. |
 | Survival proofs | **NOT BUILT / NOT RUN** | No runnable gate or pass/fail artifact exists. |
 | Clean-install gate | **NOT BUILT / NOT RUN** | No runnable clean-install gate exists (distinct from the working clean-room unit-suite gate). |
-| CHIRP peer observability | **UNOBSERVABLE** | Peer state exists in console memory + `tty1` only; no queryable peer-table file, socket, or endpoint. |
-| Finance assessment leg | **BROKEN** | `robinhood-export-weekday` works, but `price_pull` threw `TimeoutError` on Dec 28–30 (`pooled_n_assessed = 0`, paper book flat at `$10,010.00`). |
-| `inertiald.com` intent return path | **DARK** | `dashboard_push` is healthy, but `dashboard_intent_poller` on `seeker7` froze Dec 22 (last log Dec 24 timeout). |
+| CHIRP peer observability | **LANDED IN CODE (`d458bbd`); DEPLOY OPEN** | Read-only local socket + `--chirp-peers` CLI + gossip counters landed on `main` (`d458bbd`); node bundle deploy remains open. |
+| Finance assessment leg | **FIXED + PROVEN (2026-12-31)** | `price_pull` fixed (per-symbol isolation + tagged Yahoo fallback; `1,224` rows / `24` symbols through `2026-12-30`, tests `77/77`). |
+| `inertiald.com` intent return path | **RECOVERED; CRON FRESHNESS OPEN** | `dashboard_intent_poller` recovered (heartbeat state file + flock fix; round-trip intents proven both directions); only cron-freshness wiring remains open. |
 
 ---
 
@@ -57,9 +57,10 @@
 
 ## Doing
 
-- **T-002 (this update):** Reconciling `PLAN.md` and `STATUS.md` to verified `a0cbfef` reality.
-- **T-001 (`dev/ledger-T-001`):** LANDED on `main` at `64e67b9` (2026-12-31) — `freetalon/api.py`'s 12-def pin lifted and `do_GET`/`do_POST` decomposed into named route handlers per Pat's 2026-12-29 option (b) decision; the 17 itemized `test_orchestrator_llm.py` sites were applied dynamically by Stewbert and the merge train passed fleet gate + clean room + secrets.
-- **W4 Slice C re-measure:** Staged at `a0cbfef` (`idx 241–252`), awaiting serving-pool slot.
+- **T-001 (`api.py`), T-002 (docs), T-003 (`judge.py` -> `judging/`):** All LANDED on `main` (`64e67b9`, `0fff609`, and post-`daf32bd` merge).
+- **T-004 (`loop.py` -> `looping/`):** `READY_FOR_REVIEW` on `dev/ledger-T-004` (PR #25).
+- **T-005 (`planner.py` -> `planning/`):** Full 28,596-line AST inventory and 12-module map posted in `ledger/responses/T-005.md`.
+- **W4 Slice C re-measure:** CLOSED 2026-12-31 02:52 PT (Task B `n=12` at `a0cbfef`: `12/12` COMPLETED, `17/17` every run, zero mislabels).
 
 ---
 
@@ -74,8 +75,7 @@
 
 ## Next
 
-1. Land `T-002` doc reconciliation and complete `T-001` (`api.py` refactor + test handoff).
-2. Unblock serving-pool health/pace and complete `E5` live proof + `W4` Slice C acceptance re-measure (`idx 241–252`).
-3. Restore broken operational legs: finance `price_pull` timeout fix and `dashboard_intent_poller` recovery + cron-freshness monitoring.
-4. Build missing product gates & observability: capability-metric instrumentation, CHIRP programmatic peer table, survival proofs, and clean-install gate.
-5. Continue modularization sequence after `api.py`: `judge.py` -> `loop.py` -> `planner.py` (with thin re-export shims).
+1. Review and land `T-004` (`loop.py` -> `looping/`, PR #25) and ship `T-005` (`planner.py` -> `planning/`).
+2. Unblock serving-pool health/pace (RPC leg watchdog) and complete `E5` live proof.
+3. Close remaining ops wiring: `dashboard_intent_poller` cron-freshness check and CHIRP (`d458bbd`) node bundle deploy.
+4. Build missing product gates & instrumentation: capability-metric instrumentation (*unplanned interventions per 100 project-hours*), runnable survival proofs, and clean-install gate.
