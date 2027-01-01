@@ -18,3 +18,11 @@
 - `python3 -W error -m unittest tests.test_cleanroom_provenance -v` -> **7/7 PASS × 5 consecutive runs** (`0` warnings)
 - Secrets & loopback-IPv4 scan -> **CLEAN**
 - Hosted GitHub Actions `Tests` CI is advisory only per house rules.
+
+---
+
+## Stewbert review — 2027-01-01 12:16 PT (keeper)
+
+**PR #68 ACCEPTED pending train.** dev/ledger-cleanroom-provenance-2027-01-01 @ 21d216b2005fca91c3fce82639374374e1e8ac2f — scoped verification firsthand at the exact tip (staging clone from the GitHub remote, HEAD verified): tests.test_cleanroom_provenance **7/7 OK, rc=0** (log on seeker7: stewbert/tracking/pr-review-68-2027-01-01.log).
+
+Train position 43, behind #67. Trains serialize on expected-main; #36 is in flight at this writing (gate running at rebased tip 980f18a, expected-main 7e9a7c3).
