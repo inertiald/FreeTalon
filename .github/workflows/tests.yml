@@ -1,17 +1,21 @@
 name: Tests
 
-# Runs the FreeTalon unit suite on every push to main / dev branches and
-# on every pull request. Tests are hermetic: LLM calls are mocked
-# (unittest.mock.patch on call_llm) and Docker is mocked, so no Ollama
-# or live service is needed on the runner.
+# Runs the FreeTalon hermetic unit suite in parallel across 8 GitHub-hosted
+# ubuntu-latest shards on pull requests and pushes to main. Tests are hermetic:
+# LLM calls are mocked (unittest.mock.patch on call_llm) and Docker is mocked,
+# so no Ollama, live service, or seeker7 access is ever used here.
+#
+# Intermediate dev/** pushes are intentionally excluded from `on.push` so
+# merge-train rebases and PR storms do not generate duplicate runs or
+# cancel-streams (PR events and pushes to main cover every review and landing).
 on:
   push:
     branches:
       - main
-      - "dev/**"
   pull_request:
     branches:
       - main
+  workflow_dispatch:
 
 # Cancel superseded advisory runs on the same PR/branch so rapid pushes
 # never pile up redundant runs (BOARD.md INTAKE 2026-12-29).
@@ -21,9 +25,14 @@ concurrency:
 
 jobs:
   tests:
+    name: Unit tests (shard ${{ matrix.shard }}/8)
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -32,15 +41,22 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Run unit tests
+      - name: Run unit test shard ${{ matrix.shard }}/8
         env:
           # Suite state isolation: default-constructed stores land in
-          # this temp file, never in the live workspace.
-          FREETALON_STATE_DB_PATH: ${{ runner.temp }}/freetalon_state.db
-        run: python -m unittest discover -s tests -v
+          # this per-shard temp file, never in the live workspace.
+          FREETALON_STATE_DB_PATH: ${{ runner.temp }}/freetalon_state_shard_${{ matrix.shard }}.db
+        run: >-
+          python scripts/run_ci_test_shard.py
+          --shard-index ${{ matrix.shard }}
+          --shard-count 8
+          --top-slowest 15
+          --timing-json "${{ runner.temp }}/shard_${{ matrix.shard }}_timing.json"
+          -v
