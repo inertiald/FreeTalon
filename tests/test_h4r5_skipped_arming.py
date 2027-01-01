@@ -10,6 +10,25 @@ r3 machinery-submitted at turn 9 with files_written {}.
 Fix: _arming_threshold returns False when plan["skipped"]
 contains any route_success entry. Model self-submit is
 unaffected (it never reads _arming_threshold).
+
+Reconciliation with H4-R5-2 (2026-12-31): R5-2's
+_prose_record_schema fallback now compiles the r3 prose fixture
+for real (its plan has skipped == [] and 6 probes; see
+test_r3_prose_fixture_now_compiles_no_skipped_success), so the
+r3 prose fixture no longer yields skipped route_success probes
+and cannot carry this guard's coverage. The guard itself is
+unchanged and still reachable: a record the machinery cannot
+synthesize still lands its POST success probe in
+plan["skipped"]. The three original guard tests below now use
+UNSYNTH_SPEC -- a table contract whose required enum field
+(`kind`, rule "exactly one of the kind strings below") names
+no vocabulary anywhere in the spec. _synthesize_record
+returns None for exactly that shape by design ("the machinery
+does not guess a vocabulary"), in both the table path and the
+R5-2 prose fallback. A prose shape that still yields skipped
+probes (no keys sentence, no field table) is covered
+separately in
+test_prose_no_keys_fixture_compiles_skipped_success_probes.
 """
 from __future__ import annotations
 
@@ -152,6 +171,24 @@ TABLE_SPEC = (
     "`DomeStore(path)`.\n"
 )
 
+# Unsynthesizable contract: TABLE_SPEC with the kind vocabulary
+# removed. The required `kind` field's rule is "exactly one of
+# the kind strings below", but no vocabulary is named anywhere,
+# so _synthesize_record returns None and the POST /domes success
+# probe is skipped at cd003d8 (and at any tip that does not
+# guess an enum vocabulary).
+UNSYNTH_SPEC = TABLE_SPEC.replace(
+    "Kind vocabulary (exact strings): `SMALL`, `MEDIUM`, `LARGE`.\n"
+    "\n", "")
+
+# Prose shape the R5-2 fallback still cannot synthesize: the r3
+# contract with its record-keys sentence removed (and no field
+# table), so _record_schema / _prose_record_schema return None.
+R3_NO_KEYS_CONTRACT = R3_CONTRACT.replace(
+    "A record has exactly the keys `id`, `dome`,\n"
+    "`sessions`, `created_at`, `updated_at`. ",
+    "Records are JSON objects. ")
+
 
 def _bare_runner(skipped, wire_passed):
     """A runner shell carrying only the state the arming check
@@ -167,22 +204,27 @@ def _bare_runner(skipped, wire_passed):
 
 
 class SkippedArmingTests(unittest.TestCase):
+    # The three guard tests keep their original names (they are
+    # the tests that failed at the cd003d8 fleet gate) but now
+    # compile UNSYNTH_SPEC instead of the r3 prose fixture --
+    # see the module docstring for why r3 no longer skips.
     def test_r3_prose_fixture_compiles_skipped_success_probes(self):
-        plan = _compile_probes(
-            [("CONTRACT.md", R3_CONTRACT),
-             ("CHANGE_REQUEST.md", R3_CHANGE)], [])
+        plan = _compile_probes([("CONTRACT.md", UNSYNTH_SPEC)], [])
         skipped_success = [
             s for s in plan["skipped"]
             if s.get("kind") == "route_success"]
         self.assertTrue(skipped_success)
         self.assertIn("POST /domes",
                       [s["route"] for s in skipped_success])
-        self.assertEqual(len(plan["probes"]), 3)
+        # No compiled route_success probe for the create route:
+        # the success surface was skipped, not probed.
+        self.assertNotIn(
+            ("POST", "/domes"),
+            [(p["method"], p["path"]) for p in plan["probes"]
+             if p.get("kind") == "route_success"])
 
     def test_r3_skipped_success_blocks_arming_threshold(self):
-        plan = _compile_probes(
-            [("CONTRACT.md", R3_CONTRACT),
-             ("CHANGE_REQUEST.md", R3_CHANGE)], [])
+        plan = _compile_probes([("CONTRACT.md", UNSYNTH_SPEC)], [])
         n = len(plan["probes"])
         # The r3 terminal shape: the whole surviving battery
         # green (wire n/n, store 0/0) must NOT arm.
@@ -190,11 +232,42 @@ class SkippedArmingTests(unittest.TestCase):
             n, 0, 0, 0, skipped=plan["skipped"]))
 
     def test_r3_skipped_success_blocks_probe_state(self):
+        plan = _compile_probes([("CONTRACT.md", UNSYNTH_SPEC)], [])
+        runner = _bare_runner(plan["skipped"], len(plan["probes"]))
+        self.assertFalse(runner._probe_state_at_threshold())
+
+    def test_r3_prose_fixture_now_compiles_no_skipped_success(self):
+        # R5-2 behaviour, locked in: the r3 prose fixture now
+        # compiles its POST probes for real, so nothing is
+        # skipped and a green battery is not blocked by R5-1.
         plan = _compile_probes(
             [("CONTRACT.md", R3_CONTRACT),
              ("CHANGE_REQUEST.md", R3_CHANGE)], [])
-        runner = _bare_runner(plan["skipped"], len(plan["probes"]))
-        self.assertFalse(runner._probe_state_at_threshold())
+        self.assertEqual(
+            [s for s in plan["skipped"]
+             if s.get("kind") == "route_success"], [])
+        self.assertEqual(plan["skipped"], [])
+        self.assertEqual(len(plan["probes"]), 6)
+        n = len(plan["probes"])
+        self.assertTrue(ToolLoopRunner._arming_threshold(
+            n, 0, 0, 0, skipped=plan["skipped"]))
+
+    def test_prose_no_keys_fixture_compiles_skipped_success_probes(self):
+        # A prose contract with no record-keys sentence and no
+        # field table still yields no schema at cd003d8, so its
+        # POST success probe is still skipped and still blocks.
+        plan = _compile_probes(
+            [("CONTRACT.md", R3_NO_KEYS_CONTRACT),
+             ("CHANGE_REQUEST.md", R3_CHANGE)], [])
+        skipped_success = [
+            s for s in plan["skipped"]
+            if s.get("kind") == "route_success"]
+        self.assertTrue(skipped_success)
+        self.assertIn("POST /domes",
+                      [s["route"] for s in skipped_success])
+        n = len(plan["probes"])
+        self.assertFalse(ToolLoopRunner._arming_threshold(
+            n, 0, 0, 0, skipped=plan["skipped"]))
 
     def test_table_contract_no_skipped_still_arms(self):
         plan = _compile_probes([("CONTRACT.md", TABLE_SPEC)], [])
