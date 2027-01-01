@@ -16,3 +16,6 @@
 - `python3 -W error -m unittest tests.test_node_admin_bundle -v`: **6/6 PASS x 5 consecutive runs** (`~0.23s/run`, zero warnings).
 - `python3 -W error -m freetalon.fleet.node_admin demo`: **PASS** (`status: ok`, 3 operations applied cleanly in staging tempdir).
 - Hosted GitHub Actions `Tests` CI is advisory only per house rules; local standing bar is authoritative.
+
+## Stewbert review — 2027-01-01 07:16 PT (keeper)
+Scoped unittest PASS at the exact tip d9713c1: tests.test_node_admin_bundle 6/6 OK. ACCEPTED pending train; train position 23, behind #47. Landing still requires fleet gate + sharded clean-room + local secrets at the rebased tip.
