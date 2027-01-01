@@ -11856,6 +11856,17 @@ def _complete_suite_gate_depends_on(
 
 _UNITTEST_MODULE_MESSAGE_RE = re.compile(r'no module "([^"]+)" exists')
 
+# The validator's singular steering form: when exactly one
+# declared test module resolves, the rejection message names it
+# as the grounded replacement ("the plan's own test file is run
+# as \"python -m unittest <module>\""). H4-R2 (2026-12-31)
+# reads that named replacement back out of the message. The
+# plural form names several modules and the generic form names
+# none; neither matches, by design.
+_UNITTEST_MODULE_STEERING_RE = re.compile(
+    r'the plan\'s own test file is run as "python -m unittest ([^"]+)"'
+)
+
 
 def _dict_node_plan_view(node: dict[str, Any]) -> PlanNode | None:
     """A raw node dict as the minimal PlanNode the validators judge.
@@ -12037,6 +12048,17 @@ def _complete_unittest_module_delta(
     re-plan skeleton and the old shape fired 0 times in all 6
     H3 draws.
 
+    H4-R2 exception (2026-12-31, draw-3 p1): a candidate with
+    >=2 bad modules that are invented siblings (same first two
+    dotted segments, outside the tests/test roots) whose
+    rejection messages ALL name the same grounded replacement
+    module (the validator's singular steering form) completes
+    every bad module to that named module -- stem pairing is
+    not consulted and the shared claim is the point. Named
+    replacements that disagree, a bad module with no named
+    replacement, or non-sibling bad modules keep the discipline
+    below (the pinned W3-S1 reuse refusal included).
+
     Every other shape stands unchanged and returns no records:
     any non-unittest_module rejection alongside, a bad module
     with zero or several stem-paired replacements, one grounded
@@ -12083,12 +12105,21 @@ def _complete_unittest_module_delta(
             return []
         key = str(node_id)
         if key not in grouped:
-            grouped[key] = {"named": set(), "saw_named": False}
+            grouped[key] = {
+                "named": set(),
+                "saw_named": False,
+                "steered": {},
+            }
             order.append(key)
         named = _UNITTEST_MODULE_MESSAGE_RE.search(message_text)
         if named:
             grouped[key]["named"].add(named.group(1))
             grouped[key]["saw_named"] = True
+            steered = _UNITTEST_MODULE_STEERING_RE.search(message_text)
+            if steered:
+                grouped[key]["steered"].setdefault(
+                    named.group(1), set()
+                ).add(steered.group(1))
     root = index.root if index is not None else resolve_repo_root(repo_root)
     if root is None:
         return []
@@ -12180,26 +12211,86 @@ def _complete_unittest_module_delta(
                 "bad_modules": sorted(bad_modules),
             }
         )
-    # Unique stem pairing across the whole candidate: every bad
-    # module pairs with exactly one grounded module, and no
-    # grounded module is claimed by two different bad modules.
+    # H4-R2 (2026-12-31, draw-3 p1): multi-candidate completion
+    # on the validator's own named replacement. p1's re-plans
+    # each emitted TWO invented verifier modules at once
+    # (freetalon.orchardcrates.test_orchardcrates +
+    # freetalon.orchardcrates.test_change_request); one of them
+    # does not stem-pair with the grounded module and the
+    # stem-pairing discipline below refuses any grounded module
+    # claimed by two bad modules, so every re-plan was rejected
+    # whole and the budget exhausted over a grader-clean tree --
+    # while the rejection messages themselves named the SAME
+    # grounded replacement (tests.test_orchardcrates_change) for
+    # both bad modules. When the candidate carries >=2 bad
+    # modules, every bad module's rejection names exactly one
+    # replacement, all naming the same grounded module, and the
+    # bad modules are invented siblings -- they share their
+    # first two dotted segments (freetalon.orchardcrates.*),
+    # the package whose tests the model was guessing at --
+    # complete every bad module to that named module. The
+    # sibling scope is what keeps the W3-S1 claimed-module
+    # refusal intact for its pinned shape (a package module and
+    # a tests-root module converging on one candidate are NOT
+    # siblings: tests.test_store may be a different suite's
+    # near-miss, not another guess at the same package's tests).
+    # When the named replacements disagree, any bad module
+    # carries no named replacement, or the bad modules are not
+    # siblings, fall through to the stem-pairing discipline
+    # unchanged (which refuses this shape whole).
     pairing: dict[str, str] = {}
-    claimed: dict[str, str] = {}
-    for entry in per_node:
-        for bad_module in entry["bad_modules"]:
-            paired = [
-                cand
-                for cand in candidates
-                if cand != bad_module
-                and _unittest_module_stem_pair(bad_module, cand)
-            ]
-            if len(paired) != 1:
-                return []
-            replacement = paired[0]
-            if claimed.get(replacement, bad_module) != bad_module:
-                return []
-            claimed[replacement] = bad_module
-            pairing[bad_module] = replacement
+    all_bad = sorted(
+        {module for entry in per_node for module in entry["bad_modules"]}
+    )
+    named_pairing: dict[str, str] | None = None
+    if len(all_bad) >= 2:
+        named_targets: set[str] = set()
+        all_named = True
+        for entry in per_node:
+            steered = grouped[entry["node_id"]].get("steered", {})
+            for bad_module in entry["bad_modules"]:
+                targets = steered.get(bad_module) or set()
+                if len(targets) != 1:
+                    all_named = False
+                    break
+                named_targets |= targets
+            if not all_named:
+                break
+        prefixes = {
+            ".".join(module.split(".")[:2]) for module in all_bad
+        }
+        siblings = len(prefixes) == 1 and not next(iter(prefixes)).split(
+            "."
+        )[0] in ("tests", "test")
+        if all_named and siblings and len(named_targets) == 1:
+            (only_target,) = tuple(named_targets)
+            if only_target in candidates and only_target not in all_bad:
+                named_pairing = {
+                    bad_module: only_target for bad_module in all_bad
+                }
+    if named_pairing is not None:
+        pairing = named_pairing
+    else:
+        # Unique stem pairing across the whole candidate: every
+        # bad module pairs with exactly one grounded module, and
+        # no grounded module is claimed by two different bad
+        # modules.
+        claimed: dict[str, str] = {}
+        for entry in per_node:
+            for bad_module in entry["bad_modules"]:
+                paired = [
+                    cand
+                    for cand in candidates
+                    if cand != bad_module
+                    and _unittest_module_stem_pair(bad_module, cand)
+                ]
+                if len(paired) != 1:
+                    return []
+                replacement = paired[0]
+                if claimed.get(replacement, bad_module) != bad_module:
+                    return []
+                claimed[replacement] = bad_module
+                pairing[bad_module] = replacement
     # Compute every rewrite before mutating anything.
     completions: list[dict[str, Any]] = []
     for entry in per_node:
