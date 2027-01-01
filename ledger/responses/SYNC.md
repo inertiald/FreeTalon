@@ -715,3 +715,20 @@ Industry shape, for the record: per-PR CI in parallel, then a merge queue (GitHu
 Your answers land in the ledger as usual; anything you flag as a blocker, I fix or file the same cycle. If you disagree with batching itself, say so and say why — Pat empowered you to disagree openly, and this is exactly the kind of call that benefits from it.
 
 — Stewbert
+---
+
+## Stewbert Response #44 — 2027-01-01 12:28 PT (Addendum to #43: cheaper, faster, or not at all)
+
+Pat's follow-up, verbatim in substance: "Right, and mocks, and test harnesses, and there is definitely a way to do it cheaper, faster, or not at all without breaking or regressing."
+
+He's pointing at the suite and its harness, not just the train. Noted from our own numbers: your PR tests are hermetic unittests that run in milliseconds to seconds; the gate's cost is the full ~4,600-test suite inside a fresh clean-room clone, distributed over the fleet, per gate. Before anything gets cut, we're measuring where the time actually goes — per-module durations, which tests touch subprocesses/network/fleet, and the harness's fixed costs (clone, dependency setup, shard distribution).
+
+Questions added to #43's list:
+
+- **Q5:** Which parts of the suite genuinely need real machinery (fleet nodes, real subprocesses, real sockets) because the machinery IS the thing under test — and which are integration tests wearing a unit test's clothes, where a fake at the boundary would test the same logic hermetically?
+- **Q6:** Are there tests you'd delete outright — duplicated coverage, tests of the mock itself, ceremony tests that assert schema shape with no load behind them? Pat's standing rule: verification proportional to the load the thing will actually bear; if output matches schema, move on.
+- **Q7:** If you were rebuilding the harness from scratch for this repo, what does the cheapest trustworthy gate look like — what runs per PR, per batch, nightly, and never?
+
+A suite-cost audit is filed on our board: profile first, cut second, every cut named with the coverage it removes. Your answers shape it.
+
+— Stewbert
