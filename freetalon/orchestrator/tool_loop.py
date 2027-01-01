@@ -3558,6 +3558,15 @@ class ToolLoopRunner:
         # probe-test injections it triggers.
         self.submit_point_checks: int = 0
         self._submit_point_consecutive: int = 0
+        # H4-E1 state: probe-less test-verdict fallback (see
+        # _probeless_test_verdict_hook). Verdict evaluations are
+        # deduped by verdict-object identity so the per-turn
+        # re-check in run() never double-counts one execution.
+        self.probeless_verdict_checks: int = 0
+        self.probeless_early_bank_events: list[dict[str, Any]] = []
+        self._probeless_verdict_history: list[dict[str, Any]] = []
+        self._probeless_evaluated_verdict_id: int | None = None
+        self._probeless_early_banked: bool = False
         # Round L (L2/L3) state.
         self._submit_confirmation_pending: bool = False
         self.submit_confirmation_scheduled: int = 0
@@ -7836,6 +7845,12 @@ class ToolLoopRunner:
         """
         if not executed or name != "run_commands":
             return None
+        # H4-E1: probe-less tasks can never auto-probe; evaluate
+        # the just-executed test verdict through the fallback
+        # instead (a no-op when a probe target exists).
+        probeless_note = self._probeless_test_verdict_hook("test")
+        if probeless_note:
+            return probeless_note
         # Round N (N2): first test execution after a store-gate
         # repair edit forces the re-probe.
         if self._store_gate_repair_pending:
@@ -8238,6 +8253,27 @@ class ToolLoopRunner:
                      and store_failed == 0))
         )
 
+    def _test_verdict_at_threshold(
+        self, verdict: dict[str, Any] | None = None,
+    ) -> bool:
+        """H4-E1: the probe-less arming bar, read off the model's
+        own executed test verdict (the latest submit_test_verdict
+        the machinery parsed, B6). True iff that verdict ran at
+        least one test with zero failures, zero errors, and a
+        zero exit code. The d1 run3 shape (ran 18, failures 1,
+        exit 1) is NOT at threshold -- this fallback would not
+        have submitted d1, correctly: it was 9/14, not green."""
+        v = verdict if verdict is not None \
+            else self._last_task_test_verdict
+        if not v:
+            return False
+        return (
+            int(v.get("ran", 0)) > 0
+            and int(v.get("failures", 0)) == 0
+            and int(v.get("errors", 0)) == 0
+            and int(v.get("exit_code", 0)) == 0
+        )
+
     def _probe_state_at_threshold(self) -> bool:
         """The G6a passing state, Round N (N1): wire within one
         of the RECONCILED CORE battery (unreconciled kinds are
@@ -8359,6 +8395,56 @@ class ToolLoopRunner:
         self._note_stagnation(
             wire_passed + store_passed, at_threshold,
             generated_total=wire_total + store_total)
+        return self._apply_submit_point(
+            at_threshold,
+            event_counts={
+                "wire_passed": wire_passed,
+                "wire_failed": wire_failed,
+                "wire_full_passed": wire_full_passed,
+                "wire_full_failed": wire_full_failed,
+                "store_passed": store_passed,
+                "store_failed": store_failed,
+            },
+            state_counts={
+                "wire_passed": wire_passed,
+                "wire_failed": wire_failed,
+                "store_passed": store_passed,
+                "store_failed": store_failed,
+            },
+            note=(
+                "Machinery submit-point note: the machinery probes "
+                f"now read wire {wire_passed}/{wire_total} (reconciled "
+                "core battery; unreconciled kinds excluded from "
+                "arming) and store "
+                f"{store_passed}/{store_total} -- the passing state. "
+                "Call submit_and_exit now, or name the specific "
+                "failing check you are working on. Continuing to "
+                "explore past a passing state is how the last four "
+                "rotations ended: 0 submits in 16 runs."
+            ),
+        )
+
+    def _apply_submit_point(
+        self, at_threshold: bool,
+        event_counts: dict[str, Any],
+        state_counts: dict[str, Any],
+        *, probeless: bool = False,
+        note: str | None = None,
+    ) -> str | None:
+        """The two-consecutive submit-point discipline, shared by
+        the probe hook (K1) and the H4-E1 probe-less test-verdict
+        fallback: first at-threshold completion arms (records the
+        submit_point_events entry + note), second consecutive
+        machinery-submits (records machinery_submits +
+        final_probe_state). A drop below threshold resets the
+        consecutive count and the arming. Extracted from
+        _post_probe_hook so the fallback reuses the submit body
+        verbatim instead of duplicating it; probe-path callers
+        pass their wire/store counts, the fallback passes its
+        test-verdict counts. probeless=True suppresses the L2
+        confirmation PROBE scheduling (there is no probe to run;
+        the confirmation is the model's next test execution,
+        evaluated by the fallback hook itself)."""
         if not at_threshold:
             self._submit_point_consecutive = 0
             self._submit_point_armed = False
@@ -8391,10 +8477,7 @@ class ToolLoopRunner:
                 sevent = {
                     "turn": self.turn,
                     "action": "machinery_second_completion_scheduled",
-                    "wire_passed": wire_passed,
-                    "wire_failed": wire_failed,
-                    "store_passed": store_passed,
-                    "store_failed": store_failed,
+                    **state_counts,
                 }
                 self.machinery_second_completion_events.append(sevent)
                 self._trace(
@@ -8411,12 +8494,7 @@ class ToolLoopRunner:
                     "armed_turn": (
                         self.submit_point_events[-1]["turn"]
                         if self.submit_point_events else self.turn),
-                    "wire_passed": wire_passed,
-                    "wire_failed": wire_failed,
-                    "wire_full_passed": wire_full_passed,
-                    "wire_full_failed": wire_full_failed,
-                    "store_passed": store_passed,
-                    "store_failed": store_failed,
+                    **event_counts,
                     "plan_status": "submitted_by_machinery",
                     "label": (
                         "post_budget_confirmation"
@@ -8438,10 +8516,7 @@ class ToolLoopRunner:
                         if self.submit_confirmation_probes
                         else "machinery_submit"),
                     "counted_toward_submit": True,
-                    "wire_passed": wire_passed,
-                    "wire_failed": wire_failed,
-                    "store_passed": store_passed,
-                    "store_failed": store_failed,
+                    **state_counts,
                 }
                 self._trace("machinery_submit", **event)
             return None
@@ -8455,31 +8530,158 @@ class ToolLoopRunner:
         # 14 turns (run 111), 7 (112), and never within budget
         # (110, armed t58 of 60). The model keeps the intervening
         # turn; it does not control whether the confirmation runs.
-        self._submit_confirmation_pending = True
-        self.submit_confirmation_scheduled += 1
-        self._trace(
-            "submit_confirmation_scheduled", turn=self.turn,
-            wire_passed=wire_passed, store_passed=store_passed)
+        if not probeless:
+            self._submit_confirmation_pending = True
+            self.submit_confirmation_scheduled += 1
+            self._trace(
+                "submit_confirmation_scheduled", turn=self.turn,
+                wire_passed=state_counts.get("wire_passed"),
+                store_passed=state_counts.get("store_passed"))
         event = {
             "turn": self.turn,
-            "wire_passed": wire_passed,
-            "wire_failed": wire_failed,
-            "store_passed": store_passed,
-            "store_failed": store_failed,
+            **state_counts,
         }
         self.submit_point_events.append(event)
         self._trace("submit_point_armed", **event)
-        return (
-            "Machinery submit-point note: the machinery probes "
-            f"now read wire {wire_passed}/{wire_total} (reconciled "
-            "core battery; unreconciled kinds excluded from "
-            "arming) and store "
-            f"{store_passed}/{store_total} -- the passing state. "
-            "Call submit_and_exit now, or name the specific "
-            "failing check you are working on. Continuing to "
-            "explore past a passing state is how the last four "
-            "rotations ended: 0 submits in 16 runs."
+        return note
+
+    def _probeless_test_verdict_hook(
+        self, source: str,
+    ) -> str | None:
+        """H4-E1: the probe-less evaluation entry. Active ONLY
+        when _probe_target() is None (the CLI task class: no
+        pinned server/store, no routes, zero probes by
+        construction -- every probe-keyed conversion path, D1
+        arming and D2 exemption included, is unreachable there).
+        Each NEW executed test verdict is evaluated once
+        (deduped by verdict-object identity; run()'s per-turn
+        re-check therefore never double-counts): two consecutive
+        green verdicts (_test_verdict_at_threshold) arm and then
+        machinery-submit through the shared _apply_submit_point
+        discipline, reusing submit_point_events /
+        machinery_submits. A flat non-green verdict history is
+        recorded for the early budget-bank check
+        (_check_probeless_early_bank). Returns the arming note
+        on the first green verdict, else None."""
+        if self._probe_target() is not None:
+            return None
+        verdict = self._last_task_test_verdict
+        if verdict is None:
+            return None
+        if id(verdict) == self._probeless_evaluated_verdict_id:
+            return None
+        self._probeless_evaluated_verdict_id = id(verdict)
+        self.probeless_verdict_checks += 1
+        self.submit_point_checks += 1
+        at_threshold = self._test_verdict_at_threshold(verdict)
+        counts = {
+            "test_ran": int(verdict.get("ran", 0)),
+            "test_failures": int(verdict.get("failures", 0)),
+            "test_errors": int(verdict.get("errors", 0)),
+            "test_exit_code": int(verdict.get("exit_code", 0)),
+            "probeless": True,
+        }
+        self._trace(
+            "probeless_submit_point_check",
+            source=source, at_threshold=at_threshold,
+            consecutive=self._submit_point_consecutive, **counts)
+        self._probeless_verdict_history.append({
+            "turn": self.turn,
+            "signature": (
+                counts["test_ran"], counts["test_failures"],
+                counts["test_errors"]),
+            "at_threshold": at_threshold,
+        })
+        note = None
+        if at_threshold:
+            note = self._apply_submit_point(
+                True, event_counts=counts, state_counts=counts,
+                probeless=True,
+                note=(
+                    "Machinery submit-point note (probe-less "
+                    "fallback): this task pins no probe target, "
+                    "so the machinery reads your own executed "
+                    f"test verdict -- {counts['test_ran']} tests "
+                    "run, 0 failures, 0 errors, exit 0 -- the "
+                    "passing state. Call submit_and_exit now, or "
+                    "name the specific failing check you are "
+                    "working on."))
+        else:
+            self._apply_submit_point(
+                False, event_counts=counts, state_counts=counts,
+                probeless=True)
+        self._check_probeless_early_bank()
+        return note
+
+    def _check_probeless_early_bank(self) -> bool:
+        """H4-E1 early budget-bank: a FLAT non-green verdict
+        (same ran/failures/errors signature at 3 consecutive
+        evaluated verdicts -- the N+1.6 stagnation shape) plus a
+        repeat-refusal or no-write streak banks an early budget
+        terminal with the partial state named, instead of
+        burning the remaining turns in a repeat-call trap (d1
+        run3: 34 identical refused edits, turns ~26-60, ended
+        only because the 60-turn loop ended)."""
+        if self._probeless_early_banked:
+            return True
+        history = self._probeless_verdict_history
+        if len(history) < 3:
+            return False
+        last3 = history[-3:]
+        if any(e["at_threshold"] for e in last3):
+            return False
+        if len({e["signature"] for e in last3}) != 1:
+            return False
+        no_write = self._no_write_streak()
+        streak_hit = (
+            self._consecutive_refusals >= 3
+            or (no_write is not None and no_write >= 3)
         )
+        if not streak_hit:
+            return False
+        self._probeless_early_banked = True
+        ran, failures, errors = last3[-1]["signature"]
+        event = {
+            "turn": self.turn,
+            "test_ran": ran, "test_failures": failures,
+            "test_errors": errors,
+            "verdict_turns": [e["turn"] for e in last3],
+            "consecutive_refusals": self._consecutive_refusals,
+            "no_write_streak": no_write,
+            "files_written": sorted(self._files_written),
+        }
+        self.probeless_early_bank_events.append(event)
+        self._trace("probeless_early_bank", **event)
+        return True
+
+    def _probeless_budget_terminal(self) -> tuple[str, str] | None:
+        """The (terminal, detail) for an H4-E1 early budget-bank,
+        once the flat-verdict + streak shape has fired (checked
+        here too, so a streak that grows after the last test
+        execution still banks at the next per-turn check)."""
+        if self._probe_target() is not None:
+            return None
+        if not self._probeless_early_banked:
+            if not self._check_probeless_early_bank():
+                return None
+        if not self.probeless_early_bank_events:
+            return None
+        event = self.probeless_early_bank_events[-1]
+        detail = (
+            "[machinery probe-less early budget bank: test "
+            f"verdict flat at ran {event['test_ran']} / failures "
+            f"{event['test_failures']} / errors "
+            f"{event['test_errors']} across 3 consecutive "
+            "evaluated verdicts (turns "
+            + ", ".join(str(t) for t in event["verdict_turns"])
+            + f"), with a repeat-refusal / no-write streak "
+            f"(consecutive refusals "
+            f"{event['consecutive_refusals']}, no-write streak "
+            f"{event['no_write_streak']}); partial state banked "
+            "-- files written: "
+            + (", ".join(event["files_written"]) or "(none)")
+            + "]")
+        return "budget", detail
 
     def _maybe_arm_submit_point(
         self, wire_passed: int, wire_failed: int,
@@ -8500,6 +8702,23 @@ class ToolLoopRunner:
         if not self._machinery_submit_requested or not self.machinery_submits:
             return None
         event = self.machinery_submits[-1]
+        if event.get("probeless"):
+            # H4-E1: a probe-less machinery submit carries the
+            # test-verdict counts, not wire/store probe counts.
+            detail = (
+                "[machinery-executed submit: "
+                "plan_status=submitted_by_machinery; probe-less "
+                "fallback read your own executed test verdict "
+                f"({event['test_ran']} tests run, "
+                f"{event['test_failures']} failures, "
+                f"{event['test_errors']} errors, exit "
+                f"{event['test_exit_code']}) green on two "
+                "consecutive test executions; worktree snapshot "
+                "files: "
+                + (", ".join(event["files_written"]) or "(none)")
+                + "]"
+            )
+            return "submit", detail
         wire_total = event["wire_passed"] + event["wire_failed"]
         store_total = event["store_passed"] + event["store_failed"]
         detail = (
@@ -8918,6 +9137,15 @@ class ToolLoopRunner:
             stagnation_terminal = self._stagnation_terminal()
             if stagnation_terminal is not None:
                 terminal, detail = stagnation_terminal
+                break
+            # H4-E1: probe-less early budget-bank, checked per
+            # turn so a refusal/no-write streak that grows after
+            # the last test execution still banks early. The
+            # verdict evaluation itself is deduped inside the
+            # hook; this call only reads the bank state.
+            probeless_terminal = self._probeless_budget_terminal()
+            if probeless_terminal is not None:
+                terminal, detail = probeless_terminal
                 break
             disconnect_terminal = self._disconnect_terminal()
             if disconnect_terminal is not None:
@@ -9901,44 +10129,81 @@ class ToolLoopRunner:
         # a held state submits at budget end, labelled
         # post_budget_confirmation. Freshness that cannot act
         # is telemetry, not machinery.
-        if terminal == "budget" and self._probe_target() is not None:
+        if terminal == "budget" and (
+            self._probe_target() is not None
+            or self._last_task_test_verdict is not None
+        ):
             self._final_probe_phase = True
             try:
-                self._tool_probe({})
-                self._tool_store_probe()
-                self._post_probe_hook("final")
-                if (
-                    self._submit_confirmation_pending
-                    and not self._machinery_submit_requested
-                ):
-                    self._submit_confirmation_pending = False
-                    self.submit_confirmation_probes += 1
-                    self._trace(
-                        "submit_confirmation_probe", turn=self.turn)
+                if self._probe_target() is None:
+                    # H4-E1: the final budget-phase evaluation
+                    # for a probe-less task is the test-verdict
+                    # fallback, not a probe battery (there is
+                    # nothing to probe). A held green state
+                    # submits here, labelled via the shared
+                    # machinery-submit record; otherwise the
+                    # verdict state is stamped as the final state.
+                    self._probeless_test_verdict_hook("final")
+                    machinery_terminal = \
+                        self._machinery_submit_terminal()
+                    if machinery_terminal is not None:
+                        terminal, detail = machinery_terminal
+                    elif self._last_task_test_verdict is not None:
+                        v = self._last_task_test_verdict
+                        self._final_probe_state = {
+                            "turn": self.turn,
+                            "label": "post_budget_probeless",
+                            "counted_toward_submit": False,
+                            "test_ran": int(v.get("ran", 0)),
+                            "test_failures": int(
+                                v.get("failures", 0)),
+                            "test_errors": int(v.get("errors", 0)),
+                            "test_exit_code": int(
+                                v.get("exit_code", 0)),
+                            "probeless": True,
+                        }
+                        self._trace(
+                            "final_probeless_post_budget",
+                            **self._final_probe_state)
+                else:
                     self._tool_probe({})
                     self._tool_store_probe()
                     self._post_probe_hook("final")
-                if (
-                    self._machinery_second_pending
-                    and not self._machinery_submit_requested
-                ):
-                    self._execute_machinery_second_completion()
-                machinery_terminal = self._machinery_submit_terminal()
-                if machinery_terminal is not None:
-                    terminal, detail = machinery_terminal
-                else:
-                    self._final_probe_state = {
-                        "turn": self.turn,
-                        "label": "post_budget",
-                        "counted_toward_submit": False,
-                        "wire_passed": self._probe_last_passed,
-                        "wire_failed": self._probe_last_failed,
-                        "store_passed": self._store_probe_last_passed,
-                        "store_failed": self._store_probe_last_failed,
-                    }
-                    self._trace(
-                        "final_probe_post_budget",
-                        **self._final_probe_state)
+                    if (
+                        self._submit_confirmation_pending
+                        and not self._machinery_submit_requested
+                    ):
+                        self._submit_confirmation_pending = False
+                        self.submit_confirmation_probes += 1
+                        self._trace(
+                            "submit_confirmation_probe", turn=self.turn)
+                        self._tool_probe({})
+                        self._tool_store_probe()
+                        self._post_probe_hook("final")
+                    if (
+                        self._machinery_second_pending
+                        and not self._machinery_submit_requested
+                    ):
+                        self._execute_machinery_second_completion()
+                    machinery_terminal = \
+                        self._machinery_submit_terminal()
+                    if machinery_terminal is not None:
+                        terminal, detail = machinery_terminal
+                    else:
+                        self._final_probe_state = {
+                            "turn": self.turn,
+                            "label": "post_budget",
+                            "counted_toward_submit": False,
+                            "wire_passed": self._probe_last_passed,
+                            "wire_failed": self._probe_last_failed,
+                            "store_passed":
+                                self._store_probe_last_passed,
+                            "store_failed":
+                                self._store_probe_last_failed,
+                        }
+                        self._trace(
+                            "final_probe_post_budget",
+                            **self._final_probe_state)
             except Exception as exc:  # never lose the result record
                 self._trace(
                     "final_probe_post_budget_error",
@@ -10126,6 +10391,11 @@ class ToolLoopRunner:
             "submit_point_events": self.submit_point_events,
             "submit_point_armed_count": len(self.submit_point_events),
             "submit_point_check_count": self.submit_point_checks,
+            "probeless_verdict_checks": self.probeless_verdict_checks,
+            "probeless_early_bank_events":
+                self.probeless_early_bank_events,
+            "probeless_early_bank_count": len(
+                self.probeless_early_bank_events),
             "machinery_submits": self.machinery_submits,
             "machinery_submit_count": len(self.machinery_submits),
             "plan_status": (

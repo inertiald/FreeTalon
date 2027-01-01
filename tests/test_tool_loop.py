@@ -5894,6 +5894,98 @@ class ToolLoopRoundNplus4Test(unittest.TestCase):
         self.assertIsNotNone(note)
         self.assertEqual(len(runner.submit_point_events), 1)
 
+    # -- H4-E1: test-verdict fallback for probe-less tasks -------
+    # Diagnosis h4-followup-e-diagnosis-2026-12-31.md: probe-keyed
+    # submit machinery is blind to the probe-less task class (CLI
+    # contracts pin no server/store, so _probe_target() is None,
+    # zero probes are generated, and D1/D2 are unreachable). E1
+    # adds a test-verdict fallback active ONLY when
+    # _probe_target() is None: two consecutive green verdicts arm
+    # then machinery-submit; a flat failing verdict plus a
+    # repeat-refusal / no-write streak banks an early budget
+    # terminal instead of burning to max_turns.
+
+    def _probeless_runner(self):
+        runner = self._runner([])
+        runner._probe_target = lambda: None
+        runner._tests_since_write = 1
+        return runner
+
+    @staticmethod
+    def _verdict(ran, failures, errors=0, exit_code=0, turn=1):
+        return {"ran": ran, "failures": failures,
+                "errors": errors, "exit_code": exit_code,
+                "turn": turn, "command": "python -m unittest"}
+
+    def test_h4e_probeless_two_green_verdicts_machinery_submit(self):
+        runner = self._probeless_runner()
+        runner.turn = 5
+        runner._last_task_test_verdict = self._verdict(14, 0, turn=5)
+        self.assertTrue(runner._test_verdict_at_threshold())
+        note = runner._probeless_test_verdict_hook("test")
+        self.assertIsNotNone(note)
+        self.assertEqual(len(runner.submit_point_events), 1)
+        self.assertEqual(runner.machinery_submits, [])
+        runner.turn = 6
+        runner._last_task_test_verdict = self._verdict(14, 0, turn=6)
+        runner._probeless_test_verdict_hook("test")
+        self.assertEqual(len(runner.machinery_submits), 1)
+        self.assertEqual(
+            runner.machinery_submits[0]["plan_status"],
+            "submitted_by_machinery")
+        terminal = runner._machinery_submit_terminal()
+        self.assertIsNotNone(terminal)
+        self.assertEqual(terminal[0], "submit")
+
+    def test_h4e_probeless_failing_verdict_never_arms(self):
+        # Negative control, the exact d1 run3 shape: ran 18,
+        # failures 1 -- fed twice it must NEVER arm or submit.
+        runner = self._probeless_runner()
+        for turn in (22, 23):
+            runner.turn = turn
+            runner._last_task_test_verdict = self._verdict(
+                18, 1, exit_code=1, turn=turn)
+            self.assertFalse(runner._test_verdict_at_threshold())
+            runner._probeless_test_verdict_hook("test")
+        self.assertEqual(runner.submit_point_events, [])
+        self.assertEqual(runner.machinery_submits, [])
+        self.assertIsNone(runner._machinery_submit_terminal())
+
+    def test_h4e_probeless_repeat_refusal_streak_banks_early_budget(self):
+        runner = self._probeless_runner()
+        runner._record_write(
+            self.root / "freetalon" / "logstream" / "store.py",
+            "x = 1\n", "ok")
+        for turn in (10, 14, 18):
+            runner.turn = turn
+            runner._last_task_test_verdict = self._verdict(
+                18, 1, exit_code=1, turn=turn)
+            runner._probeless_test_verdict_hook("test")
+        runner.turn = 20
+        runner._consecutive_refusals = 34
+        terminal = runner._probeless_budget_terminal()
+        self.assertIsNotNone(terminal)
+        self.assertEqual(terminal[0], "budget")
+        self.assertIn("partial state banked", terminal[1])
+        self.assertIn("probe-less", terminal[1])
+        self.assertLess(runner.turn, runner.config.max_turns)
+
+    def test_h4e_probe_target_present_unchanged(self):
+        runner = self._runner([])
+        runner._probe_target = lambda: {
+            "server_module": "freetalon.logstream.server",
+            "store_module": "freetalon.logstream.store"}
+        runner._tests_since_write = 1
+        for turn in (5, 6):
+            runner.turn = turn
+            runner._last_task_test_verdict = self._verdict(
+                14, 0, turn=turn)
+            self.assertIsNone(
+                runner._probeless_test_verdict_hook("test"))
+        self.assertEqual(runner.submit_point_events, [])
+        self.assertEqual(runner.machinery_submits, [])
+        self.assertEqual(runner.probeless_verdict_checks, 0)
+
     def test_nplus43_second_failing_test_still_blocks(self):
         outcomes = (
             [{"id": f"P{i}", "kind": "route_success",
