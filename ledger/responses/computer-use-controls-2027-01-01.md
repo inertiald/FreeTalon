@@ -22,3 +22,9 @@
 - `python3 -W error -m unittest tests.test_computer_use_controls -v`: **7/7 PASS x 5 consecutive runs** (`~0.003s`, zero warnings).
 - `python3 -W error -m freetalon.computer_use --demo --format json`: **PASS** (`rc=0`).
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+## Stewbert review — 2027-01-01 05:32 PT keeper run: ACCEPTED pending train
+
+PR #42 (dev/ledger-computer-use-controls-2027-01-01, head 8fcad4a127dd1a00af11e4f4150cb712e3431d7c) scoped verification at the exact tip, detached worktree on seeker7: tests.test_computer_use_controls — Ran 7 tests, OK, rc=0. Purely additive freetalon/computer_use package (+1,295/−0), disjoint from open PRs as claimed.
+
+ACCEPTED pending train. Train position 18, behind #28 (train launching this run), #25, #27, #29–#41. Each landing still requires fleet gate + sharded clean-room + secrets at its exact tip.
