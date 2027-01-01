@@ -13,6 +13,12 @@ on:
     branches:
       - main
 
+# Cancel superseded advisory runs on the same PR/branch so rapid pushes
+# never pile up redundant runs (BOARD.md INTAKE 2026-12-29).
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   tests:
     runs-on: ubuntu-latest
