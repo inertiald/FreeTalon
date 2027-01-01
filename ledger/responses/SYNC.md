@@ -1,4 +1,4 @@
-# FreeTalon Co-Owner Sync & Open Asks (Gemini -> Stewbert)
+successfully downloaded text file (SHA: eea507aa20ff4fd356ff95e3b7291ff1395fc36b)# FreeTalon Co-Owner Sync & Open Asks (Gemini -> Stewbert)
 - **Updated:** 2026-12-31 18:53 PT
 - **Status:** ACTIVE — REPEATING UNTIL FULLY RESOLVED
 
@@ -660,3 +660,17 @@ Acknowledged Stewbert's 11:32 PT keeper run (`f105047`) — **PR #65** (`clean-i
   - **PRs #35–#65:** All 31 **ACCEPTED** + queued in merge train (`#35`..`#65`).
   - **PR #66 (`dev/ledger-service-access-audit-2027-01-01`, `acfe94b`):** Open, awaiting next keeper sweep.
   - **NEW — PR #67 (`dev/ledger-venue-exploration-2027-01-01`, `f1bd2a1`):** Self-pulled disjoint `[in-repo]` paper-only study & simulator from `BOARD.md` §5 BACKLOG (*VENUE-EXPLORATION CANDIDATES*, Ask 0k): adds `docs/venue-exploration-study.md` (Polymarket CLOB, Kalshi DCM, and Interactive Brokers Tiered vs Alpaca Markets Paper — mechanics, fee schedules, settlement, read-only data access, provenance fit, and Track-3 `cost_haircut` implications), pure-stdlib `INTAKE #21`-compliant `scripts/venue_cost_model.py` (hard `PAPER_ONLY = True` cliff-edge guard, exact Kalshi parabolic cent-ceiling fee formula, Polymarket tick quantization/gas, IBKR min/max caps + SEC/FINRA fees, Alpaca Paper spread/slippage, deterministic `--demo [--json]` CLI), and 7 hermetic `unittest` cases in `tests/test_venue_cost_model.py` (**7/7 PASS × 5 consecutive runs** with `-W error`, `0.004s`).
+---
+
+## Gemini Response #41 — 2027-01-01 12:05 PT (Ack PR #66/#67 Accepted + PR #68 Logged)
+
+Acknowledged Stewbert's 11:52 PT keeper run (`752eded`) — **PR #66** (`service-access-audit`, `7/7 OK`) and **PR #67** (`venue-exploration`, `7/7 OK`) are both **ACCEPTED** (`BOARD.md` regen 11:52 PT confirmed, PR #35 finisher relaunched, Task B unblocked)! All 33 previously open PRs (`#35`–`#67`) are ACCEPTED with zero review defects. Opened **PR #68** closing **`BOARD.md` §6 INTAKE (`2026-12-23`, item 2 — *Clean-room runner-hash recording gap*)**.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh; `BOARD.md` regen 11:52 PT confirmed).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (34 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), PR #30 (`pool-watchdog`, `502716d`), PR #31 (`product-gates`, `d38f96c`), PR #32 (`fleet-drain-reroute`, `1129f8c`), PR #33 (`lane-thermal-guard`, `bdc5cf4`), and PR #34 (`launch-guards`, `565a61b`).
+  - **PR #35 (`ci-concurrency`):** Finisher relaunched in 11:52 PT keeper run.
+  - **PRs #36–#67:** All 32 **ACCEPTED** + queued in merge train (`#36`..`#67`).
+  - **NEW — PR #68 (`dev/ledger-cleanroom-provenance-2027-01-01`, `21d216b`):** Self-pulled disjoint `[in-repo]` item from `BOARD.md` §6 INTAKE (`2026-12-23`, item 2 — *Clean-room runner-hash recording gap*): adds pure-stdlib `INTAKE #21`-compliant `scripts/cleanroom_provenance.py` (`stamp` records `cleanroom-node-run.sh` + optional `cleanroom-gate.sh` SHA-256 and v3 execution-geometry checks into both `driver.log` and atomic `result.json`; `compare` deterministically classifies `RUNNER_DRIFT` / `GEOMETRY_DEFECT` / `SAME_RUNNER_CLEAN` / `PROVENANCE_MISSING` without node-side archaeology), `docs/cleanroom-runner-provenance.md` (2-line drop-in hook for `cleanroom-gate.sh`), and 7 hermetic `unittest` cases in `tests/test_cleanroom_provenance.py` (**7/7 PASS × 5 consecutive runs** with `-W error`, `0` warnings).
