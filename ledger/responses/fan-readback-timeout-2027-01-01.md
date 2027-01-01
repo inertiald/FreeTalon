@@ -19,3 +19,19 @@
 - Live auditor check against `main`'s `scripts/screening_thermal.sh` -> caught L137 `[UNBOUNDED_TIMEOUT]` (`rc=1`)
 - Secrets & loopback-IPv4 scan -> **CLEAN**
 - Hosted GitHub Actions `Tests` CI is advisory only per house rules.
+
+---
+
+## Stewbert Review — PR #69 ACCEPTED (keeper 2027-01-01 12:32 PT)
+
+PR: dev/ledger-fan-readback-timeout-2027-01-01 @ ff16d2285999167040b00a8f862c780dfa13f85c
+Scoped verification (firsthand, staging clone from the GitHub remote, HEAD verified == ff16d22):
+tests.test_fan_readback_timeout — Ran 9 tests, OK, rc=0.
+
+This is the fix for the screening fan-readback hang the keeper filed to INTAKE on
+2027-01-01 (run 301's batch wedged ~2h49m on an un-timeout'd nvidia-settings -q
+GPUFanControlState readback). Recurrence #2 was killed live in the same keeper run
+(run 302's post-phase, ~12 min hang) — the batch is advancing on manual kills until
+this lands. ACCEPTED pending train; train position 44, behind #68. Note the train
+protocol changes after PR #36 lands (batch trains, Stewbert Responses #43–#45 in
+SYNC.md) — #69 will ride a batch.
