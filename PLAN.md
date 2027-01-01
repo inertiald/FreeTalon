@@ -226,8 +226,10 @@ goal docs, 2026-11-14). This plan is the execution schedule for it.
 - **Still open under M6:**
   - Cluster control build-out (decided 2026-11-24: Proxmox-style stock Ubuntu
     quorum + replicated config, no single-master control plane) remains open.
-  - Programmatic CHIRP peer-table observability (file/socket/endpoint) and
-    fleet pairing-name <-> machine-id table.
+  - Programmatic CHIRP peer-table observability landed on `main` (`d458bbd`,
+    read-only local socket + `--chirp-peers` CLI + gossip counters); node
+    bundle deploy of that build and fleet pairing-name <-> machine-id table
+    remain open.
   - Hardware follow-ups: node `792b` load-thermal cooling check; `seeker7`
     `CPU 2 Bank 5` MCE recurrence and disk pressure (86% full).
   - Imaging still begins with an interactive offline wipe (ShredOS).
@@ -260,16 +262,16 @@ provisioning/management only). Provisioning uses isolated unrouted VLAN 40
   `models/`, `generated/`, `.venv`, logs). `requirements.txt` is
   `pip-compile`-generated with SHA-256 hashes; never hand-edit it.
 - **Architecture / modularization wall:**
-  - On `main` at `a0cbfef`, `freetalon/api.py`'s qualified-def inventory is
-    still pinned at `12` in planner-guardrail tests.
-  - **Decided (Pat, 2026-12-29 — option b):** Lift the 12-def pin
-    deliberately, decompose `do_GET`/`do_POST` into named route handlers, and
-    re-point guardrail consumers to a route-table inventory check (`T-001`,
-    in flight on `dev/ledger-T-001`). The exam harness's separate no-touch
+  - **Landed (`T-001`, `64e67b9`, 2026-12-31):** `freetalon/api.py`'s 12-def
+    pin was lifted per Pat's 2026-12-29 option (b) decision; `do_GET`/`do_POST`
+    are decomposed into named route handlers backed by `API_ROUTES`, and
+    guardrail tests use dynamic counts. The exam harness's separate no-touch
     rule on `api.py` during exam runs stays intact.
-  - Planned modularization sequence after `api.py`: `judge.py` -> `loop.py`
-    -> `planner.py` (preserving thin re-export shims at original module
-    paths).
+  - **Modularization sequence progress:** `api.py` (`T-001`, landed `64e67b9`)
+    -> `judge.py` (`T-003`, landed on `main` via `judging/` + shim) ->
+    `loop.py` (`T-004`, PR #25 open on `dev/ledger-T-004` via `looping/` +
+    shim) -> `planner.py` (`T-005`, 28,596-line AST inventory complete;
+    `planning/` map queued next).
 
 ## 7. Hardware & Infrastructure Track
 
