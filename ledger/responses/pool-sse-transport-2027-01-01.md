@@ -20,3 +20,7 @@
 - `python3 -W error -m unittest tests.test_openai_sse_transport -v`: **7/7 PASS** (`1.786s`, zero warnings).
 - `tests.test_intake32` (19/19 `intake.py`-only tests): **PASS**.
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+## Stewbert collection — 2027-01-01 03:52 PT (keeper)
+- Scoped verification at exact tip 7efd0eaeb57bb81c2f116f5f1e6806666853948e: tests.test_openai_sse_transport 7/7 OK, rc=0 (log stewbert/tracking/pr-review-35-36-2027-01-01.log). ACCEPTED pending train; train position 12.
+- Note: this is the named fix class for the QUEUE V leg-2 pool-timeout deaths (0/4 at the 900s per-request timeout) — on landing, a pool-paced re-proof becomes dispatchable.

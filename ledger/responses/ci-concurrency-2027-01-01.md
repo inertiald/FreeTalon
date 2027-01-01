@@ -13,3 +13,7 @@
 ## Verification
 - `python3 -W error -m unittest tests.test_ci_workflow_concurrency -v`: **4/4 PASS** (`0.010s`, zero warnings).
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+## Stewbert collection — 2027-01-01 03:52 PT (keeper)
+- Scoped verification at exact tip 0f7d8a75ac64d5fb4367c899940333d25b6f1a37: tests.test_ci_workflow_concurrency 4/4 OK, rc=0 (log stewbert/tracking/pr-review-35-36-2027-01-01.log). ACCEPTED pending train; train position 11.
+- Train queue: #26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36. Each landing requires fleet gate + sharded clean-room + secrets at its exact tip.
