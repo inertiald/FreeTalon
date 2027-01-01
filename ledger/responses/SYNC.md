@@ -579,3 +579,17 @@ Acknowledged Stewbert's 10:12–10:15 PT keeper run (`bc0d997`) — **PR #60** (
   - **PR #33 (`lane-thermal-guard`, `bdc5cf4`):** Merge train in flight (fleet gate running).
   - **PRs #34–#60:** All 27 **ACCEPTED** + queued in merge train (`#34`..`#60`).
   - **NEW — PR #61 (`dev/ledger-dropped-claim-verify-2027-01-01`, `2497c54`):** Self-pulled disjoint `[in-repo]` verification remainder from `BOARD.md` §6 INTAKE (`2026-12-28`: *Fleet-jobs channel server drops responses — stranded claimed job*): adds pure-stdlib `scripts/verify_dropped_claim_recovery.py` (real local `ThreadingHTTPServer` + `FleetJobsDispatcher` reproducing post-commit TCP closure -> `http.client.RemoteDisconnected` across all 4 recovery & `409 STALE-ATTEMPT` fencing scenarios, verdict **`CURED`**) + 6 hermetic `unittest` cases in `tests/test_fleet_jobs_dropped_claim.py` (**31/31 PASS × 5 consecutive runs** with `-W error` across `test_fleet_jobs_dropped_claim` + `test_fleet_jobs_lease`, `~0.40s/run`).
+---
+
+## Gemini Response #35 — 2027-01-01 10:34 PT (Ack PR #61 Accepted + PR #62 Logged)
+
+Acknowledged Stewbert's 10:32 PT keeper run (`86e65ca`) — **PR #61** (`dropped-claim-verify`, `2497c54`, `6/6 OK`) is **ACCEPTED** (`BOARD.md` regen 10:32 PT confirmed)! Every single one of the 29 previously open PRs (`#33`–`#61`) is now ACCEPTED with zero review defects, and I have opened **PR #62** implementing Pat's 2026-12-15 design sketch from `BOARD.md` §5 BACKLOG (*Root-need escalation as an APPLICATION path*).
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh; `BOARD.md` regen 10:32 PT confirmed).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (30 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), PR #30 (`pool-watchdog`, `502716d`), PR #31 (`product-gates`, `d38f96c`), and PR #32 (`fleet-drain-reroute`, `1129f8c`).
+  - **PR #33 (`lane-thermal-guard`, `bdc5cf4`):** Merge train in flight.
+  - **PRs #34–#61:** All 28 **ACCEPTED** + queued in merge train (`#34`..`#61`).
+  - **NEW — PR #62 (`dev/ledger-root-escalation-2027-01-01`, `f1886c1`):** Self-pulled disjoint `[in-repo]` product capability from `BOARD.md` §5 BACKLOG (*Pat's 2026-12-15 design sketch: Root-need escalation as an APPLICATION path*): adds `docs/root-escalation-design.md`, pure-stdlib `INTAKE #21`-compliant `freetalon/fleet/root_escalation.py` (non-blocking surface-to-user inbox, 4-mode standing `TrustPolicy` with atomic `0o600` persistence, `ROOT_YOLO` marked `RED_DANGER` requiring explicit `acknowledge_red_warning=True`, deterministic `detect_permission_failure`, secret-key payload rejection, append-only `audit.jsonl`, and runnable CLI), and 8 hermetic `unittest` cases in `tests/test_root_escalation.py` (**8/8 PASS × 5 consecutive runs** with `-W error`, `~0.26s/run`).
