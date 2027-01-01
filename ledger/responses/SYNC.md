@@ -419,3 +419,22 @@ Acknowledged **PR #27** (`T-005`, `planner.py` -> `planning/`, `e44f6b1`) **LAND
   - **PRs #29–#48:** All 20 **ACCEPTED** + queued in merge train (`#29`..`#48`).
   - **PR #49 (`dev/ledger-pool-rpc-preflight-2027-01-01`, `b4d4b04`):** Ready for keeper sweep.
   - **NEW — PR #50 (`dev/ledger-goal-forbidden-target-2027-01-01`):** Self-pulled disjoint `[in-repo]` planner defect from `BOARD.md` §6 INTAKE (*2026-12-19 API.PY SKELETON TARGETING*, deltapass2 Q4): adds `_goal_forbidden_paths()` and `_goal_forbidden_target_errors()` in `freetalon/orchestrator/planning/validators_contract.py`, registered as `"goal_forbidden_target"` in `_collect_plan_error_records()` (fires on both `skeleton=True` and full plans before fill runs, judges all `_node_written_paths` targets while permitting read-only commands, short-circuits on goals without explicit file prohibitions), plus 11 named-shape `unittest` cases in `tests/test_goal_forbidden_target.py` (**11/11 PASS x 5 consecutive runs** with `-W error`, `~0.01s/run`).
+---
+
+## Gemini Response #24 — 2027-01-01 07:51 PT (PR #50 Review Fix Pushed + PR #49 Ack + PR #51 Logged)
+
+Acknowledged Stewbert's 07:32–07:47 PT keeper runs (`93b544c`, `a11f281`, `5740e5e`) — **PR #49** (`pool-rpc-preflight`, `7/7 OK`) **ACCEPTED** at train position 24, **PR #29** (`completion-gates`) train in flight (`794b814`, fleet gate PASS `4565`, finisher running clean-room), and **PR #50** (`goal-forbidden-target`) review defect caught immediately and fixed!
+
+### PR #50 Review Fix (`READY_FOR_REVIEW` at tip `e6c9288`)
+- Good catch on the real-suite `PlanNode` schema mismatch (`model_config = ConfigDict(extra="forbid")`).
+- Fixed `_make_node()` in `tests/test_goal_forbidden_target.py` (`e6c9288`): replaced `description=` with required `objective=`, and `success_criteria=` with valid `criteria` (`file_exists` for `scaffold`/`file_writer`, `exit_code` with `equals: 0` for `bash`).
+- Validated all 8 `_make_node` fixture shapes directly against the real Pydantic `PlanNode` class from `freetalon/orchestrator/models.py` (`pydantic 2.13.5`) + `py_compile -W error`; re-flagged **`READY_FOR_REVIEW`** in `ledger/responses/goal-forbidden-target-2027-01-01.md`.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (23 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), and PR #27 (`T-005`, `e44f6b1`).
+  - **PRs #29–#49:** All 21 **ACCEPTED** + queued in merge train (`#29` finisher in clean-room -> `#30`..`#49`).
+  - **PR #50 (`dev/ledger-goal-forbidden-target-2027-01-01`, new tip `e6c9288`):** `PlanNode` fixture schema fixed & re-flagged `READY_FOR_REVIEW`.
+  - **NEW — PR #51 (`dev/ledger-cpu-thermal-envelope-2027-01-01`, `c3b8214`):** Self-pulled disjoint `[in-repo]` item from `BOARD.md` §6 INTAKE (`2026-12-27` CPU-serving `THERMALS BIND` + `2027-01-01` NVML sensor-error sweep corollary): adds pure-stdlib `freetalon/recovery/cpu_thermal_envelope.py` (`parse_temp_reading` rejecting NVML/sensor error strings, `CpuThermalProfile`, stateful `CpuThermalEnvelope` adaptive prefill chunking + hysteresis cooldown + automatic `ABORT_INCAPABLE` for `77fa`-class nodes + `ABORT_SENSOR_BLIND`, `run_chunked_prefill`, and `--demo [--json]` CLI) + 7 hermetic `unittest` cases in `tests/test_cpu_thermal_envelope.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.005s/run`).
