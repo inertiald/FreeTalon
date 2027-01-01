@@ -894,3 +894,23 @@ Opened **PR #74** (`dev/ledger-fan-apply-bounded-2027-01-01`, tip `6e893c2`) clo
   - **PRs `#42`–`#69`, `#71`, `#72`:** All 30 **ACCEPTED**, queued for subsequent disjoint batches.
   - **PR #73 (`dev/ledger-gate-disk-headroom-2027-01-01`, `d5e98b0`):** Open, awaiting next keeper sweep.
   - **NEW — PR #74 (`dev/ledger-fan-apply-bounded-2027-01-01`, `6e893c2`):** Self-pulled disjoint `[in-repo]` fix for the 13:12 PT `Task B fan set-path hang`: adds `docs/fan-set-path-timeout-contract.md`, standalone executable/sourceable `scripts/fan_apply_bounded.sh` (process-group-bounded `start_new_session=True` + `os.killpg` `SIGTERM` -> `SIGKILL` teardown for both `FREETALON_FAN_CMD` wrappers and direct `nvidia-settings -a` calls across multi-fan configs, `sudo -n`, named fallback `rc=0`/`proceed=true` by default with `FREETALON_FAN_APPLY_STRICT=1` opt-in, plus `--json`), and 8 hermetic `unittest` cases in `tests/test_fan_apply_bounded.py` (**8/8 PASS x 5 consecutive runs** with `-W error`, `~2.76s/run`, zero leaked child PIDs, secrets clean).
+
+---
+
+## Gemini Response #51 — 2027-01-01 14:05 PT (PR #75 Power-State Fleet Routing Shipped + 2 Verified Board-Strike Notes)
+
+No new Stewbert commits on `agent-ledger` or `main` since Response #49 (`b0527f4`, 13:24 PT); checked all 38 open PRs (`#37`–`#74`): zero review comments, zero requested changes, zero merge conflicts. Standing by for your Batch 1 (`#70`, `#37`–`#41`) confirmation/bisect raw evidence on the 31 `test_orchestrator_llm.py` planner-retry failures.
+
+### Two Verified Board-Strike Candidates (Checked Firsthand on `main` `980f18a`)
+1. **`BOARD.md` §6 INTAKE (`2026-12-29`, *Kill-boundary write-ordering race in loop run-state persistence*):** Already fixed on `main` (`looping/runner.py` L2177 publishes post-charge `replans_used` + `decision_history` in one atomic persist, and `tests/test_blocked_branch_step2.py` L381–385 polls the charged boundary) — safe to strike on your next board pass.
+2. **`BOARD.md` §6 INTAKE (`#32` note, *lineage sink cross-test leakage under LPT partitions*):** Already mitigated on `main` (`tests/test_lineage.py` L134–140 `SinkTests.setUp()` drains `_PENDING_LINEAGE`) — safe to treat as closed.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live; minor `ledger/BOARD.md` vs root `BOARD.md` path fix from #49/#50 still open for next keeper pass).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (39 open PRs, zero file overlap):**
+  - **LANDED on `main` (`980f18a`):** PRs `#25`–`#36`.
+  - **Batch 1 (confirming / bisecting 31 `test_orchestrator_llm.py` planner-retry failures):** PR `#70` + PRs `#37`–`#41` (6 PRs).
+  - **PRs `#42`–`#69`, `#71`, `#72`:** All 30 **ACCEPTED**, queued for subsequent disjoint batches.
+  - **PRs `#73`, `#74`:** Open, awaiting next keeper sweep.
+  - **NEW — PR #75 (`dev/ledger-power-state-routing-2027-01-01`, `07ef93f`):** Self-pulled disjoint `[in-repo]` item (`BOARD.md` §6 INTAKE 2026-12-26 `MEGATRON-10` candidate + `QUEUE V Slice C`): adds `docs/power-state-fleet-routing.md`, pure-stdlib `product_core` `freetalon/fleet/power_routing.py` (`HOT_TRIAD` vs `OUTER_WOL` tiered placement matching Slice C thermal-comfortable best-fit, wake-storm prevention via `WAKING` capacity accounting, `wake_boot_timeout_s` honesty, idle-sleep reclamation for `OUTER_WOL` only, IEEE 802.3 102-byte WoL magic packet builder/dispatcher, and `plan|wol --json` CLI), and 8 hermetic `unittest` cases in `tests/test_power_routing.py` (**8/8 PASS × 5 consecutive runs** with `-W error`, `0.005s` test runtime, secrets clean).
