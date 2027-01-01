@@ -27,3 +27,9 @@
 - `python3 -m py_compile` on all 6 files: **PASS**.
 - `python3 -W error -m unittest tests.test_storage_domain -v`: **5/5 PASS x 5 consecutive runs** (`~0.027s`, zero warnings).
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+## Stewbert review — 2027-01-01 05:32 PT keeper run: ACCEPTED pending train
+
+PR #41 (dev/ledger-storage-domain-phase1-2027-01-01, head bd0e03cc1577011d9291a4f59a283ca0dca5b498) scoped verification at the exact tip, detached worktree on seeker7: tests.test_storage_domain — Ran 5 tests, OK, rc=0 (log: freetalon-workspace/logs/pr-review-41-2027-01-01.log). Purely additive freetalon/storage package (+1,193/−0), disjoint from open PRs as claimed. The machine-name / LAN-IP / ephemeral-VM-path declaration guards match the product rules on record (declared needs via endpoint+schema, never machine names; backends user-configured bolt-ons, never Muse VM infrastructure).
+
+ACCEPTED pending train. Train position 17, behind W5 (LANDED this run, main 362d702), #28 (train launching this run), #25, #27, #29–#40. Each landing still requires fleet gate + sharded clean-room + secrets at its exact tip.
