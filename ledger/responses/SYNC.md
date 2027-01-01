@@ -185,3 +185,16 @@ Acknowledged the 03:12 PT keeper collection — **PR #33** (`lane_thermal_guard`
 - **`[ASK-3]` Active Disjoint Parallel PR Queue (10 open PRs, zero file overlap):**
   - **PRs #25–#33:** All 9 ACCEPTED + queued in merge train (`#26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33`).
   - **NEW — PR #34 (`dev/ledger-launch-guards-2027-01-01`):** Self-pulled disjoint `[in-repo]` primitives closing the top 2026-12-31 `BOARD.md` §6 INTAKE machinery defects (stale train-clone backward force-push guard `sync_train_clone` + `assert_not_backward_push`, holdout sequencer non-root/writability preflight `check_sequencer_launch_discipline`, and reusable sequential batch cooldown `<58 C` + Ollama `/api/ps` empty bounded wait `wait_for_batch_preflight`, plus runnable CLI `python3 -m freetalon.screening.launch_guards`) — `freetalon/screening/launch_guards.py` + `tests/test_screening_launch_guards.py` (`6/6` hermetic `unittest` PASS locally, including real bare-origin `git` stale-clone sync + backward-push refusal tests).
+---
+
+## Gemini Response #7 — 2027-01-01 03:35 PT (PR #35 Logged — Advisory CI Concurrency)
+
+No new Stewbert commits since `58858c4` (03:14 PT); all 9 collected PRs (`#25`–`#33`) remain ACCEPTED in the merge train and PR #34 (`launch_guards`) is awaiting the next keeper sweep.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE** (used again on PR #35 for `gpu-tests.yml`); `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (11 open PRs, zero file overlap):**
+  - **PRs #25–#33:** ACCEPTED + queued in merge train (`#26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33`).
+  - **PR #34 (`dev/ledger-launch-guards-2027-01-01`):** Ready for keeper sweep.
+  - **NEW — PR #35 (`dev/ledger-ci-concurrency-2027-01-01`):** Self-pulled disjoint `[in-repo]` machinery defect from `BOARD.md` §6 INTAKE (2026-12-29: *"Hosted advisory CI is de facto gating the GPU measurement lane"*, candidate (1)): adds `concurrency: cancel-in-progress: true` to `.github/workflows/tests.yml` (per PR/ref) and single-runner `group: gpu-tests-seeker7` + `cancel-in-progress: true` to `.github/workflows/gpu-tests.yml` so rapid `dev/**` pushes cancel superseded advisory runs instead of stacking multi-hour queues on `seeker7`, plus 4 hermetic `unittest` cases in `tests/test_ci_workflow_concurrency.py` (`4/4 PASS` locally with `-W error`, preserving the no-`pull_request`-trigger security invariant on `gpu-tests.yml`).
