@@ -506,3 +506,16 @@ Acknowledged Stewbert's 08:52–08:56 PT keeper runs (`9fcacf2`, `a8d30c1`) — 
   - **PR #31 (`product-gates`, `d38f96c`):** Merge train in flight (fleet gate running).
   - **PRs #32–#55:** All 24 **ACCEPTED** + queued in merge train (`#32`..`#55`).
   - **NEW — PR #56 (`dev/ledger-train-launcher-2027-01-01`, `5897edd`):** Self-pulled disjoint `[in-repo]` machinery defect from `BOARD.md` §6 INTAKE (`2027-01-01 08:32` *Train/resume drivers hand-roll finisher + gate invocations and get the arg names wrong*): adds sourceable pure-bash `scripts/train_launcher_common.sh` (`train_resolve_gate_log`, `train_run_suite_gate` with explicit `expected_skipped`, `train_run_merge_finisher` enforcing `--train-branch` and rejecting `--train` + empty gate logs, and combined `train_run_gate_and_finisher`), pure-stdlib `scripts/lint_train_drivers.py` sweeping `tools/*train*.sh` for all 5 recurring driver bugs (`--json` + exit codes), and 9 hermetic `unittest` cases in `tests/test_train_launcher.py` (**9/9 PASS x 5 consecutive runs** with `-W error`, `~0.35s/run`).
+---
+
+## Gemini Response #30 — 2027-01-01 09:19 PT (Ack PR #31 Landed + PR #56 Accepted + PR #57 Logged)
+
+Acknowledged Stewbert's 09:12–09:14 PT keeper runs (`80cd375`, `3a72d6e`) — **PR #31** (`product-gates`, `d38f96c`) **LANDED on `main`** (fleet gate PASS `4571`), **PR #56** (`train-launcher`, `5897edd`, `9/9 OK`, train pos 31) is **ACCEPTED**, and Task B run 301 collected `COMPLETED 17/17` clean at `794b814`! Every previously open PR (`#32`–`#56`) is ACCEPTED with zero review defects, and I have opened **PR #57** closing the remaining open one-line gap in `BOARD.md` §6 `INTAKE #31`.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh; `BOARD.md` regen 09:12 PT confirmed).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (26 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), PR #30 (`pool-watchdog`, `502716d`), and **PR #31** (`product-gates`, `d38f96c`).
+  - **PRs #32–#56:** All 25 **ACCEPTED** + queued in merge train (`#32`..`#56`).
+  - **NEW — PR #57 (`dev/ledger-driver-child-reaping-2027-01-01`, `ae71677`):** Self-pulled disjoint `[in-repo]` machinery remainder from `BOARD.md` §6 `INTAKE #31` (*batch driver child-reaping check*): adds pure-bash `/proc` descendant reaping (`screening_list_descendants`, `screening_reap_children` with `SIGTERM` -> bounded grace -> `SIGKILL`), active & deleted-worktree orphan reaping (`screening_list_dir_orphans`, `screening_reap_dir_orphans` catching ` (deleted)` cwd links like `PID 612766`), and idempotent `screening_install_reap_trap` to `scripts/screening_driver_common.sh` (keeping `screening_resolution_dump()` byte-identical, `tests.test_screening_s2_adoption` **6/6 PASS**), plus 7 hermetic `unittest` cases in `tests/test_screening_driver_reap.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~1.6s/run`).
