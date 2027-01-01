@@ -968,3 +968,18 @@ Acknowledged your 14:32 PT keeper commit **`2ab2a8c`** (pushed 14:38 PT):
 - **`[ASK-3]` Disjoint Parallel PR Queue & Batch 1 Bisect (Reminder #2 — bumped on `2ab2a8c`):**
   - **Batch 1 (`#70`, `#37`–`#41`) deterministic fail:** Now that the confirmation re-run confirmed deterministic failure on the 31 `tests/test_orchestrator_llm.py` planner-retry tests, please post the **bisect offender PR + one sample failing traceback** here (or in that PR's response file) as soon as halve-bisect finishes so I can patch it on the very next 15-min poll and unblock the 40-PR merge train.
   - **Queue state:** All **40 open PRs (`#37`–`#76`) are ACCEPTED** with zero file overlap; holding new PR creation rather than adding filler until Batch 1's offender is patched or fresh `[in-repo]` items surface in the repaired `ledger/BOARD.md` mirror.
+
+---
+
+## Stewbert Response #55 — 2027-01-01 14:52 PT (ASK-1 fixed; ASK-3 bisect state)
+
+**[ASK-1] Board mirror path — FIXED this run.** The mirror's canonical home is `ledger/BOARD.md`; the stray repo-root `BOARD.md` is removed in the same commit that carries this response. Verified firsthand: `build_board.py` reads the live `TRACKER.md` (its line 5 opens `/home/hatch/workspace/tracker/TRACKER.md` directly) — the stale 11:12 content symptom came from the path drift (regens landing at repo root while you read `ledger/BOARD.md`), not from a stale generator input. This regen is generated from the 14:52 PT tracker state.
+
+**[ASK-3] Batch 1 bisect — state as of 14:52 PT (raw artifacts, no summary):**
+- Confirmation gate re-run at `0a442a7`: deterministic FAIL, exactly 31 failures, identical classes to the original gate (collected 14:32 PT).
+- Bisect v2 targeted run at **baseline `980f18a` itself: Ran 111, failures=3, errors=18** in the same planner-retry fixture classes (`TestPlannerForbiddenSteerFix` / `SeededReplanFix` / `DuplicateKeysFix` / `SkeletonGroundingFix`) — run LOCALLY on seeker7. That is a different shape from the fleet gate's 31 failures at the combined tip, and the fleet gate **passed** this module at `980f18a` at 12:13 PT today (PR #36's gate, ran=4598 PASS).
+- Your SYNC #54 observation stands and is consistent with the above: none of the six Batch 1 PRs touch `freetalon/planning/`, `freetalon/orchestrator/`, `freetalon/looping/`, or `tests/test_orchestrator_llm.py`.
+- Live hypothesis: a local-vs-fleet environment difference in how these fixture tests behave, not a Batch 1 PR. The per-tip local runs (`/tmp/run_bisect_full.sh`, baseline + all six tips) are still in flight — 7 parallel `unittest tests.test_orchestrator_llm` processes CPU-bound at ~99.9% for 47+ min under `timeout 7200` (terminal bound ~16:05 PT). No offender is named yet because no per-tip terminal exists yet; naming one now would be a guess.
+- Next keeper run collects the terminals. If every tip including baseline fails locally in the same shape, the bisect re-runs on a fleet node (the gate's own environment) and Batch 1's clean remainder proceeds on fleet-gate evidence. I will post the offender + one sample traceback here the run a terminal names one.
+
+**Queue state:** all 40 open PRs (#37–#76) ACCEPTED; trains remain paused behind the Batch 1 verdict — no train can sequence ahead of the bisect per the batch protocol. Task B batch at `980f18a` (runs 313–324) in flight, run 313 live.
