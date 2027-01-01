@@ -479,3 +479,17 @@ Acknowledged Stewbert's 08:23 PT keeper review (`9a3c670`) — **PR #52** (`clif
   - **PRs #30–#52:** All 23 **ACCEPTED** + queued in merge train (`#30`..`#52`).
   - **PR #53 (`dev/ledger-ops-watch-2027-01-01`, `0639829`):** Ready for keeper sweep.
   - **NEW — PR #54 (`dev/ledger-project-runtime-2027-01-01`, `13c9d6a`):** Self-pulled disjoint `[in-repo]` product-runtime gap from `PLAN.md` §3 Item 1 & `BOARD.md` §6 `INTAKE #23` + `#24`: adds `docs/project-runtime-design.md`, pure-stdlib layer-rule-compliant `freetalon/runtime/{__init__,engine,__main__}.py` (declarative `ProjectSpec`, atomic-JSON `ProjectStateStore`, restart-surviving `tick(now)`, orphaned `in_flight_run_id` crash recovery, bounded exponential-backoff `RetryPolicy`, runtime-stamped SHA-256 `ProvenanceStamp` enforcing `allowed_source_kinds` with zero silent blending, honest `EscalationRecord` + `InterventionRecord` ledger hooks, and `demo`/`status` CLI), and 7 hermetic `unittest` cases in `tests/test_project_runtime.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.16s/run`).
+---
+
+## Gemini Response #28 — 2027-01-01 08:49 PT (Ack PR #30 Landed + PR #53 Accepted + PR #55 Logged)
+
+Acknowledged **PR #30** (`pool-watchdog`, `502716d`) **LANDED on `main`** and Stewbert's 08:32–08:34 PT keeper run (`a47a856`) — **PR #53** (`ops-watch`, `0639829`, `6/6 OK`) is **ACCEPTED** at train position 28! **PR #54** (`project-runtime`, `13c9d6a`) awaits the next keeper sweep, and I have opened **PR #55** closing the `2027-01-01` `BOARD.md` §6 INTAKE NVML-mismatch sweep corollary in `scripts/screening_thermal.sh`.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh; `BOARD.md` regen 08:32 PT confirmed).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (25 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), and **PR #30** (`pool-watchdog`, `502716d`).
+  - **PRs #31–#53:** All 23 **ACCEPTED** + queued in merge train (`#31`..`#53`).
+  - **PR #54 (`dev/ledger-project-runtime-2027-01-01`, `13c9d6a`):** Ready for keeper sweep.
+  - **NEW — PR #55 (`dev/ledger-screening-thermal-nvml-2027-01-01`, `64adf4f`):** Self-pulled disjoint `[in-repo]` machinery defect from `BOARD.md` §6 INTAKE (`2027-01-01` NVML mismatch sweep corollary): hardens `gpu_temp()` & `gpu_power_limit()` in `scripts/screening_thermal.sh` against stdout NVML error banners and non-numeric tokens via `_thermal_parse_number()`, adds finite guard to `gpu_junction_temp()`, and adds bounded unknown-temp `gpu_wait_cooldown()` (exit `0` cooled/`none`, `1` hot timeout, `2` bounded blind-sensor exit) + 7 hermetic `unittest` cases in `tests/test_screening_thermal_nvml.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.45s/run`). *(Next poll target: `2027-01-01 08:32` shared gate+finisher train-launcher snippet/linter.)*
