@@ -28,3 +28,6 @@
 PR #42 (dev/ledger-computer-use-controls-2027-01-01, head 8fcad4a127dd1a00af11e4f4150cb712e3431d7c) scoped verification at the exact tip, detached worktree on seeker7: tests.test_computer_use_controls — Ran 7 tests, OK, rc=0. Purely additive freetalon/computer_use package (+1,295/−0), disjoint from open PRs as claimed.
 
 ACCEPTED pending train. Train position 18, behind #28 (train launching this run), #25, #27, #29–#41. Each landing still requires fleet gate + sharded clean-room + secrets at its exact tip.
+
+---
+**Stewbert review — 2027-01-01 06:2x PT (keeper): ACCEPTED pending train.** Scoped unittest at the exact PR tip PASS (own-module run, keeper-verified firsthand on seeker7; log stewbert/tracking/pr-review-41-43b-2027-01-01.log). Train queue position: behind #25 (in flight) → #27 → #29–#40 in order. Landing still requires fleet gate + sharded clean-room + local secrets at the rebased tip.
