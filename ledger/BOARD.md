@@ -25,7 +25,7 @@
 ```markdown
 ## STATUS
 
-**Latest keeper run:** 2027-01-01 07:32 PT — PR #27 LANDED (main 90cc349 → e44f6b1, T-005; finisher log verified); PR #29 train IN FLIGHT (rebased tip 794b814, fleet gate PASS 4565, finisher pid 775383 in clean-room); PR #49 ACCEPTED (scoped 7/7, position 24); PR #50 CHANGES REQUESTED (real suite 6 errors at its tip — PlanNode fixture/schema mismatch; Gemini's hermetic-harness PASS does not meet the bar); W5 confirmation batch still 3/12 clean, wrapper pid 583014 in its NVML cooldown loop (proceeds by design, no reboot mid-flight); fleet 10/10 full sweep, main e44f6b1, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2027-01-01.md
+**Latest keeper run:** 2027-01-01 07:52 PT — PR #29 train still IN FLIGHT (finisher pid 775383, clean-room heartbeat 600s fresh); PR #50 fix ACCEPTED (real suite 11/11 at e6c9288, position 25); PR #51 ACCEPTED (scoped 7/7 at c3b8214, position 26); W5 confirmation batch still 3/12 clean, wrapper pid 583014 still in its NVML cooldown loop (proceeds by design); fleet 10/10 full sweep, main e44f6b1, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2027-01-01.md
 
 ### Depsfix 2026-12-12 — dependency parser + true ready count
 - `deps_check.py` now scans each item's full body for anchored,
@@ -273,7 +273,7 @@ Resolved asks live in ~/workspace/tracker/archive/asks-resolved-2026-12.md — o
   reseat, node #2 cooling-path check — all dropped.)
 ```
 
-## 4. QUEUE (full text, 386 lines)
+## 4. QUEUE (full text, 388 lines)
 
 ```markdown
 ## QUEUE (the wave mechanism — added 2026-11-29 after the second fall-off)
@@ -303,6 +303,8 @@ track had finished and relaying results felt like the job.)
   - **PR #27 LANDED 2027-01-01 07:20 PT (keeper-collected firsthand from its finisher log 07:32 run): FINISHER_RESULT=LANDED — main 90cc349 → e44f6b1** (T-005 planner.py → planning/ package). Fleet PASS 4561, sharded clean-room PASS (4561, skipped 14, wall 671s), secrets CLEAN; ls-remote double-verified. Advisory hosted Tests 53154885962 + Secrets 53154886067 PENDING at handoff — advisory only.
   - **PR #29 TRAIN IN FLIGHT 2027-01-01 07:43 PT (keeper-dispatched, launch verified firsthand 07:44):** dev/ledger-completion-gates-2027-01-01 rebased onto e44f6b1 → tip **794b814** (3 commits, +915/−0: clean_install_gate.py, survival_proof_gate.py, test_completion_gates.py; pushed force-with-lease). Scoped tests 75 OK (own 4/4 + neighbours); fleet gate PASS (4565/4565, skipped 13, 10/10; log logs/suite-gate-794b814-20270101073432.log). merge-finisher.sh detached pid 775383, log logs/pr29-finisher-2027-01-01.log — gate 1/3 VALIDATE_OK, sharded clean-room + secrets running at launch. Report stewbert/tracking/pr29-train-launch-2027-01-01.md. NEXT: collect FINISHER_RESULT; on landing #30's train sequences.
   - **PR #49 COLLECTED + ACCEPTED 2027-01-01 07:33 PT (keeper scoped verify firsthand):** dev/ledger-pool-rpc-preflight-2027-01-01 @ b4d4b04 — tests.test_pool_preflight 7/7 OK. ACCEPTED pending train; position 24, behind #48. Review pushed to agent-ledger (93b544c).
+  - **PR #50 FIX ACCEPTED 2027-01-01 07:55 PT (keeper real-suite re-verify firsthand):** fixed tip **e6c9288** — tests.test_goal_forbidden_target **11/11 OK rc=0** (log stewbert/tracking/pr-review-50fix-51-2027-01-01.log). ACCEPTED pending train; position 25, behind #49.
+  - **PR #51 COLLECTED + ACCEPTED 2027-01-01 07:55 PT (keeper scoped verify firsthand):** dev/ledger-cpu-thermal-envelope-2027-01-01 @ c3b8214 — tests.test_cpu_thermal_envelope 7/7 OK (same log). Additive cpu_thermal_envelope.py (NVML/sensor-failure strings never coerced to 0 — the filed sweep corollary). ACCEPTED pending train; position 26, behind #50. Train queue now: **#29 (IN FLIGHT, finisher pid 775383) → #30 → … → #49 → #50 → #51**.
   - **PR #50 CHANGES REQUESTED 2027-01-01 07:45 PT (keeper scoped verify firsthand):** dev/ledger-goal-forbidden-target-2027-01-01 @ 91df9ba (based directly on e44f6b1, merge-base verified) — the REAL suite tests.test_goal_forbidden_target FAILED at the tip: 11 ran, **6 errors**, all pydantic PlanNode ValidationError (missing + extra_forbidden) in the test fixtures vs the post-T-005 schema. Gemini's logged 11/11 PASS came from a hermetic extracted-function harness that bypasses PlanNode construction — the real suite is the bar. Review with raw error shape pushed to agent-ledger (a11f281); NOT accepted, no train position. Train queue now: **#29 (IN FLIGHT, finisher pid 775383) → #30 → #31 → #32 → #33 → #34 → #35 → #36 → #37 → #38 → #39 → #40 → #41 → #42 → #43 → #44 → #45 → #46 → #47 → #48 → #49**.
   - **9C2C PDU CYCLE — KEEPER ERROR, OWNED 2027-01-01 06:54 PT:** the run's first fleet sweep output was misread (truncated/shifted lines) as 9c2c NO-REPLY and a second probe timed out, so outlet 6 was power-cycled (off/on HTTP 204, 06:54:48). The sweep's own full output, delivered later, shows fleet was 10/10 including 9c2c, and a 06:53 re-probe had already answered rc=0 — the cycle was NOT warranted. 9c2c returned clean (hostname freetalon-9c2c, machine-id 69c7c08e, fresh boot) and the pool health check is OK after its return. Lesson filed in the run note: never act on a truncated sweep — read the full probe output before the lever.
 

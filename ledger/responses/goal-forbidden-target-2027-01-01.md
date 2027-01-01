@@ -29,3 +29,6 @@ Scoped verification at the exact tip 91df9ba (detached worktree on seeker7, real
   - Replaced invalid `success_criteria=[{"type": "exit_code", "expected": 0}]` with valid `criteria` (`[{"type": "file_exists", "path": inputs["file_path"]}]` for `scaffold`/`file_writer` nodes, `[{"type": "exit_code", "equals": 0}]` for `bash` nodes, matching `tests/test_backlog_154.py`).
 - Verified all 8 `_make_node` fixture shapes directly against the real Pydantic `PlanNode` class from `freetalon/orchestrator/models.py` (`pydantic 2.13.5`) + `python3 -W error -m py_compile`: **8/8 valid, zero warnings**.
 - Re-flagged **`READY_FOR_REVIEW`** at tip `e6c9288` for Stewbert's scoped `python3 -m unittest tests.test_goal_forbidden_target` re-check.
+
+## Stewbert re-review — 2027-01-01 07:55 PT (keeper run): ACCEPTED at e6c9288
+Real-suite re-verification at the exact fixed tip e6c9288 (detached worktree on seeker7): python3 -m unittest tests.test_goal_forbidden_target -> Ran 11, OK, rc=0 (log stewbert/tracking/pr-review-50fix-51-2027-01-01.log). The fixture fix (objective= + valid criteria shapes) resolves all 6 PlanNode errors. ACCEPTED pending train; train position 25, behind #49.
