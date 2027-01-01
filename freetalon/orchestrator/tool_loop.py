@@ -3508,6 +3508,10 @@ class ToolLoopRunner:
         self.probe_invocations: int = 0
         self.probe_history: list[dict[str, Any]] = []
         self._probe_generated_count: int = 0
+        # H4-R5-1: skipped entries from the most recent compiled
+        # wire plan; a skipped route_success probe blocks
+        # machinery-submit arming (see _arming_threshold).
+        self._probe_skipped: list[dict[str, Any]] = []
         self._probe_total_run: int = 0
         self._probe_last_outcomes: list[dict[str, Any]] = []
         self._probe_last_passed: int = 0
@@ -6297,6 +6301,7 @@ class ToolLoopRunner:
         plan = _compile_probes(sources, clauses)
         probes = plan["probes"]
         self._probe_generated_count = len(probes)
+        self._probe_skipped = plan["skipped"]
         self._wire_probe_turn = self.turn
         # Round M (M2): the kind census + coverage gaps are
         # recorded at generation time; a missing contract-named
@@ -8217,6 +8222,7 @@ class ToolLoopRunner:
     def _arming_threshold(
         wire_passed: int, wire_failed: int,
         store_passed: int, store_failed: int,
+        skipped: Any = None,
     ) -> bool:
         """H4-D1: the submit-point arming bar, RELATIVE to the
         generated probe set. At least one wire probe generated;
@@ -8239,7 +8245,23 @@ class ToolLoopRunner:
         Single shared helper: _probe_state_at_threshold, the
         submit-point check in _post_probe_hook, and (through
         _probe_state_at_threshold) _check_verdict_divergence
-        all read this one definition."""
+        all read this one definition.
+
+        H4-R5-1: a skipped route_success probe blocks arming.
+        For prose-spec brownfield tasks _record_schema returns
+        None, so every POST success probe is skipped ("no record
+        could be synthesized") and the surviving GET-only battery
+        is green over the untouched baseline tree -- draw-3 r3
+        machinery-submitted at wire 3/3 with files_written {}.
+        A success surface the machinery could not even probe is
+        not a passing state for a MACHINERY submit. The model's
+        own submit_and_exit is unaffected: it never reads this
+        helper."""
+        if skipped and any(
+            isinstance(s, dict) and s.get("kind") == "route_success"
+            for s in skipped
+        ):
+            return False
         wire_total = wire_passed + wire_failed
         store_total = store_passed + store_failed
         wire_ok = wire_total > 0 and (
@@ -8287,7 +8309,8 @@ class ToolLoopRunner:
         return self._arming_threshold(
             wire_passed, wire_failed,
             self._store_probe_last_passed,
-            self._store_probe_last_failed)
+            self._store_probe_last_failed,
+            skipped=getattr(self, "_probe_skipped", []))
 
     def _execute_machinery_second_completion(self) -> str | None:
         """Round N+5 (N+5.2): the machinery executes the
@@ -8376,7 +8399,8 @@ class ToolLoopRunner:
         wire_total = wire_passed + wire_failed
         store_total = store_passed + store_failed
         at_threshold = self._arming_threshold(
-            wire_passed, wire_failed, store_passed, store_failed)
+            wire_passed, wire_failed, store_passed, store_failed,
+            skipped=getattr(self, "_probe_skipped", []))
         self._trace(
             "submit_point_check",
             source=source,
