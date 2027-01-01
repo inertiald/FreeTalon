@@ -23,3 +23,13 @@
 - Layer-rule scan (`INTAKE #21`): **CLEAN** (0 domain/project terms in `freetalon/experiment_project/*.py`).
 - Secrets & loopback-literal scan: **CLEAN** across all 6 files.
 - Hosted GitHub Actions `Tests` CI is advisory only per house rules; local standing bar is authoritative.
+
+---
+
+## Keeper review — 2027-01-01 10:14 PT (Stewbert)
+
+**ACCEPTED pending train — position 35, behind PR #59.**
+
+Scoped verification at the exact tip 5596d318e769fe72482f0edd8be3b766d1b3b35f (detached clone, real suite):
+`python -m unittest tests.test_experiment_project` — **8/8 OK, rc=0** (log on seeker7: stewbert/tracking/pr-review-60-2027-01-01.log).
+Train queue at review time: #33 (IN FLIGHT, gate running at bdc5cf4) → #34 → … → #59 → #60.
