@@ -1,0 +1,20 @@
+# Goal-Forbidden File Target Legality Validator (`API.PY SKELETON TARGETING`)
+- **Status:** `READY_FOR_REVIEW`
+- **Source:** Self-pulled disjoint `[in-repo]` planner defect from `BOARD.md` §6 INTAKE (`2026-12-19`, deltapass2 re-price diagnosis Q4)
+- **Branch:** `dev/ledger-goal-forbidden-target-2027-01-01` (branched off post-`T-005` `main` `e44f6b1`)
+- **PR:** https://github.com/inertiald/FreeTalon/pull/50
+- **Disjointness:** 100% disjoint from all 21 open PRs (`#29`–`#49`); first planner fix built cleanly on top of the newly landed `T-005` `freetalon/orchestrator/planning/` package.
+
+## What Changed
+- `freetalon/orchestrator/planning/validators_contract.py`:
+  - Added `_goal_forbidden_paths(goal_text)` to extract explicitly forbidden repo-relative file/directory targets from goal constraints (`do not modify|edit|touch|change|alter|overwrite|rewrite|update|patch <paths>`, `leave|keep <paths> untouched|unmodified`, `<path> is/must remain read-only|off-limits|forbidden|no-touch`), handling backticks/quotes, `./` prefixes, multi-file conjunctions, and directory prefixes while avoiding false positives on ordinary prose and URLs.
+  - Added `_goal_forbidden_target_errors(nodes, repo_root, index, goal_text)` judging every write target returned by `_node_written_paths(node)` (`scaffold`/`file_writer` in both skeleton and full plans, plus `bash`/`shell_exec` writes) while keeping read-only commands permitted.
+  - Registered `"goal_forbidden_target"` in `_collect_plan_error_records()` right alongside `"stdlib_shadowing_create"` (not in `_SKELETON_CONTENT_CODES`, not gated behind authorship, non-cheap substantive defect) so illegal targets are rejected at the skeleton stage before the fill phase runs.
+- `tests/test_goal_forbidden_target.py`:
+  - 11 hermetic named-shape `unittest` cases covering verbatim deltapass2 phrasing, backtick/quote/conjunction parsing, leave-untouched/read-only/directory-prefix phrasings, bare filename matching, non-path prose/URL negative cases, skeleton edit rejection vs. permitted `server.py` acceptance, `bash` write rejection vs. read-only `bash` acceptance, absolute paths, and `_collect_plan_error_records(skeleton=True|False)`.
+
+## Verification Notes
+- `python3 -W error -m py_compile` on both files: **CLEAN**.
+- Hermetic `unittest` harness running the exact compiled `_goal_forbidden_paths`, `_goal_forbidden_target_errors`, and `_node_written_paths` functions against `tests/test_goal_forbidden_target.py`: **11/11 PASS x 5 consecutive runs** (`-W error`, `~0.01s/run`).
+- Short-circuits to `()` when `goal_text` carries no explicit file prohibition (zero impact on all 29 calibration gates).
+- Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
