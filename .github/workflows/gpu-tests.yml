@@ -12,6 +12,14 @@ on:
       - "dev/**"
   workflow_dispatch:
 
+# Single-runner advisory guard: seeker7 has one GPU/checkout slot, so
+# cancel any superseded advisory GPU run immediately instead of forming
+# a multi-hour queue that starves the local measurement lane
+# (BOARD.md INTAKE 2026-12-29).
+concurrency:
+  group: gpu-tests-seeker7
+  cancel-in-progress: true
+
 jobs:
   gpu-tests:
     runs-on: [self-hosted, gpu]
