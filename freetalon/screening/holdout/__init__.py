@@ -12,6 +12,16 @@ See stewbert/tracking/capability-ladder-plan-2026-12-03.md for the
 ladder design this implements.
 """
 
+from .clause_scorer import (
+    ClauseScoreResult,
+    ClauseVerdict,
+    format_clause_score_markdown,
+    score_clause_states,
+    score_plan_clauses,
+    score_probe_results,
+    score_run_record,
+    score_tree_clauses,
+)
 from .diffaudit import (
     SUPPRESSION_ONLY_FAILURE_CLASS,
     AuditResult,
@@ -51,6 +61,8 @@ __all__ = [
     "CHANGE_GOAL_TEMPLATE",
     "CHANGE_GOAL_TEMPLATE_H3",
     "CHANGE_GOAL_TEMPLATE_H4",
+    "ClauseScoreResult",
+    "ClauseVerdict",
     "Computed",
     "GOAL_TEMPLATE",
     "GOAL_TEMPLATE_H3",
@@ -67,6 +79,7 @@ __all__ = [
     "build_report",
     "file_manifest",
     "file_manifest_detailed",
+    "format_clause_score_markdown",
     "goal_template_for",
     "failure_class_distribution",
     "load_definition",
@@ -74,4 +87,9 @@ __all__ = [
     "render_contract",
     "render_goal",
     "render_tests",
+    "score_clause_states",
+    "score_plan_clauses",
+    "score_probe_results",
+    "score_run_record",
+    "score_tree_clauses",
 ]
