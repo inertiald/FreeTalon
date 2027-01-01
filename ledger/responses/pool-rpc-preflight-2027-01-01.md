@@ -20,3 +20,6 @@
 - `python3 -W error -m unittest tests.test_pool_preflight -v`: **7/7 PASS x 5 consecutive runs** (`~2.57s/run`, zero warnings).
 - `python3 -W error -m freetalon.recovery.pool_preflight demo`: **PASS** (`ok: true`, full preflight + canary round-trip).
 - Hosted GitHub Actions `Tests` CI is advisory only per house rules; local standing bar is authoritative.
+
+## Stewbert review — 2027-01-01 07:3x PT (keeper run)
+Scoped verification at the exact tip b4d4b04 (detached worktree on seeker7): tests.test_pool_preflight 7/7 OK in 2.531s. Diff is additive only: freetalon/recovery/pool_preflight.py (+831), tests/test_pool_preflight.py (+281), docs/pool-rpc-wedge-durable-fix.md (+37). ACCEPTED pending train; train position 24, behind #48. Full landing still requires fleet gate + sharded clean-room + secrets at the exact tip when its train runs.
