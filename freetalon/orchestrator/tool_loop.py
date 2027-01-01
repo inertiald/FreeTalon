@@ -1181,6 +1181,159 @@ def _first_json_span(text: str) -> str | None:
     return None
 
 
+
+def _prose_record_schema(
+    sources: list[tuple[str, str]],
+) -> list[dict[str, Any]] | None:
+    """H4-R5-2: prose fallback for _record_schema, used only when
+    no markdown field table exists. The house prose style pins a
+    record by (i) a keys sentence ("A record has exactly the keys
+    `a`, `b`, ...") plus per-field required sentences ("`x` is a
+    required string"), and (ii) CHANGE_REQUEST items of the form
+    "Records gain an `X` field: string|integer, optional, default
+    ..." -- those become optional fields, stamped change=True.
+    Computed gains ("field equal to `a * b`") and read-only gains
+    ("field starting at 0") are stamped too, so the change-variant
+    synthesis can pin them without ever sending them in a body."""
+    keys: list[str] | None = None
+    for _label, text in sources:
+        flat = re.sub(r"\s+", " ", text)
+        match = re.search(
+            r"[Aa] record has exactly the keys\s+([^.]+)\.", flat)
+        if match:
+            found = re.findall(r"`([\w-]+)`", match.group(1))
+            if found:
+                keys = found
+                break
+    if not keys:
+        return None
+    full = re.sub(
+        r"\s+", " ", "\n".join(text for _label, text in sources))
+    rows: list[dict[str, Any]] = []
+    for name in keys:
+        match = re.search(
+            r"`%s`\s+is a required\s+(\w+)" % re.escape(name), full)
+        if match:
+            rows.append({"name": name, "required": True,
+                         "rule": match.group(1)})
+        else:
+            rows.append({"name": name, "required": False, "rule": ""})
+    seen = {row["name"] for row in rows}
+    for _label, text in sources:
+        flat = re.sub(r"\s+", " ", text)
+        for match in re.finditer(
+            r"Records gain an?\s+(?:computed\s+)?`([\w-]+)`\s+field"
+            r"\s+equal to\s+`([^`]+)`", flat):
+            name = match.group(1)
+            if name not in seen:
+                seen.add(name)
+                rows.append({"name": name, "required": False,
+                             "rule": "computed", "change": True,
+                             "computed_expr": match.group(2).strip()})
+        for match in re.finditer(
+            r"Records gain a read-only\s+`([\w-]+)`\s+field"
+            r"\s+starting\s+at\s+(\d+)", flat):
+            name = match.group(1)
+            if name not in seen:
+                seen.add(name)
+                rows.append({"name": name, "required": False,
+                             "rule": "read-only integer",
+                             "change": True,
+                             "initial": int(match.group(2))})
+        for match in re.finditer(
+            r"Records gain an?\s+`([\w-]+)`\s+field:\s*([^.;]+)",
+            flat):
+            name, segment = match.group(1), match.group(2).strip()
+            if name in seen:
+                continue
+            seen.add(name)
+            row: dict[str, Any] = {"name": name, "required": False,
+                                   "rule": segment, "change": True}
+            default = re.search(r"default\s+`?(\S+)", segment)
+            if default:
+                raw = default.group(1).strip("`,")
+                if raw.startswith('"'):
+                    row["default"] = raw.strip('"')
+                else:
+                    try:
+                        row["default"] = int(raw)
+                    except ValueError:
+                        pass
+            rows.append(row)
+    return rows
+
+
+def _synthesize_change_record(
+    schema: list[dict[str, Any]],
+    base: dict[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """H4-R5-2: a second, change-variant record: the baseline
+    synthesized record plus the CHANGE_REQUEST gain fields, with
+    machinery-known expected response values (the sent gain
+    values, the computed field evaluated from the change text's
+    own expression, and each read-only field at its pinned
+    initial value). Required string values are varied so the
+    variant create cannot collide with the baseline create on a
+    unique field; numeric operands of a computed expression are
+    set non-zero so the computed pin is not the default in
+    disguise. None when the schema carries no change fields."""
+    if base is None:
+        return None
+    change = [e for e in schema if e.get("change")]
+    if not change:
+        return None
+    sendable = [e for e in change
+                if "computed_expr" not in e and "initial" not in e]
+    record = dict(base)
+    expr_fields: set[str] = set()
+    for entry in change:
+        if "computed_expr" in entry:
+            expr_fields.update(
+                re.findall(r"[A-Za-z_][\w-]*",
+                           entry["computed_expr"]))
+    for entry in schema:
+        if not entry["required"]:
+            continue
+        name = entry["name"]
+        value = record.get(name)
+        if isinstance(value, str):
+            record[name] = value + "-change"
+        elif (name in expr_fields and isinstance(value, (int, float))
+              and not isinstance(value, bool)):
+            record[name] = 3
+    values: dict[str, Any] = {}
+    for entry in sendable:
+        rule = entry["rule"].lower()
+        if any(t in rule for t in ("int", "float", "number")):
+            record[entry["name"]] = 2
+        elif "bool" in rule:
+            record[entry["name"]] = True
+        else:
+            record[entry["name"]] = "probe"
+        values[entry["name"]] = record[entry["name"]]
+    for entry in change:
+        if "computed_expr" in entry:
+            expr = entry["computed_expr"]
+            ok = True
+            for fname in sorted(expr_fields, key=len, reverse=True):
+                value = record.get(fname)
+                if (not isinstance(value, (int, float))
+                        or isinstance(value, bool)):
+                    ok = False
+                    break
+                expr = re.sub(r"\b" + re.escape(fname) + r"\b",
+                              str(value), expr)
+            if ok and re.fullmatch(r"[\d\s\*\+\-\.\(\)/]+", expr):
+                try:
+                    values[entry["name"]] = eval(
+                        expr, {"__builtins__": {}}, {})
+                except Exception:
+                    pass
+        if "initial" in entry:
+            values[entry["name"]] = entry["initial"]
+    return record, values
+
+
 def _record_schema(
     sources: list[tuple[str, str]],
 ) -> list[dict[str, Any]] | None:
@@ -1219,7 +1372,7 @@ def _record_schema(
                 )
             if rows:
                 return rows
-    return None
+    return _prose_record_schema(sources)
 
 
 def _enum_values(
@@ -1666,6 +1819,7 @@ def _compile_probes(
     # for prefixed ids (ob-%06d). Aggregate param routes (the
     # window shape) keep their fresh-store placeholder pin.
     deferred_seeded: list[dict[str, Any]] = []
+    deferred_actions: list[dict[str, Any]] = []
 
     def add(probe: dict[str, Any]) -> None:
         probe["id"] = f"P{len(probes) + 1}"
@@ -1775,6 +1929,37 @@ def _compile_probes(
     for route in post_routes:
         if route["success"] is None:
             continue
+        if "<" in route["path"]:
+            # H4-R5-2: a POST action route (POST /x/<id>/align) is
+            # seeded exactly as H4-A seeds get-one: it runs after
+            # the POST success probes, against a battery-created
+            # id, and pins the read-only gain field's incremented
+            # value when the change text names one. With no seed
+            # the runner falls back to the not-found status.
+            _action_values: dict[str, Any] | None = None
+            for _entry in schema or []:
+                if _entry.get("change") and "initial" in _entry:
+                    _action_values = {
+                        _entry["name"]: _entry["initial"] + 1}
+                    break
+            _action_probe = {
+                "clause": clause_for(route),
+                "kind": "route_success",
+                "method": "POST",
+                "path": concrete_path(route),
+                "body": None,
+                "expect_status": route["success"],
+                "template": None,
+                "expect_values": _action_values,
+            }
+            _action_probe["seeded_id"] = True
+            _action_probe["seeded_path"] = route["path"]
+            _action_probe["seeded_fallback_status"] = (
+                route["errors"][0] if route["errors"]
+                else route["success"]
+            )
+            deferred_actions.append(_action_probe)
+            continue
         envelope = _route_envelope(sources, route)
         body: dict[str, Any] | None = None
         expect_values: dict[str, Any] | None = None
@@ -1846,11 +2031,36 @@ def _compile_probes(
                 "expect_values": values,
             }
         )
+        # H4-R5-2: one change-variant create probe -- the same
+        # create route with the CHANGE_REQUEST gain fields sent
+        # and their computed/default shape pinned as expected
+        # values. Only for plain (non-envelope) create routes
+        # whose schema carries change fields.
+        if not envelope:
+            _variant = _synthesize_change_record(
+                schema, record) if schema else None
+            if _variant is not None:
+                _vrec, _vvals = _variant
+                add(
+                    {
+                        "clause": clause_for(route),
+                        "kind": "route_success",
+                        "method": "POST",
+                        "path": concrete_path(route),
+                        "body": {"kind": "json", "data": _vrec},
+                        "expect_status": route["success"],
+                        "template": template,
+                        "expect_values": _vvals,
+                        "change_variant": True,
+                    }
+                )
 
     # 2b. H4-A seeded get-one probes: run after the POST success
     # probes have created a record whose id the runner seeds in.
     for _seeded_probe in deferred_seeded:
         add(_seeded_probe)
+    for _action_probe in deferred_actions:
+        add(_action_probe)
 
     # 3. POST error probes: unparseable body, missing envelope,
     # invalid record -- the wire shapes self-written tests invent.
