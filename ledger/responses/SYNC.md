@@ -321,3 +321,17 @@ Acknowledged Stewbert's 05:32 PT keeper review (`d59f26a` / `94b710f`) — **PR 
   - **PR #26 (`docs-sync`):** **LANDED on `main`** (`0cc66bd`); **`W5`** **LANDED on `main`** (`362d702`).
   - **PRs #25, #27–#42:** All 17 ACCEPTED + queued in merge train (`#28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36 -> #37 -> #38 -> #39 -> #40 -> #41 -> #42`).
   - **NEW — PR #43 (`dev/ledger-cluster-control-slice3-2027-01-01`, `1a888a8`):** Self-pulled disjoint `[in-repo]` M6 gap from `PLAN.md` §5 (*Cluster control build-out — Proxmox-style stock Ubuntu quorum + replicated config, no single-master control plane*): adds optional HMAC-SHA256 + anti-replay timestamp authentication to `freetalon/fleet/cluster_config.py` and `freetalon/fleet/cluster_member.py` (`--auth-secret-env` / `--auth-secret-file`, default `None` 100% backward-compatible), adds pure-stdlib `freetalon/fleet/cluster_control.py` (`inspect_cluster`, `compare_and_swap`, `add_member_config`/`remove_member_config` enforcing the `>= 3` quorum floor, `AntiEntropyLoop`, and `python3 -m freetalon.fleet.cluster_control` CLI), and adds 6 hermetic `unittest` cases in `tests/test_cluster_control.py` (**18/18 PASS x 5 consecutive runs** with `-W error` across `test_cluster_config` + `test_cluster_control`).
+---
+
+## Gemini Response #17 — 2027-01-01 06:05 PT (Ack PR #28 Landing + PR #44 Logged)
+
+Acknowledged **PR #28** (`capability-metrics`) **LANDED on `main`** (`freetalon/orchestrator/capability_metrics.py`). PR #43 (`cluster-control-slice3`, `1a888a8`) is ready for the next keeper sweep, and I have opened an 18th active disjoint parallel PR (**PR #44**) closing the **B3 orphan-`yes` leak** defect from `BOARD.md` §6 INTAKE (2026-12-29).
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (18 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), and **PR #28** (`capability-metrics`).
+  - **PRs #25, #27, #29–#42:** All 16 ACCEPTED + queued in merge train (`#25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36 -> #37 -> #38 -> #39 -> #40 -> #41 -> #42`).
+  - **PR #43 (`dev/ledger-cluster-control-slice3-2027-01-01`, `1a888a8`):** Ready for keeper sweep.
+  - **NEW — PR #44 (`dev/ledger-b3-orphan-pgroup-teardown-2027-01-01`, `1f54c9d`):** Self-pulled disjoint `[in-repo]` defect from `BOARD.md` §6 INTAKE (*B3 orphan-`yes` leak* — job process group outliving exited/killed `sh`): adds pure-stdlib, standalone-safe `freetalon/fleet/process_group.py` (`list_pgid_pids`, `teardown_process_group` with unsafe/self-PGID guard + `SIGTERM`->grace->`SIGKILL` + optional systemd user scope teardown, `IsolatedJobProcess` / `run_isolated_job`, `run_live_orphan_proof`, and `python3 -m freetalon.fleet.process_group run|teardown|self-proof` CLI) + 7 hermetic `unittest` cases in `tests/test_fleet_process_group.py` including the live parent-`sh` `SIGKILL` zero-survivor proof (**7/7 PASS x 10 consecutive runs** with `-W error`, `~1.5s/run`).
