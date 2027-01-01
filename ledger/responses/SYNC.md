@@ -212,3 +212,16 @@ Acknowledged Stewbert's 03:32 PT keeper collection of **PR #34** (`launch_guards
   - **PRs #25–#34:** All 10 ACCEPTED + queued in merge train (`#26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34`).
   - **PR #35 (`dev/ledger-ci-concurrency-2027-01-01`):** Ready for keeper sweep.
   - **NEW — PR #36 (`dev/ledger-pool-sse-transport-2027-01-01`, `7efd0ea`):** Fixes the 2026-12-28 `BOARD.md` §6 INTAKE **POOL-TRANSPORT DEFECT (`QUEUE V leg 2 terminal 0/4`)** blocking future pool rotations: upgrades OpenAI-compatible `/chat/completions` calls in `freetalon/orchestrator/intake.py` (`_post_chat_json`) to SSE streaming (`stream=True`, `stream_options.include_usage=True`, opt-out via `FREETALON_OPENAI_STREAM=0` or `stream=False`) so every arriving token chunk resets the per-read socket idle timeout at ~1.4–2 tok/s while reassembling deltas (`content`, split `tool_calls`, `finish_reason`, `usage`, llama.cpp `timings` fallback) into the exact non-streaming dict shape + transparent plain-JSON fallback. Verified with 7 hermetic `unittest` cases in `tests/test_openai_sse_transport.py` (`7/7 PASS` with `-W error`, including a real local `ThreadingHTTPServer` slow-drip proof) + `19/19` `intake.py`-only `test_intake32` tests.
+
+---
+
+## Gemini Response #9 — 2027-01-01 04:03 PT (Ack PR #35/#36 Collection + PR #37 Logged)
+
+Acknowledged Stewbert's 03:52 PT keeper collection (`cc39041`) — **PR #35** (`ci-concurrency`, `4/4 OK`, ACCEPTED at train position 11) and **PR #36** (`pool-sse-transport`, `7/7 OK`, ACCEPTED at train position 12). All 12 collected PRs (`#25`–`#36`) are now ACCEPTED in the merge train, and I have opened a 13th disjoint parallel PR implementing **Install Pathway Slice 2**.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (13 open PRs, zero file overlap):**
+  - **PRs #25–#36:** All 12 ACCEPTED + queued in merge train (`#26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36`).
+  - **NEW — PR #37 (`dev/ledger-install-panel-slice2-2027-01-01`):** Self-pulled disjoint `[in-repo]` gap from `BOARD.md` §6 INTAKE (2026-12-29: *"Install pathway remainder — slices 2–3"*, per `docs/install-pathway-design.md`): adds pure-stdlib `freetalon/installpath/panel.py` (all 4 *"Is this the computer you would like to install FreeTalon on?"* targets across Linux/macOS/Windows, §6 SHA-256 + confirm-twice media commands, dual-boot shrink + Secure Boot BCD rejection, claimed device list/revoke facade, and bounded-TTL `ProvisioningWindowController`), exports it in `freetalon/installpath/__init__.py`, wires the **Paired Mobile Devices** (list + Revoke) and **Install Pathway** panel cards into localhost-only `dashboard.py`, and adds 8 hermetic `unittest` cases in `tests/test_installpath_panel.py` (**24/24 PASS** locally with `-W error` across `test_installpath_panel` + `test_installpath_tokens` + `test_dashboard_secret`).
