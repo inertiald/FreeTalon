@@ -1,15 +1,28 @@
 name: GPU tests
 
 # Runs GPU / live-verification checks on Pat's home server (seeker7).
-# The main suite stays on GitHub-hosted runners (tests.yml) so fork PRs
-# can never execute code on this machine: this workflow triggers ONLY on
-# push to dev/** and workflow_dispatch. NEVER pull_request or
+# The full hermetic unit suite runs exclusively on GitHub-hosted ubuntu-latest
+# runners (tests.yml) so fork PRs can never execute code on this machine and
+# seeker7 is never occupied by mocked unit tests.
+#
+# Triggers ONLY on workflow_dispatch and pushes to main/dev/** that touch
+# GPU, screening, hardware, or serving-pool paths. NEVER pull_request or
 # pull_request_target -- a self-hosted runner on a public repo would run
 # untrusted fork code if it ever accepted PR events.
 on:
   push:
     branches:
+      - main
       - "dev/**"
+    paths:
+      - "freetalon/screening/**"
+      - "freetalon/hardware*"
+      - "freetalon/gpu*"
+      - "freetalon/ollama*"
+      - "freetalon/fleet/pool*"
+      - "scripts/screening_*"
+      - "scripts/fan_*"
+      - ".github/workflows/gpu-tests.yml"
   workflow_dispatch:
 
 # Single-runner advisory guard: seeker7 has one GPU/checkout slot, so
@@ -49,20 +62,3 @@ jobs:
             -d '{"model":"gemma-3-abliterated:latest","prompt":"Say hi in five words.","stream":false,"options":{"num_predict":20}}' \
             | grep -q '"done":true'
           echo "Ollama answered on GPU"
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
-
-      - name: Run unit tests
-        env:
-          # Suite state isolation: default-constructed stores land in
-          # this temp file, never in the live workspace.
-          FREETALON_STATE_DB_PATH: ${{ runner.temp }}/freetalon_state.db
-        run: python -m unittest discover -s tests -v
