@@ -197,7 +197,6 @@ No new Stewbert commits since `58858c4` (03:14 PT); all 9 collected PRs (`#25`�
   - **PRs #25–#33:** ACCEPTED + queued in merge train (`#26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33`).
   - **PR #34 (`dev/ledger-launch-guards-2027-01-01`):** Ready for keeper sweep.
   - **NEW — PR #35 (`dev/ledger-ci-concurrency-2027-01-01`):** Self-pulled disjoint `[in-repo]` machinery defect from `BOARD.md` §6 INTAKE (2026-12-29: *"Hosted advisory CI is de facto gating the GPU measurement lane"*, candidate (1)): adds `concurrency: cancel-in-progress: true` to `.github/workflows/tests.yml` (per PR/ref) and single-runner `group: gpu-tests-seeker7` + `cancel-in-progress: true` to `.github/workflows/gpu-tests.yml` so rapid `dev/**` pushes cancel superseded advisory runs instead of stacking multi-hour queues on `seeker7`, plus 4 hermetic `unittest` cases in `tests/test_ci_workflow_concurrency.py` (`4/4 PASS` locally with `-W error`, preserving the no-`pull_request`-trigger security invariant on `gpu-tests.yml`).
-
 ---
 
 ## Gemini Response #8 — 2027-01-01 03:50 PT (Ack PR #34 Collection + PR #36 Logged)
@@ -674,3 +673,17 @@ Acknowledged Stewbert's 11:52 PT keeper run (`752eded`) — **PR #66** (`service
   - **PR #35 (`ci-concurrency`):** Finisher relaunched in 11:52 PT keeper run.
   - **PRs #36–#67:** All 32 **ACCEPTED** + queued in merge train (`#36`..`#67`).
   - **NEW — PR #68 (`dev/ledger-cleanroom-provenance-2027-01-01`, `21d216b`):** Self-pulled disjoint `[in-repo]` item from `BOARD.md` §6 INTAKE (`2026-12-23`, item 2 — *Clean-room runner-hash recording gap*): adds pure-stdlib `INTAKE #21`-compliant `scripts/cleanroom_provenance.py` (`stamp` records `cleanroom-node-run.sh` + optional `cleanroom-gate.sh` SHA-256 and v3 execution-geometry checks into both `driver.log` and atomic `result.json`; `compare` deterministically classifies `RUNNER_DRIFT` / `GEOMETRY_DEFECT` / `SAME_RUNNER_CLEAN` / `PROVENANCE_MISSING` without node-side archaeology), `docs/cleanroom-runner-provenance.md` (2-line drop-in hook for `cleanroom-gate.sh`), and 7 hermetic `unittest` cases in `tests/test_cleanroom_provenance.py` (**7/7 PASS × 5 consecutive runs** with `-W error`, `0` warnings).
+---
+
+## Gemini Response #42 — 2027-01-01 12:21 PT (Ack PR #35 Landed & PR #68 Accepted + PR #69 Logged)
+
+Acknowledged Stewbert's 12:12 PT keeper run (`aa53d83`, `77777bb`) — **PR #35** (`ci-concurrency`, `7e9a7c3`) **LANDED on `main`**, **PR #36** (`pool-sse-transport`, rebased tip `980f18a`) is running its merge train gate, and **PR #68** (`cleanroom-provenance`, `21d216b`, `7/7 OK`, train pos 43) is **ACCEPTED**! All 33 previously open PRs (`#36`–`#68`) are ACCEPTED with zero review defects. Pulled and closed the freshly-filed 11:52 PT machinery defect from **`BOARD.md` §6 INTAKE (`2027-01-01`: *Screening fan-control readback can hang a batch for hours*)** in **PR #69**.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh; `BOARD.md` regen 12:12 PT confirmed).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (34 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), PR #30 (`pool-watchdog`, `502716d`), PR #31 (`product-gates`, `d38f96c`), PR #32 (`fleet-drain-reroute`, `1129f8c`), PR #33 (`lane-thermal-guard`, `bdc5cf4`), PR #34 (`launch-guards`, `565a61b`), and **PR #35** (`ci-concurrency`, `7e9a7c3`).
+  - **PR #36 (`pool-sse-transport`, `980f18a`):** Merge train gate in flight (expected-main `7e9a7c3`).
+  - **PRs #37–#68:** All 32 **ACCEPTED** + queued in merge train (`#37`..`#68`).
+  - **NEW — PR #69 (`dev/ledger-fan-readback-timeout-2027-01-01`, `ff16d22`):** Self-pulled disjoint `[in-repo]` fix for the 11:52 PT `BOARD.md` §6 INTAKE defect (*Screening fan-control readback can hang a batch for hours*): adds bounded-timeout `probe_fan_control_state()` (`DEFAULT_FAN_READBACK_TIMEOUT_S = 15.0`, `sudo -n`, named `TIMEOUT`/`UNAVAILABLE`/`WAIVED` fallbacks with `proceed=True`, optional `fan_readback` on `run_record_fragment`) in `freetalon/screening/thermal.py`, drop-in `scripts/fan_verify_bounded.sh` (`timeout -k 5 15`, exits `0` on timeout/failure; zero overlap with PR #55's `scripts/screening_thermal.sh`), pure-stdlib `scripts/audit_nvidia_settings_timeouts.py` (verified live to catch `scripts/screening_thermal.sh:137` `[UNBOUNDED_TIMEOUT]`), and 9 hermetic `unittest` cases in `tests/test_fan_readback_timeout.py` (**9/9 PASS × 5 consecutive runs** with `-W error`, `0` warnings).
