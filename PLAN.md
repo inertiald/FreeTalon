@@ -1,7 +1,7 @@
 # FreeTalon — Plan
 
 Living plan. Reconciled against verified `origin/main` at
-`a0cbfef5a63eb6d68be1c510310f353d773313f7` (`2026-12-30`).
+`980f18a7dae80348b1a5622d9b9307cb33124187` (`2027-01-01`).
 Owner: Pat. Working node: `seeker7` (RTX 3090, 24 GB).
 
 Every claim below distinguishes **verified** shipped state from **unproven**
@@ -39,7 +39,7 @@ LightGBM model plus a train-only volatility-targeted exposure overlay)
 validated against its pre-registered bar and has been paper-tracked since
 2026-11-28. That work is programme state around the loop, not a loop feature;
 nothing trades off an unpromoted association, and the promotion discipline
-above still binds. (Note: the live finance assessment leg is currently broken;
+above still binds. (Note: `price_pull` was fixed and proven on 2026-12-31;
 see Section 3.)
 
 Two worked examples define what "done" looks like:
@@ -57,9 +57,29 @@ Two worked examples define what "done" looks like:
 The fleet is the muscle for this loop, not a substitute for it. The loop
 works on one node; the fleet (Section 6) now stands at ten online VLAN nodes.
 
-## 2. Verified Shipped State (2026-12-30, at `a0cbfef`)
+## 2. Verified Shipped State (2027-01-01, at `980f18a`)
 
-Major changes landed on `main` since the `2026-11-30` refresh (`01aa651` -> `a0cbfef`):
+Major changes landed on `main` since the `2026-11-30` refresh (`01aa651` -> `980f18a`):
+
+- **God-file modularization (`T-001`, `T-003`, `T-004`, `T-005`):**
+  `freetalon/api.py` (`64e67b9`), `freetalon/orchestrator/judging/` (`daf32bd`),
+  `freetalon/orchestrator/looping/` (`90cc349`, PR #25), and
+  `freetalon/orchestrator/planning/` (`e44f6b1`, PR #27) all landed on `main`
+  behind backwards-compatibility shims.
+- **Serving-pool, screening & fleet-gate hardening (PRs #28–#36, `W5` `362d702`):**
+  - `freetalon/orchestrator/capability_metrics.py` (`ad447d1`, PR #28) for
+    *unplanned interventions per 100 project-hours*.
+  - Runnable completion gates in `scripts/survival_proof_gate.py`,
+    `scripts/clean_install_gate.py`, and `freetalon/recovery/` (`794b814`,
+    `d38f96c`, PRs #29 & #31).
+  - `PoolRpcWatchdog` RPC leg health & slot-wedge detector (`502716d`, PR #30)
+    and OpenAI-compatible SSE streaming transport eliminating 900s non-streaming
+    pool timeouts (`980f18a`, PR #36).
+  - Fleet-gate draining-node exclusion & unclaimed-shard reroute (`1129f8c`,
+    PR #32), confirmation-lane thermal guard (`freetalon/screening/lane_thermal_guard.py`,
+    `bdc5cf4`, PR #33), train-clone/sequencer/batch launch guards
+    (`freetalon/screening/launch_guards.py`, `565a61b`, PR #34), and advisory CI
+    `cancel-in-progress` concurrency (`7e9a7c3`, PR #35).
 
 - **Default served model (`bms2-s22`):** Adopted on 2026-12-16 as the default
   model across the product, screening harness (`fcf3909`), and content
@@ -132,48 +152,50 @@ Major changes landed on `main` since the `2026-11-30` refresh (`01aa651` -> `a0c
   - Clean-room run: `4,424` ran, `14` skipped, `0` failures, `0` errors.
   - (Up from `2,222` tests at `01aa651` on 2026-11-30.)
 
-## 3. Completion Criteria & What Is NOT Yet Proven (Audit-Verified 2026-12-30)
+## 3. Completion Criteria & What Is NOT Yet Proven (Reconciled 2027-01-01 at `980f18a`)
 
 FreeTalon is a heavily tested engineering system, **not** yet a finished
-autonomous product. The following criteria remain unproven, unbuilt, or broken:
+autonomous product. Code landed and unit-tested is strictly distinguished from
+live end-to-end proof:
 
 1. **Headline completion criterion — UNMET:** No tenant runs unattended
    without operator/agent babysitting (Stewbert).
-2. **Capability metric — NOT MEASURED:** *Unplanned interventions per 100
-   project-hours* was defined on 2026-11-30 and has zero instrumentation or
-   recorded data points.
-3. **E5 live proof — NOT MET (`0/6` scored):** Scorer honesty (`INCONCLUSIVE`
-   labelling in `802ba6e`) is verified, but live proof draws (`idx 162–167`)
-   all closed `INCONCLUSIVE` (`scored=false`), blocked by serving-pool pace
-   (~1.40 tok/s vs. 900s timeouts) and stale `9c2c` RPC legs lacking a health
-   watchdog.
-4. **W4 Slice C acceptance re-measure — STAGED, NOT YET RUN:** Task B `n=12`
-   wrapper (`idx 241–252`) is ready at `a0cbfef` and queued behind E5 on the
-   shared serving pool.
-5. **Survival proofs & Clean-install gate — NOT BUILT / NOT RUN:** Neither
-   exists as a runnable gate or pass/fail artifact. (Distinct from the
-   working clean-room unit-suite gate.)
-6. **CHIRP peer observability — UNOBSERVABLE PROGRAMMATICALLY:** Peer state
-   lives in console memory and `tty1` only; there is no queryable peer-table
-   file, socket, or HTTP endpoint. All 10 nodes are verified online via
-   SSH/registry and systemd service checks, not via a live CHIRP peer-table
-   query.
-7. **Finance assessment leg — BROKEN:** `robinhood-export-weekday` and daily
-   cycles run, but `price_pull` has thrown `TimeoutError` on 2026-12-28,
-   2026-12-29, and 2026-12-30 (`pooled_n_assessed = 0`; paper book flat at
-   `$10,010.00`).
-8. **`inertiald.com` intent return path — DARK:** Site push (`dashboard_push`)
-   is healthy, but `dashboard_intent_poller` on `seeker7` froze on 2026-12-22
-   (last log 2026-12-24 timeout).
+2. **Capability metric — LANDED IN CODE (`ad447d1`); LIVE DATA OPEN:**
+   *Unplanned interventions per 100 project-hours* is instrumented in
+   `freetalon/orchestrator/capability_metrics.py` (PR #28); live multi-day
+   tenant baseline data points remain open.
+3. **E5 live proof — CODE BLOCKERS LANDED (`502716d`, `980f18a`); LIVE RE-PROOF OPEN:**
+   Scorer honesty (`802ba6e`), `PoolRpcWatchdog` (`502716d`, PR #30), and
+   OpenAI-compatible SSE streaming transport (`980f18a`, PR #36) are landed on
+   `main`; live E5 re-proof execution remains open pending the GPU lane.
+4. **W4 Slice C & W5 acceptance — W4 CLOSED; W5 CONFIRMATION IN FLIGHT:**
+   W4 Task B `n=12` at `a0cbfef` closed `12/12` COMPLETED (`17/17` every run).
+   W5 verifier-invalid fix landed (`362d702`); confirmation batch at `794b814`
+   is in flight.
+5. **Survival proofs & Clean-install gate — LANDED IN CODE (`794b814`, `d38f96c`); LIVE RUNS OPEN:**
+   Runnable gates exist in `scripts/survival_proof_gate.py`,
+   `scripts/clean_install_gate.py`, and `freetalon/recovery/` (PRs #29, #31,
+   unit-tested); live fleet fault-injection and fresh-host docs-alone run
+   records remain open.
+6. **CHIRP peer observability — LANDED IN CODE (`d458bbd`); DEPLOY OPEN:**
+   Read-only local socket, `--chirp-peers` CLI, and gossip counters landed on
+   `main` (`d458bbd`); node bundle deploy remains open.
+7. **Finance assessment leg — FIXED + PROVEN (2026-12-31):** `price_pull` was
+   fixed with per-symbol isolation and tagged Yahoo fallback (`1,224` rows /
+   `24` symbols through `2026-12-30`, tests `77/77`).
+8. **`inertiald.com` intent return path — RECOVERED; CRON FRESHNESS OPEN:**
+   `dashboard_intent_poller` recovered (heartbeat state file + flock fix;
+   round-trip intents proven both directions); cron-freshness wiring remains
+   open (PR #53 queued).
 9. **Cliff-edge & connector hardening — PARTIAL:** Cliff-edge gates (publish,
    DNS, real money, flashing) remain primarily prompt-level rules plus runtime
-   approval prompts on select tool classes. `ghmcp` currently uses an
-   account-wide OAuth token and binds `0.0.0.0:8790` (migration to a
-   fine-grained single-repo PAT is open).
+   approval prompts on select tool classes (deterministic classifier queued in
+   PR #52). `ghmcp` currently uses an account-wide OAuth token and binds
+   `0.0.0.0:8790` (migration to a fine-grained single-repo PAT is open).
 
 ## 4. The Loop — Phases and Current State
 
-| Phase | What it means | State at `a0cbfef` |
+| Phase | What it means | State at `980f18a` |
 |---|---|---|
 | Intake | Turn a request into a validated `TaskIntent`, with budgets, risk limits and forbidden actions captured as constraints | Works: validated `TaskIntent`; budgets, risk limits and forbidden actions captured as constraints |
 | Plan | Produce a DAG with acceptance criteria per node | Works: DAG with per-node acceptance criteria, contract pinning, unittest grounding, monotone freeze, bounded re-plan briefs; chunked emission & localized recovery available behind flags (default OFF) |
@@ -267,11 +289,11 @@ provisioning/management only). Provisioning uses isolated unrouted VLAN 40
     are decomposed into named route handlers backed by `API_ROUTES`, and
     guardrail tests use dynamic counts. The exam harness's separate no-touch
     rule on `api.py` during exam runs stays intact.
-  - **Modularization sequence progress:** `api.py` (`T-001`, landed `64e67b9`)
-    -> `judge.py` (`T-003`, landed on `main` via `judging/` + shim) ->
-    `loop.py` (`T-004`, PR #25 open on `dev/ledger-T-004` via `looping/` +
-    shim) -> `planner.py` (`T-005`, 28,596-line AST inventory complete;
-    `planning/` map queued next).
+  - **Modularization sequence progress (ALL 4 LANDED):** `api.py` (`T-001`,
+    landed `64e67b9`) -> `judge.py` (`T-003`, landed `daf32bd` via `judging/`
+    + shim) -> `loop.py` (`T-004`, landed `90cc349` via `looping/` + shim) ->
+    `planner.py` (`T-005`, landed `e44f6b1` via 12-module `planning/` +
+    `_PlannerShimModule`).
 
 ## 7. Hardware & Infrastructure Track
 
