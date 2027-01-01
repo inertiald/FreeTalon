@@ -15,13 +15,17 @@ def _make_node(
     inputs: dict,
     outputs: list[str] | None = None,
 ) -> PlanNode:
+    if assigned_claw in ("scaffold", "file_writer") and inputs.get("file_path"):
+        criteria = [{"type": "file_exists", "path": inputs["file_path"]}]
+    else:
+        criteria = [{"type": "exit_code", "equals": 0}]
     return PlanNode(
         id=node_id,
-        description=f"Test node {node_id}",
+        objective=f"Test node {node_id}",
         assigned_claw=assigned_claw,
         inputs=inputs,
         outputs=outputs or [],
-        success_criteria=[{"type": "exit_code", "expected": 0}],
+        criteria=criteria,
     )
 
 
