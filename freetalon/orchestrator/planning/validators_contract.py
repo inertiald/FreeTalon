@@ -970,6 +970,165 @@ def _stdlib_shadowing_create_errors(
     return errors
 
 
+_GOAL_FORBIDDEN_EXT_RE = (
+    r"(?:py|pyi|md|txt|json|jsonl|ya?ml|toml|ini|cfg|sh|bash|zsh|ps1|"
+    r"js|mjs|cjs|ts|tsx|jsx|html|css|sql|env|lock|service|timer|conf)"
+)
+_GOAL_FORBIDDEN_PATH_TOKEN_RE = re.compile(
+    r"""^[`'"]?(?P<path>(?:\./)?(?:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+/?|[A-Za-z0-9._-]+\."""
+    + _GOAL_FORBIDDEN_EXT_RE
+    + r"""))[`'"]?$""",
+    re.IGNORECASE,
+)
+_GOAL_FORBIDDEN_VERB_CLAUSE_RE = re.compile(
+    r"""\b(?:do\s+not|don['’]t|never|must\s+not|cannot|can['’]t|should\s+not|"""
+    r"""forbidden\s+to|not\s+allowed\s+to)\s+"""
+    r"""(?:modify|edit|touch|change|alter|overwrite|rewrite|update|patch)\s+"""
+    r"""(?:the\s+files?\s+|files?\s+)?"""
+    r"""(?P<targets>(?:[^\n;!?\)\.]|\.(?!\s|$))+)""",
+    re.IGNORECASE,
+)
+_GOAL_FORBIDDEN_LEAVE_CLAUSE_RE = re.compile(
+    r"""\b(?:leave|keep)\s+(?:the\s+files?\s+|files?\s+)?"""
+    r"""(?P<targets>(?:[^\n;!?\)\.]|\.(?!\s|$))+?)\s+"""
+    r"""(?:completely\s+|strictly\s+)?"""
+    r"""(?:untouched|unmodified|unchanged|intact|as[\s-]is)\b""",
+    re.IGNORECASE,
+)
+_GOAL_FORBIDDEN_READONLY_CLAUSE_RE = re.compile(
+    r"""(?P<target>[`'"]?(?:\./)?(?:[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+/?|"""
+    r"""[A-Za-z0-9._-]+\."""
+    + _GOAL_FORBIDDEN_EXT_RE
+    + r""")[`'"]?)\s+"""
+    r"""(?:is|must\s+remain|remains)\s+(?:strictly\s+)?"""
+    r"""(?:read[\s-]only|off[\s-]limits|forbidden|no[\s-]touch|untouched|unmodified)\b""",
+    re.IGNORECASE,
+)
+
+
+def _normalize_forbidden_path_token(raw: str) -> str | None:
+    """Return a normalized repo-relative forbidden path, or None if not a path."""
+    token = raw.strip().rstrip(".,;:)]}")
+    token = token.lstrip("([{")
+    if not token:
+        return None
+    if "://" in token:
+        return None
+    match = _GOAL_FORBIDDEN_PATH_TOKEN_RE.match(token)
+    if not match:
+        return None
+    path = match.group("path").replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    parts = [p for p in path.split("/") if p not in ("", ".")]
+    if not parts or ".." in parts:
+        return None
+    if path.endswith("/"):
+        return "/".join(parts) + "/"
+    return "/".join(parts)
+
+
+def _extract_forbidden_targets_from_span(span: str) -> list[str]:
+    """Extract leading file-path tokens from a prohibition target span."""
+    found: list[str] = []
+    raw_tokens = re.split(r"[\s,]+", span.strip())
+    connectors = {"or", "and", "&", "nor", "the", "file", "files"}
+    for raw in raw_tokens:
+        if not raw:
+            continue
+        norm = _normalize_forbidden_path_token(raw)
+        if norm is not None:
+            found.append(norm)
+            continue
+        low = raw.strip("`'\"").lower()
+        if low in connectors:
+            continue
+        if found:
+            break
+        break
+    return found
+
+
+def _goal_forbidden_paths(goal_text: str | None) -> tuple[str, ...]:
+    """Extract repo-relative file paths explicitly forbidden from modification.
+
+    INTAKE 2026-12-19 (deltapass2 Q4 — API.PY SKELETON TARGETING): goals
+    carrying hard constraints such as ``do not modify freetalon/api.py at all``
+    must be enforced at skeleton and plan validation time, before the fill
+    phase wastes attempts generating scoped edits for an illegal target.
+    """
+    if not goal_text or not isinstance(goal_text, str):
+        return ()
+    forbidden: set[str] = set()
+    for regex in (_GOAL_FORBIDDEN_VERB_CLAUSE_RE, _GOAL_FORBIDDEN_LEAVE_CLAUSE_RE):
+        for match in regex.finditer(goal_text):
+            for path in _extract_forbidden_targets_from_span(match.group("targets")):
+                forbidden.add(path)
+    for match in _GOAL_FORBIDDEN_READONLY_CLAUSE_RE.finditer(goal_text):
+        norm = _normalize_forbidden_path_token(match.group("target"))
+        if norm is not None:
+            forbidden.add(norm)
+    return tuple(sorted(forbidden))
+
+
+def _goal_forbidden_target_errors(
+    nodes: list[PlanNode],
+    repo_root: str | Path | None = None,
+    index: Any | None = None,
+    goal_text: str | None = None,
+) -> list[str]:
+    """Reject any plan or skeleton node that writes a goal-forbidden file.
+
+    INTAKE 2026-12-19 (deltapass2 Q4): in re-price runs 14/15 the skeleton
+    targeted ``freetalon/api.py`` for EDIT fills against the goal's verbatim
+    hard constraint ``do not modify freetalon/api.py at all``. No validator
+    judged target legality, so both runs burned fill attempts and died
+    incidentally on scoped-edit rejections instead of rejecting the illegal
+    target immediately.
+
+    Judges every write target returned by ``_node_written_paths(node)`` —
+    covering ``scaffold`` / ``file_writer`` nodes in both skeleton and full
+    plans as well as ``bash`` / ``shell_exec`` write redirects/heredocs.
+    Read-only commands referencing a forbidden file (tests, grep, inspection)
+    are not write targets and remain permitted.
+    """
+    forbidden = _goal_forbidden_paths(goal_text)
+    if not forbidden:
+        return []
+    root = index.root if index is not None else resolve_repo_root(repo_root)
+    errors: list[str] = []
+    for node in nodes:
+        for target in sorted(_node_written_paths(node)):
+            candidate = Path(target)
+            if candidate.is_absolute():
+                try:
+                    rel = candidate.relative_to(root).as_posix()
+                except ValueError:
+                    rel = target.replace("\\", "/")
+            else:
+                rel = candidate.as_posix()
+            while rel.startswith("./"):
+                rel = rel[2:]
+            basename = Path(rel).name
+            for forb in forbidden:
+                matched = False
+                if forb.endswith("/"):
+                    matched = rel.startswith(forb)
+                elif "/" in forb:
+                    matched = rel == forb
+                else:
+                    matched = rel == forb or basename == forb
+                if matched:
+                    errors.append(
+                        f"Planner node '{node.id}' targets {target!r}, which "
+                        f"violates the goal's explicit no-modify constraint on "
+                        f"{forb!r}. Do not create, edit, or write {forb!r}; "
+                        f"route the change to a permitted target file instead."
+                    )
+                    break
+    return errors
+
+
 def _collect_plan_error_records(
     nodes: list[PlanNode],
     repo_root: str | Path | None = None,
@@ -1243,6 +1402,17 @@ def _collect_plan_error_records(
         _error_records(
             "stdlib_shadowing_create",
             _stdlib_shadowing_create_errors(
+                nodes, repo_root, index, goal_text=goal_text
+            ),
+        )
+    )
+    # INTAKE 2026-12-19 (deltapass2 Q4): reject any plan or skeleton
+    # node that writes/edits a file explicitly forbidden by the goal
+    # (e.g. "do not modify freetalon/api.py at all").
+    records.extend(
+        _error_records(
+            "goal_forbidden_target",
+            _goal_forbidden_target_errors(
                 nodes, repo_root, index, goal_text=goal_text
             ),
         )
