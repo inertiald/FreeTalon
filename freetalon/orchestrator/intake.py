@@ -253,6 +253,271 @@ def _normalize_base_url(base_url: str) -> str:
     return normalized
 
 
+def _openai_stream_enabled() -> bool:
+    """Whether OpenAI-compatible /chat/completions calls stream SSE by default.
+
+    POOL-TRANSPORT DEFECT (BOARD.md §6 INTAKE 2026-12-28): QUEUE V leg-2
+    runs 154-157 timed out at 900s against pool :8081 because non-streaming
+    response.read() waited for the entire completion at ~1.4-2 tok/s.
+    Streaming SSE resets the per-read socket idle timeout on every token
+    chunk while preserving genuine stall detection. Set
+    FREETALON_OPENAI_STREAM=0/false/no/off to disable.
+    """
+    raw = os.environ.get("FREETALON_OPENAI_STREAM", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+def _should_stream_openai_chat(url: str, payload: dict[str, Any]) -> bool:
+    """Decide whether a chat request should use OpenAI-compatible SSE."""
+    if not url.rstrip("/").endswith("/chat/completions"):
+        return False
+    explicit = payload.get("stream")
+    if explicit is False:
+        return False
+    if explicit is True:
+        return True
+    return _openai_stream_enabled()
+
+
+def _assemble_openai_sse_chunks(chunks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Reassemble OpenAI-compatible SSE delta chunks into a chat response dict."""
+    if not chunks:
+        raise LLMBackendError(
+            "OpenAI-compatible SSE stream ended without any data chunks."
+        )
+
+    choices_state: dict[int, dict[str, Any]] = {}
+    meta: dict[str, Any] = {}
+    usage: dict[str, Any] | None = None
+    timings: dict[str, Any] | None = None
+
+    for chunk in chunks:
+        if not isinstance(chunk, dict):
+            continue
+        if "error" in chunk and chunk["error"] is not None:
+            err = chunk["error"]
+            detail = err.get("message", str(err)) if isinstance(err, dict) else str(err)
+            raise LLMBackendError(f"OpenAI-compatible SSE error: {detail}")
+        for key in ("id", "model", "created", "system_fingerprint"):
+            if key in chunk and chunk[key] is not None and key not in meta:
+                meta[key] = chunk[key]
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        if isinstance(chunk.get("timings"), dict):
+            timings = chunk["timings"]
+
+        raw_choices = chunk.get("choices")
+        if not isinstance(raw_choices, list):
+            continue
+        for item in raw_choices:
+            if not isinstance(item, dict):
+                continue
+            raw_index = item.get("index", 0)
+            idx = raw_index if isinstance(raw_index, int) else 0
+            state = choices_state.setdefault(
+                idx,
+                {
+                    "role": "assistant",
+                    "content_parts": [],
+                    "reasoning_parts": [],
+                    "tool_calls": {},
+                    "finish_reason": None,
+                },
+            )
+            if item.get("finish_reason") is not None:
+                state["finish_reason"] = item["finish_reason"]
+
+            delta = item.get("delta")
+            if not isinstance(delta, dict):
+                # Some servers emit a final full "message" object inside a chunk.
+                msg = item.get("message")
+                if isinstance(msg, dict):
+                    if isinstance(msg.get("role"), str) and msg["role"]:
+                        state["role"] = msg["role"]
+                    if isinstance(msg.get("content"), str) and not state["content_parts"]:
+                        state["content_parts"].append(msg["content"])
+                    if isinstance(msg.get("tool_calls"), list) and not state["tool_calls"]:
+                        for tc_i, tc in enumerate(msg["tool_calls"]):
+                            if isinstance(tc, dict):
+                                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                                state["tool_calls"][tc_i] = {
+                                    "id": str(tc.get("id") or ""),
+                                    "type": str(tc.get("type") or "function"),
+                                    "name_parts": [str(fn.get("name") or "")],
+                                    "arg_parts": [str(fn.get("arguments") or "")],
+                                }
+                continue
+
+            role = delta.get("role")
+            if isinstance(role, str) and role:
+                state["role"] = role
+            content = delta.get("content")
+            if isinstance(content, str) and content:
+                state["content_parts"].append(content)
+            for rkey in ("reasoning_content", "thinking"):
+                reasoning = delta.get(rkey)
+                if isinstance(reasoning, str) and reasoning:
+                    state["reasoning_parts"].append(reasoning)
+
+            raw_tcs = delta.get("tool_calls")
+            if isinstance(raw_tcs, list):
+                for tc in raw_tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_raw_idx = tc.get("index")
+                    tc_idx = (
+                        tc_raw_idx
+                        if isinstance(tc_raw_idx, int)
+                        else len(state["tool_calls"])
+                    )
+                    tc_state = state["tool_calls"].setdefault(
+                        tc_idx,
+                        {
+                            "id": "",
+                            "type": "function",
+                            "name_parts": [],
+                            "arg_parts": [],
+                        },
+                    )
+                    if isinstance(tc.get("id"), str) and tc["id"]:
+                        tc_state["id"] = tc["id"]
+                    if isinstance(tc.get("type"), str) and tc["type"]:
+                        tc_state["type"] = tc["type"]
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        if isinstance(fn.get("name"), str) and fn["name"]:
+                            tc_state["name_parts"].append(fn["name"])
+                        if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                            tc_state["arg_parts"].append(fn["arguments"])
+
+    if not choices_state:
+        raise LLMBackendError(
+            "OpenAI-compatible SSE stream ended without any choices."
+        )
+
+    assembled_choices: list[dict[str, Any]] = []
+    for idx in sorted(choices_state):
+        state = choices_state[idx]
+        message: dict[str, Any] = {
+            "role": state["role"],
+            "content": "".join(state["content_parts"]),
+        }
+        if state["reasoning_parts"]:
+            message["reasoning_content"] = "".join(state["reasoning_parts"])
+        if state["tool_calls"]:
+            tool_calls_list: list[dict[str, Any]] = []
+            for tc_idx in sorted(state["tool_calls"]):
+                tc_state = state["tool_calls"][tc_idx]
+                tc_obj: dict[str, Any] = {
+                    "type": tc_state["type"],
+                    "function": {
+                        "name": "".join(tc_state["name_parts"]),
+                        "arguments": "".join(tc_state["arg_parts"]),
+                    },
+                }
+                if tc_state["id"]:
+                    tc_obj["id"] = tc_state["id"]
+                tool_calls_list.append(tc_obj)
+            message["tool_calls"] = tool_calls_list
+        assembled_choices.append(
+            {
+                "index": idx,
+                "finish_reason": state["finish_reason"],
+                "message": message,
+            }
+        )
+
+    result: dict[str, Any] = {**meta, "choices": assembled_choices}
+    if usage is None and isinstance(timings, dict):
+        prompt_n = timings.get("prompt_n")
+        predicted_n = timings.get("predicted_n")
+        if isinstance(prompt_n, int) or isinstance(predicted_n, int):
+            usage = {}
+            if isinstance(prompt_n, int):
+                usage["prompt_tokens"] = prompt_n
+            if isinstance(predicted_n, int):
+                usage["completion_tokens"] = predicted_n
+    if usage is not None:
+        result["usage"] = usage
+    if timings is not None:
+        result["timings"] = timings
+    return result
+
+
+def _read_openai_sse_response(
+    response: Any,
+    *,
+    url: str,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """Read an SSE streaming OpenAI response line-by-line (or plain JSON fallback)."""
+    resp_headers = getattr(response, "headers", None)
+    content_type = (
+        resp_headers.get("Content-Type", "") if resp_headers is not None else ""
+    ).lower()
+    if "application/json" in content_type and "text/event-stream" not in content_type:
+        response_text = _decode_response_text(response.read())
+        try:
+            data = json.loads(response_text)
+        except json.JSONDecodeError as exc:
+            raise LLMBackendError(
+                "LLM backend returned a non-JSON HTTP response."
+            ) from exc
+        if not isinstance(data, dict):
+            raise LLMBackendError("LLM backend returned an unexpected JSON payload.")
+        return data
+
+    chunks: list[dict[str, Any]] = []
+    plain_json_lines: list[str] | None = None
+    line_iter = response if hasattr(response, "__iter__") else response.read().splitlines()
+
+    for raw_line in line_iter:
+        line = (
+            _decode_response_text(raw_line)
+            if isinstance(raw_line, (bytes, bytearray))
+            else str(raw_line)
+        ).strip()
+        if not line:
+            continue
+        if plain_json_lines is not None:
+            plain_json_lines.append(line)
+            continue
+        if not chunks and line.startswith("{"):
+            # Server ignored stream=True and sent a plain JSON object without
+            # an application/json Content-Type header.
+            plain_json_lines = [line]
+            continue
+        if line.startswith(":") or line.startswith("event:") or line.startswith("id:") or line.startswith("retry:"):
+            continue
+        if line.startswith("data:"):
+            data_str = line[5:].strip()
+            if not data_str:
+                continue
+            if data_str == "[DONE]":
+                break
+            try:
+                parsed = json.loads(data_str)
+            except json.JSONDecodeError as exc:
+                raise LLMBackendError(
+                    f"OpenAI-compatible SSE stream returned malformed JSON chunk: {data_str[:200]}"
+                ) from exc
+            if isinstance(parsed, dict):
+                chunks.append(parsed)
+
+    if plain_json_lines is not None:
+        try:
+            data = json.loads("\n".join(plain_json_lines))
+        except json.JSONDecodeError as exc:
+            raise LLMBackendError(
+                "LLM backend returned a non-JSON HTTP response."
+            ) from exc
+        if not isinstance(data, dict):
+            raise LLMBackendError("LLM backend returned an unexpected JSON payload.")
+        return data
+
+    return _assemble_openai_sse_chunks(chunks)
+
+
 def _post_json(
     url: str,
     payload: dict[str, Any],
@@ -260,14 +525,24 @@ def _post_json(
     timeout_seconds: float,
     headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
+    streaming = payload.get("stream") is True
     body = json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(url, data=body, method="POST")
     request.add_header("Content-Type", "application/json")
+    has_accept = False
     for key, value in (headers or {}).items():
+        if key.lower() == "accept":
+            has_accept = True
         request.add_header(key, value)
+    if streaming and not has_accept:
+        request.add_header("Accept", "text/event-stream")
 
     try:
         with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
+            if streaming:
+                return _read_openai_sse_response(
+                    response, url=url, timeout_seconds=timeout_seconds
+                )
             response_text = _decode_response_text(response.read())
     except urllib.error.HTTPError as exc:
         body_text = _decode_response_text(exc.read())
@@ -342,9 +617,14 @@ def _post_chat_json(
             "pattern (INTAKE #32). The run fails here instead of burning "
             "another timeout on the same call."
         )
+    wire_payload = payload
+    if _should_stream_openai_chat(url, payload):
+        wire_payload = dict(payload)
+        wire_payload["stream"] = True
+        wire_payload.setdefault("stream_options", {"include_usage": True})
     try:
         response = _post_json(
-            url, payload, timeout_seconds=timeout_seconds, headers=headers
+            url, wire_payload, timeout_seconds=timeout_seconds, headers=headers
         )
     except LLMTimeoutError as exc:
         count = spent + 1
