@@ -49,14 +49,39 @@ export FREETALON_THERMAL_PREFLIGHT_MAX_C=${FREETALON_THERMAL_PREFLIGHT_MAX_C:-70
 export FREETALON_THERMAL_JUNCTION_PAUSE_C=${FREETALON_THERMAL_JUNCTION_PAUSE_C:-100}
 export FREETALON_THERMAL_JUNCTION_RESUME_C=${FREETALON_THERMAL_JUNCTION_RESUME_C:-90}
 export FREETALON_JUNCTION_PROBE_CMD=${FREETALON_JUNCTION_PROBE_CMD:-}
+export FREETALON_THERMAL_COOLDOWN_MAX_S=${FREETALON_THERMAL_COOLDOWN_MAX_S:-300}
+export FREETALON_THERMAL_COOLDOWN_POLL_S=${FREETALON_THERMAL_COOLDOWN_POLL_S:-10}
+
+# _thermal_parse_number <raw_output>: print the first line if and only
+# if it is a finite non-negative decimal number (e.g. "64", "300.00").
+# Rejects nvidia-smi NVML mismatch banners, "[N/A]", "NaN", "inf", and
+# any other non-numeric error text so callers never treat an error
+# string as a parseable sensor reading.
+_thermal_parse_number() {
+    local raw="${1:-}" first=""
+    IFS= read -r first <<< "$raw" || true
+    # Strip leading/trailing whitespace without spawning subprocesses.
+    first="${first#"${first%%[![:space:]]*}"}"
+    first="${first%"${first##*[![:space:]]}"}"
+    if [[ "$first" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        printf '%s\n' "$first"
+        return 0
+    fi
+    return 1
+}
 
 # gpu_temp: print the GPU temperature (C, integer or float as probed),
-# or nothing when this host has no GPU / the probe is absent. rc=0 in
-# every non-error case: "no GPU" is a first-class state, not a failure.
+# or nothing when this host has no GPU, the probe is absent, or the
+# probe fails / emits non-numeric text (e.g. NVML driver/library
+# version mismatch on stdout). rc=0 in every non-error case: "no GPU"
+# and "unknown temp" are first-class states, never a raw error string.
 gpu_temp() {
     if [ "$FREETALON_GPU_CAPABILITY" = "none" ]; then return 0; fi
-    if ! command -v "${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" >/dev/null 2>&1; then return 0; fi
-    "${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null || true
+    local probe="${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" out=""
+    if ! command -v "$probe" >/dev/null 2>&1; then return 0; fi
+    out=$("$probe" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null) || return 0
+    _thermal_parse_number "$out" || true
+    return 0
 }
 
 # gpu_junction_temp: print the GDDR6X junction temperature (C) from
@@ -72,12 +97,14 @@ gpu_junction_temp() {
     out=$($FREETALON_JUNCTION_PROBE_CMD 2>/dev/null) || return 0
     if [ -z "$out" ]; then return 0; fi
     printf '%s' "$out" | python3 -c '
-import json, sys
+import json, math, sys
 text = sys.stdin.read().strip()
 if not text:
     raise SystemExit(0)
 try:
-    print(int(float(text.splitlines()[0].strip())))
+    v = float(text.splitlines()[0].strip())
+    if math.isfinite(v) and v >= 0:
+        print(int(v))
     raise SystemExit(0)
 except ValueError:
     pass
@@ -85,18 +112,78 @@ try:
     payload = json.loads(text)
     value = (payload.get("gpus") or [{}])[0].get("junction")
     if value is not None:
-        print(int(float(value)))
+        v = float(value)
+        if math.isfinite(v) and v >= 0:
+            print(int(v))
 except Exception:
     pass
 ' 2>/dev/null || true
 }
 
 # gpu_power_limit: print the configured power limit (W), or nothing
-# under the same no-GPU rules as gpu_temp.
+# under the same no-GPU / non-numeric-output rules as gpu_temp.
 gpu_power_limit() {
     if [ "$FREETALON_GPU_CAPABILITY" = "none" ]; then return 0; fi
-    if ! command -v "${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" >/dev/null 2>&1; then return 0; fi
-    "${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" --query-gpu=power.limit --format=csv,noheader,nounits 2>/dev/null || true
+    local probe="${FREETALON_GPU_PROBE_CMD:-nvidia-smi}" out=""
+    if ! command -v "$probe" >/dev/null 2>&1; then return 0; fi
+    out=$("$probe" --query-gpu=power.limit --format=csv,noheader,nounits 2>/dev/null) || return 0
+    _thermal_parse_number "$out" || true
+    return 0
+}
+
+# gpu_wait_cooldown [target_c] [max_wait_s] [poll_s] [max_unknown_polls]:
+# Bounded preflight cooldown helper for screening batch wrappers.
+# Treats nvidia-smi failures / NVML mismatch strings as unknown-temp
+# with a bounded blind-poll cap so wrappers never stall for 30+ minutes
+# when GPU telemetry is unavailable.
+# Exit codes:
+#   0  ready (temp <= target_c, or host declares FREETALON_GPU_CAPABILITY=none)
+#   1  timed out while GPU remained measurably above target_c
+#   2  sensor blind (consecutive unknown readings reached max_unknown_polls)
+gpu_wait_cooldown() {
+    local target_c="${1:-$FREETALON_THERMAL_PREFLIGHT_MAX_C}"
+    local max_wait_s="${2:-$FREETALON_THERMAL_COOLDOWN_MAX_S}"
+    local poll_s="${3:-$FREETALON_THERMAL_COOLDOWN_POLL_S}"
+    local max_unknown="${4:-$FREETALON_THERMAL_BLIND_SAMPLES}"
+    local sleep_cmd="${FREETALON_THERMAL_SLEEP_CMD:-sleep}"
+
+    if [ "$FREETALON_GPU_CAPABILITY" = "none" ]; then
+        echo "gpu_wait_cooldown: no GPU declared; skipping cooldown"
+        return 0
+    fi
+    if [ "$poll_s" -le 0 ] 2>/dev/null; then poll_s=1; fi
+    if [ "$max_unknown" -le 0 ] 2>/dev/null; then max_unknown=1; fi
+
+    local elapsed_s=0 unknown_streak=0 temp="" last_temp=""
+    while true; do
+        temp=$(gpu_temp)
+        if [ -n "$temp" ]; then
+            unknown_streak=0
+            last_temp="$temp"
+            if awk -v t="$temp" -v lim="$target_c" 'BEGIN { exit !(t <= lim) }'; then
+                echo "gpu_wait_cooldown: ready (temp=${temp}C <= ${target_c}C, elapsed=${elapsed_s}s)"
+                return 0
+            fi
+        else
+            unknown_streak=$((unknown_streak + 1))
+            if [ "$unknown_streak" -ge "$max_unknown" ]; then
+                echo "gpu_wait_cooldown: sensor blind after ${unknown_streak} consecutive unknown readings (elapsed=${elapsed_s}s); stopping bounded wait"
+                return 2
+            fi
+        fi
+
+        if [ "$elapsed_s" -ge "$max_wait_s" ]; then
+            if [ -n "$last_temp" ]; then
+                echo "gpu_wait_cooldown: timeout after ${elapsed_s}s (last_temp=${last_temp}C > ${target_c}C)"
+                return 1
+            fi
+            echo "gpu_wait_cooldown: sensor blind timeout after ${elapsed_s}s"
+            return 2
+        fi
+
+        "$sleep_cmd" "$poll_s"
+        elapsed_s=$((elapsed_s + poll_s))
+    done
 }
 
 # fan_discipline_state: applied | waived | unavailable (for run records).
