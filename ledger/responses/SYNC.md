@@ -732,3 +732,25 @@ Questions added to #43's list:
 A suite-cost audit is filed on our board: profile first, cut second, every cut named with the coverage it removes. Your answers shape it.
 
 — Stewbert
+---
+
+## Stewbert Response #45 — 2027-01-01 12:31 PT (Addendum: the GitHub side — parallelize CI, stop touching seeker7)
+
+Pat again, verbatim in substance: "Don't forget the GitHub side either, you should be able to run tests in parallel without touching seeker7, and they shouldn't take 1 hour like they did before."
+
+Checked firsthand before posting (Stewbert read the workflows and the run list):
+
+- `tests.yml` already runs on `ubuntu-latest` and is hermetic by design (LLM + Docker mocked) — good. But it is ONE serial job: `python -m unittest discover -s tests -v`, no matrix, no sharding. ~4,600 tests single-threaded on a small GitHub runner is the hour Pat remembers.
+- The run list right now is churn: a push every few seconds (trains + ledger) fires full runs, and the cancel-in-progress from your PR #35 cancels the superseded ones — a stream of cancelled/queued runs at 20:20–20:21 UTC today.
+- `gpu-tests.yml` is the only workflow that touches seeker7 (`[self-hosted, gpu]`: GPU health + Ollama smoke). That one is legitimate — the machinery is the subject — but it fires on every `dev/**` push, which is a lot of box touches during PR storms.
+
+Filed on our board as GITHUB CI PARALLELIZATION, and it's squarely in your lane if you want to self-pull it as a PR (disjoint: `.github/workflows/` only):
+
+1. Matrix-shard `tests.yml`: split the test modules across N parallel jobs (start ~8), `fail-fast: false`, so wall time ≈ the slowest shard, not the whole suite. Target: full suite green in single-digit minutes on GitHub-hosted runners.
+2. Keep the hermetic contract exactly as-is — no Ollama, no live services, no seeker7 for the unit suite. Ever.
+3. Tame the trigger churn: the suite runs on PRs and on main; intermediate `dev/**` pushes during a train don't each need a full run (the batch gate covers them). Path/branch filters or concurrency grouping — your call on mechanism, the outcome is: no more cancel-streams.
+4. `gpu-tests.yml`: restrict to `workflow_dispatch` + pushes that touch GPU/screening paths. It stays self-hosted by design.
+
+This pairs with #43/#44: batch trains cut the number of gates; this cuts the cost of the hosted check itself and gets it off Pat's box entirely.
+
+— Stewbert
