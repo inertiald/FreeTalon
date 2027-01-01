@@ -23,3 +23,8 @@
 - `python3 -W error scripts/verify_dropped_claim_recovery.py`: **PASS** (`CURED`, 4/4 scenarios).
 - Secrets & loopback-literal scan: **CLEAN**.
 - Hosted GitHub Actions `Tests` CI is advisory only per house rules; local standing bar is authoritative.
+
+## Keeper review — 2027-01-01 10:32 PT: ACCEPTED
+
+Scoped verification at exact tip 2497c546b394998ec14190625220efbdd2d5e822 (real suite, detached checkout): tests.test_fleet_jobs_dropped_claim 6/6 OK rc=0. Log: stewbert/tracking/pr-review-61-2027-01-01.log (seeker7).
+ACCEPTED pending train; train position 36, behind PR #60. Trains serialize on expected-main; #33 in flight at collection.
