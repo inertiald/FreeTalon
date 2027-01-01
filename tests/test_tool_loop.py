@@ -6252,6 +6252,57 @@ class ToolLoopRoundNplus5Test(unittest.TestCase):
         self.assertTrue(runner._machinery_submit_requested)
         self.assertEqual(len(runner.machinery_submits), 1)
 
+    def test_h4r4_machinery_second_submit_stamps_submit_point(self):
+        # H4-R4, the exact h4-r3 draw-3 shape (result JSON
+        # h4-r3-d458bbd8-run3): turn 8 idle-streak auto-probe reads
+        # wire 3/3 + store 0/0 with test_executions 0, so the first
+        # counted completion takes the N+5.2 machinery-second path
+        # (schedules its own confirmation, stamps NO submit-point
+        # event); turn 9 the machinery executes the second
+        # completion and submits. At 5780ab9 the record carried
+        # machinery_submit_count=1 with submit_point_armed_count=0
+        # and submit_point_events=[] -- the submit fired with no
+        # arming event stamped. After the fix the machinery submit
+        # stamps the arming event (turn = the first completion's
+        # turn, 8) so armed count and submit count agree.
+        runner = self._runner([])
+        runner.turn = 8
+        runner._tests_since_write = 0
+        runner._probe_last_passed, runner._probe_last_failed = 3, 0
+        runner._store_probe_last_passed = 0
+        runner._store_probe_last_failed = 0
+        self.assertIsNone(runner._post_probe_hook("auto"))
+        self.assertTrue(runner._machinery_second_pending)
+        self.assertEqual(runner.submit_point_events, [])
+
+        def wire(args):
+            runner._probe_last_passed = 3
+            runner._probe_last_failed = 0
+            return "ok"
+
+        def store():
+            runner._store_probe_last_passed = 0
+            runner._store_probe_last_failed = 0
+            return "ok"
+
+        runner._tool_probe = wire
+        runner._tool_store_probe = store
+        runner.turn = 9
+        runner._execute_machinery_second_completion()
+        self.assertEqual(len(runner.machinery_submits), 1)
+        self.assertEqual(len(runner.submit_point_events), 1)
+        event = runner.submit_point_events[0]
+        self.assertEqual(event["turn"], 8)
+        self.assertEqual(event["wire_passed"], 3)
+        self.assertEqual(event["wire_failed"], 0)
+        self.assertEqual(event["store_passed"], 0)
+        self.assertEqual(event["store_failed"], 0)
+        self.assertEqual(
+            runner.machinery_submits[0]["armed_turn"], 8)
+        self.assertEqual(
+            len(runner.submit_point_events),
+            len(runner.machinery_submits))
+
     def test_nplus52_second_completion_submits_in_run_loop(self):
         self._write_impl()
         runner = self._runner([])

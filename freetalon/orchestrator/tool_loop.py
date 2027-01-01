@@ -8489,6 +8489,29 @@ class ToolLoopRunner:
             self._machinery_second_pending = False
             if not self._machinery_submit_requested:
                 self._machinery_submit_requested = True
+                if not self._submit_point_armed:
+                    # H4-R4: a machinery submit whose first
+                    # counted completion took the N+5.2
+                    # machinery-second path never stamped a
+                    # submit-point event (h4-r3 draw-3:
+                    # machinery_submit_count=1,
+                    # submit_point_armed_count=0, events=[]):
+                    # that path sets consecutive=1 and schedules
+                    # its own confirmation WITHOUT arming. Stamp
+                    # the arming event now, at the first
+                    # completion's turn, so every machinery
+                    # submit carries the arming event its
+                    # armed_turn below names.
+                    armed_event = {
+                        "turn": (
+                            self._machinery_second_first_turn
+                            if self._machinery_second_first_turn
+                            is not None else self.turn),
+                        **state_counts,
+                    }
+                    self.submit_point_events.append(armed_event)
+                    self._submit_point_armed = True
+                    self._trace("submit_point_armed", **armed_event)
                 event = {
                     "turn": self.turn,
                     "armed_turn": (
