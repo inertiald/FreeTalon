@@ -84,5 +84,32 @@ def build_report(records) -> str:
     dist = failure_class_distribution(records)
     for name, count in dist.items():
         lines.append(f"- {name}: {count}")
+
+    clause_rows = []
+    for task_id in sorted(by_task):
+        runs = sorted(
+            by_task[task_id],
+            key=lambda r: 0 if (r.get("holdout") or {}).get("variant") == "base" else 1,
+        )
+        for record in runs:
+            extras = record.get("holdout") or {}
+            cs = extras.get("clause_score") or record.get("clause_score")
+            if isinstance(cs, dict) and cs.get("total") is not None:
+                score_str = cs.get("score_str") or f"{cs.get('passed', 0)}/{cs.get('total', 0)}"
+                failed_ids = ", ".join(cs.get("failed_clause_ids") or ()) or "-"
+                unverified_ids = ", ".join(cs.get("unverified_clause_ids") or ()) or "-"
+                clause_rows.append(
+                    f"| {task_id} | {extras.get('variant', '?')} | {score_str} | "
+                    f"{cs.get('criteria_verdict', '?')} | {failed_ids} | {unverified_ids} |"
+                )
+    if clause_rows:
+        lines += [
+            "",
+            "## Clause-judge scores",
+            "",
+            "| task | variant | clauses | verdict | failed | unverified |",
+            "|------|---------|---------|---------|--------|------------|",
+            *clause_rows,
+        ]
     lines.append("")
     return "\n".join(lines)
