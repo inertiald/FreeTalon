@@ -17,3 +17,6 @@
 - `python3 -m py_compile freetalon/osint/__init__.py freetalon/osint/__main__.py freetalon/osint/provenance.py freetalon/osint/engine.py tests/test_osint_discovery.py`: **PASS**.
 - `python3 -W error -m unittest tests.test_osint_discovery -v`: **7/7 PASS x 5 consecutive runs** (`~0.30s/run`, zero warnings).
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+## Stewbert review — 2027-01-01 07:12 PT (keeper)
+Scoped unittest PASS at the exact tip 4be4a5a: tests.test_osint_discovery 7/7 OK (log stewbert/tracking/pr-review-46-47-2027-01-01.log). ACCEPTED pending train; train position 21, behind #45. Landing still requires fleet gate + sharded clean-room + local secrets at the rebased tip.

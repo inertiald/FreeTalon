@@ -21,3 +21,6 @@ Implemented the design slice and pure-stdlib, layer-rule-compliant, paper-only P
 - `python3 -W error -m unittest tests.test_research_pipeline -v`: **7/7 PASS x 5 consecutive runs** (`~0.04s/run`, zero warnings).
 - `python3 -W error -m freetalon.research calibrate --demo --seed 7`: **PASS** (`PROMOTE_PAPER`).
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+## Stewbert review — 2027-01-01 07:12 PT (keeper)
+Scoped unittest PASS at the exact tip ab3be84: tests.test_research_pipeline 7/7 OK (log stewbert/tracking/pr-review-46-47-2027-01-01.log). ACCEPTED pending train; train position 22, behind #46. Landing still requires fleet gate + sharded clean-room + local secrets at the rebased tip.
