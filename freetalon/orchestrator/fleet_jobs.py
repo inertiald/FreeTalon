@@ -2367,13 +2367,52 @@ class FleetJobsDispatcher:
         telemetry = _load_json(self.root / "telemetry.json", {})
         return telemetry if isinstance(telemetry, dict) else {}
 
-    def healthy_nodes(self, max_age_s: float = HEALTHY_NODE_WINDOW_S) -> list[str]:
-        """Nodes whose runner polled within ``max_age_s`` seconds."""
+    def node_is_draining(
+        self,
+        node: str,
+        now: float | None = None,
+    ) -> tuple[bool, str | None]:
+        """Return ``(True, reason)`` if ``node`` is draining via either channel.
+
+        Checks both the B4 operator drain record (``drains/<node>.json``)
+        and fresh live telemetry (``draining: True`` within
+        ``PLACEMENT_TELEMETRY_MAX_AGE_S``). Returns ``(False, None)``
+        when neither drain signal is active.
+        """
+        if node_draining(self.load_drain(node)):
+            return True, f"{node}: node is draining (operator drain active)"
+        if now is None:
+            now = time.time()
+        tel = self.load_telemetry().get(node)
+        if isinstance(tel, dict):
+            ts = tel.get("ts")
+            if (
+                isinstance(ts, (int, float))
+                and not isinstance(ts, bool)
+                and now - float(ts) <= PLACEMENT_TELEMETRY_MAX_AGE_S
+                and telemetry_signal(tel)["draining"]
+            ):
+                return True, f"{node}: node is draining (drain in progress)"
+        return False, None
+
+    def healthy_nodes(
+        self,
+        max_age_s: float = HEALTHY_NODE_WINDOW_S,
+        *,
+        exclude_draining: bool = False,
+    ) -> list[str]:
+        """Nodes whose runner polled within ``max_age_s`` seconds.
+
+        When ``exclude_draining`` is True, nodes with an active operator
+        drain record or fresh ``draining: True`` telemetry are omitted.
+        """
         now = time.time()
         return sorted(
             name
             for name, ts in self.load_seen().items()
-            if isinstance(ts, (int, float)) and now - ts <= max_age_s
+            if isinstance(ts, (int, float))
+            and now - ts <= max_age_s
+            and (not exclude_draining or not self.node_is_draining(name, now=now)[0])
         )
 
     # -- submit --------------------------------------------------------
@@ -2387,6 +2426,7 @@ class FleetJobsDispatcher:
         inputs_tar: bytes | Path | str | None = None,
         timeout_s: float = 3600.0,
         placement: dict[str, Any] | None = None,
+        reject_draining: bool = False,
     ) -> str:
         """Queue one job for ``node``; return its job_id.
 
@@ -2404,6 +2444,10 @@ class FleetJobsDispatcher:
             raise FleetJobsError(f"bad node name: {node!r}")
         if not argv or not all(isinstance(a, str) and a for a in argv):
             raise FleetJobsError("argv must be a non-empty list of strings")
+        if reject_draining and node is not None:
+            draining, drain_reason = self.node_is_draining(node)
+            if draining:
+                raise FleetJobsError(f"SUBMIT-REFUSED {drain_reason}")
 
         stored_placement = None
         if placement is not None:
@@ -2741,6 +2785,143 @@ class FleetJobsDispatcher:
                 "attempt": attempt, "next_attempt": attempt + 1,
                 "reason": reason, "evidence": evidence.strip()}
 
+    def reroute_unclaimed_pending(
+        self,
+        job_id: str,
+        *,
+        min_pending_age_s: float = 0.0,
+        now: float | None = None,
+        require_draining: bool = True,
+    ) -> dict[str, Any] | None:
+        """Re-route an unclaimed addressed pending job away from a draining node.
+
+        Addresses the 2026-12-30 fleet-gate stall where an addressed shard
+        assigned to a draining node sat pending until the 3,600 s timeout
+        because lease sweeps only act on claimed jobs.
+
+        Returns None when the job is not an eligible addressed pending job
+        (or has not waited ``min_pending_age_s``, or its target is not
+        draining when ``require_draining`` is True). Returns a structured
+        action dict when a reroute is performed or skipped for lack of a
+        feasible replacement node.
+        """
+        if now is None:
+            now = time.time()
+        pending = self.pending_dir / job_id
+        if not pending.is_dir():
+            return None
+        spec = _load_json(pending / "spec.json", None)
+        if not isinstance(spec, dict):
+            return None
+        node = spec.get("node")
+        if not isinstance(node, str) or not node:
+            return None
+        submitted_at = spec.get("submitted_at")
+        age_s = (
+            max(0.0, now - float(submitted_at))
+            if isinstance(submitted_at, (int, float))
+            and not isinstance(submitted_at, bool)
+            else 0.0
+        )
+        if age_s < min_pending_age_s:
+            return None
+        draining, drain_reason = self.node_is_draining(node, now=now)
+        if require_draining and not draining:
+            return None
+
+        reason = (
+            drain_reason
+            if drain_reason
+            else f"{node}: unclaimed pending after {round(age_s, 1)}s"
+        )
+        offer = offer_projection(spec) or {
+            "job_id": job_id,
+            "node": None,
+            "class": "firm",
+            "retryable": False,
+            "submitted_at": submitted_at if isinstance(submitted_at, (int, float)) else now,
+        }
+        # Evaluate replacement candidates via placement_score (firm/class rules)
+        # while excluding the original node and any draining node.
+        census = self.load_census()
+        telemetry = self.load_telemetry()
+        target: str | None = None
+        if census:
+            scored: list[tuple] = []
+            for cand in sorted(census):
+                if cand == node:
+                    continue
+                if self.node_is_draining(cand, now=now)[0]:
+                    continue
+                feasible, _rej, score = placement_score(
+                    offer, cand, census.get(cand), telemetry.get(cand), now
+                )
+                if feasible and score is not None:
+                    scored.append(score)
+            scored.sort()
+            if scored:
+                target = str(scored[0][-1])
+        else:
+            healthy = [
+                cand
+                for cand in self.healthy_nodes(exclude_draining=True)
+                if cand != node
+            ]
+            if healthy:
+                target = healthy[0]
+
+        if target is None:
+            return {
+                "job_id": job_id,
+                "action": "reroute-skipped",
+                "from_node": node,
+                "to_node": None,
+                "reason": f"no feasible non-draining replacement ({reason})",
+                "pending_age_s": round(age_s, 1),
+            }
+
+        new_spec = dict(spec)
+        new_spec["node"] = target
+        new_spec["rerouted_from"] = node
+        new_spec["reroute_reason"] = reason
+        new_spec["rerouted_at"] = now
+        _save_json(pending / "spec.json", new_spec)
+
+        run_id = spec.get("run_id")
+        if isinstance(run_id, str) and run_id:
+            manifest_path = self.runs_dir / f"{run_id}.json"
+            manifest = _load_json(manifest_path, None)
+            if isinstance(manifest, dict) and isinstance(manifest.get("jobs"), list):
+                changed = False
+                for entry in manifest["jobs"]:
+                    if isinstance(entry, dict) and entry.get("job_id") == job_id:
+                        entry["node"] = target
+                        entry["rerouted_from"] = node
+                        entry["reroute_reason"] = reason
+                        changed = True
+                if changed:
+                    _save_json(manifest_path, manifest)
+            group_path = self.group_path(run_id)
+            group = _load_json(group_path, None)
+            if isinstance(group, dict) and isinstance(group.get("shards"), list):
+                g_changed = False
+                for shard in group["shards"]:
+                    if isinstance(shard, dict) and shard.get("job_id") == job_id:
+                        shard["node"] = target
+                        shard["rerouted_from"] = node
+                        g_changed = True
+                if g_changed:
+                    _save_json(group_path, group)
+
+        return {
+            "job_id": job_id,
+            "action": "reroute-unclaimed-pending",
+            "from_node": node,
+            "to_node": target,
+            "reason": reason,
+            "pending_age_s": round(age_s, 1),
+        }
+
     def sweep_expired(self, now: float | None = None) -> list[dict[str, Any]]:
         """Sweep every claimed job; return the non-``none`` actions.
 
@@ -2902,6 +3083,7 @@ class FleetJobsDispatcher:
         lost_after_s: float | None = None,
         dead_after_s: float = 180.0,
         poll_s: float = 5.0,
+        unclaimed_reroute_after_s: float | None = None,
     ) -> dict[str, Any]:
         """Block until every job in the run is terminal.
 
@@ -2931,6 +3113,7 @@ class FleetJobsDispatcher:
         deadline = started + timeout_s
         states: dict[str, str] = {}
         results: dict[str, dict[str, Any]] = {}
+        rerouted: list[dict[str, Any]] = []
         while True:
             for job in jobs:
                 job_id = job["job_id"]
@@ -2938,6 +3121,15 @@ class FleetJobsDispatcher:
                     states[job_id] = "lost"
                     continue
                 state, detail = self.job_state(job)
+                if state == "pending" and unclaimed_reroute_after_s is not None:
+                    ev = self.reroute_unclaimed_pending(
+                        job_id,
+                        min_pending_age_s=unclaimed_reroute_after_s,
+                        require_draining=True,
+                    )
+                    if ev and ev.get("action") == "reroute-unclaimed-pending":
+                        job["node"] = ev["to_node"]
+                        rerouted.append(ev)
                 if state == "lost":
                     # Declared by the lease sweep inside job_state
                     # (slice 6): record it in the manifest's lost
@@ -2959,7 +3151,7 @@ class FleetJobsDispatcher:
                 manifest["finished_at"] = time.time()
                 manifest["final"] = dict(states)
                 _save_json(manifest_path, manifest)
-                return {
+                out = {
                     "run_id": run_id,
                     "states": states,
                     "results": results,
@@ -2967,6 +3159,9 @@ class FleetJobsDispatcher:
                     "infra_dead": False,
                     "timed_out": False,
                 }
+                if unclaimed_reroute_after_s is not None:
+                    out["rerouted"] = rerouted
+                return out
             if (
                 self._server_alive is not None
                 and time.time() - started > dead_after_s
@@ -3032,6 +3227,11 @@ class FleetJobsDispatcher:
         scored: list[tuple] = []
         rejections: list[str] = []
         for node in names:
+            if node_draining(self.load_drain(node)):
+                rejections.append(
+                    f"{node}: node is draining (operator drain active)"
+                )
+                continue
             feasible, rejection, score = placement_score(
                 offer, node, census.get(node), telemetry.get(node), now)
             if feasible and score is not None:
@@ -3134,6 +3334,11 @@ class FleetJobsDispatcher:
             chosen: list[str] = []
             scores: dict[str, Any] = {}
             for node in nodes:
+                if node_draining(self.load_drain(node)):
+                    raise FleetJobsError(
+                        f"GROUP-REFUSED explicit node infeasible: "
+                        f"{node}: node is draining (operator drain active)"
+                    )
                 feasible, rejection, score = placement_score(
                     offer, node, census.get(node), telemetry.get(node),
                     now or time.time())
