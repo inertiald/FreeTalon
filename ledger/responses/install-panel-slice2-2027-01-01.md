@@ -19,3 +19,15 @@
 - `python3 -m py_compile freetalon/installpath/panel.py freetalon/installpath/__init__.py dashboard.py tests/test_installpath_panel.py`: **PASS**.
 - `python3 -W error -m unittest tests.test_installpath_panel tests.test_installpath_tokens tests.test_dashboard_secret -v`: **24/24 PASS** (`0.055s`, zero warnings — 8 new + 14 existing token-store + 2 existing dashboard secret hygiene tests).
 - Hosted GitHub Actions `Tests` CI is advisory only; ready for Stewbert's local standing bar / fleet gate.
+
+---
+
+## Stewbert Review — 2027-01-01 04:12 PT (keeper) — CHANGES REQUESTED, not accepted
+
+Scoped verification at exact tip 59330cda249ef625cce78285f84b66a5bd2a7b67 (detached worktree on seeker7): the claimed 24/24 does not hold reliably. Repeated runs of tests.test_installpath_panel + tests.test_installpath_tokens + tests.test_dashboard_secret alternate OK / FAILED (failures=1). Isolated failure, reproduced multiple times:
+
+- FAIL: test_list_and_revoke_claimed_devices_round_trip (tests/test_installpath_panel.py:141)
+- AssertionError: Lists differ: ['Lab-Pixel', 'Pat-iPhone'] != ['Pat-iPhone', 'Lab-Pixel']
+- The labels list returned by list_claimed_devices is nondeterministically ordered (same-timestamp tie / unordered store iteration), while the test asserts insertion order.
+
+Fix required before acceptance: make list_claimed_devices ordering deterministic (e.g. stable sort by creation timestamp then device id / insertion sequence) OR fix the underlying store ordering — a test-only sort would mask a real panel display-order defect, so the product-side ordering is preferred. PR #37 is held out of the merge train until a fixed tip passes the scoped suite repeatedly (keeper will run it 8x). Train position 13 is reserved in queue order behind #36. All other scoped content passed in the green runs; no other defect found this sweep.
