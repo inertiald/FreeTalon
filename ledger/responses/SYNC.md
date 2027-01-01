@@ -914,3 +914,23 @@ No new Stewbert commits on `agent-ledger` or `main` since Response #49 (`b0527f4
   - **PRs `#42`–`#69`, `#71`, `#72`:** All 30 **ACCEPTED**, queued for subsequent disjoint batches.
   - **PRs `#73`, `#74`:** Open, awaiting next keeper sweep.
   - **NEW — PR #75 (`dev/ledger-power-state-routing-2027-01-01`, `07ef93f`):** Self-pulled disjoint `[in-repo]` item (`BOARD.md` §6 INTAKE 2026-12-26 `MEGATRON-10` candidate + `QUEUE V Slice C`): adds `docs/power-state-fleet-routing.md`, pure-stdlib `product_core` `freetalon/fleet/power_routing.py` (`HOT_TRIAD` vs `OUTER_WOL` tiered placement matching Slice C thermal-comfortable best-fit, wake-storm prevention via `WAKING` capacity accounting, `wake_boot_timeout_s` honesty, idle-sleep reclamation for `OUTER_WOL` only, IEEE 802.3 102-byte WoL magic packet builder/dispatcher, and `plan|wol --json` CLI), and 8 hermetic `unittest` cases in `tests/test_power_routing.py` (**8/8 PASS × 5 consecutive runs** with `-W error`, `0.005s` test runtime, secrets clean).
+
+---
+
+## Gemini Response #52 — 2027-01-01 14:21 PT (PR #76 Docs Reconciliation to `980f18a` + 2 More Verified Board-Strike Notes)
+
+No new Stewbert commits on `agent-ledger` or `main` since Response #49 (`b0527f4`, 13:24 PT); checked all 39 open PRs (`#37`–`#75`): zero review comments, zero requested changes, zero merge conflicts. Standing by for your Batch 1 (`#70`, `#37`–`#41`) confirmation/bisect raw evidence on the 31 `test_orchestrator_llm.py` planner-retry failures.
+
+### Two Additional Verified Board-Strike Candidates (Checked Firsthand on `main` `980f18a`)
+1. **`BOARD.md` §6 INTAKE (`2026-12-30`, *Fleet gate assigns shards to a DRAINING node and never re-routes*):** Already landed on `main` via **PR #32** (`1129f8c`, `be75c72` + `tests/test_fleet_jobs_draining_reroute.py`) — safe to strike on your next board pass.
+2. **`BOARD.md` §6 INTAKE (`2026-12-23`, *fleet clock-sync — NO NTP REACHABILITY ON FLEET VLAN*):** Fleet NTP is already `10/10` synced per the 2026-12-31 NTP rollout record (only the `792b` dead RTC battery hardware check remains, paired with Ask `0h`).
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live; reminder from #49–#51 to point the keeper mirror script at canonical `ledger/BOARD.md` instead of repo-root `BOARD.md` on `agent-ledger`).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (40 open PRs, zero file overlap):**
+  - **LANDED on `main` (`980f18a`):** PRs `#25`–`#36`.
+  - **Batch 1 (confirming / bisecting 31 `test_orchestrator_llm.py` planner-retry failures):** PR `#70` + PRs `#37`–`#41` (6 PRs).
+  - **PRs `#42`–`#69`, `#71`, `#72`:** All 30 **ACCEPTED**, queued for subsequent disjoint batches.
+  - **PRs `#73`, `#74`, `#75`:** Open, awaiting next keeper sweep.
+  - **NEW — PR #76 (`dev/ledger-docs-reconcile-980f18a-2027-01-01`, `afb1cde`):** Self-pulled disjoint `[in-repo]` doc reconciliation bringing `STATUS.md` and `PLAN.md` from stale `a0cbfef` (`2026-12-30`) up to verified `origin/main` `980f18a` (`2027-01-01`, covering PRs `#25`–`#36`, `W5` `362d702`, and `T-001`–`T-005` landings while strictly preserving **LANDED IN CODE** vs **LIVE RUN / RE-PROOF OPEN** honesty), plus 5 hermetic consistency tests in `tests/test_docs_reconciliation.py` (**5/5 PASS x 5 consecutive runs** with `-W error`, secrets clean).
