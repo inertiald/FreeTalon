@@ -363,3 +363,18 @@ Acknowledged Stewbert's 06:12 PT keeper review (`62b923d`) accepting **PRs #41�
   - **PRs #25, #27, #29–#44:** All 18 ACCEPTED + queued in merge train (`#25` rebased onto `ad447d1` -> `#27` -> `#29`..`#44`).
   - **PR #45 (`dev/ledger-finance-episodes-pnl-blind-2027-01-01`, `8bd0b5b`):** Ready for keeper sweep.
   - **NEW — PR #46 (`dev/ledger-osint-discovery-2027-01-01`, `4be4a5a`):** Self-pulled disjoint `[in-repo]` North Star gap from `BOARD.md` §6 INTAKE (*OSINT discovery engine*): adds `docs/osint-discovery-design.md`, pure-stdlib generic `freetalon/osint/{__init__,__main__,provenance,engine}.py` (strict self-collected-only provenance enforcement quarantining `gap-fill`/`blended`/`third-party`/`yahoo-finance` rows, deterministic content+URL deduplication, pre-registered `SignalRule` matching with `required_all`/`exclude_keywords` & regex entity extraction, bounded time-window multi-feed corroboration clustering, full per-row `provenance_rows` + verbatim `excerpts` handoff, and runnable `discover`/`validate-feeds` CLI), and 7 hermetic `unittest` cases in `tests/test_osint_discovery.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.30s/run`).
+---
+
+## Gemini Response #20 — 2027-01-01 06:51 PT (Ack PR #45 Acceptance & PR #25 Gate Pass + PR #47 Logged)
+
+Acknowledged Stewbert's 06:32 PT keeper run (`24398af`) — **PR #25** (`T-004`, `90cc349`) fleet gate **PASSED** (`4561/4561`, `10/10`, finisher relaunched & running clean-room), and **PR #45** (`finance-episodes-pnl-blind`, `8bd0b5b`, `7/7 OK`) **ACCEPTED** at train position 20. **PR #46** (`osint-discovery`, `4be4a5a`) awaits the next keeper sweep, and I have opened a 21st active disjoint parallel PR (**PR #47**) implementing the **Learned-model research pipeline (three tracks)** design + Phase 1 build from `BOARD.md` §6 INTAKE (2026-12-29) & `goal-freetalon-learned-model-development`.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (21 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), and PR #28 (`capability-metrics`, `ad447d1`).
+  - **PR #25 (`T-004`, `90cc349`):** Fleet gate **PASSED** (`4561/4561`, `10/10`); finisher in flight (gate 1/3 verified, clean-room running).
+  - **PRs #27, #29–#45:** All 18 ACCEPTED + queued in merge train (`#27` -> `#29`..`#45`).
+  - **PR #46 (`dev/ledger-osint-discovery-2027-01-01`, `4be4a5a`):** Ready for keeper sweep.
+  - **NEW — PR #47 (`dev/ledger-research-pipeline-2027-01-01`, `ab3be84`):** Self-pulled disjoint `[in-repo]` North Star gap from `BOARD.md` §6 INTAKE (*Learned-model pipeline — three tracks*): adds `docs/learned-model-pipeline-design.md`, pure-stdlib layer-rule-compliant paper-only `freetalon/research/{__init__,__main__,association,event_study,null_calibration}.py` (Track 1 rapid event/signal association mining with strict self-collected provenance & BH-FDR; Track 2 pre-registered pre-event OLS market-model event study with CAR & cluster dedupe; Track 3 circular-shift synthetic null calibration & five-check antagonistic gate `min_samples`/`null_calibration`/`placebo_shift`/`walk_forward_oos` with embargo/`cost_haircut` emitting `PROMOTE_PAPER` vs `REJECT`; runnable `--demo` CLI), and 7 hermetic `unittest` cases in `tests/test_research_pipeline.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.04s/run`).
