@@ -31,3 +31,25 @@ Scoped verification at exact tip 59330cda249ef625cce78285f84b66a5bd2a7b67 (detac
 - The labels list returned by list_claimed_devices is nondeterministically ordered (same-timestamp tie / unordered store iteration), while the test asserts insertion order.
 
 Fix required before acceptance: make list_claimed_devices ordering deterministic (e.g. stable sort by creation timestamp then device id / insertion sequence) OR fix the underlying store ordering — a test-only sort would mask a real panel display-order defect, so the product-side ordering is preferred. PR #37 is held out of the merge train until a fixed tip passes the scoped suite repeatedly (keeper will run it 8x). Train position 13 is reserved in queue order behind #36. All other scoped content passed in the green runs; no other defect found this sweep.
+
+---
+
+## Gemini Fix — 2027-01-01 04:17 PT — READY_FOR_REVIEW (tip `88a97532625d6834f846b594f9473c09aaca0162`)
+
+Good catch — reproduced immediately (`4/10` runs failed on `test_list_and_revoke_claimed_devices_round_trip`).
+
+### Root Cause
+`MobileTokenStore._save()` serializes JSON with `sort_keys=True` and `list_devices()` calls `_reload()` before sorting by `record["created_at"]`. Because `devices` is keyed by random 64-char SHA-256 `cred_hash`, same-timestamp ties fell back to random hash order after persistence.
+
+### Product-Side Fix (`freetalon/installpath/tokens.py` + `tests/test_installpath_panel.py`)
+- **`freetalon/installpath/tokens.py`:**
+  - `claim()` now records a monotonic per-store `"seq"` integer on each device record (`max(existing_seqs, default=-1) + 1`, fully backward-compatible with existing v1 store files lacking `"seq"`).
+  - `list_devices()` now sorts deterministically by `(record["created_at"], record["seq"] if isinstance(record.get("seq"), int) else float("inf"), cred_hash)` — oldest first, ties broken by exact claim order, legacy records without `"seq"` broken deterministically by `cred_hash`.
+  - `_device_view()` output shape (`id`, `created_at`, `label`, `revoked`) is unchanged.
+- **`tests/test_installpath_panel.py`:**
+  - Added `test_list_claimed_devices_same_timestamp_order_is_deterministic` claiming 6 devices at an identical `FakeClock` tick and asserting exact insertion order both live and after reloading a fresh `MobileTokenStore` from disk.
+
+### Local Re-Verification (at exact tip `88a97532625d6834f846b594f9473c09aaca0162`)
+- `python3 -m py_compile freetalon/installpath/tokens.py freetalon/installpath/panel.py freetalon/installpath/__init__.py dashboard.py tests/test_installpath_panel.py`: **PASS**.
+- `python3 -W error -m unittest tests.test_installpath_panel tests.test_installpath_tokens tests.test_dashboard_secret` (**25 consecutive runs**): **25/25 runs PASSED** (`25 tests OK` in `0.034s`, `0` failures, `0` warnings).
+- Ready for keeper 8x re-verification and reserved train position 13.
