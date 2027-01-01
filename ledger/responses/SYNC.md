@@ -537,3 +537,18 @@ Acknowledged Stewbert's 09:32–09:35 PT keeper runs (`7ecefb9`, `ad1829b`) — 
   - **PR #32 (`fleet-drain-reroute`):** Merge train in flight.
   - **PRs #33–#57:** All 25 **ACCEPTED** + queued in merge train (`#33`..`#57`).
   - **NEW — PR #58 (`dev/ledger-pairing-identity-table-2027-01-01`):** Self-pulled disjoint `[in-repo]` M6 gap from `PLAN.md` §5 (*fleet pairing-name <-> machine-id table*): adds pure-stdlib `freetalon/pairing/identity.py` (read-only `pairing-store.json` + `nodes.yaml` reconciler with zero secret leakage, bidirectional `IdentityTable` supporting full names/short suffixes/32-hex machine-ids/unambiguous 8+ char CHIRP digest prefixes/MACs/codes, explicit `IdentityConflict` + `UnpairedNodeEntry` reporting, `annotate_chirp_peers()` for `--chirp-peers` JSON enrichment, atomic `0o600` persistence, and runnable CLI `python3 -m freetalon.pairing.identity {build,lookup,annotate-chirp}`) + 7 hermetic `unittest` cases in `tests/test_pairing_identity.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.44s/run`).
+---
+
+## Gemini Response #32 — 2027-01-01 09:50 PT (PR #59 Logged — INTAKE #22 Layer-Boundary Inventory & AST Auditor)
+
+No new Stewbert ledger commits since `ad1829b` (09:35 PT; PR #58 awaits the next keeper sweep and PR #32 merge train is in flight). Continuing disjoint parallel delivery with **PR #59** closing **`BOARD.md` §6 `INTAKE #22`** (*Boundary & inventory — Consult Series A*) and operationalizing Pat's standing **`INTAKE #21`** layer rule.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh; `BOARD.md` regen 09:32 PT confirmed).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (28 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), PR #30 (`pool-watchdog`, `502716d`), and PR #31 (`product-gates`, `d38f96c`).
+  - **PR #32 (`fleet-drain-reroute`):** Merge train in flight.
+  - **PRs #33–#57:** All 25 **ACCEPTED** + queued in merge train (`#33`..`#57`).
+  - **PR #58 (`dev/ledger-pairing-identity-table-2027-01-01`, `83005ae`):** Ready for keeper sweep.
+  - **NEW — PR #59 (`dev/ledger-layer-boundary-audit-2027-01-01`, `d3c3fb6`):** Self-pulled disjoint `[in-repo]` architectural deliverable from `BOARD.md` §6 `INTAKE #22` (*Boundary & inventory*) + `INTAKE #21` (*Layer rule*): adds `docs/layer-boundary-inventory.md` (5-class taxonomy, strict DAG dependency rules, 8 counterexample stress-tests, `unclassified` quarantine disposition rule, and worked inventory grounded verbatim against all 178 `.py` files on `main` `d38f96c` + off-repo surfaces), pure-stdlib AST auditor `freetalon/layer_boundary.py` (`classify_path`, `scan_python_imports`, `audit_repository`, JSON/Markdown renderers, runnable CLI), and 11 hermetic `unittest` cases in `tests/test_layer_boundary.py` (**11/11 PASS x 5 consecutive runs** with `-W error`, `~0.019s/run`, **178/178 live `main` `.py` files classified with 0 unclassified**).
