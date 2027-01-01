@@ -318,6 +318,7 @@ class QuorumCluster:
 # and must only listen on the trusted fleet segment; TLS/auth remain
 # deferred exactly as slice 1 left them.
 # ---------------------------------------------------------------------------
+import hmac
 import threading
 import urllib.error
 import urllib.request
@@ -325,6 +326,48 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 REPLICA_PATH = "/replica"
 HEALTH_PATH = "/health"
+AUTH_TIMESTAMP_HEADER = "X-FreeTalon-Timestamp"
+AUTH_SIGNATURE_HEADER = "X-FreeTalon-Signature"
+DEFAULT_MAX_CLOCK_SKEW_S = 60.0
+
+
+def sign_replica_request(
+    secret: str,
+    method: str,
+    path: str,
+    timestamp: str,
+    body: bytes = b"",
+) -> str:
+    """Compute hex HMAC-SHA256 signature for an inter-member HTTP request."""
+    prefix = f"{method.upper()}\n{path}\n{timestamp}\n".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), prefix + body, hashlib.sha256).hexdigest()
+
+
+def verify_replica_request(
+    secret: str,
+    method: str,
+    path: str,
+    timestamp_header: str | None,
+    signature_header: str | None,
+    body: bytes = b"",
+    *,
+    now: float | None = None,
+    max_clock_skew_s: float = DEFAULT_MAX_CLOCK_SKEW_S,
+) -> bool:
+    """Verify HMAC-SHA256 signature and anti-replay timestamp window."""
+    if not timestamp_header or not signature_header:
+        return False
+    try:
+        ts_val = float(timestamp_header.strip())
+    except ValueError:
+        return False
+    current = time.time() if now is None else float(now)
+    if abs(current - ts_val) > max_clock_skew_s:
+        return False
+    expected = sign_replica_request(
+        secret, method, path, timestamp_header.strip(), body
+    )
+    return hmac.compare_digest(expected, signature_header.strip())
 
 
 class ReplicaStore:
@@ -354,18 +397,49 @@ class ReplicaStore:
                 tmp.replace(self._state_file)
 
 
-def make_replica_handler(store: ReplicaStore):
-    """Build a request handler class serving one member's replica."""
+def make_replica_handler(
+    store: ReplicaStore,
+    *,
+    auth_secret: str | None = None,
+    max_clock_skew_s: float = DEFAULT_MAX_CLOCK_SKEW_S,
+):
+    """Build a request handler class serving one member's replica.
+
+    When ``auth_secret`` is set (slice 3), ``/replica`` GET and PUT requests
+    must carry valid ``X-FreeTalon-Timestamp`` and ``X-FreeTalon-Signature``
+    HMAC-SHA256 headers within ``max_clock_skew_s``; ``/health`` stays open
+    for liveness checks.
+    """
 
     class ReplicaHandler(BaseHTTPRequestHandler):
         def log_message(self, format, *args):  # keep member logs clean
             pass
+
+        def _check_auth(self, method: str, body: bytes = b"") -> bool:
+            if not auth_secret:
+                return True
+            ok = verify_replica_request(
+                auth_secret,
+                method,
+                self.path,
+                self.headers.get(AUTH_TIMESTAMP_HEADER),
+                self.headers.get(AUTH_SIGNATURE_HEADER),
+                body,
+                max_clock_skew_s=max_clock_skew_s,
+            )
+            if not ok:
+                self.send_response(401)
+                self.end_headers()
+                return False
+            return True
 
         def do_GET(self):  # noqa: N802 - http.server naming
             if self.path == HEALTH_PATH:
                 body = b"ok"
                 self.send_response(200)
             elif self.path == REPLICA_PATH:
+                if not self._check_auth("GET"):
+                    return
                 replica = store.get()
                 if replica is None:
                     self.send_response(404)
@@ -389,7 +463,15 @@ def make_replica_handler(store: ReplicaStore):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                replica = Replica.from_json(self.rfile.read(length).decode())
+                raw_body = self.rfile.read(length)
+            except Exception:
+                self.send_response(400)
+                self.end_headers()
+                return
+            if not self._check_auth("PUT", raw_body):
+                return
+            try:
+                replica = Replica.from_json(raw_body.decode())
             except Exception:
                 self.send_response(400)
                 self.end_headers()
@@ -405,10 +487,22 @@ def make_replica_handler(store: ReplicaStore):
 
 
 def serve_replica(
-    store: ReplicaStore, host: str, port: int
+    store: ReplicaStore,
+    host: str,
+    port: int,
+    *,
+    auth_secret: str | None = None,
+    max_clock_skew_s: float = DEFAULT_MAX_CLOCK_SKEW_S,
 ) -> ThreadingHTTPServer:
     """Create (but do not start) a member's replica HTTP server."""
-    server = ThreadingHTTPServer((host, port), make_replica_handler(store))
+    server = ThreadingHTTPServer(
+        (host, port),
+        make_replica_handler(
+            store,
+            auth_secret=auth_secret,
+            max_clock_skew_s=max_clock_skew_s,
+        ),
+    )
     server.daemon_threads = True
     return server
 
@@ -422,15 +516,38 @@ class HttpPeerTransport:
     matching the slice-1 transports' quorum accounting.
     """
 
-    def __init__(self, endpoints: dict[str, str], timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        endpoints: dict[str, str],
+        timeout: float = 5.0,
+        *,
+        auth_secret: str | None = None,
+    ) -> None:
         self.endpoints = {k: v.rstrip("/") for k, v in endpoints.items()}
         self.timeout = timeout
+        self.auth_secret = auth_secret
 
     def _url(self, member: str) -> str:
         return self.endpoints[member] + REPLICA_PATH
 
+    def _auth_headers(self, method: str, body: bytes = b"") -> dict[str, str]:
+        if not self.auth_secret:
+            return {}
+        ts = f"{time.time():.3f}"
+        sig = sign_replica_request(
+            self.auth_secret, method, REPLICA_PATH, ts, body
+        )
+        return {
+            AUTH_TIMESTAMP_HEADER: ts,
+            AUTH_SIGNATURE_HEADER: sig,
+        }
+
     def fetch(self, member: str) -> Replica | None:
-        request = urllib.request.Request(self._url(member), method="GET")
+        request = urllib.request.Request(
+            self._url(member),
+            headers=self._auth_headers("GET"),
+            method="GET",
+        )
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as resp:
                 return Replica.from_json(resp.read().decode())
@@ -446,10 +563,13 @@ class HttpPeerTransport:
             ) from exc
 
     def push(self, member: str, replica: Replica) -> bool:
+        body = replica.to_json().encode()
+        headers = {"Content-Type": "application/json"}
+        headers.update(self._auth_headers("PUT", body))
         request = urllib.request.Request(
             self._url(member),
-            data=replica.to_json().encode(),
-            headers={"Content-Type": "application/json"},
+            data=body,
+            headers=headers,
             method="PUT",
         )
         try:
