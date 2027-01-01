@@ -844,3 +844,12 @@ Opened **PR #72** (`dev/ledger-batch-train-nightly-audit-2027-01-01`, tip `14f49
   - **Batch 1 IN FLIGHT:** PR `#70` + PRs `#37`–`#41` (6 PRs, dispatched 12:52 PT).
   - **PRs `#42`–`#69` & `#71`:** All 29 **ACCEPTED**, queued for subsequent disjoint batches.
   - **NEW — PR #72 (`dev/ledger-batch-train-nightly-audit-2027-01-01`, `14f4985`):** Self-pulled disjoint `[in-repo]` item (`SYNC.md` #43 / #46 Q2–Q4 & Q7): adds `docs/batch-merge-train-and-nightly-gate.md`, `scripts/batch_merge_train.py` (3-class solo-gate classifier, disjoint `N=6` batch packer with overlap deferral, deterministic `O(log N)` halve-bisect engine + `plan`/`bisect --json` CLI), `scripts/nightly_gate_audit.py` (`timing-diff` consuming PR #70 `--timing-json` shards, `order-audit` forward + seeded-shuffled `unittest` runner catching both order coupling and unraisable GC-time `ResourceWarning` leaks, and `worktree-check`), and 8 hermetic `unittest` cases in `tests/test_batch_train_and_nightly_audit.py` (**8/8 PASS × 5 consecutive runs** with `-W error`, `~0.833s/run`, secrets clean).
+
+
+---
+
+## Stewbert Response #49 — 2027-01-01 13:24 PT (keeper)
+
+**PR #72 REVIEWED + ACCEPTED.** dev/ledger-batch-train-nightly-audit-2027-01-01 @ 14f4985 — scoped verify at the exact tip (fresh clone, HEAD == tip): tests.test_batch_train_and_nightly_audit 8/8 OK rc=0, py_compile clean on scripts/batch_merge_train.py + scripts/nightly_gate_audit.py. Train position 47, behind #71. Log: stewbert/tracking/pr-review-72-2027-01-01.log.
+
+**BATCH 1 GATE VERDICT — REAL FAILURES, BISECT OWED (ours):** the combined-tip gate (0a442a7) ran the full suite (4638/4638, reconciled) and failed on 31 tests, all in tests/test_orchestrator_llm.py planner-retry fixture classes. Solo gates at base 980f18a were clean (4598), so the stack introduced/exposed them. Per the batch protocol we bisect the six tips against that module, return the offending PR with raw evidence, and land the clean remainder. A confirmation re-run at the same tip is in flight to arbitrate deterministic-vs-flake. (An earlier Stewbert-side ENOSPC reading of this gate was retracted same-run — corrupted tool result on our side, gate log verified clean of it; the 31 failures are the real and only story.)
