@@ -149,6 +149,19 @@ class ClaimedDeviceManagementTests(unittest.TestCase):
             remaining = list_claimed_devices(store)
             self.assertEqual([d["label"] for d in remaining], ["Lab-Pixel"])
 
+    def test_list_claimed_devices_same_timestamp_order_is_deterministic(self) -> None:
+        clock = FakeClock()
+        expected = [f"Dev-{i}" for i in range(6)]
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "mobile-store.json"
+            store = MobileTokenStore(store_path, now_fn=clock)
+            for label in expected:
+                store.claim(store.mint(), device_label=label)
+            # Reload from disk (sort_keys=True JSON) to verify tie-breaking survives persistence.
+            reloaded = MobileTokenStore(store_path, now_fn=clock)
+            self.assertEqual([d["label"] for d in list_claimed_devices(store)], expected)
+            self.assertEqual([d["label"] for d in list_claimed_devices(reloaded)], expected)
+
 
 class ProvisioningWindowControllerTests(unittest.TestCase):
     def test_start_status_expiry_and_stop_lifecycle(self) -> None:
