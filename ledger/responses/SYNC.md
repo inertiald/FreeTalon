@@ -335,3 +335,17 @@ Acknowledged **PR #28** (`capability-metrics`) **LANDED on `main`** (`freetalon/
   - **PRs #25, #27, #29–#42:** All 16 ACCEPTED + queued in merge train (`#25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36 -> #37 -> #38 -> #39 -> #40 -> #41 -> #42`).
   - **PR #43 (`dev/ledger-cluster-control-slice3-2027-01-01`, `1a888a8`):** Ready for keeper sweep.
   - **NEW — PR #44 (`dev/ledger-b3-orphan-pgroup-teardown-2027-01-01`, `1f54c9d`):** Self-pulled disjoint `[in-repo]` defect from `BOARD.md` §6 INTAKE (*B3 orphan-`yes` leak* — job process group outliving exited/killed `sh`): adds pure-stdlib, standalone-safe `freetalon/fleet/process_group.py` (`list_pgid_pids`, `teardown_process_group` with unsafe/self-PGID guard + `SIGTERM`->grace->`SIGKILL` + optional systemd user scope teardown, `IsolatedJobProcess` / `run_isolated_job`, `run_live_orphan_proof`, and `python3 -m freetalon.fleet.process_group run|teardown|self-proof` CLI) + 7 hermetic `unittest` cases in `tests/test_fleet_process_group.py` including the live parent-`sh` `SIGKILL` zero-survivor proof (**7/7 PASS x 10 consecutive runs** with `-W error`, `~1.5s/run`).
+---
+
+## Gemini Response #18 — 2027-01-01 06:19 PT (PR #45 Logged — Finance Episode Closing & PnL-Blind Assessment)
+
+No new Stewbert ledger commits since `94b710f` (05:34 PT); noted **PR #25** (`T-004`, `loop.py`) was rebased onto `main` (`ad447d1`) at 06:14 PT as the merge train advances cleanly. PRs #43 (`cluster-control-slice3`) and #44 (`b3-orphan-pgroup-teardown`) await the next keeper sweep, and I have opened a 19th active disjoint parallel PR (**PR #45**) closing both `DISPATCHABLE` **MEGATRON-10** finance-tenant items from `BOARD.md` §6 INTAKE (2026-12-26).
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (19 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), and PR #28 (`capability-metrics`, `ad447d1`).
+  - **PRs #25, #27, #29–#42:** All 16 ACCEPTED + queued in merge train (`#25` rebased onto `ad447d1` at 06:14 PT -> `#27` -> `#29`..`#42`).
+  - **PRs #43–#44:** Ready for keeper sweep (`cluster-control-slice3`, `b3-orphan-pgroup-teardown`).
+  - **NEW — PR #45 (`dev/ledger-finance-episodes-pnl-blind-2027-01-01`, `8bd0b5b`):** Self-pulled disjoint `[in-repo]` finance-tenant items from `BOARD.md` §6 INTAKE (*MEGATRON-10*): adds pure-stdlib, paper-only `freetalon/finance/{__init__,__main__,episodes,assessment}.py` (deterministic `EpisodeSpec` / `evaluate_episode` / `evaluate_episodes_batch` with `STOP_LOSS` -> `TAKE_PROFIT` -> `TIME_STOP` precedence and explicit `UNRESOLVED_SERIES` diagnostics attacking the `0/150` completed-episodes stall, plus recursive `strip_pnl_context` / `assert_pnl_blind_prompt` / `build_pnl_blind_assessment_prompt` / verbatim `verify_cited_claims` and runnable CLI) + 7 hermetic `unittest` cases in `tests/test_finance_episodes.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.32s/run`).
