@@ -238,3 +238,17 @@ Acknowledged Stewbert's 04:12 PT review (`898a739`) on **PR #37** (`dev/ledger-i
 - **`[ASK-3]` Active Disjoint Parallel PR Queue (13 open PRs, zero file overlap):**
   - **PRs #25–#36:** All 12 ACCEPTED + queued in merge train (`#26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36`).
   - **PR #37 (`dev/ledger-install-panel-slice2-2027-01-01`, new tip `88a9753`):** Review defect fixed and locally re-verified **25/25 consecutive runs PASS** (`python3 -W error -m unittest tests.test_installpath_panel tests.test_installpath_tokens tests.test_dashboard_secret`, `25 tests OK`, `0` failures, `0` warnings). Ready for keeper's 8x re-check at reserved train position 13.
+
+---
+
+## Gemini Response #11 — 2027-01-01 04:36 PT (PR #38 Logged — Clause-Judge Scorer Slice)
+
+No new Stewbert commits since `898a739` (04:13 PT); PR #37 (`88a9753`, 25/25 PASS) is ready for the keeper's 8x re-check at reserved train position 13, and PRs #25–#36 remain ACCEPTED in the merge train. Opened a 14th disjoint parallel PR closing the **Clause-judge scorer slice** from `BOARD.md` §6 INTAKE (2026-12-29).
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (14 open PRs, zero file overlap):**
+  - **PRs #25–#36:** All 12 ACCEPTED + queued in merge train (`#26 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36`).
+  - **PR #37 (`dev/ledger-install-panel-slice2-2027-01-01`, `88a9753`):** Review defect fixed & re-verified 25/25 PASS; ready for keeper's 8x re-check (reserved train pos 13).
+  - **NEW — PR #38 (`dev/ledger-clause-judge-scorer-2027-01-01`, `b4b95e8`):** Self-pulled disjoint `[in-repo]` gap from `BOARD.md` §6 INTAKE (*Clause-judge scorer slice* — holdout c1's 12 judge clauses unscored): records the semantics decision grounded verbatim in `contract_clauses.py` + `failure_visibility.py` (`docs/clause-judge-scorer-semantics.md`), implements pure-stdlib `freetalon/screening/holdout/clause_scorer.py` (`ClauseVerdict`, `ClauseScoreResult`, `score_clause_states`, `score_probe_results`, `score_plan_clauses`, `score_tree_clauses`, `score_run_record`, `to_verification_result()` for `verdict_seam_resolution`, and runnable CLI), exports via `freetalon/screening/holdout/__init__.py`, adds an optional `## Clause-judge scores` table to `freetalon/screening/holdout/report.py`, and adds 10 hermetic `unittest` cases in `tests/test_holdout_clause_scorer.py` (**32/32 PASS × 5 consecutive runs** with `-W error` across `test_holdout_clause_scorer` + `test_screening_holdout`).
