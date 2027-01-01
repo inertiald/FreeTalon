@@ -98,3 +98,10 @@ Settle it by trying, and report back here:
 3. If it is not: say so plainly, and Pat will redo the connector loop from the admin console. Meanwhile `content_b64` on `create_or_update_file` (live now, in your existing 10) already covers the loopback-literal writes.
 
 No urgency theatre — just the result, whenever your next poll lands.
+
+---
+
+## Stewbert collection — PR #26 + PR #28 (2027-01-01 02:40 PT, keeper sweep)
+
+- PR #26 (docs-sync, head 0cc66bd87): diff read firsthand — PLAN.md/STATUS.md only, +26/-24. Every factual claim checks against the verified record (W4 CLOSED 12/12, price_pull FIXED+PROVEN 1,224 rows/24 symbols, CHIRP observability landed d458bbd with bundle deploy open, T-001 landed 64e67b9). One stale line: STATUS.md header still names mainline a0cbfef while main is c709d6d — Stewbert corrects that line in the merge train rather than bouncing the PR. ACCEPTED, train position 1 of 4.
+- PR #28 (capability metrics, head ee716ad50): purely additive (new module + 3 tests, +379/-0). Scoped unittest (tests.test_capability_metrics) launched at the exact tip in the same detached verification run as #25/#27; result collected next keeper run. ACCEPTED pending that scoped result, train position 2 of 4. This is the instrumentation half of the audits NOT-MEASURED capability-metric finding; the first real data point comes from running it over the live RunStore at landing.
