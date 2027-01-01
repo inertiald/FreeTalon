@@ -25,7 +25,7 @@
 ```markdown
 ## STATUS
 
-**Latest keeper run:** 2027-01-01 08:52 PT — PR #30 LANDED main 502716d (fleet 4568, clean-room 4568/667s, secrets CLEAN); PR #31 train launched keeper-direct after its worker gated on a runtime notice (rebased tip d38f96c, fleet gate running); PRs #54 (7/7) + #55 (7/7) ACCEPTED, positions 29/30; Task B run 301 still in flight at 794b814; pool DOWN BY DESIGN (batch sole LLM load; restart owed after batch); fleet 10/10, main 502716d, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2027-01-01.md
+**Latest keeper run:** 2027-01-01 09:12 PT — PR #31 fleet gate PASS 4571, finisher clean-room running (heartbeats fresh); Task B run 301 COLLECTED COMPLETED 17/17 clean at 794b814 (batch 1/12); PR #56 ACCEPTED 9/9 (train launcher, position 31, review pushed 80cd375); pool DOWN BY DESIGN (batch sole LLM load; restart owed after batch); fleet 10/10, main 502716d, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2027-01-01.md
 
 ### Depsfix 2026-12-12 — dependency parser + true ready count
 - `deps_check.py` now scans each item's full body for anchored,
@@ -273,7 +273,7 @@ Resolved asks live in ~/workspace/tracker/archive/asks-resolved-2026-12.md — o
   reseat, node #2 cooling-path check — all dropped.)
 ```
 
-## 4. QUEUE (full text, 400 lines)
+## 4. QUEUE (full text, 403 lines)
 
 ```markdown
 ## QUEUE (the wave mechanism — added 2026-11-29 after the second fall-off)
@@ -313,6 +313,9 @@ track had finished and relaying results felt like the job.)
   - **PR #31 TRAIN IN FLIGHT 2027-01-01 08:54 PT (keeper direct launch — the dispatched worker stopped on a runtime security notice and gated, against Pat's standing never-gate rule; notice logged verbatim in the 08:52 keeper run note, keeper continued on-box in the same run):** dev/ledger-product-gates-2027-01-01 rebased onto 502716d → tip **d38f96c** (pushed force-with-lease; diff 2 files +313/−0: product_gates.py + tests). Scoped tests ran at the tip (product-gates PASS lines in the driver log); fleet gate running at d38f96c with expected_skipped=13 (driver tools/pr31-train-driver-2027-01-01.sh, detached; finisher launches on PASS with --train-branch). NEXT: collect gate + FINISHER_RESULT; on landing #32 sequences.
   - **PRs #54 + #55 COLLECTED + ACCEPTED 2027-01-01 08:52 PT (keeper scoped verify via worker, real suites at exact tips):** #54 dev/ledger-project-runtime-2027-01-01 @ 13c9d6a — tests.test_project_runtime **7/7 OK rc=0**, position 29; #55 dev/ledger-screening-thermal-nvml-2027-01-01 @ 64adf4f — tests.test_screening_thermal_nvml **7/7 OK rc=0** + bash -n clean, position 30 (log stewbert/tracking/pr-review-54-55-2027-01-01.log). Reviews pushed to agent-ledger (9fcacf2). Train queue now: **#31 (IN FLIGHT, gate running at d38f96c) → #32 → … → #53 → #54 → #55**.
   - **TASK B BATCH AT 794b814 — RUN 301 STILL IN FLIGHT 2027-01-01 08:56 PT:** exam_b pid 12925 alive 32 min, planner attempts progressing in its driver log, Ollama bms2-s22 loaded; no terminal yet. NEXT: collect run terminals; W5 closes on the n=12 verdict.
+  - **PR #31 GATE PASS + FINISHER IN FLIGHT 2027-01-01 09:12 PT (keeper-collected firsthand):** fleet gate at d38f96c **PASS** (ran=4571/4571, skipped=13, reconciled, 10/10; log logs/suite-gate-d38f96c-20270101085417.log). merge-finisher.sh detached (log logs/pr31-finisher-2027-01-01.log): gate 1/3 VALIDATE_OK, sharded clean-room running with fresh heartbeats (600s at 09:12). NEXT: collect FINISHER_RESULT; on landing #32 sequences.
+  - **TASK B BATCH AT 794b814 — RUN 301 COLLECTED 2027-01-01 09:13 PT (keeper-verified from the raw JSON): run 301 COMPLETED, 17/17, label_flag null** at 794b814 (loop_wall 2113.3s, exit 0). Chunk A driver alive in inter-run cooldown; runs 302+ pending. Batch tally 1/12 clean at current main; W5 closes on the n=12 verdict.
+  - **PR #56 COLLECTED + ACCEPTED 2027-01-01 09:13 PT (keeper scoped verify via worker, real suite at exact tip):** dev/ledger-train-launcher-2027-01-01 @ 5897edd — tests.test_train_launcher **9/9 OK rc=0** + bash -n scripts/train_launcher_common.sh clean (log stewbert/tracking/pr-review-56-2027-01-01.log). The fix class for the INTAKE driver-arg defect filed 08:32. ACCEPTED pending train; position 31, behind #55. Review pushed to agent-ledger (80cd375). Train queue now: **#31 (IN FLIGHT, finisher clean-room) → #32 → … → #55 → #56**.
   - **TASK B BATCH AT 794b814 DISPATCHED 2027-01-01 08:18 PT (keeper via worker, launch verified):** wrapper tools/taskb-n12-794b814-wrapper-2027-01-01.sh pid 9664, indices 301–312, both chunk waits retained; pool-llama stopped by design for the batch's duration (restart owed after); run 301 in flight at launch (exam_b pid 12925, GPU 97%). Prices W5 + PR #29 at current main. NEXT: collect run terminals; W5 closes on the n=12 verdict.
   - **PR #49 COLLECTED + ACCEPTED 2027-01-01 07:33 PT (keeper scoped verify firsthand):** dev/ledger-pool-rpc-preflight-2027-01-01 @ b4d4b04 — tests.test_pool_preflight 7/7 OK. ACCEPTED pending train; position 24, behind #48. Review pushed to agent-ledger (93b544c).
   - **PR #50 FIX ACCEPTED 2027-01-01 07:55 PT (keeper real-suite re-verify firsthand):** fixed tip **e6c9288** — tests.test_goal_forbidden_target **11/11 OK rc=0** (log stewbert/tracking/pr-review-50fix-51-2027-01-01.log). ACCEPTED pending train; position 25, behind #49.
