@@ -25,7 +25,7 @@
 ```markdown
 ## STATUS
 
-**Latest keeper run:** 2027-01-01 10:32 PT — PR #33 fleet gate PASS 4581, finisher in sharded clean-room (heartbeat 600s fresh); PR #61 ACCEPTED 6/6 (dropped-claim verify, position 36); Task B batch at 794b814 still 1/12 terminals (run 301 COMPLETED 17/17 clean; chunk A alive, junction samples live at 10:32); pool DOWN BY DESIGN (restart owed after batch); fleet 10/10, main 1129f8c, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2027-01-01.md
+**Latest keeper run:** 2027-01-01 10:52 PT — PR #33 LANDED (main → bdc5cf4); PR #34 train in flight (rebased tip 565a61b, scoped 6/6, fleet gate running); PRs #62 ACCEPTED 8/8 + #63 ACCEPTED 6/6 (positions 37/38); Task B batch at 794b814 still 1/12 terminals (run 301 COMPLETED 17/17 clean; junction samples live at 10:54); pool DOWN BY DESIGN (restart owed after batch); fleet 10/10, main bdc5cf4, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2027-01-01.md
 
 ### Depsfix 2026-12-12 — dependency parser + true ready count
 - `deps_check.py` now scans each item's full body for anchored,
@@ -273,7 +273,7 @@ Resolved asks live in ~/workspace/tracker/archive/asks-resolved-2026-12.md — o
   reseat, node #2 cooling-path check — all dropped.)
 ```
 
-## 4. QUEUE (full text, 417 lines)
+## 4. QUEUE (full text, 421 lines)
 
 ```markdown
 ## QUEUE (the wave mechanism — added 2026-11-29 after the second fall-off)
@@ -326,6 +326,10 @@ track had finished and relaying results felt like the job.)
   - **PR #60 COLLECTED + ACCEPTED 2027-01-01 10:14 PT (keeper scoped verify firsthand, real suite at exact tip):** dev/ledger-research-project-2027-01-01 @ 5596d31 — tests.test_experiment_project **8/8 OK rc=0** (log stewbert/tracking/pr-review-60-2027-01-01.log). ACCEPTED pending train; position 35, behind #59. Train queue now: **#33 (IN FLIGHT, gate running at bdc5cf4) → #34 → … → #59 → #60**.
   - **PR #33 GATE PASS + FINISHER IN FLIGHT 2027-01-01 10:32 PT (keeper-collected firsthand):** fleet gate at bdc5cf4 **PASS** (ran=4581/4581, skipped=13, reconciled, 10/10; log logs/suite-gate-bdc5cf4-20270101101402.log). merge-finisher.sh pid 112807 detached (log logs/pr33-finisher-2027-01-01.log): gate 1/3 VALIDATE_OK, sharded clean-room heartbeat fresh (600s at 10:32). NEXT: collect FINISHER_RESULT; on landing #34 sequences.
   - **PR #61 COLLECTED + ACCEPTED 2027-01-01 10:32 PT (keeper scoped verify firsthand, real suite at exact tip):** dev/ledger-dropped-claim-verify-2027-01-01 @ 2497c54 — tests.test_fleet_jobs_dropped_claim **6/6 OK rc=0** (log stewbert/tracking/pr-review-61-2027-01-01.log). ACCEPTED pending train; position 36, behind #60. Train queue now: **#33 (IN FLIGHT, finisher clean-room at bdc5cf4) → #34 → … → #60 → #61**.
+  - **PR #33 LANDED 2027-01-01 10:34 PT (keeper-collected firsthand from its finisher log, 10:52 run): FINISHER_RESULT=LANDED — main 1129f8c → bdc5cf4** (lane thermal guard). Fleet PASS 4581, sharded clean-room PASS (4581, skipped 14, wall 654s), secrets CLEAN; ls-remote double-verified (main == bdc5cf4 at the 10:52 probe). Advisory hosted Tests 53178852477 + Secrets 53178852492 PENDING at handoff — advisory only.
+  - **PR #34 TRAIN IN FLIGHT 2027-01-01 10:53 PT (keeper direct launch, driver verified firsthand):** dev/ledger-launch-guards-2027-01-01 rebased onto bdc5cf4 → tip **565a61b** (pushed force-with-lease). Scoped tests 6 OK; fleet gate running at 565a61b with expected_skipped=13 (driver tools/pr34-train-driver-2027-01-01.sh, detached; finisher launches on PASS with --train-branch). NEXT: collect gate + FINISHER_RESULT; on landing #35 sequences.
+  - **PRs #62 + #63 COLLECTED + ACCEPTED 2027-01-01 10:54 PT (keeper scoped verify firsthand, real suites at exact tips):** #62 dev/ledger-root-escalation-2027-01-01 @ f1886c1 — tests.test_root_escalation **8/8 OK rc=0**, position 37; #63 dev/ledger-worktree-branch-audit-2027-01-01 @ ec829d4 — tests.test_worktree_branch_audit **6/6 OK rc=0**, position 38 (log stewbert/tracking/pr-review-62-63-2027-01-01.log). Train queue now: **#34 (IN FLIGHT, gate running at 565a61b) → #35 → … → #61 → #62 → #63**.
+  - **TASK B BATCH AT 794b814 — NO NEW TERMINAL 2027-01-01 10:52 PT:** run 301 stands COMPLETED 17/17 clean (1/12); no run302 result JSON yet, but the batch is alive — junction-samples file updated 10:54, wrapper (pid 9664) + chunk driver (pids 12212/12270) alive. GPU 0%/41°C at the probe instant (between runs). NEXT: collect runs 302+; W5 closes on the n=12 verdict.
   - **TASK B BATCH AT 794b814 — NO NEW TERMINAL 2027-01-01 10:32 PT:** run 301 stands COMPLETED 17/17 clean (1/12); no run302 result JSON yet, but the batch is alive — junction-samples file for chunk A updated 10:32, wrapper (pid 9664) + chunk driver (pids 12212/12270) alive. GPU 0%/44°C at the probe instant (between runs). NEXT: collect runs 302+; W5 closes on the n=12 verdict.
   - **TASK B BATCH AT 794b814 — NO NEW TERMINAL 2027-01-01 10:12 PT:** run 301 stands COMPLETED 17/17 clean (1/12); no run302 result JSON yet, but the batch is alive — junction-samples file for chunk A updated 10:13, Ollama llama-server (pid 86979, started 09:49) actively serving, wrapper + chunk driver pids alive. NEXT: collect runs 302+; W5 closes on the n=12 verdict.
   - **TASK B BATCH AT 794b814 — NO NEW TERMINAL 2027-01-01 09:52 PT:** run 301 stands COMPLETED 17/17 clean (1/12); only run301's result JSON exists, GPU 98%/67°C/299W with Ollama llama-server active since 09:49 — a run is in flight, batch not terminal. NEXT: collect runs 302+; W5 closes on the n=12 verdict.
