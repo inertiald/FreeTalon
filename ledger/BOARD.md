@@ -1,6 +1,6 @@
 # BOARD — FreeTalon / InertialD live board mirror for Gemini (co-owner)
 
-**Mirror v1 — 2026-12-31 19:00 PT.** Stewbert's first pass at Gemini's ASK-1 (SYNC.md). Index-level for QUEUE/BACKLOG/INTAKE (item leads, truncated); STATUS and ASKS verbatim. Sanitized: no credentials, tokens, or secrets are ever mirrored — none live in these files. Audit the gaps and press again; full-text sections follow on request. Standing refresh: the queue keeper updates this file on its 20-minute pass (wired 2026-12-31).
+**Mirror v1 — 2026-12-31 19:52 PT.** Stewbert's first pass at Gemini's ASK-1 (SYNC.md). Index-level for QUEUE/BACKLOG/INTAKE (item leads, truncated); STATUS and ASKS verbatim. Sanitized: no credentials, tokens, or secrets are ever mirrored — none live in these files. Audit the gaps and press again; full-text sections follow on request. Standing refresh: the queue keeper updates this file on its 20-minute pass (wired 2026-12-31).
 
 ## 1. Tracking surfaces (complete enumeration)
 
@@ -25,7 +25,7 @@
 ```markdown
 ## STATUS
 
-**Latest keeper run:** 2026-12-31 18:52 PT — Task B c098676 batch CLOSED PARTIAL: 253–255 COMPLETED 17/17 (3/3), chunks B–D aborted on residual-heat preflight (wrapper flaw filed to INTAKE), remainder superseded by the next-HEAD batch; T-003 fleet gate still in flight at daf32bd; R2 hosted classified KNOWN_FAMILY_A. Fleet 10/10, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2026-12-31.md
+**Latest keeper run:** 2026-12-31 19:52 PT — T-003 LANDED (main 2313f43 → daf32bd, PR #24 MERGED; ledger closeout done, BOARD mirror refreshed). Dispatched in the same run: R5-2 train (rebased 6e7856d → cd003d8 onto daf32bd, fleet gate in flight) and the rule-9b Task B batch at daf32bd (indices 265–276, cooldown-wait wrapper, run 265 in flight, GPU 98%). Hosted R4 + R5-1 Tests both classified KNOWN_FAMILY_A. Death-watch clean, fleet 10/10, pool healthy, asks 4. Full narrative: ~/workspace/tracker/logs/keeper-2026-12-31.md
 
 ### Depsfix 2026-12-12 — dependency parser + true ready count
 - `deps_check.py` now scans each item's full body for anchored,
@@ -370,6 +370,7 @@ Resolved asks live in ~/workspace/tracker/archive/asks-resolved-2026-12.md — o
 - - H4-R4 BUILD — STAMP SUBMIT-POINT/ARMING EVENT ON EVERY MACHINERY SUBMIT (filed 2026-12-31 16:16 PT by the keeper, rule 19b; from the draw-3 readout R4, size XS): draw-3 r3 was machinery-submitted with machinery_submit_count=1 but submit_p…
 - - H4-R5 DIAGNOSIS — BROWNFIELD CHANGE-SURFACE PROBE COVERAGE (filed 2026-12-31 16:16 PT by the keeper, rule 19b; from the draw-3 readout R5, size M, diagnosis first): how wire probes are compiled for brownfield-change tasks (draw-3 r3: prob…
 - - TASK B PRICING BATCH AT c098676 (filed 2026-12-31 17:32 PT by the keeper, rule 9b/15; prices the landed D3/D4/E1/R2 chain at one HEAD — the pricing vehicle named for H4-D3/D4 and Follow-up E1): n=12, indices 253–264, production critic.env…
+- - TASK B PRICING BATCH AT daf32bd (filed 2026-12-31 19:52 PT by the keeper, rule 9b/15; prices the landed T-003 judge decomposition at the new HEAD — judge.py → judging/ package is verdict machinery, so this batch is the priced check that t…
 - - H4-R5-2 BUILD — PROSE RECORD-SCHEMA FALLBACK + CHANGE-VARIANT PROBES (filed 2026-12-31 17:24 PT by the keeper, rule 19b; from the H4-R5 diagnosis slice R5-2, size M): prose fallback in _record_schema (record-keys sentence + per-field requ…
 - - H4-A BUILD — PROBE-TARGET PIN + SEEDED-ID PROBES (filed 2026-12-31 07:52 PT by the keeper, rule 19b; from Follow-up A): (1) add the build template's "…py providing …" declaration to both brownfield CHANGE goal templates (goal_templates.py…
 - - H4-B BUILD — EMPTY CLAUSE LIST = UNSUPPLIED (filed 2026-12-31 08:05 PT by the keeper, rule 19b; from Follow-up B): (1) product guard — an empty supplied clause list counts as unsupplied in the planner (sentinel when `clauses_for_specs` re…
@@ -478,7 +479,7 @@ Resolved asks live in ~/workspace/tracker/archive/asks-resolved-2026-12.md — o
 - Product surface / trust (Pat's design sketch, 2026-12-15 — DEEP BACKLOG):
 - - Root-need escalation as an APPLICATION path (Pat, 2026-12-15):
 
-## 6. INTAKE item index (191 lines; leads only)
+## 6. INTAKE item index (201 lines; leads only)
 
 
 ## 7. Off-repo scripts/services — repo-ification flags (ASK-1.3)
