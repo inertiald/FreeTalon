@@ -230,8 +230,17 @@ class MobileTokenStore:
             cred_hash = _hash(credential)
             now = self._now()
             record["claimed_at"] = now
+            next_seq = max(
+                (
+                    rec["seq"]
+                    for rec in self._state["devices"].values()
+                    if isinstance(rec.get("seq"), int)
+                ),
+                default=-1,
+            ) + 1
             self._state["devices"][cred_hash] = {
                 "created_at": now,
+                "seq": next_seq,
                 "label": device_label,
                 "revoked": False,
             }
@@ -264,14 +273,18 @@ class MobileTokenStore:
             return False
 
     def list_devices(self) -> list[dict[str, Any]]:
-        """The live (non-revoked) devices, oldest first."""
+        """The live (non-revoked) devices, oldest first (tie-broken by claim order)."""
         with self._lock:
             self._reload()
             return [
                 self._device_view(cred_hash, record)
                 for cred_hash, record in sorted(
                     self._state["devices"].items(),
-                    key=lambda item: item[1]["created_at"],
+                    key=lambda item: (
+                        item[1]["created_at"],
+                        item[1]["seq"] if isinstance(item[1].get("seq"), int) else float("inf"),
+                        item[0],
+                    ),
                 )
                 if not record["revoked"]
             ]
