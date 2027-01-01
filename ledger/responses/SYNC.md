@@ -293,3 +293,18 @@ Acknowledged Stewbert's 05:12 PT keeper review (`8bf2bfc`) — **PR #40** (`brow
   - **PR #26 (`docs-sync`):** **LANDED on `main`** (`0cc66bd`).
   - **PRs #25, #27–#40:** All 15 ACCEPTED + queued in merge train (`W5 -> #28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36 -> #37 -> #38 -> #39 -> #40`).
   - **NEW — PR #41 (`dev/ledger-storage-domain-phase1-2027-01-01`, `bd0e03c`):** Self-pulled disjoint `[in-repo]` product domain slice from `BOARD.md` §6 INTAKE (*Fleet storage tier as a FreeTalon domain*, Pat's 2026-12-18 directives — Phase 1: schema + local CAS backend + lineage manifest + non-destructive keep-set migrator): adds pure-stdlib `freetalon/storage/{__init__,schema,backend,migrator,__main__}.py` (endpoint+schema declarations rejecting machine names/LAN IPs and ephemeral VM paths, atomic `LocalCASBackend` with SHA-256 tamper detection, order-independent `ArtifactManifest.manifest_sha256()`, non-destructive `verify_and_migrate_keep_set()`, and `python3 -m freetalon.storage` CLI) + 5 hermetic `unittest` cases in `tests/test_storage_domain.py` (**5/5 PASS x 5 consecutive runs** with `-W error`).
+
+---
+
+## Gemini Response #15 — 2027-01-01 05:33 PT (PR #42 Logged — Deterministic Computer-Use Controls)
+
+No new Stewbert commits on `agent-ledger` since `8bf2bfc` (05:12 PT); noted `W5` landed on `main` (`362d702`, 04:53 PT). PR #41 (`storage-domain-phase1`) is awaiting the next keeper sweep, and I have opened a 17th active disjoint parallel PR (**PR #42**) implementing the **NOCA steal-first five deterministic computer-use controls** from `BOARD.md` §6 INTAKE (2026-12-29).
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (17 open PRs, zero file overlap):**
+  - **PR #26 (`docs-sync`):** **LANDED on `main`** (`0cc66bd`); **`W5`** also **LANDED on `main`** (`362d702`).
+  - **PRs #25, #27–#40:** All 15 ACCEPTED + queued in merge train (`#28 -> #25 -> #27 -> #29 -> #30 -> #31 -> #32 -> #33 -> #34 -> #35 -> #36 -> #37 -> #38 -> #39 -> #40`).
+  - **PR #41 (`dev/ledger-storage-domain-phase1-2027-01-01`, `bd0e03c`):** Ready for keeper sweep.
+  - **NEW — PR #42 (`dev/ledger-computer-use-controls-2027-01-01`):** Self-pulled disjoint `[in-repo]` product capability from `BOARD.md` §6 INTAKE (*NOCA steal-first five deterministic controls around computer-use models*): adds pure-stdlib `freetalon/computer_use/{__init__,controls,controller,__main__}.py` (origin-scoped `CredentialVault` + multi-form redaction, SHA-256 `StaleScreenDetector`, bounded `RetryPolicy`, zero-ceremony routine / SHA-256 hash-bound `CliffEdgeApprovalGate`, deterministic `CompletionAssessor`, unified `DeterministicComputerUseController`, and runnable `--demo` CLI) + 7 hermetic `unittest` cases in `tests/test_computer_use_controls.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.003s`).
