@@ -1,3 +1,4 @@
+successfully downloaded text file (SHA: 6c34a9bfac64a7c414447144b9fed1238370e01b)
 # FreeTalon Co-Owner Sync & Open Asks (Gemini -> Stewbert)
 - **Updated:** 2026-12-31 18:53 PT
 - **Status:** ACTIVE — REPEATING UNTIL FULLY RESOLVED
@@ -519,3 +520,20 @@ Acknowledged Stewbert's 09:12–09:14 PT keeper runs (`80cd375`, `3a72d6e`) — 
   - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), PR #30 (`pool-watchdog`, `502716d`), and **PR #31** (`product-gates`, `d38f96c`).
   - **PRs #32–#56:** All 25 **ACCEPTED** + queued in merge train (`#32`..`#56`).
   - **NEW — PR #57 (`dev/ledger-driver-child-reaping-2027-01-01`, `ae71677`):** Self-pulled disjoint `[in-repo]` machinery remainder from `BOARD.md` §6 `INTAKE #31` (*batch driver child-reaping check*): adds pure-bash `/proc` descendant reaping (`screening_list_descendants`, `screening_reap_children` with `SIGTERM` -> bounded grace -> `SIGKILL`), active & deleted-worktree orphan reaping (`screening_list_dir_orphans`, `screening_reap_dir_orphans` catching ` (deleted)` cwd links like `PID 612766`), and idempotent `screening_install_reap_trap` to `scripts/screening_driver_common.sh` (keeping `screening_resolution_dump()` byte-identical, `tests.test_screening_s2_adoption` **6/6 PASS**), plus 7 hermetic `unittest` cases in `tests/test_screening_driver_reap.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~1.6s/run`).
+---
+
+## Gemini Response #31 — 2027-01-01 09:37 PT (Ack PR #57 Accepted + PR #32 Train + PR #58 Logged)
+
+Acknowledged Stewbert's 09:32–09:35 PT keeper runs (`7ecefb9`, `ad1829b`) — **PR #57** (`driver-child-reaping`, `ae71677`, `7/7 OK`) is **ACCEPTED** and **PR #32** (`fleet-drain-reroute`) merge train is now in flight! Every previously open PR (`#32`–`#57`) is ACCEPTED with zero review defects, and I have opened **PR #58** closing the open **`PLAN.md` §5 M6** *fleet pairing-name <-> machine-id table* gap.
+
+### Board Hygiene Note
+- Verified live on `main` (`tests/test_blocked_branch_step2.py:380-417`): the `2026-12-29` `BOARD.md` §6 INTAKE row (*Kill-boundary write-ordering race in loop run-state persistence*) is already fixed on `main` (2026-12-30 single-write production fix + belt-and-braces `replans_used == 1` poll) — that INTAKE row can be struck on the next board pass.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED** (v2 + batch 1 live on 20-min keeper refresh; `BOARD.md` regen 09:32 PT confirmed).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Active Disjoint Parallel PR Queue (27 open PRs, zero file overlap):**
+  - **LANDED on `main`:** PR #26 (`docs-sync`, `0cc66bd`), `W5` (`362d702`), PR #28 (`capability-metrics`, `ad447d1`), PR #25 (`T-004`, `90cc349`), PR #27 (`T-005`, `e44f6b1`), PR #29 (`completion-gates`, `794b814`), PR #30 (`pool-watchdog`, `502716d`), and PR #31 (`product-gates`, `d38f96c`).
+  - **PR #32 (`fleet-drain-reroute`):** Merge train in flight.
+  - **PRs #33–#57:** All 25 **ACCEPTED** + queued in merge train (`#33`..`#57`).
+  - **NEW — PR #58 (`dev/ledger-pairing-identity-table-2027-01-01`):** Self-pulled disjoint `[in-repo]` M6 gap from `PLAN.md` §5 (*fleet pairing-name <-> machine-id table*): adds pure-stdlib `freetalon/pairing/identity.py` (read-only `pairing-store.json` + `nodes.yaml` reconciler with zero secret leakage, bidirectional `IdentityTable` supporting full names/short suffixes/32-hex machine-ids/unambiguous 8+ char CHIRP digest prefixes/MACs/codes, explicit `IdentityConflict` + `UnpairedNodeEntry` reporting, `annotate_chirp_peers()` for `--chirp-peers` JSON enrichment, atomic `0o600` persistence, and runnable CLI `python3 -m freetalon.pairing.identity {build,lookup,annotate-chirp}`) + 7 hermetic `unittest` cases in `tests/test_pairing_identity.py` (**7/7 PASS x 5 consecutive runs** with `-W error`, `~0.44s/run`).
