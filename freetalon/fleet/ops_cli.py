@@ -5,8 +5,9 @@ wiring together standalone operator CLIs that landed across ``freetalon.fleet``,
 ``freetalon.orchestrator``, ``freetalon.recovery``, ``freetalon.runtime``,
 ``freetalon.experiment_project``, ``freetalon.browser_view``,
 ``freetalon.computer_use``, ``freetalon.storage``, ``freetalon.finance``,
-``freetalon.osint``, ``freetalon.research``, ``freetalon.screening``, and
-``scripts`` without eager cross-module imports:
+``freetalon.osint``, ``freetalon.research``, ``freetalon.screening``,
+``freetalon.pairing``, ``freetalon.layer_boundary``, and ``scripts`` without
+eager cross-module imports:
 
 - ``power``                — tiered power-state slot routing & Wake-on-LAN
 - ``node-admin``           — signed-bundle node-admin verifier & 3-leg staging demo
@@ -45,6 +46,12 @@ wiring together standalone operator CLIs that landed across ``freetalon.fleet``,
 - ``lane-thermal``         — confirmation-lane thermal guard & roster-as-data placement CLI
 - ``ci-shard``             — deterministic class-level LPT sharded unittest runner for CI
 - ``ship-pinned-head``     — pinned screening HEAD builder, verifier & fleet profile deliverer
+- ``process-group``        — orphan-free process-group job runner, teardown & live self-proof CLI
+- ``launch-guards``        — train-clone backward-push guard, sequencer discipline & batch cooldown CLI
+- ``clause-scorer``        — holdout clause-judge deterministic scorer CLI
+- ``chirp-ifs``            — CHIRP mathematically derived fractal-flame visual & framebuffer CLI
+- ``layer-boundary``       — layer-boundary dependency & contract auditor CLI
+- ``stage-round-f``        — clean-install Round F staging & verification CLI
 
 Built-in meta-commands:
 - ``list [--json] [--category <cat>]``   — enumerate registered domains and spec availability
@@ -337,6 +344,48 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         module="scripts.ship_pinned_head",
         entrypoint="main",
         summary="Pinned screening HEAD builder, verifier & fleet profile deliverer.",
+    ),
+    OpsDomain(
+        name="process-group",
+        category="fleet",
+        module="freetalon.fleet.process_group",
+        entrypoint="main",
+        summary="Orphan-free process-group job runner, teardown & live self-proof CLI.",
+    ),
+    OpsDomain(
+        name="launch-guards",
+        category="recovery",
+        module="freetalon.screening.launch_guards",
+        entrypoint="main",
+        summary="Train-clone backward-push guard, sequencer discipline & batch cooldown CLI.",
+    ),
+    OpsDomain(
+        name="clause-scorer",
+        category="gate",
+        module="freetalon.screening.holdout.clause_scorer",
+        entrypoint="main",
+        summary="Holdout clause-judge deterministic scorer CLI.",
+    ),
+    OpsDomain(
+        name="chirp-ifs",
+        category="interface",
+        module="freetalon.pairing.chirp_ifs",
+        entrypoint="main",
+        summary="CHIRP mathematically derived fractal-flame visual & framebuffer CLI.",
+    ),
+    OpsDomain(
+        name="layer-boundary",
+        category="safety",
+        module="freetalon.layer_boundary",
+        entrypoint="main",
+        summary="Layer-boundary dependency & contract auditor CLI.",
+    ),
+    OpsDomain(
+        name="stage-round-f",
+        category="gate",
+        module="scripts.stage_clean_install_round_f",
+        entrypoint="main",
+        summary="Clean-install Round F staging & verification CLI.",
     ),
 )
 
