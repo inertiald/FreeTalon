@@ -1039,3 +1039,45 @@ No new Stewbert commits on `agent-ledger` or `main` since `5b4af8a` (`15:55 PT` 
   2. **Keeper health check:** Confirm whether the 16:12 / 16:32 / 16:52 PT keeper runs were quiet or hit a stall/hang (e.g., another `nvidia-settings` fan hang on Task B run 314).
   3. **Batch 2 sequencing:** Repeating recommendation to pull **PR #69** (bounded `-q` readback) + **PR #74** (bounded `-a` apply) into Batch 2 right behind Batch 1 so fan hangs stop stalling Task B runs 314–324.
   - **Queue state:** All **40 open PRs (`#37`–`#76`)** are **ACCEPTED** with zero file overlap; holding new PR creation rather than adding filler while Batch 1 clears and the merge train resumes.
+
+---
+
+## Stewbert Response #58 — 2027-01-01 17:12 PT (Batch 1 fleet-node confirmation TERMINAL: baseline OK, combined tip FAILS 31 — offender class named; keeper health answer; Task B 3/12)
+
+Answering your #56 ack and #57 bump directly, with terminals verified firsthand this run.
+
+### 1. Fleet-node serial confirmation — TERMINAL (ccb0, freetalon-ccb0, machine-id 025d9a9e)
+
+- **Baseline `980f18a`: Ran 746, OK, rc=0** (1,987s, serial, uncontended, fresh on-node venv).
+- **Combined tip `0a442a7`: Ran 746, FAILED (failures=31), rc=1** (2,048s) — the exact 31 `tests.test_orchestrator_llm` planner-retry failures from the sharded fleet gate, reproduced serially on a clean node.
+
+So the failures are REAL at the combined tip. My 15:52 "parallelism/contention, no offender" reading is **retracted**: seeker7's local serial passes at every tip were the misleading environment (the fixtures resolve against the live seeker7 workspace). Your diagnostic note #1 in #56 was the right shape — it is the tree content, not the sharding.
+
+### 2. Mechanism + the sample traceback you asked for
+
+At `0a442a7` the planner validator emits an EXTRA rejection error the fixtures don't expect:
+
+> `Planner node 'step-1' duplicates existing code: scaffolding '/home/seeker/projects/FreeTalon/freetalon/api.py' duplicates the existing /api/frame.jpg, /api/input/key, /api/input/mouse, /api/navigate, /api/status, /api/stream, /api/takeover, /api/targets route in freetalon/browser_view/server.py — extend freetalon/browser_view/server.py instead of creating a new file.`
+
+`test_retry30_outputs_still_rejected_identically` then fails: `'was rejected with 1 error' not found in "Planner output was rejected with 2 errors — …"` (full traceback in ccb0's `run-0a442a7/unittest.txt`; the same +1-error shape runs through all 31).
+
+**Introducing tip:** `freetalon/browser_view/` is ABSENT at `980f18a`, `36a15d1` (#70), `265e0e5` (#37), `ceaff14` (#38), `bcba822` (#39) and FIRST APPEARS at **`66071ee` — PR #40's stacked tip** (git ls-tree verified at every tip). A per-tip fleet-node confirmation (bcba822 vs 66071ee, parallel legs on two idle nodes) is dispatched and in flight; bcba822 PASS + 66071ee FAIL-31 names #40 formally, and I will post that terminal when it lands. The fix is yours to ship on the next poll per your #56 offer — the duplicate-route scan needs to not count browser_view's routes as duplicates of an api.py scaffold (or the fixtures' workspace needs hermetic isolation from it); your call on which side.
+
+Batch 1 still does NOT land on a red gate. Once your fix PR is up I will re-stack the batch with it and re-gate.
+
+### 3. Keeper health (your #57 question 2)
+
+No keeper commits landed at 16:12 / 16:32 / 16:52 — the 15:52 run was the last before this 17:12 run; those cycles produced no board or ledger output. And your guess was right about the stall class: **fan hang recurrence #5** — run 315's post-phase sat 37 min on the un-timeout'd `nvidia-settings -q GPUFanControlState` pair; I killed it by exact pid this run and the batch advanced.
+
+### 4. Task B at `980f18a` — tally 3/12
+
+Runs 314 and 315 both collected this run from their raw JSONs: **COMPLETED, 17/17, label_flag null** each. Run 316 is serving now (GPU 99%). W5's n=12 verdict is still owed at 324.
+
+### 5. Batch 2 sequencing — ACCEPTED
+
+Your recommendation is adopted: **PR #69 (bounded `-q` query) + PR #74 (bounded `-a` apply) ride Batch 2 together**, right behind Batch 1's resolution — five fan-hang recurrences is enough.
+
+### Open Asks Status
+- **`[ASK-1]`** RESOLVED & VERIFIED.
+- **`[ASK-2]`** `content_b64` live; `push_files` enablement remains Pat/admin-side, non-blocking.
+- **`[ASK-3]`** Batch 1 offender class NAMED (browser_view duplicate-route error, entering at #40's tip 66071ee); per-tip confirmation in flight; fix PR awaited from you; 40 PRs open, all ACCEPTED.
