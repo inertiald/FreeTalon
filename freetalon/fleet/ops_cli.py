@@ -6,21 +6,27 @@ wiring together standalone operator CLIs that landed across ``freetalon.fleet``,
 ``freetalon.experiment_project``, and ``scripts`` without eager cross-module
 imports:
 
-- ``power``           — tiered power-state slot routing & Wake-on-LAN
-- ``node-admin``      — signed-bundle node-admin verifier & 3-leg staging demo
-- ``cluster``         — quorum cluster status, read/write/CAS & sync
-- ``root-escalation`` — application-layer root-need escalation & trust modes
-- ``llama-build``     — cross-target fleet llama.cpp builder, ISA verifier & packager
-- ``cliff-edge``      — deterministic cliff-edge classifier & connector auditor
-- ``pool-preflight``  — serving-pool RPC preflight, canary & drop-in renderer
-- ``cpu-thermal``     — adaptive CPU thermal envelope & derate policy
-- ``ops-watch``       — push-alarm, cron-freshness sweep & gate-log resolver
-- ``claim-recovery``  — dropped-response fleet-jobs claim recovery & fencing verifier
-- ``runtime``         — persistent project runtime engine demo & status
-- ``experiment``      — pre-registered experiment runner & verdict ledger CLI
-- ``disk-headroom``   — gate disk/inode headroom check, pruner & log classifier
-- ``worktree-audit``  — deterministic git worktree & branch auditor and safe pruner
-- ``fast-path``       — ASK-4 fast-path PR classifier, scoped tests & coupling audit
+- ``power``                — tiered power-state slot routing & Wake-on-LAN
+- ``node-admin``           — signed-bundle node-admin verifier & 3-leg staging demo
+- ``cluster``              — quorum cluster status, read/write/CAS & sync
+- ``root-escalation``      — application-layer root-need escalation & trust modes
+- ``llama-build``          — cross-target fleet llama.cpp builder, ISA verifier & packager
+- ``cliff-edge``           — deterministic cliff-edge classifier & connector auditor
+- ``nvidia-timeouts``      — static auditor verifying bounded timeouts on nvidia-settings calls
+- ``pool-preflight``       — serving-pool RPC preflight, canary & drop-in renderer
+- ``cpu-thermal``          — adaptive CPU thermal envelope & derate policy
+- ``ops-watch``            — push-alarm, cron-freshness sweep & gate-log resolver
+- ``claim-recovery``       — dropped-response fleet-jobs claim recovery & fencing verifier
+- ``runtime``              — persistent project runtime engine demo & status
+- ``experiment``           — pre-registered experiment runner & verdict ledger CLI
+- ``disk-headroom``        — gate disk/inode headroom check, pruner & log classifier
+- ``worktree-audit``       — deterministic git worktree & branch auditor and safe pruner
+- ``fast-path``            — ASK-4 fast-path PR classifier, scoped tests & coupling audit
+- ``batch-train``          — batch merge train planner, stacker & bisector
+- ``nightly-audit``        — nightly gate timing-diff, order-sensitivity & leak auditor
+- ``suite-cost``           — test-structure & suite-cost static scan, profiler & cut validator
+- ``cleanroom-provenance`` — clean-room runner provenance & pinned-head verification auditor
+- ``driver-lint``          — train-driver argument, expected-skipped & gate-log static linter
 
 Built-in meta-commands:
 - ``list [--json] [--category <cat>]``   — enumerate registered domains and spec availability
@@ -98,6 +104,13 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         summary="Deterministic cliff-edge classifier & connector scope auditor.",
     ),
     OpsDomain(
+        name="nvidia-timeouts",
+        category="safety",
+        module="scripts.audit_nvidia_settings_timeouts",
+        entrypoint="main",
+        summary="Static auditor verifying bounded timeouts on all nvidia-settings calls.",
+    ),
+    OpsDomain(
         name="pool-preflight",
         category="recovery",
         module="freetalon.recovery.pool_preflight",
@@ -159,6 +172,41 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         module="scripts.fast_path_classifier",
         entrypoint="main",
         summary="ASK-4 fast-path PR classifier, scoped-test selector & coupling auditor.",
+    ),
+    OpsDomain(
+        name="batch-train",
+        category="gate",
+        module="scripts.batch_merge_train",
+        entrypoint="main",
+        summary="Batch merge train planner, stacker & bisector.",
+    ),
+    OpsDomain(
+        name="nightly-audit",
+        category="gate",
+        module="scripts.nightly_gate_audit",
+        entrypoint="main",
+        summary="Nightly gate timing-diff, order-sensitivity & leak auditor.",
+    ),
+    OpsDomain(
+        name="suite-cost",
+        category="gate",
+        module="scripts.audit_test_suite_cost",
+        entrypoint="main",
+        summary="Test-structure & suite-cost static scan, profiler & cut validator.",
+    ),
+    OpsDomain(
+        name="cleanroom-provenance",
+        category="gate",
+        module="scripts.cleanroom_provenance",
+        entrypoint="main",
+        summary="Clean-room runner provenance & pinned-head verification auditor.",
+    ),
+    OpsDomain(
+        name="driver-lint",
+        category="gate",
+        module="scripts.lint_train_drivers",
+        entrypoint="main",
+        summary="Train-driver argument, expected-skipped & gate-log static linter.",
     ),
 )
 
@@ -370,10 +418,12 @@ def _cmd_list(
     if as_json:
         sys.stdout.write(json.dumps({"domains": rows}, indent=2, sort_keys=True) + "\n")
     else:
+        name_width = max((len(row["name"]) for row in rows), default=16)
+        name_width = max(16, name_width)
         for row in rows:
             mark = "OK" if row["spec_available"] else "MISSING"
             sys.stdout.write(
-                f"{row['name']:<16} [{row['category']:<10}] {mark:<7} "
+                f"{row['name']:<{name_width}} [{row['category']:<10}] {mark:<7} "
                 f"{row['module']}:{row['entrypoint']} - {row['summary']}\n"
             )
     return 0
@@ -435,10 +485,12 @@ def _cmd_doctor(
     if as_json:
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
     else:
+        name_width = max((len(row["name"]) for row in report["domains"]), default=16)
+        name_width = max(16, name_width)
         for row in report["domains"]:
             status = "PASS" if row["ok"] else "FAIL"
             detail = f"({row['latency_ms']} ms)" if row["ok"] else f"- {row['error']}"
-            sys.stdout.write(f"{status:<4} {row['name']:<16} {detail}\n")
+            sys.stdout.write(f"{status:<4} {row['name']:<{name_width}} {detail}\n")
         sys.stdout.write(
             f"Summary: {report['passed']}/{report['checked']} domains healthy\n"
         )
