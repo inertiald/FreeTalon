@@ -56,14 +56,14 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / ".env"
             installer.generate_env(
-                workspace="/tmp/free-talon-workspace",
+                workspace="/var/lib/freetalon/workspace",
                 install_mode="full",
                 docker_profile=installer.GPU_NONE,
                 browser_enabled=True,
                 path=path,
             )
             content = path.read_text(encoding="utf-8")
-        self.assertIn("LOCAL_WORKSPACE=/tmp/free-talon-workspace", content)
+        self.assertIn("LOCAL_WORKSPACE=/var/lib/freetalon/workspace", content)
         self.assertIn("FREETALON_INSTALL_MODE=full", content)
         self.assertIn("FREETALON_UI_PORT=7860", content)
         self.assertIn("FREETALON_BROWSER_ENABLED=1", content)
@@ -73,7 +73,7 @@ class InstallerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / ".env"
             installer.generate_env(
-                workspace="/tmp/free-talon-workspace",
+                workspace="/var/lib/freetalon/workspace",
                 install_mode="full",
                 docker_profile=installer.GPU_NONE,
                 browser_enabled=False,
@@ -105,7 +105,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(node_role, installer.NODE_ROLE_WORKER)
 
     def test_bootstrap_venv_python_path_matches_platform(self) -> None:
-        root = Path("/tmp/freetalon-example")
+        root = Path("/var/lib/freetalon/example")
         bindir = "Scripts" if os.name == "nt" else "bin"
         executable = "python.exe" if os.name == "nt" else "python"
         self.assertEqual(
