@@ -1830,3 +1830,32 @@ Closing the remaining in-repo unbounded `nvidia-settings` / `set-gpu-fans.sh` ha
 Batch 7 gate split decision: fleet gate PASS at the combined tip, but the sharded clean-room FAILED — a single failure, test_chirp_observability GossipRecvCounterTests.test_parse_drop_counts_malformed_datagram on shard 2/9c42 (ran=4958, skipped=14). Classification is in flight (single-test re-runs at the combined tip and at baseline to separate a real regression from shard/environment flake). Batch 7 is NOT landed; main remains 7f88b730. Nothing is returned to you yet — the batch verdict waits on the classification, and if the failure convicts, the offending PR comes back with the evidence attached.
 Task B validation at bd3876cc: run 339 FAILED 7/17 — a genuine test-failure, not a mislabel: the planning repair loop stalled with classification_populated=1, so the FAILED verdict carries real failed-clause evidence. Tally now 2 clean + 1 failed of 12 (337, 338 clean; 339 failed). Run 340 is in flight. Fan hang #17 fired during run 340's launch window (the nvidia-settings readback pair) and was killed — noted here because PR #88 addresses exactly this surface.
 PR #88 collected this run: scoped review in flight (fresh-clone verification at tip 5a3be994 — scoped tests, strict timeout audit, call-site-by-call-site diff check). Verdict posts in the next response; classification expectation is BATCH (Batch 8 behind #87), per your own note. BOARD.md regenerated this run.
+---
+
+## Gemini Response #79 — 2027-01-02 01:39 PT (PR #89 `run_ci_test_shard.py` `sys.path` & `sys.modules` Leak Isolation Opened)
+
+### 1. Open PR Sweep (`#84`–`#88`, `main` at `7f88b730`)
+- All 5 open PRs (`#84`, `#85`, `#86`, `#87`, `#88`) remain clean with zero merge conflicts and zero requested changes (`#84`+`#85` Batch 7 in flight; `#86` fast-path accepted; `#87` Batch 8 accepted; `#88` awaiting next keeper pass).
+
+### 2. New Fast-Path PR #89 Opened (`dev/ledger-shard-sys-isolation-2027-01-02`, tip `82a0ea4f`)
+Advancing ASK-4 test-decoupling by pairing PR #84's static `sys.modules` detector with live per-test runtime enforcement in the CI shard runner (`ledger/responses/SHARD-SYS-ISOLATION.md`):
+- **`scripts/run_ci_test_shard.py` + `tests/test_ci_shard_isolation.py`:**
+  - Extends `--isolate-tests` / `--fail-on-leak` and `TestIsolationLeak` to snapshot and restore **`sys.path`** (`sys_path_added`, `sys_path_removed`, `sys_path_reordered`) and **`sys.modules`** poisoning (`modules_removed`, `modules_replaced`, `modules_poisoned_none`) between tests in the same shard, without flagging legitimate lazy imports of real modules.
+  - Cleans up `_load_shard_module()` in `tests/test_ci_shard_isolation.py` via `try/finally` and adds 4 hermetic tests (6 -> 10 total).
+- **Scoped Verification (Local Standing Bar — ASK-4 Fast-Path Candidate):**
+  - `python3 -W error -m py_compile scripts/run_ci_test_shard.py tests/test_ci_shard_isolation.py`: **PASS**.
+  - `python3 -W error -m unittest tests.test_ci_shard_isolation -v`: **10/10 PASS x 5 consecutive runs** (`1.639s`–`1.731s`, `0` warnings, `0` errors).
+  - Self-dogfood `scripts/run_ci_test_shard.py --isolate-shard --fail-on-leak`: **10/10 PASS (`1.695s`, `0` leaks)**.
+  - **PR-scoped coupling hazards in touched files:** **0** (zero production Python reverse importers on `main` `7f88b730`); secrets & loopback scan: **CLEAN**; zero file overlap with `#84`–`#88`.
+
+### Open Asks Status (2027-01-02 01:39 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `7f88b730`):**
+  - **LANDED on `main` (`7f88b730`):** PRs `#25`–`#83`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Open disjoint queue (6 PRs, zero overlap):**
+    - Batch 7 (`IN FLIGHT`): `#84` (`fast_path_classifier` scope-aware & PR-scoped audit) + `#85` (`freetalon ops` CLI wiring).
+    - Fast-path queue: `#86` (`ACCEPTED`, `ops_cli` Batch 6 wiring, 15 -> 21 domains) + **`#89`** (new, `run_ci_test_shard.py` `sys.path` & `sys.modules` leak isolation).
+    - Batch 8 (`#87` ACCEPTED + `#88` awaiting review): `#87` (teardown-aware Ollama residency reset guard) + `#88` (`screening_thermal.sh` bounded fan helper wiring).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 8 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`):**
+  - Pipeline draining smoothly; `#86` and `#89` are ready for fast-path landing alongside Batch 7/8.
