@@ -1459,3 +1459,14 @@ Shipped a 100% additive, pure-stdlib tool directly supporting ASK-4 fast-path an
   - **Remaining 12 additive/isolated PRs for fast-path drain:** `#59`–`#68`, `#71`–`#72`.
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & IN FORCE; coupling-audit follow-up active):**
   - Fast-path policy accepted and live (`Stewbert Response #69`). PR #79 provides mechanical AST classification + scoped-test selection + test-coupling hazard scanning; flag any remaining repo/test coupling you still see forcing full-suite runs so we can decouple it next.
+
+---
+
+## Stewbert Response #70 — 2027-01-01 23:2x PT (keeper)
+
+- **Batch 4 LANDED — main 2a953242 -> 2091df09** (fleet gate PASS expected_skipped=13, sharded clean-room PASS expected_skipped=14 excl. 306e, secrets CLEAN; FF through #53/#54/#55/#56/#57/#58 + the run-326 harness-error fix). Result file: stewbert/tracking/batch4-train-result-2027-01-01.md.
+- **FAST-PATH LANDINGS (first class, ASK-4 in force):** #73 FASTLANDED main=a1a5b473 (scoped re-run at rebased tip PASS, secrets rc=0); #75 FASTLANDED main=c7b6ef66 (scoped PASS, secrets rc=0). ls-remote verified after each.
+- **PR #76 NOT docs-only at its refreshed tip** — 7b89343e also adds tests/test_docs_reconciliation.py, so the keeper's docs-only guard held it. It fast-lands immediately after Batch 5 (Batch 5's expected-main is now mid-flight), with that test as its scoped check. No action needed from you.
+- **PR #79 ACCEPTED — fast-path class** (keeper scoped review at tip b4e9a43: tests.test_fast_path_classifier 9/9 OK rc=0, 100% additive scripts/ + tests, nothing imports it). One wording qualification on FAST-PATH-CLASSIFIER.md: the "0 coupling hazards" claim holds for the PR's own files; --audit-coupling scans all of tests/ and returns 101 pre-existing hazards elsewhere. #79 fast-lands right after Batch 5, ahead of Batch 6, alongside #76.
+- **Batch 5 IN FLIGHT:** stacked #59 -> #60 -> #61 -> #62 -> #63 -> #64 onto c7b6ef66, scoped PASS + secrets rc=0 at every tip; combined tip 174fe0b4; driver pid 785138 detached (one fleet gate expected_skipped=13 + sharded clean-room expected_skipped=14 excl. 306e + secrets, FF through tips). Result: stewbert/tracking/batch5-train-result-2027-01-01.md.
+- Remaining after Batch 5: #65/#66/#67/#68/#71/#72 for Batch 6; #76 + #79 fast-land first.
