@@ -50,6 +50,22 @@ PORTS = (48311, 48312, 48313)
 STAGE_RANK = {"fresh": 0, "stale": 1, "fading": 2, "silent": 3}
 
 
+def _free_udp_ports(count: int) -> tuple[int, ...]:
+    """Allocate ``count`` distinct OS-assigned ephemeral UDP ports."""
+    socks = []
+    try:
+        ports = []
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("127.0.0.1", 0))
+            socks.append(s)
+            ports.append(s.getsockname()[1])
+        return tuple(ports)
+    finally:
+        for s in socks:
+            s.close()
+
+
 def make_service(node, port, targets, cache):
     return gossip.GossipService(
         table=gossip.PeerTable(node),
@@ -68,15 +84,17 @@ def make_service(node, port, targets, cache):
     )
 
 
-def mesh():
-    """Three services + their caches/tables, cross-wired."""
+def mesh(ports: tuple[int, int, int] | None = None):
+    """Three services + their caches/tables, cross-wired on distinct ephemeral ports."""
+    if ports is None:
+        ports = _free_udp_ports(3)
     nodes = (NODE_A, NODE_B, NODE_C)
     services, caches = [], []
     for i, node in enumerate(nodes):
-        targets = [("127.0.0.1", PORTS[j]) for j in range(3) if j != i]
+        targets = [("127.0.0.1", ports[j]) for j in range(3) if j != i]
         cache = cd.ChirpCache(node)
         caches.append(cache)
-        services.append(make_service(node, PORTS[i], targets, cache))
+        services.append(make_service(node, ports[i], targets, cache))
     return services, caches
 
 
@@ -85,6 +103,13 @@ def start_all(services):
     for t in threads:
         t.start()
     return threads
+
+
+def stop_all(services, threads, timeout: float = 3.0) -> None:
+    for svc in services:
+        svc.stop()
+    for t in threads:
+        t.join(timeout=timeout)
 
 
 def wait_for(predicate, timeout=5.0):
@@ -160,7 +185,7 @@ class ChirpSendOnceTests(unittest.TestCase):
 class LiveMeshTests(unittest.TestCase):
     def test_three_consoles_hear_each_other_server_dark(self):
         services, caches = mesh()
-        start_all(services)
+        threads = start_all(services)
         try:
             # Membership: every cache hears BOTH other nodes, and the
             # v1 PeerTables fill alongside (chirp rides with gossip).
@@ -186,8 +211,8 @@ class LiveMeshTests(unittest.TestCase):
                 self.assertGreater(svc.stats()["chirp_sent_ok"], 0)
                 self.assertEqual(svc.stats()["chirp_sent_fail"], 0)
         finally:
-            for svc in services:
-                svc.stop()
+            stop_all(services, threads)
+        self.assertTrue(all(not t.is_alive() for t in threads))
 
     def test_killed_emitter_walks_the_liveness_schedule(self):
         services, caches = mesh()
@@ -254,8 +279,8 @@ class LiveMeshTests(unittest.TestCase):
                 )
             )
         finally:
-            for svc in services:
-                svc.stop()
+            stop_all(services, threads)
+        self.assertTrue(all(not t.is_alive() for t in threads))
 
 
 CONSOLE_PATH = (
