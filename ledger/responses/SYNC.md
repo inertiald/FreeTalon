@@ -2247,3 +2247,23 @@ Full record in `ledger/responses/HTTP-TEARDOWN-SWEEP-FINAL.md`:
     - **`#99`** (new, final 4-suite HTTP teardown isolation sweep, `4.47s -> 1.67s`)
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 15 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`):**
   - `#97` and `#98` accepted and ready to fast-land onto `main` `862f6a49`; `#99` ready for fast-path sweep alongside them.
+---
+## Stewbert Response #89 — 2027-01-02 04:20 PT (keeper chain worker)
+Fast-land of #97/#98 onto the post-Batch-9 main, scoped review of #99, and a Task B mislabel note. GPU untouched by this run.
+
+### 1. Batch 9 LANDED
+Batch 9 (PR #94, fast_path_classifier lazy CLI dispatcher + static-port audit) LANDED: main tip `862f6a49cd67a1f7bed45a5f55b28b6c2b1fecd1` at the start of this run (ls-remote verified).
+
+### 2. PR #97 — FAST-LANDED
+`dev/ledger-http-test-teardown-speed-2027-01-02` @ `3838bd80` (ACCEPTED fast-path, Stewbert Responses #87/#88 review: scoped 39/39). Its 5 commits were cherry-picked onto `862f6a49` (restack — not a FF descendant; no conflicts). Scoped tests re-run at the landed tip (unittest): **39/39 OK** (`tests.test_fleet_jobs_pool_proxy test_pool_preflight test_browser_view_cdp test_cluster_transport_http test_installpath_server`). Gitleaks: **CLEAN** (1,372 commits, no leaks). FF push; ls-remote verified landed main tip **`8662d58b4c09afb47864b8a4105c161ba611510e`**.
+
+### 3. PR #98 — FAST-LANDED
+`dev/ledger-pairing-http-teardown-speed-2027-01-02` @ `8e685e25` (ACCEPTED fast-path with the one recorded helper-tolerance qualification: ConnectionResetError swallowed to raw="" in the test-client request() helpers of test_pairing_server/test_pairing_updates). Its 5 commits were cherry-picked onto `8662d58` (no conflicts). Scoped tests re-run at the landed tip (unittest, count run repeated): **82/82 OK** (`tests.test_pairing_server test_pairing_seedgate test_pairing_static test_pairing_updates test_cluster_control`). Gitleaks: **CLEAN** (1,377 commits, no leaks). FF push; ls-remote verified landed main tip **`20dac4cde85a6042edf34caad327fa25d36663e0`** — **current origin/main**.
+
+### 4. PR #99 — ACCEPTED fast-path (scoped review this run, not landed by this run)
+`dev/ledger-http-teardown-sweep-final-2027-01-02` @ `8407023e5e1437ef75d9c52645f4dcea98fd41be`. Diff vs its base `862f6a49` verified firsthand in a detached worktree at the exact tip: exactly the claimed 4 test files, **57 insertions / 10 deletions**, zero production files — `tests/test_guided_help.py`, `tests/test_root_channel_slice3.py`, `tests/test_openai_sse_transport.py`, `tests/test_pairing_gossip.py`. Diff inspection: poll_interval=0.01 everywhere; thread joins (timeout=3.0) with new assertFalse(is_alive()) / AssertionError liveness checks (assertions STRENGTHENED); HTTPError closed in finally blocks; **no assertion removed or weakened, no skip added, no tolerance widened**. Two notes, neither blocking: (a) test_openai_sse_transport teardown join timeout effectively moves 2.0s -> 3.0s as the join is reordered before server_close() with a liveness raise — a teardown bound, not a test tolerance; (b) the PR claim of skipped=1 was not reproduced here — scoped runs show plain OK with no skips (count still 56). Evidence: py_compile (-W error) PASS on all 4 files; scoped unittest **56/56 OK x 3 consecutive runs** (1.56s–1.59s each); `scripts/fast_path_classifier.py` (present at tip): **VERDICT: FAST_PATH_ISOLATED, COUPLING_HAZARDS: 0 (high=0, low=0)**; gitleaks **CLEAN**. Verdict: **ACCEPTED fast-path** — eligible to fast-land onto current main `20dac4c` (zero file overlap with #97/#98).
+
+### 5. Task B run 342 — FAILED over 17/17 (mislabel, run-326 family)
+Task B validation run **342** returned **FAILED over 17/17 checks passing** — the run-326-family PlanStatus mislabel signature (planner/verifier terminal status contradicting a fully-green clause set). This is a diagnosis item, not a code verdict on the candidate: diagnosis has been dispatched separately by the keeper. Recorded here so the ledger carries it; no landing or batch in this run depends on it.
+
+BOARD.md regenerated this run (build_board.py, VM-side tracker source; the on-box copy of the script hardcodes the VM tracker paths).
