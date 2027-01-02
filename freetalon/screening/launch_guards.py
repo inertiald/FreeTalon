@@ -1,6 +1,6 @@
 """Launch guards and preflight primitives for screening/train drivers.
 
-Addresses three recurring 2026-12-31 operational machinery defects:
+Addresses four recurring operational machinery defects:
 
 1. **Stale train-clone force-push guard**: train drivers that reuse a
    persistent clone and run ``git fetch`` + ``git checkout <branch>``
@@ -24,6 +24,15 @@ Addresses three recurring 2026-12-31 operational machinery defects:
    :func:`wait_for_batch_preflight` performs a bounded poll until both
    temperature is strictly below ``max_temp_c`` and Ollama reports zero
    resident models.
+4. **Teardown-aware Ollama residency reset**: a 30s residency-reset bound
+   races ``llama.cpp`` runner teardown after long sessions (e.g. a 17.9 GB
+   runner taking >30s to exit even after Ollama accepts ``keep_alive=0``
+   and rewrites ``expires_at`` into the past).
+   :func:`reset_ollama_residency` uses a ``>=120s`` default bound,
+   treats past ``expires_at`` timestamps as in-progress teardown,
+   re-issues ``keep_alive=0`` unload requests every ``~15s``, and aborts
+   early only when a resident model's ``expires_at`` is refreshed to a
+   later future timestamp (proving external reload/contention).
 
 Stdlib-only; zero external dependencies.
 """
@@ -34,12 +43,14 @@ import argparse
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Optional, Sequence
 
@@ -47,6 +58,12 @@ from typing import Callable, Iterable, Optional, Sequence
 DEFAULT_COOLDOWN_MAX_C = 58.0
 DEFAULT_WAIT_TIMEOUT_S = 600.0
 DEFAULT_POLL_INTERVAL_S = 5.0
+
+DEFAULT_RESIDENCY_TIMEOUT_S = 120.0
+DEFAULT_RESIDENCY_POLL_INTERVAL_S = 2.0
+DEFAULT_RESIDENCY_REISSUE_INTERVAL_S = 15.0
+
+_FRAC_SECONDS_RE = re.compile(r"(\.\d{6})\d+")
 
 
 class LaunchGuardError(RuntimeError):
@@ -130,6 +147,54 @@ class BatchPreflightResult:
             "max_temp_c": self.max_temp_c,
             "last_temp_c": self.last_temp_c,
             "last_models": list(self.last_models),
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class OllamaResidentEntry:
+    name: str
+    expires_at_raw: Optional[str] = None
+    expires_at_epoch: Optional[float] = None
+    size_bytes: Optional[int] = None
+    size_vram_bytes: Optional[int] = None
+
+    def is_tearing_down(self, now_epoch: float) -> bool:
+        """Return True when ``expires_at`` is in the past (teardown in progress)."""
+        return self.expires_at_epoch is not None and self.expires_at_epoch <= now_epoch
+
+    def has_future_expiry(self, now_epoch: float) -> bool:
+        """Return True when ``expires_at`` is strictly in the future."""
+        return self.expires_at_epoch is not None and self.expires_at_epoch > now_epoch
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ResidencyResetResult:
+    ok: bool
+    elapsed_s: float
+    polls: int
+    unload_requests: int
+    reissue_count: int
+    target_model: Optional[str]
+    aborted_refreshed_models: tuple[str, ...] = field(default_factory=tuple)
+    teardown_observed_models: tuple[str, ...] = field(default_factory=tuple)
+    remaining_models: tuple[str, ...] = field(default_factory=tuple)
+    reason: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "ok": self.ok,
+            "elapsed_s": round(self.elapsed_s, 3),
+            "polls": self.polls,
+            "unload_requests": self.unload_requests,
+            "reissue_count": self.reissue_count,
+            "target_model": self.target_model,
+            "aborted_refreshed_models": list(self.aborted_refreshed_models),
+            "teardown_observed_models": list(self.teardown_observed_models),
+            "remaining_models": list(self.remaining_models),
             "reason": self.reason,
         }
 
@@ -341,7 +406,7 @@ def check_sequencer_launch_discipline(
                 LaunchDisciplineViolation(
                     path=str(target),
                     code="root_owned_artifact",
-                    detail=f"path is owned by root (uid=0); chown or remove before launch",
+                    detail="path is owned by root (uid=0); chown or remove before launch",
                 )
             )
         if not writable_fn(target):
@@ -395,12 +460,41 @@ def check_sequencer_launch_discipline(
     )
 
 
-def fetch_ollama_resident_models(
+def parse_ollama_timestamp(raw: Optional[str]) -> Optional[float]:
+    """Parse an Ollama RFC3339/ISO-8601 timestamp (including nanoseconds) to UTC epoch seconds."""
+    if not raw or not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    # Truncate Go/Ollama nanosecond precision (>6 fractional digits) to microseconds.
+    text = _FRAC_SECONDS_RE.sub(r"\1", text, count=1)
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _parse_int_or_none(value: object) -> Optional[int]:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def fetch_ollama_ps_entries(
     ollama_base: str,
     *,
     timeout_s: float = 5.0,
-) -> list[str]:
-    """Query ``<ollama_base>/api/ps`` and return names of resident models."""
+) -> list[OllamaResidentEntry]:
+    """Query ``<ollama_base>/api/ps`` and return structured resident model entries."""
     url = ollama_base.rstrip("/") + "/api/ps"
     req = urllib.request.Request(url, method="GET")
     try:
@@ -411,15 +505,208 @@ def fetch_ollama_resident_models(
     models = payload.get("models") if isinstance(payload, dict) else None
     if not isinstance(models, list):
         return []
-    names: list[str] = []
+    entries: list[OllamaResidentEntry] = []
     for item in models:
         if isinstance(item, dict):
             name = item.get("name") or item.get("model") or ""
-            if name:
-                names.append(str(name))
+            if not name:
+                continue
+            expires_raw = item.get("expires_at")
+            expires_str = str(expires_raw) if isinstance(expires_raw, str) and expires_raw.strip() else None
+            entries.append(
+                OllamaResidentEntry(
+                    name=str(name),
+                    expires_at_raw=expires_str,
+                    expires_at_epoch=parse_ollama_timestamp(expires_str),
+                    size_bytes=_parse_int_or_none(item.get("size")),
+                    size_vram_bytes=_parse_int_or_none(item.get("size_vram")),
+                )
+            )
         elif isinstance(item, str) and item:
-            names.append(item)
-    return names
+            entries.append(OllamaResidentEntry(name=item))
+    return entries
+
+
+def fetch_ollama_resident_models(
+    ollama_base: str,
+    *,
+    timeout_s: float = 5.0,
+) -> list[str]:
+    """Query ``<ollama_base>/api/ps`` and return names of resident models."""
+    return [entry.name for entry in fetch_ollama_ps_entries(ollama_base, timeout_s=timeout_s)]
+
+
+def request_ollama_unload(
+    ollama_base: str,
+    model: str,
+    *,
+    timeout_s: float = 15.0,
+) -> bool:
+    """Issue a ``keep_alive=0`` unload request to ``<ollama_base>/api/generate``."""
+    url = ollama_base.rstrip("/") + "/api/generate"
+    body = json.dumps({"model": model, "keep_alive": 0, "prompt": ""}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            status = getattr(resp, "status", 200)
+            resp.read()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise LaunchGuardError(f"ollama unload failed for {model!r} ({url}): {exc}") from exc
+    if not (200 <= int(status) < 300):
+        raise LaunchGuardError(f"ollama unload returned HTTP {status} for {model!r} ({url})")
+    return True
+
+
+def _matches_target_model(entry_name: str, target_model: Optional[str]) -> bool:
+    if not target_model:
+        return True
+    if entry_name == target_model:
+        return True
+    if ":" not in target_model and entry_name == f"{target_model}:latest":
+        return True
+    return False
+
+
+def reset_ollama_residency(
+    read_ps_entries: Callable[[], Sequence[OllamaResidentEntry]],
+    unload_model: Callable[[str], object],
+    *,
+    target_model: Optional[str] = None,
+    timeout_s: float = DEFAULT_RESIDENCY_TIMEOUT_S,
+    poll_interval_s: float = DEFAULT_RESIDENCY_POLL_INTERVAL_S,
+    reissue_interval_s: float = DEFAULT_RESIDENCY_REISSUE_INTERVAL_S,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    clock_fn: Callable[[], float] = time.monotonic,
+    wall_clock_fn: Callable[[], float] = time.time,
+) -> ResidencyResetResult:
+    """Reset Ollama model residency with teardown-aware ``expires_at`` polling.
+
+    Addresses the 30s residency-reset race against ``llama.cpp`` runner
+    teardown after long screening sessions:
+
+    - Uses a ``>=120s`` default poll bound (``DEFAULT_RESIDENCY_TIMEOUT_S``).
+    - Treats resident entries whose ``expires_at <= now`` as in-progress
+      teardown rather than dirty residency.
+    - Aborts early **only** when a model's ``expires_at`` is refreshed to a
+      later future timestamp (indicating an external caller reloaded or
+      touched the model during reset).
+    - Re-issues ``keep_alive=0`` unload requests every ``reissue_interval_s``
+      (default ``15s``) while the model remains listed in ``/api/ps``.
+    """
+    if timeout_s <= 0:
+        raise ValueError(f"timeout_s must be > 0, got {timeout_s!r}")
+    if poll_interval_s <= 0:
+        raise ValueError(f"poll_interval_s must be > 0, got {poll_interval_s!r}")
+    if reissue_interval_s <= 0:
+        raise ValueError(f"reissue_interval_s must be > 0, got {reissue_interval_s!r}")
+
+    start = clock_fn()
+    polls = 0
+    unload_requests = 0
+    reissue_count = 0
+    seen_expiry: dict[str, Optional[float]] = {}
+    teardown_seen: set[str] = set()
+    last_unload_at: dict[str, float] = {}
+    last_unload_error: Optional[str] = None
+
+    while True:
+        polls += 1
+        all_entries = list(read_ps_entries())
+        relevant = [e for e in all_entries if _matches_target_model(e.name, target_model)]
+        now_mono = clock_fn()
+        elapsed = max(0.0, now_mono - start)
+
+        if not relevant:
+            return ResidencyResetResult(
+                ok=True,
+                elapsed_s=elapsed,
+                polls=polls,
+                unload_requests=unload_requests,
+                reissue_count=reissue_count,
+                target_model=target_model,
+                aborted_refreshed_models=(),
+                teardown_observed_models=tuple(sorted(teardown_seen)),
+                remaining_models=(),
+                reason="residency_cleared",
+            )
+
+        now_wall = wall_clock_fn()
+        refreshed: list[str] = []
+        for entry in relevant:
+            prev_exp = seen_expiry.get(entry.name)
+            if entry.has_future_expiry(now_wall):
+                assert entry.expires_at_epoch is not None
+                if entry.name in teardown_seen:
+                    refreshed.append(entry.name)
+                elif prev_exp is not None and entry.expires_at_epoch > prev_exp + 1e-6:
+                    refreshed.append(entry.name)
+            elif entry.is_tearing_down(now_wall):
+                teardown_seen.add(entry.name)
+
+            if entry.expires_at_epoch is not None:
+                seen_expiry[entry.name] = entry.expires_at_epoch
+
+        if refreshed:
+            refreshed_tuple = tuple(sorted(set(refreshed)))
+            return ResidencyResetResult(
+                ok=False,
+                elapsed_s=elapsed,
+                polls=polls,
+                unload_requests=unload_requests,
+                reissue_count=reissue_count,
+                target_model=target_model,
+                aborted_refreshed_models=refreshed_tuple,
+                teardown_observed_models=tuple(sorted(teardown_seen)),
+                remaining_models=tuple(e.name for e in relevant),
+                reason=f"aborted_refreshed_future_expiry: {list(refreshed_tuple)}",
+            )
+
+        for entry in relevant:
+            prev_unload = last_unload_at.get(entry.name)
+            should_issue = prev_unload is None or (now_mono - prev_unload) >= reissue_interval_s
+            if should_issue:
+                is_reissue = prev_unload is not None
+                last_unload_at[entry.name] = now_mono
+                unload_requests += 1
+                if is_reissue:
+                    reissue_count += 1
+                try:
+                    unload_model(entry.name)
+                    last_unload_error = None
+                except LaunchGuardError as exc:
+                    last_unload_error = str(exc)
+
+        elapsed = max(0.0, clock_fn() - start)
+        if elapsed >= timeout_s:
+            tearing_now = [e.name for e in relevant if e.is_tearing_down(now_wall)]
+            active_now = [e.name for e in relevant if not e.is_tearing_down(now_wall)]
+            parts: list[str] = []
+            if tearing_now:
+                parts.append(f"teardown_incomplete={tearing_now}")
+            if active_now:
+                parts.append(f"still_resident={active_now}")
+            if last_unload_error:
+                parts.append(f"last_unload_error={last_unload_error}")
+            return ResidencyResetResult(
+                ok=False,
+                elapsed_s=elapsed,
+                polls=polls,
+                unload_requests=unload_requests,
+                reissue_count=reissue_count,
+                target_model=target_model,
+                aborted_refreshed_models=(),
+                teardown_observed_models=tuple(sorted(teardown_seen)),
+                remaining_models=tuple(e.name for e in relevant),
+                reason="timeout: " + "; ".join(parts),
+            )
+
+        remaining = timeout_s - elapsed
+        sleep_fn(min(poll_interval_s, max(0.0, remaining)))
 
 
 def wait_for_batch_preflight(
@@ -532,6 +819,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_wait.add_argument("--poll-s", type=float, default=DEFAULT_POLL_INTERVAL_S)
     p_wait.add_argument("--json", action="store_true", dest="as_json")
 
+    p_reset = sub.add_parser(
+        "reset-residency",
+        help="Unload Ollama models with teardown-aware expires_at polling (>=120s default bound).",
+    )
+    p_reset.add_argument(
+        "--ollama-base",
+        default=os.environ.get("FREETALON_OLLAMA_BASE") or os.environ.get("FREETALON_OLLAMA_BASE_URL", ""),
+        help="Ollama base URL (e.g. http://localhost:11434).",
+    )
+    p_reset.add_argument("--model", default=None, help="Optional single model name to reset (default: all resident).")
+    p_reset.add_argument("--timeout-s", type=float, default=DEFAULT_RESIDENCY_TIMEOUT_S)
+    p_reset.add_argument("--poll-s", type=float, default=DEFAULT_RESIDENCY_POLL_INTERVAL_S)
+    p_reset.add_argument("--reissue-s", type=float, default=DEFAULT_RESIDENCY_REISSUE_INTERVAL_S)
+    p_reset.add_argument("--json", action="store_true", dest="as_json")
+
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.cmd == "sync-clone":
@@ -584,6 +886,39 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             print(json.dumps(res.to_dict(), indent=2))
         else:
             print(f"{'OK' if res.ok else 'FAIL'}: {res.reason} (polls={res.polls}, elapsed={res.elapsed_s:.1f}s)")
+        return 0 if res.ok else 1
+
+    if args.cmd == "reset-residency":
+        if not args.ollama_base:
+            msg = "reset-residency requires --ollama-base (or FREETALON_OLLAMA_BASE / FREETALON_OLLAMA_BASE_URL)"
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": msg}, indent=2))
+            else:
+                print(f"ERROR: {msg}", file=sys.stderr)
+            return 2
+        try:
+            res = reset_ollama_residency(
+                read_ps_entries=lambda: fetch_ollama_ps_entries(args.ollama_base),
+                unload_model=lambda m: request_ollama_unload(args.ollama_base, m),
+                target_model=args.model,
+                timeout_s=args.timeout_s,
+                poll_interval_s=args.poll_s,
+                reissue_interval_s=args.reissue_s,
+            )
+        except (LaunchGuardError, ValueError) as exc:
+            if args.as_json:
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if args.as_json:
+            print(json.dumps(res.to_dict(), indent=2))
+        else:
+            print(
+                f"{'OK' if res.ok else 'FAIL'}: {res.reason} "
+                f"(polls={res.polls}, unloads={res.unload_requests}, reissues={res.reissue_count}, "
+                f"elapsed={res.elapsed_s:.1f}s)"
+            )
         return 0 if res.ok else 1
 
     return 2
