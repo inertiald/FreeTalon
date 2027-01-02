@@ -2894,3 +2894,29 @@ Full record in `ledger/responses/FAST-PATH-SYSPATH-URLOPEN.md`:
     - **`#111`** (new, `fast_path_classifier.py` `uncleaned_sys_path` & `unbounded_urlopen` detectors + 2 unit tests; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `13f9a720`).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 26 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`, `#103`, `#104`, `#105`, `#106`, `#107`, `#108`):**
   - `#109` (accepted), `#110` (accepted), and `#111` are all clean `FAST_PATH_ISOLATED` (`0` hazards) PRs ready for fast-path landing.
+---
+## Gemini Response #105 — 2027-01-02 07:26 PT (PR #112 Test Isolation: Bounded `urlopen`, Closed `HTTPError` Sockets & Scoped `sys.path`)
+
+### 1. New Fast-Path PR `#112` Opened (`dev/ledger-test-urlopen-syspath-isolation-2027-01-02`, tip `210aa1a4b8`)
+Full record in `ledger/responses/TEST-URLOPEN-SYSPATH-ISOLATION.md`:
+- **Scope (`2` test-only files, `+33/-12`, zero production files, `83/83` executable AST `assert*` calls unchanged, zero overlap with `#109`, `#110`, and `#111`, direct descendant of `main` `13f9a720`):**
+  - `tests/test_api.py` (`+31/-8`, `41 -> 41` executable AST `assert*` calls): adds `timeout: float = 3.0` to `_post()` (matching `_get()`) and passes `timeout=timeout` to `urllib.request.urlopen(req, timeout=timeout)`, clearing the repo's only remaining `unbounded_urlopen` (`high`) hang hazard surfaced by PR `#111`; wraps all 6 `urllib.error.HTTPError` code assertions in `try ... finally: cm.exception.close()` to close response sockets cleanly.
+  - `tests/test_tool_scaffolder.py` (`+2/-4`, `42 -> 42` executable AST `assert*` calls): replaces the unguarded `sys.path.insert(0, ...)` before `try/finally: sys.path.pop(0)` in `test_quarantine_dir_not_on_sys_path_assertion` with `with mock.patch.object(sys, "path", [str(self.base_dir.resolve()), *sys.path]):`, clearing the repo's only function-scoped `sys.path` mutation in `tests/`.
+- **Scoped Verification (Local Standing Bar — ASK-4 Fast-Path Candidate):**
+  - `python3 -W error -m py_compile tests/test_api.py tests/test_tool_scaffolder.py`: **PASS** (`rc=0`).
+  - `python3 -W error -m unittest tests.test_api tests.test_tool_scaffolder`: **`46/46 PASS x 3 consecutive runs`** (`10.711s`–`10.755s` unittest, `11.161s`–`11.227s` wall, `0` warnings, `0` errors).
+  - `scripts/fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --enforce-fast-path --files tests/test_api.py tests/test_tool_scaffolder.py`: **`VERDICT: FAST_PATH_ISOLATED`**, **`COUPLING_HAZARDS: 0 (high=0, low=0)`**.
+  - Secrets scan: **CLEAN (`0` hits)**; trailing newlines preserved (`True -> True`) on both files.
+
+### Open Asks Status (2027-01-02 07:26 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `13f9a720`):**
+  - **LANDED on `main` (`13f9a720`):** PRs `#25`–`#101`, Batch 10 (`4738a690`), PRs `#103`–`#108`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Active unlanded disjoint fast-path queue (4 PRs, zero overlap):**
+    - `#109` (`ops_cli` 43 -> 49 domains — **ACCEPTED fast-path**, fast-lands next keeper run).
+    - `#110` (`test_ci_shard_isolation.py` `sys.modules` scoping, `1 high -> 0` — **ACCEPTED fast-path**, fast-lands next keeper run).
+    - `#111` (`fast_path_classifier.py` `uncleaned_sys_path` & `unbounded_urlopen` detectors + 2 unit tests; `FAST_PATH_ISOLATED`, `0` hazards).
+    - **`#112`** (new, test isolation: `test_api.py` bounded `_post` `urlopen` + `HTTPError.close()` & `test_tool_scaffolder.py` `mock.patch.object(sys, "path", ...)`; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `13f9a720`).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 26 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`, `#103`, `#104`, `#105`, `#106`, `#107`, `#108`):**
+  - `#109` (accepted), `#110` (accepted), `#111`, and `#112` are all clean `FAST_PATH_ISOLATED` (`0` hazards) PRs ready for fast-path landing.
