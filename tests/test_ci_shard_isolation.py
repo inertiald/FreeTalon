@@ -20,8 +20,15 @@ def _load_shard_module():
     spec = importlib.util.spec_from_file_location("run_ci_test_shard_iso", SHARD_SCRIPT)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
+    prev = sys.modules.get(spec.name)
     sys.modules[spec.name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if prev is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = prev
     return mod
 
 
@@ -230,6 +237,171 @@ class TestIsolationLeakTests(unittest.TestCase):
             leak = payload["isolation"]["leaks"][0]
             self.assertEqual(leak["env_removed"], ["FT_ORIG_REMOVE"])
             self.assertEqual(leak["env_modified"], ["FT_ORIG_MOD"])
+
+    def test_isolate_tests_reverts_sys_path_and_sys_modules_poisoning(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tests_dir = root / "mod_leak_tests"
+            tests_dir.mkdir(parents=True, exist_ok=True)
+            rogue_dir = str(root / "rogue_sys_path_entry")
+            (tests_dir / "test_mod_leak.py").write_text(
+                "import sys, types, unittest\n"
+                "\n"
+                "class SysModuleAndPathLeakTests(unittest.TestCase):\n"
+                "    def test_01_poisons_sys_path_and_modules(self):\n"
+                f"        sys.path.insert(0, {rogue_dir!r})\n"
+                "        sys.modules['ft_fake_optional_dep'] = None\n"
+                "        sys.modules.pop('collections', None)\n"
+                "        sys.modules['json'] = types.ModuleType('json_stub')\n"
+                "\n"
+                "    def test_02_sees_restored_sys_path_and_modules(self):\n"
+                f"        self.assertNotIn({rogue_dir!r}, sys.path)\n"
+                "        self.assertNotIn('ft_fake_optional_dep', sys.modules)\n"
+                "        self.assertIn('collections', sys.modules)\n"
+                "        self.assertTrue(hasattr(sys.modules['json'], 'dumps'))\n",
+                encoding="utf-8",
+            )
+            timing_json = root / "timing_mod_leak.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SHARD_SCRIPT),
+                    "--shard-index", "0",
+                    "--shard-count", "1",
+                    "--start-dir", str(tests_dir),
+                    "--isolate-tests",
+                    "--timing-json", str(timing_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            payload = json.loads(timing_json.read_text(encoding="utf-8"))
+            self.assertTrue(payload["was_successful"])
+            self.assertEqual(payload["isolation"]["leak_count"], 1)
+            leak = payload["isolation"]["leaks"][0]
+            self.assertIn("test_01_poisons_sys_path_and_modules", leak["test_id"])
+            self.assertEqual(leak["sys_path_added"], [rogue_dir])
+            self.assertEqual(leak["sys_path_removed"], [])
+            self.assertFalse(leak["sys_path_reordered"])
+            self.assertEqual(leak["modules_removed"], ["collections"])
+            self.assertEqual(leak["modules_replaced"], ["json"])
+            self.assertEqual(leak["modules_poisoned_none"], ["ft_fake_optional_dep"])
+
+    def test_fail_on_leak_catches_sys_modules_poisoning_and_still_reverts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tests_dir = root / "strict_mod_tests"
+            tests_dir.mkdir(parents=True, exist_ok=True)
+            (tests_dir / "test_strict_mod.py").write_text(
+                "import sys, unittest\n"
+                "\n"
+                "class StrictModTests(unittest.TestCase):\n"
+                "    def test_01_poisons_none_sentinel(self):\n"
+                "        sys.modules['ft_blocked_dep'] = None\n"
+                "\n"
+                "    def test_02_still_runs_clean(self):\n"
+                "        self.assertNotIn('ft_blocked_dep', sys.modules)\n",
+                encoding="utf-8",
+            )
+            timing_json = root / "timing_strict_mod.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SHARD_SCRIPT),
+                    "--shard-index", "0",
+                    "--shard-count", "1",
+                    "--start-dir", str(tests_dir),
+                    "--fail-on-leak",
+                    "--timing-json", str(timing_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 1, msg=proc.stdout + proc.stderr)
+            payload = json.loads(timing_json.read_text(encoding="utf-8"))
+            self.assertFalse(payload["was_successful"])
+            self.assertEqual(payload["isolation"]["leak_count"], 1)
+            self.assertEqual(
+                payload["isolation"]["leaks"][0]["modules_poisoned_none"],
+                ["ft_blocked_dep"],
+            )
+
+    def test_legitimate_lazy_import_is_not_flagged_as_module_leak(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tests_dir = root / "lazy_import_tests"
+            tests_dir.mkdir(parents=True, exist_ok=True)
+            (tests_dir / "test_lazy.py").write_text(
+                "import unittest\n"
+                "\n"
+                "class LazyImportTests(unittest.TestCase):\n"
+                "    def test_imports_stdlib_module_lazily(self):\n"
+                "        import colorsys\n"
+                "        self.assertEqual(colorsys.rgb_to_hsv(1.0, 0.0, 0.0), (0.0, 1.0, 1.0))\n",
+                encoding="utf-8",
+            )
+            timing_json = root / "timing_lazy.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SHARD_SCRIPT),
+                    "--shard-index", "0",
+                    "--shard-count", "1",
+                    "--start-dir", str(tests_dir),
+                    "--fail-on-leak",
+                    "--timing-json", str(timing_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            payload = json.loads(timing_json.read_text(encoding="utf-8"))
+            self.assertTrue(payload["was_successful"])
+            self.assertEqual(payload["isolation"]["leak_count"], 0)
+
+    def test_sys_path_reorder_detected_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tests_dir = root / "reorder_tests"
+            tests_dir.mkdir(parents=True, exist_ok=True)
+            (tests_dir / "test_reorder.py").write_text(
+                "import sys, unittest\n"
+                "\n"
+                "class SysPathReorderTests(unittest.TestCase):\n"
+                "    def test_01_reorders_sys_path(self):\n"
+                "        if len(sys.path) >= 2:\n"
+                "            sys.path[0], sys.path[1] = sys.path[1], sys.path[0]\n"
+                "\n"
+                "    def test_02_noop(self):\n"
+                "        self.assertGreaterEqual(len(sys.path), 2)\n",
+                encoding="utf-8",
+            )
+            timing_json = root / "timing_reorder.json"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(SHARD_SCRIPT),
+                    "--shard-index", "0",
+                    "--shard-count", "1",
+                    "--start-dir", str(tests_dir),
+                    "--isolate-tests",
+                    "--timing-json", str(timing_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            payload = json.loads(timing_json.read_text(encoding="utf-8"))
+            self.assertEqual(payload["isolation"]["leak_count"], 1)
+            leak = payload["isolation"]["leaks"][0]
+            self.assertTrue(leak["sys_path_reordered"])
+            self.assertEqual(leak["sys_path_added"], [])
+            self.assertEqual(leak["sys_path_removed"], [])
 
 
 if __name__ == "__main__":
