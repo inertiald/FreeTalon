@@ -52,23 +52,23 @@ class CliParserTests(unittest.TestCase):
                 "--port",
                 "9999",
                 "--workspace",
-                "/tmp/ws",
+                "/var/lib/freetalon/ws",
                 "--state-path",
-                "/tmp/ws/state.json",
+                "/var/lib/freetalon/ws/state.json",
                 "--audit-log-path",
-                "/tmp/ws/audit.log",
+                "/var/lib/freetalon/ws/audit.log",
                 "--token-file",
-                "/tmp/ws/token",
+                "/var/lib/freetalon/ws/token",
                 "--token",
                 "abc",
             ]
         )
         self.assertEqual(args.host, "10.0.0.9")
         self.assertEqual(args.port, 9999)
-        self.assertEqual(args.workspace, "/tmp/ws")
-        self.assertEqual(args.state_path, "/tmp/ws/state.json")
-        self.assertEqual(args.audit_log_path, "/tmp/ws/audit.log")
-        self.assertEqual(args.token_file, "/tmp/ws/token")
+        self.assertEqual(args.workspace, "/var/lib/freetalon/ws")
+        self.assertEqual(args.state_path, "/var/lib/freetalon/ws/state.json")
+        self.assertEqual(args.audit_log_path, "/var/lib/freetalon/ws/audit.log")
+        self.assertEqual(args.token_file, "/var/lib/freetalon/ws/token")
         self.assertEqual(args.token, "abc")
 
     def test_submit_keeps_its_own_flags(self) -> None:

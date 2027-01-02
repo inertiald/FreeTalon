@@ -104,7 +104,7 @@ def _run_fill(node, responses, *, phase, existing, root):
 
 class RepairPatchPredicateTests(unittest.TestCase):
     def test_all_four_witnesses_required(self) -> None:
-        node = _node(Path("/tmp/store.py"))
+        node = _node(Path("/var/lib/freetalon/store.py"))
         self.assertTrue(
             _is_repair_patch_fill(node, "whole_file", STORE_SOURCE, "replan_content_fill")
         )
@@ -121,11 +121,11 @@ class RepairPatchPredicateTests(unittest.TestCase):
             _is_repair_patch_fill(node, "whole_file", None, "replan_content_fill")
         )
         # No justification: the plan did not declare a defect repair.
-        bare = _node(Path("/tmp/store.py"), justification=None)
+        bare = _node(Path("/var/lib/freetalon/store.py"), justification=None)
         self.assertFalse(
             _is_repair_patch_fill(bare, "whole_file", STORE_SOURCE, "replan_content_fill")
         )
-        blank = _node(Path("/tmp/store.py"), justification="   ")
+        blank = _node(Path("/var/lib/freetalon/store.py"), justification="   ")
         self.assertFalse(
             _is_repair_patch_fill(blank, "whole_file", STORE_SOURCE, "replan_content_fill")
         )
@@ -133,7 +133,7 @@ class RepairPatchPredicateTests(unittest.TestCase):
 
 class RepairPatchHelperTests(unittest.TestCase):
     def test_no_change_error_restates_the_obligation(self) -> None:
-        node = _node(Path("/tmp/store.py"))
+        node = _node(Path("/var/lib/freetalon/store.py"))
         error = _repair_no_change_error(node, "  implements C08-persistence: text")
         self.assertIn("changed NOTHING", error)
         self.assertIn("Repair store.py to fix the corrupt-file defect.", error)
