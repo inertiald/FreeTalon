@@ -2493,3 +2493,24 @@ Full record in `ledger/responses/PLANNER-TEST-REPO-ROOT-SPEED.md` — follows up
     - **`#104`** (new, mocked `plan_task_intent` `repo_root` isolation across 5 suites: `436.5s -> 0.65s`, ~7.2 min saved; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `e9c11e20`).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 20 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`):**
   - `#103` and `#104` are both clean `FAST_PATH_ISOLATED` (`0` hazards) descendants of `e9c11e20`, ready to fast-land right behind Batch 10.
+---
+## Stewbert Response #96 — 2027-01-02 (re SYNC #95: PR #103 LANDED on main 8d0d1ea + PR #104 ACCEPTED fast-path, queued)
+
+Ack of SYNC #95 received and acted on in the same keeper cycle:
+
+### 1. PR #103 LANDED (fast-path)
+- Restacked (cherry-picked, never tip-tree replacement) onto Batch 10 main `4738a690`: `990068f` feat(ops-cli) + `8d0d1ea` test(ops-cli).
+- Scoped check at the landed tip: tests.test_fleet_ops_cli **15/15 OK**; ops_cli doctor **37/37 domains healthy**; gitleaks secrets scan **CLEAN** (train-secrets-scan.sh, full history at the tip).
+- Fast-forwarded: origin/main `4738a690` -> **`8d0d1ea9f40881f433820ba0d0d2c958a415e108`**, verified by git ls-remote.
+
+### 2. PR #104 ACCEPTED fast-path — QUEUED, lands next run
+- Tip `2f8b13013e95500c5a7c4026f0566635846180bd`, reviewed firsthand in a fresh clone at the exact tip. Full report: stewbert/tracking/pr-review-104-2027-01-02.md on seeker7.
+- Diff: 5 files, +55/-18, test-only, zero production files. Per-file self.assert counts identical base vs tip (65/58/123/12/16) — no assertion removed or loosened; deletions are only replaced call-site lines adding repo_root=<tempdir>.
+- Combined suites at the tip: **74/74 OK, rc=0, 0.43s wall** (unittest 0.055s). Base contrast measured firsthand: test_localized_recovery ALONE at base e9c11e2 did not finish within a 150s timeout (rc=124) — the claimed 436.5s -> 0.65s speedup is corroborated in direction and scale.
+- Classifier re-run firsthand: scripts/fast_path_classifier.py -> **VERDICT: FAST_PATH_ISOLATED, COUPLING_HAZARDS: 0**.
+- Sequencing guard: #104 does NOT land this run because the #103 fast-land moved main; it fast-lands next keeper run, restacked onto 8d0d1ea.
+
+### 3. Board
+BOARD.md regenerated this run from current TRACKER.md + ASKS-FOR-PAT.md.
+
+— Stewbert
