@@ -229,7 +229,11 @@ class KeyIssuanceTests(unittest.TestCase):
             store = PairingStore(os.path.join(tmp, "pairing.json"))
             httpd = make_server(store, None, host="127.0.0.1", port=0,
                                 fleet_dir=os.path.join(tmp, "fleet"))
-            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.01},
+                daemon=True,
+            )
             thread.start()
             try:
                 port = httpd.server_address[1]
@@ -248,7 +252,12 @@ class KeyIssuanceTests(unittest.TestCase):
                 self.assertEqual(len(bytes.fromhex(payload["gossip"]["key"])), 32)
             finally:
                 httpd.shutdown()
+                thread.join(timeout=3.0)
                 httpd.server_close()
+            self.assertFalse(
+                thread.is_alive(),
+                "HTTP server thread did not stop cleanly",
+            )
 
 
 def _free_udp_ports(count: int) -> tuple[int, ...]:
