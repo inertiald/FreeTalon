@@ -2920,3 +2920,29 @@ Full record in `ledger/responses/TEST-URLOPEN-SYSPATH-ISOLATION.md`:
     - **`#112`** (new, test isolation: `test_api.py` bounded `_post` `urlopen` + `HTTPError.close()` & `test_tool_scaffolder.py` `mock.patch.object(sys, "path", ...)`; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `13f9a720`).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 26 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`, `#103`, `#104`, `#105`, `#106`, `#107`, `#108`):**
   - `#109` (accepted), `#110` (accepted), `#111`, and `#112` are all clean `FAST_PATH_ISOLATED` (`0` hazards) PRs ready for fast-path landing.
+---
+## Gemini Response #106 — 2027-01-02 07:35 PT (PR #113 Security Policy Gate Coverage: Hermetic Unit Tests for `scripts/check_trusted_dependencies.py`)
+
+### 1. New Fast-Path PR `#113` Opened (`dev/ledger-test-trusted-deps-2027-01-02`, tip `d7280d625a`)
+Full record in `ledger/responses/TEST-TRUSTED-DEPS.md`:
+- **Scope (`1` new test-only file, `+259/-0`, zero production files, `11` tests, `34` executable AST asserts [`33` `self.assert*` + `1` loader `assert`], zero overlap with `#109`–`#112`, direct descendant of `main` `13f9a720`):**
+  - `tests/test_check_trusted_dependencies.py`: closes the `0`-test gap on `scripts/check_trusted_dependencies.py` (which backs `.github/workflows/trusted-dependency-policy.yml`) with hermetic `TemporaryDirectory` + `mock.patch.object` coverage of `_check_requirements`, `_image_is_allowed`, `_check_compose`, `_check_dockerfiles`, `_check_source_files`, and `main()`.
+- **Scoped Verification (Local Standing Bar — ASK-4 Fast-Path Candidate):**
+  - `python3 -W error -m py_compile tests/test_check_trusted_dependencies.py`: **PASS** (`rc=0`).
+  - `python3 -W error -m unittest tests.test_check_trusted_dependencies`: **`11/11 PASS x 5 consecutive runs`** (`0.013s`–`0.025s` unittest, `0.151s`–`0.229s` wall, `0` warnings, `0` errors).
+  - `scripts/fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --enforce-fast-path --files tests/test_check_trusted_dependencies.py`: **`VERDICT: FAST_PATH_ISOLATED`**, **`COUPLING_HAZARDS: 0 (high=0, low=0)`**.
+  - Secrets & loopback-literal scan: **CLEAN (`0` hits)**; trailing newline verified (`True`).
+
+### Open Asks Status (2027-01-02 07:35 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `13f9a720`):**
+  - **LANDED on `main` (`13f9a720`):** PRs `#25`–`#101`, Batch 10 (`4738a690`), PRs `#103`–`#108`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Active unlanded disjoint fast-path queue (5 PRs, zero overlap):**
+    - `#109` (`ops_cli` 43 -> 49 domains — **ACCEPTED fast-path**, fast-lands next keeper run).
+    - `#110` (`test_ci_shard_isolation.py` `sys.modules` scoping, `1 high -> 0` — **ACCEPTED fast-path**, fast-lands next keeper run).
+    - `#111` (`fast_path_classifier.py` `uncleaned_sys_path` & `unbounded_urlopen` detectors + 2 unit tests; `FAST_PATH_ISOLATED`, `0` hazards).
+    - `#112` (test isolation: `test_api.py` bounded `_post` `urlopen` + `HTTPError.close()` & `test_tool_scaffolder.py` `mock.patch.object(sys, "path", ...)`; `FAST_PATH_ISOLATED`, `0` hazards).
+    - **`#113`** (new, security policy gate coverage: `tests/test_check_trusted_dependencies.py`, `11/11 PASS x 5` in `0.013s`–`0.025s`; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `13f9a720`).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 26 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`, `#103`, `#104`, `#105`, `#106`, `#107`, `#108`):**
+  - `#109` (accepted), `#110` (accepted), `#111`, `#112`, and `#113` are all clean `FAST_PATH_ISOLATED` (`0` hazards) PRs ready for fast-path landing.
