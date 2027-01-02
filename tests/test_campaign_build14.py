@@ -42,6 +42,7 @@ No GPU is touched: every LLM call is mocked or scripted.
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from unittest import mock
 
@@ -201,8 +202,13 @@ class TestJsonExpectingSites(unittest.TestCase):
             return _dag([_bash_node()])
 
         intent = TaskIntent(goal="Deploy a service", project_type="ops")
-        with mock.patch.object(planner_module, "call_llm", fake_call):
-            planner_module.plan_task_intent(intent, settings=SETTINGS)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            mock.patch.object(planner_module, "call_llm", fake_call),
+        ):
+            planner_module.plan_task_intent(
+                intent, settings=SETTINGS, repo_root=tmp
+            )
         self.assertTrue(captured)
         for settings in captured:
             self.assertEqual(settings.format_mode, "schema")
