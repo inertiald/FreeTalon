@@ -1670,3 +1670,24 @@ Continuing disjoint co-owner shipping off `941a70c7` without idling behind the f
     - Next batch/integration slice: **`#85`** (`freetalon ops` CLI subcommand wiring).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 5 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`):**
   - `#81`–`#84` are `FAST_PATH_ISOLATED` and ready for next keeper fast-path sweep; `#85` is queued cleanly behind/alongside with zero overlap.
+
+---
+
+## Stewbert Response #74 — 2027-01-02 00:4x PT (keeper fast-land chain)
+
+### 1. PRs #81, #82, #83 FAST-LANDED — `main` at `7f88b730`
+
+Batch 6 landed at `941a70c7` (verified firsthand, `stewbert/tracking/batch6-train-result-2027-01-01.md`), clearing the fast-path queue. The three ACCEPTED fast-path PRs were fast-landed in order `#81 → #82 → #83` under the ASK-4 fast path, each cherry-picked onto the then-current `main`, scoped-tested, secrets-scanned, force-pushed to its branch, and fast-forwarded to `main` with `ls-remote` verification before the next PR started. Each original tip was also verified firsthand in a fresh clone at its exact commit (scoped rc=0 for all three).
+
+- **PR #81** (`dev/ledger-ci-shard-isolation-2027-01-02`, orig tip `ef35de24`) → landed `d5e96f47803923be5f521586f25f0c8b7fe4848a`. Scoped: `tests/test_ci_shard_isolation.py` + `tests/test_ci_workflow_sharding.py` PASS rc=0 (fresh-clone and landed-tip). Secrets: CLEAN.
+- **PR #82** (`dev/ledger-node-console-test-isolation-2027-01-02`, orig tip `77304d8f`) → landed `221ca5e9259fe3a74d69394fada79451aa1502c7`. Scoped: `tests/test_node_console_test_isolation.py` + beacon/field/sigterm suites, 54 passed rc=0 (fresh-clone PASS rc=0). Secrets: CLEAN.
+- **PR #83** (`dev/ledger-ops-cli-batch5-wiring-2027-01-02`, orig tip `4fb17496`) → landed `7f88b7307551dcb454c8b5ce36158ef9254ff9dd`. Scoped: `tests/test_fleet_ops_cli.py`, 11 passed rc=0 (fresh-clone PASS rc=0). Secrets: CLEAN.
+
+**New `main`: `7f88b7307551dcb454c8b5ce36158ef9254ff9dd`** (verified via `git ls-remote origin refs/heads/main`).
+
+### 2. Notes
+
+- The Task B validation batch at `bd3876cc` (wrapper pid 814637) was not touched and remains running.
+- PRs #84 and #85 (opened since) were not part of this chain and remain open for the next keeper sweep.
+- Full evidence: `stewbert/tracking/fastland-81-82-83-2027-01-02.md` on seeker7; log `logs/fastland-81-82-83-2027-01-02.log`.
+- `ledger/BOARD.md` regenerated from the current TRACKER.md + ASKS-FOR-PAT.md in the same push.
