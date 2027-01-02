@@ -53,6 +53,13 @@ SHARED_MACHINERY_PREFIXES: tuple[str, ...] = (
     "pyproject.toml",
 )
 
+# Shared dispatcher entrypoints whose function-local lazy imports of a leaf
+# subcommand module do not couple that leaf module into BATCH_GATE_COUPLED
+# (the dispatcher's own tests are still pulled into scoped_test_modules).
+LAZY_DISPATCHER_SHARED_PATHS: tuple[str, ...] = (
+    "freetalon/cli.py",
+)
+
 DOC_SUFFIXES: tuple[str, ...] = (".md", ".rst", ".txt")
 
 
@@ -62,6 +69,7 @@ class FileVerdict:
     classification: str
     reason: str
     reverse_importers_in_shared: tuple[str, ...] = ()
+    lazy_dispatcher_importers: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -126,39 +134,68 @@ def path_to_module(rel_path: str) -> str | None:
     return rel.replace("/", ".")
 
 
-def _extract_imported_modules(py_path: pathlib.Path, current_module: str | None) -> set[str]:
+def _collect_import_names(node: ast.AST, pkg_parts: list[str], target: set[str]) -> None:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            if alias.name:
+                target.add(alias.name)
+    elif isinstance(node, ast.ImportFrom):
+        base: str | None = None
+        if node.level and pkg_parts:
+            up = max(0, len(pkg_parts) - (node.level - 1))
+            prefix_parts = pkg_parts[:up]
+            if node.module:
+                base = ".".join(prefix_parts + [node.module])
+            elif prefix_parts:
+                base = ".".join(prefix_parts)
+        elif node.module:
+            base = node.module
+
+        if base:
+            target.add(base)
+            for alias in node.names:
+                if alias.name and alias.name != "*":
+                    target.add(f"{base}.{alias.name}")
+
+
+def _extract_imported_modules_split(
+    py_path: pathlib.Path, current_module: str | None
+) -> tuple[set[str], set[str]]:
+    """Return ``(eager_imports, lazy_imports)`` for a Python module.
+
+    Imports inside ``def`` / ``async def`` bodies are classified as lazy;
+    all module-level (and class-body) imports are classified as eager.
+    """
     try:
         source = py_path.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(py_path))
     except (OSError, SyntaxError, UnicodeDecodeError):
-        return set()
+        return set(), set()
 
-    imported: set[str] = set()
+    eager: set[str] = set()
+    lazy: set[str] = set()
     pkg_parts = current_module.split(".")[:-1] if current_module else []
 
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name:
-                    imported.add(alias.name)
-        elif isinstance(node, ast.ImportFrom):
-            base: str | None = None
-            if node.level and pkg_parts:
-                up = max(0, len(pkg_parts) - (node.level - 1))
-                prefix_parts = pkg_parts[:up]
-                if node.module:
-                    base = ".".join(prefix_parts + [node.module])
-                elif prefix_parts:
-                    base = ".".join(prefix_parts)
-            elif node.module:
-                base = node.module
+    def _walk(node: ast.AST, in_func: bool) -> None:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            _collect_import_names(node, pkg_parts, lazy if in_func else eager)
+            return
+        next_in_func = in_func or isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        for child in ast.iter_child_nodes(node):
+            _walk(child, next_in_func)
 
-            if base:
-                imported.add(base)
-                for alias in node.names:
-                    if alias.name and alias.name != "*":
-                        imported.add(f"{base}.{alias.name}")
-    return imported
+    _walk(tree, False)
+    return eager, lazy
+
+
+def _extract_imported_modules(py_path: pathlib.Path, current_module: str | None) -> set[str]:
+    eager, lazy = _extract_imported_modules_split(py_path, current_module)
+    return eager | lazy
+
+
+def _is_lazy_dispatcher_path(rel_path: str) -> bool:
+    rel = _norm_rel(rel_path)
+    return rel in LAZY_DISPATCHER_SHARED_PATHS
 
 
 @dataclass
@@ -166,6 +203,8 @@ class RepoImportGraph:
     module_to_path: dict[str, str] = field(default_factory=dict)
     path_to_imports: dict[str, set[str]] = field(default_factory=dict)
     reverse_imports: dict[str, set[str]] = field(default_factory=dict)
+    path_to_eager_imports: dict[str, set[str]] = field(default_factory=dict)
+    eager_reverse_imports: dict[str, set[str]] = field(default_factory=dict)
 
     @classmethod
     def build(cls, repo_root: pathlib.Path, scan_dirs: Sequence[str] = ("freetalon", "scripts", "tests")) -> "RepoImportGraph":
@@ -184,9 +223,7 @@ class RepoImportGraph:
                 if mod:
                     graph.module_to_path[mod] = rel
 
-        for rel, p in py_files:
-            cur_mod = path_to_module(rel)
-            raw_imports = _extract_imported_modules(p, cur_mod)
+        def _resolve(raw_imports: set[str], self_rel: str) -> set[str]:
             resolved: set[str] = set()
             for imp in raw_imports:
                 if imp in graph.module_to_path:
@@ -200,10 +237,20 @@ class RepoImportGraph:
                     if candidate in graph.module_to_path:
                         resolved.add(graph.module_to_path[candidate])
                         break
-            resolved.discard(rel)
-            graph.path_to_imports[rel] = resolved
-            for target in resolved:
+            resolved.discard(self_rel)
+            return resolved
+
+        for rel, p in py_files:
+            cur_mod = path_to_module(rel)
+            raw_eager, raw_lazy = _extract_imported_modules_split(p, cur_mod)
+            resolved_eager = _resolve(raw_eager, rel)
+            resolved_all = resolved_eager | _resolve(raw_lazy, rel)
+            graph.path_to_eager_imports[rel] = resolved_eager
+            graph.path_to_imports[rel] = resolved_all
+            for target in resolved_all:
                 graph.reverse_imports.setdefault(target, set()).add(rel)
+            for target in resolved_eager:
+                graph.eager_reverse_imports.setdefault(target, set()).add(rel)
 
         return graph
 
@@ -221,6 +268,40 @@ class RepoImportGraph:
                 break
             frontier = next_frontier
         return seen
+
+    def transitive_coupling_reverse_importers(
+        self, rel_path: str, max_depth: int = 4
+    ) -> tuple[set[str], set[str]]:
+        """Return ``(coupled_importers, lazy_dispatcher_importers)``.
+
+        Skips edges whose target is in ``LAZY_DISPATCHER_SHARED_PATHS`` and
+        only imports the source lazily inside a function body (e.g.
+        ``freetalon/cli.py`` lazily dispatching ``freetalon/fleet/ops_cli.py``
+        inside ``cmd_ops``). All other shared-machinery importers—and any eager
+        import from a dispatcher—still propagate as coupled.
+        """
+        norm = _norm_rel(rel_path)
+        seen: set[str] = set()
+        lazy_dispatchers: set[str] = set()
+        frontier: set[str] = {norm}
+        for _ in range(max_depth):
+            next_frontier: set[str] = set()
+            for cur in frontier:
+                eager_revs = self.eager_reverse_imports.get(cur, ())
+                for rev in self.reverse_imports.get(cur, ()):
+                    if rev == norm:
+                        continue
+                    if _is_lazy_dispatcher_path(rev) and rev not in eager_revs:
+                        lazy_dispatchers.add(rev)
+                        continue
+                    if rev not in seen:
+                        seen.add(rev)
+                        next_frontier.add(rev)
+            if not next_frontier:
+                break
+            frontier = next_frontier
+        lazy_dispatchers.difference_update(seen)
+        return seen, lazy_dispatchers
 
 
 def select_scoped_tests(
@@ -287,17 +368,35 @@ def classify_change(
             file_verdicts.append(FileVerdict(rel, FAST_PATH_ISOLATED, "test file"))
             continue
 
-        rev_all = graph.transitive_reverse_importers(rel)
-        rev_shared = tuple(sorted(r for r in rev_all if is_shared_machinery_path(r)))
+        rev_coupled, rev_lazy_dispatchers = graph.transitive_coupling_reverse_importers(rel)
+        rev_shared = tuple(sorted(r for r in rev_coupled if is_shared_machinery_path(r)))
+        lazy_disp = tuple(sorted(rev_lazy_dispatchers))
         if rev_shared:
             reason = f"{rel} is reverse-imported by shared machinery: {', '.join(rev_shared[:3])}"
             file_verdicts.append(
-                FileVerdict(rel, BATCH_GATE_COUPLED, reason, reverse_importers_in_shared=rev_shared)
+                FileVerdict(
+                    rel,
+                    BATCH_GATE_COUPLED,
+                    reason,
+                    reverse_importers_in_shared=rev_shared,
+                    lazy_dispatcher_importers=lazy_disp,
+                )
             )
             coupling_reasons.append(reason)
             continue
 
-        if rel in added_set:
+        if lazy_disp:
+            disp_str = ", ".join(lazy_disp[:3])
+            reason = f"isolated leaf module (lazy-dispatched by {disp_str}; scoped tests cover dispatcher)"
+            file_verdicts.append(
+                FileVerdict(
+                    rel,
+                    FAST_PATH_ISOLATED,
+                    reason,
+                    lazy_dispatcher_importers=lazy_disp,
+                )
+            )
+        elif rel in added_set:
             file_verdicts.append(FileVerdict(rel, FAST_PATH_ISOLATED, "new additive module with zero shared reverse-importers"))
         else:
             file_verdicts.append(FileVerdict(rel, FAST_PATH_ISOLATED, "isolated leaf module with zero shared reverse-importers"))
@@ -347,6 +446,80 @@ _FS_IO_ATTR_CALLS: frozenset[tuple[str, str]] = frozenset(
 )
 
 _SEVERITY_ORDER: dict[str, int] = {"low": 0, "high": 1}
+
+_NET_BIND_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "GossipService",
+        "HTTPServer",
+        "ThreadingHTTPServer",
+        "TCPServer",
+        "UDPServer",
+        "NodeConsole",
+        "start_server",
+        "create_server",
+        "run_server",
+        "serve_forever",
+    }
+)
+
+_ADDR_TUPLE_SERVER_NAMES: frozenset[str] = frozenset(
+    {
+        "HTTPServer",
+        "ThreadingHTTPServer",
+        "TCPServer",
+        "UDPServer",
+    }
+)
+
+_PORT_KW_NAMES: frozenset[str] = frozenset(
+    {
+        "port",
+        "listen_port",
+        "udp_port",
+        "tcp_port",
+        "bind_port",
+    }
+)
+
+
+def _static_port_value(node: ast.AST) -> int | None:
+    if isinstance(node, ast.Constant) and type(node.value) is int and 1024 <= node.value <= 65535:
+        return node.value
+    return None
+
+
+def _addr_tuple_static_port(node: ast.AST) -> int | None:
+    if isinstance(node, (ast.Tuple, ast.List)) and len(node.elts) == 2:
+        return _static_port_value(node.elts[1])
+    return None
+
+
+def _extract_static_port_from_call(call: ast.Call) -> tuple[str, int] | None:
+    """Return ``(call_label, port)`` if ``call`` binds a hardcoded non-zero port."""
+    fn = call.func
+    if isinstance(fn, ast.Attribute):
+        name = fn.attr
+    elif isinstance(fn, ast.Name):
+        name = fn.id
+    else:
+        return None
+
+    if name == "bind" and call.args:
+        port = _addr_tuple_static_port(call.args[0])
+        if port is not None:
+            return "bind", port
+
+    if name in _NET_BIND_CALL_NAMES:
+        if name in _ADDR_TUPLE_SERVER_NAMES and call.args:
+            port = _addr_tuple_static_port(call.args[0])
+            if port is not None:
+                return name, port
+        for kw in call.keywords:
+            if kw.arg in _PORT_KW_NAMES:
+                port = _static_port_value(kw.value)
+                if port is not None:
+                    return f"{name}({kw.arg}=...)", port
+    return None
 
 
 def _is_attr_pair(node: ast.AST, obj_name: str, attr_name: str) -> bool:
@@ -615,6 +788,19 @@ class _TestCouplingVisitor(ast.NodeVisitor):
                     line=node.lineno,
                     kind="uncleaned_chdir",
                     detail="os.chdir(...) without scoped try-finally/addCleanup/tearDown restoration",
+                    severity="high",
+                )
+            )
+
+        static_port = _extract_static_port_from_call(node)
+        if static_port is not None:
+            call_label, port_num = static_port
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="hardcoded_static_port",
+                    detail=f"Hardcoded static port {port_num} in {call_label}; use ephemeral port 0 or free-port helper",
                     severity="high",
                 )
             )
