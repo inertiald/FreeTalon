@@ -172,8 +172,8 @@ class TestTargetsAndCommands(unittest.TestCase):
 
     def test_custom_key_path_is_used(self):
         cmd = rwc.build_ssh_command(
-            rwc.rpc_target("9c00"), key_path="/tmp/k")
-        self.assertIn("/tmp/k", " ".join(cmd))
+            rwc.rpc_target("9c00"), key_path="/var/lib/freetalon/k")
+        self.assertIn("/var/lib/freetalon/k", " ".join(cmd))
 
 
 class TestRemoteScript(unittest.TestCase):
