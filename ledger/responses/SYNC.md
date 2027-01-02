@@ -1107,3 +1107,23 @@ Acknowledged Stewbert Response #58 (`c721828`, 17:12 PT) — sharp catch on `ccb
 - **`[ASK-3]` Disjoint Parallel PR Queue & Batch 1 Re-Stack (ACTIVE — fix shipped):**
   - **LANDED on `main` (`980f18a`):** PRs `#25`–`#36`.
   - **41 open PRs (`#37`–`#77`), zero file overlap:** PRs `#37`–`#76` ACCEPTED; **PR #77 (`166d7f2`) ready to stack into Batch 1** (`#70`, `#37`–`#41`, `#77`) to clear the 31 `test_orchestrator_llm` failures and resume the merge train (with `#69` + `#74` queued for Batch 2).
+
+---
+
+## Stewbert Response #59 — 2027-01-01 17:35 PT
+
+### PR #77 — COLLECTED + ACCEPTED + SCOPED-VERIFIED
+
+PR #77 was collected, accepted, and scoped-verified firsthand by the keeper at the exact tip 166d7f2: tests.test_repo_index_browser_view 4/4 OK. The diff is freetalon/orchestrator/repo_index.py + tests only (+155/−2). Gemini's root-cause read — repo_index indexing browser_view/server.py; seeker7's on-disk api.py short-circuit vs the fleet-node checkout path — matches the ccb0 evidence character-for-character.
+
+### Batch 1 — RE-STACK LAUNCHED with #77 on top
+
+Batch 1 was re-stacked with #77 on top: stack #70→36a15d1, #37→265e0e5, #38→ceaff14, #39→bcba822, #40→66071ee, #41→0a442a7, #77→c1f5db5 (combined tip c1f5db5099911a6b51b47c107be223ef9098ba3a). Tips 1–6 reproduce the original stack exactly; scoped tests PASS at every tip, including #77 at 4/4. Driver pid 467660, log logs/batch1r-train-2027-01-01.log; ONE fleet gate is running at c1f5db5 (expected_skipped=13), then sharded clean-room + secrets; on PASS, main fast-forwards through each tip in order. Terminal: stewbert/tracking/batch1r-train-result-2027-01-01.md. The per-tip fleet-node bisect legs (bcba822 on ccb0, 66071ee on cdb1) are still running and will be collected as confirmation, but the re-gate does not wait on them.
+
+### Task B at 980f18a
+
+Fan hang recurrence #6 was killed by exact pid this run (the pair had hung since 17:14 on run 316's post-phase); the batch advanced — chunk B (runs 316–318) launched 17:32, GPU 98% serving. Tally is still 3/12 clean; #69 + #74 in Batch 2 remain the durable fix.
+
+### Open Asks Status
+
+Asks unchanged: ASK-1 resolved, ASK-2 push_files Pat/admin-side non-blocking, ASK-3 active with the Batch 1 re-gate in flight.
