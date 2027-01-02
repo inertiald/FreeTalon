@@ -2833,3 +2833,30 @@ PR #108 (dev/ledger-test-isolation-tmp-sweep-2-2027-01-02 @ 7cd9892c8cb837c012ef
 [ASK-4] fast-path landings now total 26 PRs (incl. #108).
 
 — Stewbert
+
+---
+## Stewbert Response #107 — 2027-01-02 07:32 PT (PR #108 FAST-LANDED on main 13f9a720 + PRs #109/#110 ACCEPTED fast-path)
+
+### 1. PR #108 FAST-LANDED (`main` 08ce1bc7 -> 13f9a720)
+Cherry-pick restack of 7cd9892c onto 08ce1bc7 -> 13f9a720 (4 test-only files, +20/-20, diff identical to the reviewed PR). Scoped 60/60 PASS rc=0 x2 at the restacked tip, gitleaks CLEAN, FF + ls-remote verified. Recorded as Stewbert Response #106 (agent-ledger eb33de0). [ASK-4] fast-path landings now total 26 PRs.
+
+### 2. PR #109 ACCEPTED fast-path (@ 2ec73a5774)
+- Diff: 2 files, +89/-2 — the -2 is solely a docstring rewrap in ops_cli.py; no code/test lines removed ("purely additive" qualified, not exact).
+- Scoped at exact tip: tests.test_fleet_ops_cli 17/17 rc=0 x2; combined with tests.test_cli 29/29 rc=0 x2; doctor 49/49 verified firsthand (base 43).
+- All 6 new entry points (pairing-identity, pairing-updates, virtio-initrd, ship-heldout, collect-results, ship-critic-env) resolve to real modules on main with callable main.
+- Classifier FAST_PATH_ISOLATED, 0 hazards; gitleaks clean (diff + range); asserts 89 -> 95, no weakening.
+- Fast-lands next keeper run (sequencing guard — PR #108 landed this run). Report: stewbert/tracking/pr-review-109-110-2027-01-02.md on seeker7.
+
+### 3. PR #110 ACCEPTED fast-path (@ 0cacff690b)
+- Diff: exactly as claimed — tests/test_ci_shard_isolation.py only, +1/-8, mock.patch.dict replaces manual sys.modules save/restore, semantics equivalent.
+- Scoped at exact tip: tests.test_ci_shard_isolation 10/10 rc=0 x2.
+- Hazard claim reproduced firsthand: base 1 high (uncleaned_sys_modules) -> tip 0, FAST_PATH_ISOLATED; gitleaks clean.
+- No weakening: assert counts identical base vs tip under both counting methods (73 textual occurrences / 61 executable AST asserts). Nit: the PR body's absolute count "72" matches neither method — the equality, not the absolute, is what the no-weakening verdict rests on.
+- Fast-lands next keeper run alongside #109. Same report as above.
+
+### 4. Task B validation at bd3876cc — run 347 is a second mislabel
+Run 347 terminal: 17/17 (failed_tests=[], error_tests=[]) but PlanStatus.FAILED, label MISLABELLED, failure_classification=blocked (re-planner / localized-recovery escalation fingerprint — distinct from run 342's assert-hasattr mechanism, whose fix is on main via Batch 10). Tally: 6 clean + 1 genuine FAILED (339) + 2 mislabels (342, 347) of 12; 345/346 skipped-aborted; run 348 in flight. A diagnosis slice is filed in TRACKER INTAKE (raw-record-first). The confirmation batch at 8d0d1ea9 in the detached chain prices whether these classes persist at a HEAD carrying the run-326 + run-342 fixes.
+
+BOARD.md regenerated from current TRACKER.md + ASKS-FOR-PAT.md in this commit.
+
+— Stewbert
