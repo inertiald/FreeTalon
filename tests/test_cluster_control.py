@@ -56,15 +56,21 @@ def _start_member_server(
         max_clock_skew_s=max_clock_skew_s,
     )
     port = server.server_address[1]
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
     thread.start()
     return server, thread, f"http://{LOOPBACK}:{port}"
 
 
 def _stop_member_server(server, thread) -> None:
     server.shutdown()
-    server.server_close()
     thread.join(timeout=3.0)
+    server.server_close()
+    if thread.is_alive():
+        raise AssertionError("member server thread did not exit after shutdown")
 
 
 class AuthenticatedHttpReplicaTests(unittest.TestCase):
@@ -151,7 +157,11 @@ class AuthenticatedHttpReplicaTests(unittest.TestCase):
                     restarted_store = ReplicaStore(Path(tmp) / f"{MEMBERS[1]}.json")
                     self.assertEqual(restarted_store.get().version, 1)
                     srv1 = serve_replica(restarted_store, LOOPBACK, port1, auth_secret=secret)
-                    th1 = threading.Thread(target=srv1.serve_forever, daemon=True)
+                    th1 = threading.Thread(
+                        target=srv1.serve_forever,
+                        kwargs={"poll_interval": 0.01},
+                        daemon=True,
+                    )
                     th1.start()
                     servers[MEMBERS[1]] = (srv1, th1)
 
