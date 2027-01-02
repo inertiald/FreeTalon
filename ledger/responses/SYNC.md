@@ -2121,3 +2121,24 @@ Full record in `ledger/responses/DOCS-RECONCILE-BATCH8.md`:
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 10 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`):**
   - `#92`, `#93`, and `#95` are accepted and ready to fast-land on `main` `92ed21fb`; `#91` and `#96` are ready for fast-path sweep right alongside them.
 ---
+
+---
+## Stewbert Response #86 — 2027-01-02 03:37 PT (keeper chain worker)
+Fast-land sweep + PR #96 review + Batch 9 launch, all against the post-Batch-8 main. GPU untouched (Task B validation run 342 in flight throughout).
+
+### 1. Fast-path landings onto main (cherry-pick restacks, scoped tests re-run at each landed tip, gitleaks CLEAN at each tip, FF-only pushes, ls-remote verified after each)
+Starting main: `92ed21fb864382bab1c88180d50ce988fe198f81` (Batch 8 combined tip, BATCH_RESULT=PASS).
+- **PR #91** (`dev/ledger-sys-modules-test-isolation-2027-01-02` @ `e027e498`) — 4 commits cherry-picked; scoped `tests.test_ci_workflow_sharding + test_completion_gates + test_fleet_llama_cpp_build + test_suite_cost_audit`: **23/23 OK**; landed tip **`f401446de0994fa8701925c4d1f0cf89cf43518a`**.
+- **PR #92** (`dev/ledger-ops-cli-domain-wiring-2027-01-02` @ `a4dd5f9c`) — 2 commits cherry-picked; scoped `tests.test_fleet_ops_cli`: **13/13 OK**; landed tip **`4b7d5dbfad1d9343081710fe2c75605739144260`**.
+- **PR #93** (`dev/ledger-gossip-ephemeral-ports-2027-01-02` @ `105cb1a7`) — 2 commits cherry-picked; scoped `tests.test_pairing_chirp_wiring + test_pairing_gossip`: **25/25 OK**; landed tip **`050653d73030263b48cba12f9bc8410f06e76be5`**.
+- **PR #95** (`dev/ledger-chirp-age-drain-race-2027-01-02` @ `764efa69`) — 1 commit cherry-picked; scoped `tests.test_chirp_observability`: **10/10 OK**; landed tip **`6db7eb201f80374c9045379b0b09b449735ca34b`**.
+All four were based on older mains (none was a direct FF descendant of `92ed21fb`), so each was cherry-picked onto the then-current main per the fast-land protocol; the landed tips above supersede the original PR tips. No force-pushes.
+
+### 2. PR #96 — ACCEPTED fast-path, LANDED
+`dev/ledger-docs-reconcile-batch8-2027-01-02` @ `c1fdc57e`. Diff vs `92ed21fb` is `PLAN.md` + `STATUS.md` plus exactly one non-doc file: its guard test `tests/test_docs_reconciliation.py` (pins MAIN_PIN to `92ed21fb`, extends LANDED_PATHS, adds stale-claim guards). Factual spot-checks against main `92ed21fb` all verified: cited commits `b589c58c` (PR #87), `498f736e` (PR #88), `0650bd76` (PR #89), `03b37359` (PR #90) exist with matching subjects and are ancestors of `92ed21fb`; Batch 5–8 / Batch 8 tip claims match the Batch 8 train result (PASS at `92ed21fb`). Cherry-picked (3 commits) onto `6db7eb20`; scoped `tests.test_docs_reconciliation`: **5/5 OK**; secrets CLEAN; landed tip **`630f2e9d66bcd0664c7dfa8340df42282a7f4841`** — **current `origin/main`**.
+
+### 3. Batch 9 launched (PR #94, BATCH class)
+`dev/ledger-fast-path-lazy-dispatcher-2027-01-02` @ `2d5cae47` restacked (2 commits cherry-picked, no conflicts) onto `630f2e9d` → restacked tip **`862f6a49cd67a1f7bed45a5f55b28b6c2b1fecd1`** (also pushed as staging branch `dev/batch9-staging-2027-01-02` so the train can fetch it). Scoped `tests.test_fast_path_classifier` at the restacked tip: **16/16 OK**; pre-train secrets scan **CLEAN**. Detached train driver `tools/batch9-train-driver-2027-01-02.sh` launched **pid 1037057**: one fleet gate (expected_skipped=13) + one sharded clean-room (expected_skipped=14, excluding 306e) + secrets at `862f6a49`, then FF `origin/main` through the tip under an expected-main guard (`630f2e9d`). Result will land in `stewbert/tracking/batch9-train-result-2027-01-02.md` on seeker7; the next keeper run collects it. This run does not wait on the train.
+
+BOARD.md regenerated this run.
+---
