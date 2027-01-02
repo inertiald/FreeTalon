@@ -1,7 +1,7 @@
 # FreeTalon — Plan
 
 Living plan. Reconciled against verified `origin/main` at
-`980f18a7dae80348b1a5622d9b9307cb33124187` (`2027-01-01`).
+`2091df0987fe533a5f885a51a1551421279a8b01` (`2027-01-01`).
 Owner: Pat. Working node: `seeker7` (RTX 3090, 24 GB).
 
 Every claim below distinguishes **verified** shipped state from **unproven**
@@ -57,16 +57,16 @@ Two worked examples define what "done" looks like:
 The fleet is the muscle for this loop, not a substitute for it. The loop
 works on one node; the fleet (Section 6) now stands at ten online VLAN nodes.
 
-## 2. Verified Shipped State (2027-01-01, at `980f18a`)
+## 2. Verified Shipped State (2027-01-01, at `2091df09`)
 
-Major changes landed on `main` since the `2026-11-30` refresh (`01aa651` -> `980f18a`):
+Major changes landed on `main` since the `2026-11-30` refresh (`01aa651` -> `2091df09`):
 
 - **God-file modularization (`T-001`, `T-003`, `T-004`, `T-005`):**
   `freetalon/api.py` (`64e67b9`), `freetalon/orchestrator/judging/` (`daf32bd`),
   `freetalon/orchestrator/looping/` (`90cc349`, PR #25), and
   `freetalon/orchestrator/planning/` (`e44f6b1`, PR #27) all landed on `main`
   behind backwards-compatibility shims.
-- **Serving-pool, screening & fleet-gate hardening (PRs #28–#36, `W5` `362d702`):**
+- **Serving-pool, screening, fleet-gate & vertical landings (PRs `#28`–`#58`, `#69`, `#70`, `#74`, `#77`, `#78`, `W5` `362d702`, `317-A` `556f8a3`, `2091df09`):**
   - `freetalon/orchestrator/capability_metrics.py` (`ad447d1`, PR #28) for
     *unplanned interventions per 100 project-hours*.
   - Runnable completion gates in `scripts/survival_proof_gate.py`,
@@ -78,8 +78,14 @@ Major changes landed on `main` since the `2026-11-30` refresh (`01aa651` -> `980
   - Fleet-gate draining-node exclusion & unclaimed-shard reroute (`1129f8c`,
     PR #32), confirmation-lane thermal guard (`freetalon/screening/lane_thermal_guard.py`,
     `bdc5cf4`, PR #33), train-clone/sequencer/batch launch guards
-    (`freetalon/screening/launch_guards.py`, `565a61b`, PR #34), and advisory CI
-    `cancel-in-progress` concurrency (`7e9a7c3`, PR #35).
+    (`freetalon/screening/launch_guards.py`, `565a61b`, PR #34), advisory CI
+    `cancel-in-progress` concurrency (`7e9a7c3`, PR #35) + 8-way sharded CI (PR #70),
+    bounded fan verify/apply timeouts (PRs #69, #74), NVML & unknown-temp cooldown
+    guards (PR #55), shared train launcher + static driver linter (PR #56),
+    driver child-reaping guards (PR #57), thermal derate ratchet visibility (PR #78),
+    deterministic cliff-edge classifier (PR #52), ops-watch cron freshness (PR #53),
+    fleet pairing-name <-> machine-id identity table (PR #58), and suite-harness-error
+    unverified verdict handling (`2091df09`).
 
 - **Default served model (`bms2-s22`):** Adopted on 2026-12-16 as the default
   model across the product, screening harness (`fcf3909`), and content
@@ -152,7 +158,7 @@ Major changes landed on `main` since the `2026-11-30` refresh (`01aa651` -> `980
   - Clean-room run: `4,424` ran, `14` skipped, `0` failures, `0` errors.
   - (Up from `2,222` tests at `01aa651` on 2026-11-30.)
 
-## 3. Completion Criteria & What Is NOT Yet Proven (Reconciled 2027-01-01 at `980f18a`)
+## 3. Completion Criteria & What Is NOT Yet Proven (Reconciled 2027-01-01 at `2091df09`)
 
 FreeTalon is a heavily tested engineering system, **not** yet a finished
 autonomous product. Code landed and unit-tested is strictly distinguished from
@@ -170,8 +176,9 @@ live end-to-end proof:
    `main`; live E5 re-proof execution remains open pending the GPU lane.
 4. **W4 Slice C & W5 acceptance — W4 CLOSED; W5 CONFIRMATION IN FLIGHT:**
    W4 Task B `n=12` at `a0cbfef` closed `12/12` COMPLETED (`17/17` every run).
-   W5 verifier-invalid fix landed (`362d702`); confirmation batch at `794b814`
-   is in flight.
+   W5 verifier-invalid fix (`362d702`), `317-A` (`556f8a3`), and run-326
+   suite-harness-error fix (`2091df09`) are landed on `main`; confirmation
+   batch at `556f8a3` is in flight.
 5. **Survival proofs & Clean-install gate — LANDED IN CODE (`794b814`, `d38f96c`); LIVE RUNS OPEN:**
    Runnable gates exist in `scripts/survival_proof_gate.py`,
    `scripts/clean_install_gate.py`, and `freetalon/recovery/` (PRs #29, #31,
@@ -183,19 +190,18 @@ live end-to-end proof:
 7. **Finance assessment leg — FIXED + PROVEN (2026-12-31):** `price_pull` was
    fixed with per-symbol isolation and tagged Yahoo fallback (`1,224` rows /
    `24` symbols through `2026-12-30`, tests `77/77`).
-8. **`inertiald.com` intent return path — RECOVERED; CRON FRESHNESS OPEN:**
+8. **`inertiald.com` intent return path — RECOVERED; CRON FRESHNESS LANDED IN CODE (`fcbbcf45`):**
    `dashboard_intent_poller` recovered (heartbeat state file + flock fix;
-   round-trip intents proven both directions); cron-freshness wiring remains
-   open (PR #53 queued).
-9. **Cliff-edge & connector hardening — PARTIAL:** Cliff-edge gates (publish,
-   DNS, real money, flashing) remain primarily prompt-level rules plus runtime
-   approval prompts on select tool classes (deterministic classifier queued in
-   PR #52). `ghmcp` currently uses an account-wide OAuth token and binds
+   round-trip intents proven both directions); cron-freshness watcher landed
+   in code via Batch 4 (PR #53, `fcbbcf45`), live cron deploy remains open.
+9. **Cliff-edge & connector hardening — CLASSIFIER LANDED IN CODE (`2a953242`); PAT MIGRATION OPEN:**
+   Deterministic cliff-edge classifier landed in Batch 3 (PR #52, `2a953242`).
+   `ghmcp` currently uses an account-wide OAuth token and binds
    `0.0.0.0:8790` (migration to a fine-grained single-repo PAT is open).
 
 ## 4. The Loop — Phases and Current State
 
-| Phase | What it means | State at `980f18a` |
+| Phase | What it means | State at `2091df09` |
 |---|---|---|
 | Intake | Turn a request into a validated `TaskIntent`, with budgets, risk limits and forbidden actions captured as constraints | Works: validated `TaskIntent`; budgets, risk limits and forbidden actions captured as constraints |
 | Plan | Produce a DAG with acceptance criteria per node | Works: DAG with per-node acceptance criteria, contract pinning, unittest grounding, monotone freeze, bounded re-plan briefs; chunked emission & localized recovery available behind flags (default OFF) |
@@ -248,12 +254,11 @@ goal docs, 2026-11-14). This plan is the execution schedule for it.
 - **Still open under M6:**
   - Cluster control build-out (decided 2026-11-24: Proxmox-style stock Ubuntu
     quorum + replicated config, no single-master control plane) remains open.
-  - Programmatic CHIRP peer-table observability landed on `main` (`d458bbd`,
-    read-only local socket + `--chirp-peers` CLI + gossip counters); node
-    bundle deploy of that build and fleet pairing-name <-> machine-id table
-    remain open.
+  - Programmatic CHIRP peer-table observability (`d458bbd`) and fleet
+    pairing-name <-> machine-id identity table (PR #58, `2b85f5bf`) are
+    landed in code on `main`; node bundle deploy remains open.
   - Hardware follow-ups: node `792b` load-thermal cooling check; `seeker7`
-    `CPU 2 Bank 5` MCE recurrence and disk pressure (86% full).
+    `CPU 2 Bank 5` MCE recurrence and disk pressure (90% full).
   - Imaging still begins with an interactive offline wipe (ShredOS).
 
 Fleet hardware: Intel NUC Extreme nodes (CPU-only, subset carrying dual-port
@@ -272,8 +277,9 @@ provisioning/management only). Provisioning uses isolated unrouted VLAN 40
   (`ledger/tasks/`) and completion/coordination records (`ledger/responses/`)
   live exclusively on the `agent-ledger` branch — not on `main`.
 - **Verification house rule:**
-  - The **local standing bar** (scoped tests per change, secrets scan,
-    nightly/release full fleet + clean-room gate) is authoritative.
+  - The **local standing bar** (fast scoped checks for isolated/additive PRs
+    under ASK-4 fast-path, batched fleet + clean-room gate for coupled/shared
+    machinery, secrets scan, and nightly full gate backstop) is authoritative.
   - **Hosted GitHub Actions `Tests` CI is advisory only** — it is inspected
     for genuine defects, but if hosted CI and the local bar disagree, the
     local bar wins and the discrepancy is filed rather than obeyed.
@@ -303,7 +309,7 @@ provisioning/management only). Provisioning uses isolated unrouted VLAN 40
   Ryzen 9 5900X, 64 GB RAM, EVGA RTX 3090 24 GB (persistent 300 W power limit
   via systemd, 100% fan + 85 °C / 90 °C screening thermal guards in code),
   Ubuntu Budgie 24.04, BIOS 5021, legacy/CSM boot (UEFI conversion deferred).
-  Open risks: `CPU 2 Bank 5` MCE recurrence (`2026-12-29`), disk at 86%,
+  Open risks: `CPU 2 Bank 5` MCE recurrence (`2026-12-29`), disk at 90%,
   resident serving pool not yet wrapped by thermal watchdog.
 - **`seeker88` (auxiliary node):** Ryzen 5 2600, 32 GB RAM, RTX 3060 Ti
   8 GB, Ubuntu 24.04. Hosts `inertiald.com` and the `ghmcp` repo bridge
