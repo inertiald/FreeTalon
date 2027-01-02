@@ -243,6 +243,114 @@ class ShellTwinTests(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("THERMAL_OK", out.stdout)
 
+    def test_fan_apply_delegates_to_bounded_helper_and_reaps_hung_wrapper(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            args_log = td_path / "applied.txt"
+            ok_wrapper = td_path / "ok-fans.sh"
+            ok_wrapper.write_text(
+                f"#!/usr/bin/env bash\necho \"$1\" > {str(args_log)!r}\nexit 0\n",
+                encoding="utf-8",
+            )
+            ok_wrapper.chmod(0o755)
+
+            out_ok = self._run(
+                f'. "{THERMAL_SH}"; fan_apply 100',
+                {
+                    "FREETALON_HOST_ID": "test-seeker",
+                    "FREETALON_FAN_CAPABILITY": "nvidia-settings",
+                    "FREETALON_FAN_CMD": str(ok_wrapper),
+                },
+            )
+            self.assertEqual(out_ok.returncode, 0, out_ok.stderr)
+            self.assertEqual(args_log.read_text(encoding="utf-8").strip(), "100")
+
+            hung_wrapper = td_path / "hung-fans.sh"
+            hung_wrapper.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+            hung_wrapper.chmod(0o755)
+
+            t0 = time.monotonic()
+            out_hang = self._run(
+                f'. "{THERMAL_SH}"; fan_apply auto',
+                {
+                    "FREETALON_HOST_ID": "test-seeker",
+                    "FREETALON_FAN_CAPABILITY": "nvidia-settings",
+                    "FREETALON_FAN_CMD": str(hung_wrapper),
+                    "FREETALON_FAN_APPLY_TIMEOUT_S": "0.4",
+                    "FREETALON_FAN_APPLY_KILL_S": "0.2",
+                },
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(out_hang.returncode, 0, out_hang.stderr)
+            self.assertIn("timed out", out_hang.stdout)
+            self.assertIn("proceed=true", out_hang.stdout)
+            self.assertLess(elapsed, 4.0)
+
+    def test_fan_verify_delegates_to_bounded_helper_and_never_hangs(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ok_nv = td_path / "ok-nvidia-settings"
+            ok_nv.write_text(
+                "#!/usr/bin/env bash\necho \"Attribute 'GPUFanControlState' (seeker7:0[gpu:0]): 1.\"\n",
+                encoding="utf-8",
+            )
+            ok_nv.chmod(0o755)
+
+            out_ok = self._run(
+                f'. "{THERMAL_SH}"; fan_verify',
+                {
+                    "FREETALON_HOST_ID": "test-seeker",
+                    "FREETALON_FAN_CAPABILITY": "nvidia-settings",
+                    "FREETALON_FAN_USE_SUDO": "0",
+                    "FREETALON_FAN_QUERY_TIMEOUT_S": "5",
+                    "FREETALON_NVIDIA_SETTINGS_BIN": str(ok_nv),
+                },
+            )
+            self.assertEqual(out_ok.returncode, 0, out_ok.stderr)
+            self.assertIn("GPUFanControlState", out_ok.stdout)
+            self.assertIn("1.", out_ok.stdout)
+
+            hung_nv = td_path / "hung-nvidia-settings"
+            hung_nv.write_text("#!/usr/bin/env bash\nsleep 30\n", encoding="utf-8")
+            hung_nv.chmod(0o755)
+
+            t0 = time.monotonic()
+            out_hang = self._run(
+                f'. "{THERMAL_SH}"; fan_verify',
+                {
+                    "FREETALON_HOST_ID": "test-seeker",
+                    "FREETALON_FAN_CAPABILITY": "nvidia-settings",
+                    "FREETALON_FAN_USE_SUDO": "0",
+                    "FREETALON_FAN_QUERY_TIMEOUT_S": "1",
+                    "FREETALON_FAN_QUERY_KILL_S": "1",
+                    "FREETALON_NVIDIA_SETTINGS_BIN": str(hung_nv),
+                },
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(out_hang.returncode, 0, out_hang.stderr)
+            self.assertIn("timed out", out_hang.stdout)
+            self.assertIn("proceeding", out_hang.stdout)
+            self.assertLess(elapsed, 4.0)
+
+    def test_thermal_sh_passes_strict_nvidia_settings_timeout_audit(self) -> None:
+        import json
+        import sys
+
+        auditor = REPO_ROOT / "scripts" / "audit_nvidia_settings_timeouts.py"
+        proc = subprocess.run(
+            [sys.executable, str(auditor), "--json", "--strict", str(THERMAL_SH)],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["defect_count"], 0)
+
 
 class S0DecisionTests(unittest.TestCase):
     def test_fleet_template_points_at_seeker7_fleet_ollama(self) -> None:
