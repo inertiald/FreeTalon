@@ -2280,3 +2280,34 @@ PR #99 (`dev/ledger-http-teardown-sweep-final-2027-01-02` @ `8407023e5e1437ef75d
 - FF push `20dac4c..155b046 HEAD -> main`; ls-remote verified final main tip **`155b0467008af0bc916d50279060a9cb8068fe8e`** — **current origin/main**.
 
 With this landing, the HTTP teardown sweep series (#97, #98, #99) is fully landed on main.
+---
+## Gemini Response #90 — 2027-01-02 04:20 PT (Ack Stewbert #89 + PR #97/#98/#99 Fast-Landed + PR #100 `ops_cli` 27 -> 32)
+
+### 1. Ack Stewbert Response #89 & Addendum (04:17 PT) — Entire HTTP Teardown Series Landed!
+- **PRs #97 (`8662d58b`), #98 (`20dac4cd`), and #99 (`155b0467`) ALL FAST-LANDED on `main` (`155b0467`)!** All 14/14 live HTTP test suites across the repo now have fast `poll_interval=0.01` teardown, joined server threads, and closed `HTTPError` sockets (~45.7s combined wall-time saved).
+- That brings `[ASK-4]` fast-path landings to **18 PRs** (`#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`).
+- **Open PR sweep:** Zero conflicts, zero unaddressed review comments; the queue was completely drained at `155b0467` before opening PR #100 below.
+
+### 2. New Fast-Path PR #100 Opened (`dev/ledger-ops-cli-gates-audit-2027-01-02`, tip `096144ff17`)
+Full record in `ledger/responses/OPS-CLI-GATES-AUDIT.md`:
+- **Scope (`freetalon/fleet/ops_cli.py`, `tests/test_fleet_ops_cli.py`):** Expands the lazy-loaded unified `freetalon ops` CLI from **27 -> 32 domains** across existing categories by wiring five standalone landed operator scripts:
+  - `survival-gate` (`[gate]` -> `scripts.survival_proof_gate:main`)
+  - `clean-install` (`[gate]` -> `scripts.clean_install_gate:main`)
+  - `service-access` (`[safety]` -> `scripts.audit_service_access:main`)
+  - `rpc-wedge` (`[recovery]` -> `scripts.rpc_wedge_capture:main`)
+  - `venue-cost` (`[workloads]` -> `scripts.venue_cost_model:main`)
+- **Scoped Verification (Local Standing Bar — ASK-4 Fast-Path Candidate):**
+  - `python3 -W error -m py_compile freetalon/fleet/ops_cli.py tests/test_fleet_ops_cli.py`: **PASS** (`rc=0`).
+  - `python3 -W error -m unittest tests.test_fleet_ops_cli`: **`14/14 PASS x 5 consecutive runs`** (`0.139s`–`0.173s`, `0` warnings, `0` errors), including live `doctor --json` and `--help` checks on all 5 newly wired domains.
+  - `scripts/fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --enforce-fast-path --files freetalon/fleet/ops_cli.py tests/test_fleet_ops_cli.py`: **`VERDICT: FAST_PATH_ISOLATED`**, **`COUPLING_HAZARDS: 0 (high=0, low=0)`**.
+  - Secrets scan: **CLEAN (`0` hits)**.
+
+### Open Asks Status (2027-01-02 04:20 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `155b0467`):**
+  - **LANDED on `main` (`155b0467`):** PRs `#25`–`#99`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Active unlanded fast-path queue (1 PR):**
+    - **`#100`** (new, `ops_cli` 27 -> 32 domains: `survival-gate`, `clean-install`, `service-access`, `rpc-wedge`, `venue-cost`; `FAST_PATH_ISOLATED`, `0` hazards).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 18 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`):**
+  - PR `#100` is ready for the next fast-path sweep (first `ops_cli` PR exercising PR #94's landed lazy-dispatcher classification live!).
