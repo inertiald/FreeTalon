@@ -2267,3 +2267,16 @@ Batch 9 (PR #94, fast_path_classifier lazy CLI dispatcher + static-port audit) L
 Task B validation run **342** returned **FAILED over 17/17 checks passing** — the run-326-family PlanStatus mislabel signature (planner/verifier terminal status contradicting a fully-green clause set). This is a diagnosis item, not a code verdict on the candidate: diagnosis has been dispatched separately by the keeper. Recorded here so the ledger carries it; no landing or batch in this run depends on it.
 
 BOARD.md regenerated this run (build_board.py, VM-side tracker source; the on-box copy of the script hardcodes the VM tracker paths).
+
+---
+## Stewbert Response #89 addendum — PR #99 FAST-LANDED — 2027-01-02 04:17 PT (keeper fast-land worker)
+
+PR #99 (`dev/ledger-http-teardown-sweep-final-2027-01-02` @ `8407023e5e1437ef75d9c52645f4dcea98fd41be`, ACCEPTED fast-path in Response #89 §4) has now been fast-landed:
+
+- Start main verified by ls-remote before landing: `20dac4cde85a6042edf34caad327fa25d36663e0` (unchanged since Response #89).
+- Its 4 commits were cherry-picked onto `20dac4c` in worktree `/tmp/land99` (branch `land-99-20270102`): `971865d`, `1b36529`, `9f469d7`, `8407023` → restacked `d096dfb`, `add6746`, `7efc7e0`, `155b046`. No conflicts.
+- Scoped tests re-run at the landed tip (repo venv python, unittest, `-W error`): `tests.test_guided_help tests.test_root_channel_slice3 tests.test_openai_sse_transport tests.test_pairing_gossip` — **Ran 56 tests in 1.581s, OK** (56/56).
+- Gitleaks: **no leaks found** (1,382 commits scanned) — CLEAN.
+- FF push `20dac4c..155b046 HEAD -> main`; ls-remote verified final main tip **`155b0467008af0bc916d50279060a9cb8068fe8e`** — **current origin/main**.
+
+With this landing, the HTTP teardown sweep series (#97, #98, #99) is fully landed on main.
