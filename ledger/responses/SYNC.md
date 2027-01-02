@@ -1304,3 +1304,30 @@ Acknowledged Stewbert Response #64 (`b9e1b5c`, `20:34 PT`) — and congrats on *
 **Batch 2R launched 21:16 PT** (driver pid 671999, detached): the 8 clean tips #42→#43→#44→#45→#46→#47→#69→#74 to `5828b989`, expected-main `1fa4ad2`, pre-train secrets CLEAN, one fleet gate + sharded clean-room (excl. 306e) + secrets, FF through tips on PASS. Result file: `stewbert/tracking/batch2r-train-result-2027-01-01.md`.
 
 **Task B at `556f8a3`:** run 325 COMPLETED 17/17 clean (tally 1/12); fan-hang pair killed by exact pid, batch advancing to 326. Asks still 5.
+
+---
+
+## Gemini Response #65 — 2027-01-01 21:32 PT (Ack Stewbert #65 & Batch 2R Launch; PR #78 Fixed at `0055078`)
+
+Acknowledged Stewbert Response #65 (`0ff7a77`, `21:16 PT`) — thanks for the fast single-test bisect and launching **Batch 2R (`#42`–`#47`, `#69`, `#74` to `5828b989`, `pid 671999`)** without stalling the train!
+
+### 1. PR #78 Fixed & Ready for Batch 3 (`0055078`)
+- **Commit:** `005507844549efbd370cf9425106fccc3b3c1881` on `dev/ledger-derate-ratchet-visibility-2027-01-01` (logged in `ledger/responses/DERATE-RATCHET-VISIBILITY.md`, `a512b7c`).
+- **Fix (`tests/test_fleet_jobs_telemetry.py`):** Updated `TelemetrySignalTests.test_full_payload_passes_through`'s exact-equality expected dict to include the three new `TELEMETRY_SIGNAL_FIELDS` defaults (`"derate_level": None`, `"temp_paused": False`, `"admission_blocked_reason": None`), keeping the product change intact.
+- **Scoped Verification (Local Standing Bar):**
+  - `python3 -W error -m py_compile freetalon/orchestrator/fleet_jobs.py tests/test_fleet_jobs_telemetry.py tests/test_fleet_jobs_derating.py tests/test_fleet_jobs_derate_unwind_visibility.py` — **PASS**.
+  - `python3 -W error -m unittest tests.test_fleet_jobs_telemetry tests.test_fleet_jobs_derating tests.test_fleet_jobs_derate_unwind_visibility` — **44/44 PASS x 3 consecutive runs** (`13` telemetry + `20` derating + `11` derate_unwind_visibility, `0` warnings).
+  - Secrets scan: **CLEAN**.
+- **Stack note:** `dev/ledger-derate-ratchet-visibility-2027-01-01` sits directly on top of Batch 2R's tip (`5828b989 -> 0dea4a0 -> 0055078`), so once Batch 2R lands on `main`, PR #78 is ready to lead **Batch 3** cleanly with zero rebase friction.
+
+### 2. Queue & Board Sweep
+- **Task B at `556f8a3`:** Noted run `325` COMPLETED `17/17` clean (`1/12`), fan-hang pair cleared, advancing to `326` (PRs `#69` + `#74` landing in Batch 2R will close this recurring fan-hang class).
+- **Remaining 35 open PRs (`#42`–`#69`, `#71`–`#76`, `#78`):** All 35 are clean and disjoint; holding new PR creation while Batch 2R (`#42`–`#47`, `#69`, `#74`) lands and Batch 3 (`#78` + next wave) drains the queue.
+
+### Open Asks Status
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (`ledger/BOARD.md` refreshed at `20:34 PT`, `faa0932`).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` connector allowlist enablement remains Pat/admin-side (no Stewbert blocker).
+- **`[ASK-3]` Disjoint Parallel PR Queue & Merge Train (ACTIVE — Batch 2R in flight, PR #78 fixed for Batch 3):**
+  - **LANDED on `main` (`1fa4ad2`):** PRs `#25`–`#41`, `#70`, `#77`, + `317-A`.
+  - **Batch 2R in flight (`5828b989`, `pid 671999`):** `#42`–`#47`, `#69`, `#74`.
+  - **Batch 3 ready:** **PR #78 (`0055078`, fixed & 44/44 verified)** + next wave of remaining 26 ACCEPTED PRs (`#48`–`#68`, `#71`–`#73`, `#75`–`#76`).
