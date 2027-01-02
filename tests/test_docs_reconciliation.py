@@ -10,6 +10,8 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATUS_PATH = REPO_ROOT / "STATUS.md"
 PLAN_PATH = REPO_ROOT / "PLAN.md"
 
+MAIN_PIN = "2091df0987fe533a5f885a51a1551421279a8b01"
+
 LANDED_PATHS = (
     "freetalon/api.py",
     "freetalon/orchestrator/judging",
@@ -32,14 +34,18 @@ SECRET_PATTERNS = (
 
 
 class TestDocsReconciliation(unittest.TestCase):
-    def test_status_and_plan_exist_and_pin_980f18a(self) -> None:
+    def test_status_and_plan_exist_and_pin_2091df09(self) -> None:
         status_text = STATUS_PATH.read_text(encoding="utf-8")
         plan_text = PLAN_PATH.read_text(encoding="utf-8")
 
-        self.assertIn("980f18a7dae80348b1a5622d9b9307cb33124187", status_text)
-        self.assertIn("980f18a7dae80348b1a5622d9b9307cb33124187", plan_text)
+        self.assertIn(MAIN_PIN, status_text)
+        self.assertIn(MAIN_PIN, plan_text)
         self.assertNotIn("Mainline (`origin/main`):** `a0cbfef", status_text)
+        self.assertNotIn("Mainline (`origin/main`):** `980f18a", status_text)
         self.assertNotIn("verified `origin/main` at\n`a0cbfef", plan_text)
+        self.assertNotIn("verified `origin/main` at\n`980f18a", plan_text)
+        self.assertNotIn("queued in PR #52", plan_text)
+        self.assertNotIn("Batch merge-train drain (PRs `#37`–`#75`)", status_text)
 
     def test_landed_paths_cited_in_docs_exist_on_disk(self) -> None:
         status_text = STATUS_PATH.read_text(encoding="utf-8")
