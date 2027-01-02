@@ -27,18 +27,39 @@ class TestOpsCli(unittest.TestCase):
             "power",
             "node-admin",
             "cluster",
+            "root-escalation",
+            "llama-build",
             "cliff-edge",
             "pool-preflight",
             "cpu-thermal",
             "ops-watch",
+            "claim-recovery",
             "runtime",
+            "experiment",
             "disk-headroom",
+            "worktree-audit",
+            "fast-path",
         }
         self.assertEqual(set(reg.keys()), expected)
         for domain in reg.values():
             self.assertEqual(domain.entrypoint, "main")
             self.assertTrue(domain.module)
             self.assertTrue(domain.summary)
+
+    def test_default_registry_categories_and_filter(self) -> None:
+        reg = ops_cli.build_registry()
+        cats = ops_cli.list_categories(reg)
+        self.assertEqual(
+            cats,
+            ("experiment", "fleet", "gate", "recovery", "runtime", "safety"),
+        )
+        gate_domains = ops_cli.filter_registry_by_category(reg, "gate")
+        self.assertEqual(
+            set(gate_domains.keys()),
+            {"disk-headroom", "worktree-audit", "fast-path"},
+        )
+        with self.assertRaises(ValueError):
+            ops_cli.filter_registry_by_category(reg, "nonexistent")
 
     def test_build_registry_rejects_duplicates(self) -> None:
         dup = ops_cli.OpsDomain("dup", "fleet", "pkg.a", "main", "A")
@@ -53,6 +74,8 @@ class TestOpsCli(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertIn("Operator domains:", buf.getvalue())
             self.assertIn("power", buf.getvalue())
+            self.assertIn("fast-path", buf.getvalue())
+            self.assertIn("--category", buf.getvalue())
 
     def test_list_json_and_text_use_spec_checker(self) -> None:
         reg = ops_cli.build_registry(
@@ -78,6 +101,51 @@ class TestOpsCli(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("OK", txt.getvalue())
         self.assertIn("MISSING", txt.getvalue())
+
+    def test_list_and_doctor_category_filtering(self) -> None:
+        reg = ops_cli.build_registry(
+            [
+                ops_cli.OpsDomain("alpha", "fleet", "fake.alpha", "main", "Alpha ops."),
+                ops_cli.OpsDomain("beta", "gate", "fake.beta", "main", "Beta ops."),
+            ]
+        )
+        imp = _fake_importer({"fake.beta": types.SimpleNamespace(main=lambda argv=None: 0)})
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ops_cli.main(
+                ["list", "--json", "--category", "gate"],
+                registry=reg,
+                spec_checker=lambda _: True,
+            )
+        self.assertEqual(rc, 0)
+        rows = json.loads(buf.getvalue())["domains"]
+        self.assertEqual([r["name"] for r in rows], ["beta"])
+
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            rc2 = ops_cli.main(
+                ["doctor", "--json", "--category=gate"],
+                registry=reg,
+                importer=imp,
+            )
+        self.assertEqual(rc2, 0)
+        rep = json.loads(buf2.getvalue())
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["checked"], 1)
+        self.assertEqual(rep["domains"][0]["name"], "beta")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc3 = ops_cli.main(["list", "--category", "bogus"], registry=reg)
+        self.assertEqual(rc3, 2)
+        self.assertIn("unknown category", err.getvalue())
+
+        err2 = io.StringIO()
+        with contextlib.redirect_stderr(err2):
+            rc4 = ops_cli.main(["doctor", "--category", "bogus"], registry=reg)
+        self.assertEqual(rc4, 2)
+        self.assertIn("unknown category", err2.getvalue())
 
     def test_doctor_reports_healthy_and_broken_domains(self) -> None:
         good_mod = types.SimpleNamespace(main=lambda argv=None: 0)
@@ -177,6 +245,12 @@ class TestOpsCli(unittest.TestCase):
         err3 = io.StringIO()
         with contextlib.redirect_stderr(err3):
             self.assertEqual(ops_cli.main(["doctor", "--domains"]), 2)
+        err4 = io.StringIO()
+        with contextlib.redirect_stderr(err4):
+            self.assertEqual(ops_cli.main(["list", "--category"]), 2)
+        err5 = io.StringIO()
+        with contextlib.redirect_stderr(err5):
+            self.assertEqual(ops_cli.main(["doctor", "--category"]), 2)
 
 
 if __name__ == "__main__":
