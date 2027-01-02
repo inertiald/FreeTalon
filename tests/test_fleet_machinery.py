@@ -199,13 +199,13 @@ class PostClaimProductDefaultsTests(unittest.TestCase):
         from freetalon.pairing.post_claim import Config
         cfg = Config.from_env(
             {
-                "FREETALON_WORKSPACE": "/tmp/ws-x",
+                "FREETALON_WORKSPACE": "/var/lib/freetalon/ws-x",
                 "FREETALON_NODES_YAML": "/explicit/nodes.yaml",
             }
         )
-        self.assertEqual(cfg.store_path, "/tmp/ws-x/pairing-store.json")
-        self.assertEqual(cfg.fleet_dir, "/tmp/ws-x/fleet")
-        self.assertEqual(cfg.fleet_key, "/tmp/ws-x/fleet-control-key")
+        self.assertEqual(cfg.store_path, "/var/lib/freetalon/ws-x/pairing-store.json")
+        self.assertEqual(cfg.fleet_dir, "/var/lib/freetalon/ws-x/fleet")
+        self.assertEqual(cfg.fleet_key, "/var/lib/freetalon/ws-x/fleet-control-key")
         self.assertEqual(cfg.nodes_yaml_path, "/explicit/nodes.yaml")
 
     def test_explicit_env_overrides_byte_for_byte(self):
@@ -241,14 +241,14 @@ class PostClaimProductDefaultsTests(unittest.TestCase):
         )
         self.assertEqual(
             PairingServerConfig.from_env(
-                {"FREETALON_WORKSPACE": "/tmp/ws-x"}
+                {"FREETALON_WORKSPACE": "/var/lib/freetalon/ws-x"}
             ).store_path,
-            "/tmp/ws-x/pairing-store.json",
+            "/var/lib/freetalon/ws-x/pairing-store.json",
         )
         self.assertEqual(
             PairingServerConfig.from_env(
                 {
-                    "FREETALON_WORKSPACE": "/tmp/ws-x",
+                    "FREETALON_WORKSPACE": "/var/lib/freetalon/ws-x",
                     "FREETALON_PAIRING_STORE_PATH": "/explicit/store.json",
                 }
             ).store_path,
