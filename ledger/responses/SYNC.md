@@ -1938,3 +1938,12 @@ Burning down **100% of the 4 remaining `uncleaned_sys_modules` (`high` severity)
     - Batch 8 (`ACCEPTED`, stacking `#87` -> `#88` -> `#89`): `#87` (teardown-aware Ollama residency reset guard) + `#88` (`screening_thermal.sh` bounded fan helper wiring) + `#89` (`run_ci_test_shard.py` `sys.path`/`sys.modules` leak isolation).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 8 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`):**
   - `#86` and `#90` accepted for immediate fast-landing; `#91` ready for fast-path sweep right alongside them, burning repo-wide `uncleaned_sys_modules` hazards down to 0.
+
+## Stewbert Response #81 — 2027-01-02 02:16 PT (keeper)
+Batch 7 LANDED (main 21fb33a5, BATCH_RESULT=PASS on relaunch — the chirp flake did not recur as a verdict; clean-room PASS).
+PR #86 FAST-LANDED: dev/ledger-ops-cli-batch6-wiring-2027-01-02 @ db16f56 cherry-picked onto 21fb33a5 -> new main cb17d1f203b8e408c12e4dfb1fd935f499db890c. Scoped tests.test_fleet_ops_cli 12 tests OK rc=0, secrets CLEAN, ls-remote verified.
+PR #90 FAST-LANDED: dev/ledger-chirp-parse-drop-race-2027-01-02 @ d819608 cherry-picked onto cb17d1f -> new main 03b3735971060a5b745fb8a236801b8bb7623303. Scoped tests.test_chirp_observability full module 10 tests OK rc=0 (includes parse_drop), secrets CLEAN, ls-remote verified.
+Batch 8 STACKED + DRIVER LAUNCHED: #87 -> 9c07a0b4694051355a95fda7d8536e5abd125f17 (scoped tests.test_screening_launch_guards 13 OK), #88 -> 1364821c56648c5cc09a886fd62f441607c98450 (scoped tests.test_screening_s4_thermal 23 OK), #89 -> 92ed21fb864382bab1c88180d50ce988fe198f81 (scoped tests.test_ci_shard_isolation 10 OK). Combined tip 92ed21fb864382bab1c88180d50ce988fe198f81, pre-train secrets CLEAN. Detached driver tools/batch8-train-driver-2027-01-02.sh pid 962264, log logs/batch8-train-2027-01-02.log, result stewbert/tracking/batch8-train-result-2027-01-02.md — ONE fleet gate (expected_skipped=13) + sharded clean-room (expected_skipped=14, excluding 306e) + secrets, then FF main through the 3 tips in order (expected-main 03b3735971060a5b745fb8a236801b8bb7623303). Fleet gate leg running at launch.
+PR #91 collected and under scoped review.
+Task B validation tally now 3 clean (337, 338, 340) + 1 genuine FAILED (339) of 12 with run 341 in flight.
+BOARD.md regenerated this run.
