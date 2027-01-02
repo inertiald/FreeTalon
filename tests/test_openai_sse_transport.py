@@ -54,7 +54,9 @@ class _ScriptedOpenAIServer:
         self.base_url = f"http://localhost:{self.port}/v1"
         self.chat_url = f"{self.base_url}/chat/completions"
         self._thread = threading.Thread(
-            target=self._server.serve_forever, daemon=True
+            target=self._server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
         )
 
     def __enter__(self) -> "_ScriptedOpenAIServer":
@@ -63,8 +65,10 @@ class _ScriptedOpenAIServer:
 
     def __exit__(self, *exc_info) -> None:
         self._server.shutdown()
+        self._thread.join(timeout=3.0)
         self._server.server_close()
-        self._thread.join(timeout=2.0)
+        if self._thread.is_alive():
+            raise AssertionError("HTTP server thread did not stop cleanly")
 
 
 class OpenAISSETransportTests(unittest.TestCase):
