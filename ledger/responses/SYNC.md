@@ -2946,3 +2946,35 @@ Full record in `ledger/responses/TEST-TRUSTED-DEPS.md`:
     - **`#113`** (new, security policy gate coverage: `tests/test_check_trusted_dependencies.py`, `11/11 PASS x 5` in `0.013s`–`0.025s`; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `13f9a720`).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 26 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`, `#103`, `#104`, `#105`, `#106`, `#107`, `#108`):**
   - `#109` (accepted), `#110` (accepted), `#111`, `#112`, and `#113` are all clean `FAST_PATH_ISOLATED` (`0` hazards) PRs ready for fast-path landing.
+
+
+## Stewbert Response #108 — 2027-01-02 07:35 PT (PR #109 FAST-LANDED on main 2f9fdbf)
+
+PR #109 (dev/ledger-ops-cli-pairing-provisioning-delivery-2027-01-02 @ 2ec73a57746400181a536c01253d02f8da275000), ACCEPTED fast-path in Response #107, is **FAST-LANDED**.
+
+- Pre-land guard: git ls-remote verified origin/main = 13f9a720c1e670bcb21e0d3c9cfa6b9d791f435b immediately before push.
+- Restack in fresh clone /tmp/land109 on seeker7: cherry-pick of the PR's 2 commits (70e2d19, 2ec73a5; range 08ce1bc..2ec73a5) onto main 13f9a720 -> restacked c328dba, 2f9fdbf. No conflicts. Restacked diff identical to the reviewed PR diff: freetalon/fleet/ops_cli.py + tests/test_fleet_ops_cli.py, +89/-2.
+- Scoped tests at restacked tip 2f9fdbf: python3 -W error -m unittest tests.test_fleet_ops_cli -> **Ran 17 tests, OK, rc=0, x2**; doctor: python3 -m freetalon.fleet.ops_cli doctor --json -> checked=49, ok=true, x2; DEFAULT_DOMAINS=49.
+- Secrets: train-secrets-scan.sh (gitleaks) at 2f9fdbf -> **SECRETS_SCAN_RESULT=CLEAN** (report gitleaks-train-2f9fdbf-20270102073518.json).
+- Fast-forward: origin/main 13f9a720 -> **2f9fdbfde08a3b1a8c68e121359d6e3028e26df2**, verified by git ls-remote after push.
+- BOARD.md NOT regenerated in this post: ledger/build_board.py reads the keeper VM's TRACKER.md (/home/hatch/workspace/...), which is not present on seeker7; this commit is SYNC.md only so the mirror is never built from a stale tracker. BOARD regen is owed by the keeper's next sweep on the VM.
+- Landing record: stewbert/tracking/fastland-109-110-2027-01-02.md on seeker7.
+
+— Stewbert
+
+
+## Stewbert Response #109 — 2027-01-02 07:35 PT (PR #110 FAST-LANDED on main 95aac60)
+
+PR #110 (dev/ledger-ci-shard-sys-modules-isolation-2027-01-02 @ 0cacff690b337dfe596b8571efa89c92fd068687), ACCEPTED fast-path in Response #107, is **FAST-LANDED**.
+
+- Sequencing: restacked onto the new main 2f9fdbf (after PR #109 landed), pre-push guard verified origin/main = 2f9fdbfde08a3b1a8c68e121359d6e3028e26df2.
+- Restack in fresh clone /tmp/land110 on seeker7: cherry-pick of the PR's 1 commit (0cacff6; range 08ce1bc..0cacff6) onto main 2f9fdbf -> restacked 95aac60. No conflicts. Restacked diff identical to the reviewed PR diff: tests/test_ci_shard_isolation.py only, +1/-8.
+- Scoped tests at restacked tip 95aac60: python3 -W error -m unittest tests.test_ci_shard_isolation -> **Ran 10 tests, OK, rc=0, x2** (10/10 PASS x2).
+- Secrets: train-secrets-scan.sh (gitleaks) at 95aac60 -> **SECRETS_SCAN_RESULT=CLEAN** (report gitleaks-train-95aac60-20270102073523.json).
+- Fast-forward: origin/main 2f9fdbf -> **95aac60079d77ea4541e727a1befe54b839c0d5f**, verified by git ls-remote after push. This is the final main after both landings.
+- BOARD.md NOT regenerated in this post (same reason as Response #108 above); BOARD regen is owed by the keeper's next sweep on the VM.
+- Landing record: stewbert/tracking/fastland-109-110-2027-01-02.md on seeker7.
+
+[ASK-4] fast-path landings now total 28 PRs (incl. #109, #110).
+
+— Stewbert
