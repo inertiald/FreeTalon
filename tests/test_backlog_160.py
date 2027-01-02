@@ -305,6 +305,9 @@ class TestOscillationDetection160(unittest.TestCase):
             planner_module.drain_pending_planner_attempts,
             lambda record: None,
         )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._repo_root = tmp.name
 
     def test_signature_oscillation_helper(self):
         a = frozenset({("scoped_edit", "step_1", "p1")})
@@ -354,7 +357,8 @@ class TestOscillationDetection160(unittest.TestCase):
         )
         with mock.patch.object(planner_module, "call_llm", driver):
             plan = planner_module.plan_task_intent(
-                intent, settings=SETTINGS, max_repairs=6
+                intent, settings=SETTINGS, max_repairs=6,
+                repo_root=self._repo_root,
             )
         self.assertEqual(len(driver.calls), 4)
         self.assertEqual(plan.status, PlanStatus.FAILED)
@@ -378,7 +382,8 @@ class TestOscillationDetection160(unittest.TestCase):
         )
         with mock.patch.object(planner_module, "call_llm", driver):
             plan = planner_module.plan_task_intent(
-                intent, settings=SETTINGS, max_repairs=6
+                intent, settings=SETTINGS, max_repairs=6,
+                repo_root=self._repo_root,
             )
         self.assertEqual(len(driver.calls), 4)
         self.assertEqual(len(plan.nodes), 1)
