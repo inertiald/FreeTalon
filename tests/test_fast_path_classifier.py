@@ -425,6 +425,78 @@ class TestFastPathClassifier(unittest.TestCase):
             self.assertEqual([h.line for h in bad], [5, 6, 7])
             self.assertEqual(good, [])
 
+    def test_audit_detects_uncleaned_sys_path_in_functions_and_allows_module_or_guarded(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write(
+                root,
+                "tests/test_sys_path_leak.py",
+                "import sys\n"
+                "sys.path.insert(0, '/opt/repo')\n"
+                "def test_bad():\n"
+                "    sys.path.insert(0, '/opt/rogue')\n"
+                "    sys.path.append('/opt/extra')\n"
+                "    sys.path[0] = '/opt/override'\n"
+                "    del sys.path[0]\n",
+            )
+            _write(
+                root,
+                "tests/test_sys_path_clean.py",
+                "import sys\n"
+                "from unittest import mock\n"
+                "sys.path.insert(0, '/opt/repo')\n"
+                "def test_ok_patch_object():\n"
+                "    with mock.patch.object(sys, 'path', list(sys.path)):\n"
+                "        sys.path.insert(0, '/opt/scoped')\n"
+                "def test_ok_patch_str():\n"
+                "    with mock.patch('sys.path', list(sys.path)):\n"
+                "        sys.path.append('/opt/scoped2')\n"
+                "def test_ok_try_finally():\n"
+                "    orig = list(sys.path)\n"
+                "    try:\n"
+                "        sys.path.insert(0, '/opt/scoped3')\n"
+                "    finally:\n"
+                "        sys.path[:] = orig\n",
+            )
+            hazards = fpc.audit_test_coupling(root, min_severity="high")
+            bad = [h for h in hazards if h.path == "tests/test_sys_path_leak.py"]
+            good = [h for h in hazards if h.path == "tests/test_sys_path_clean.py"]
+            self.assertEqual([h.kind for h in bad], ["uncleaned_sys_path"] * 4)
+            self.assertEqual([h.line for h in bad], [4, 5, 6, 7])
+            self.assertEqual(good, [])
+
+    def test_audit_detects_unbounded_urlopen_and_allows_bounded_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write(
+                root,
+                "tests/test_urlopen_bad.py",
+                "import urllib.request\n"
+                "from urllib.request import urlopen\n"
+                "def test_bad(req):\n"
+                "    urllib.request.urlopen(req)\n"
+                "    urlopen('http://localhost/health')\n"
+                "    urllib.request.urlopen(req, timeout=None)\n"
+                "    urllib.request.urlopen(req, None, None)\n",
+            )
+            _write(
+                root,
+                "tests/test_urlopen_ok.py",
+                "import urllib.request\n"
+                "from urllib.request import urlopen\n"
+                "def test_ok(req, kw):\n"
+                "    urllib.request.urlopen(req, timeout=3.0)\n"
+                "    urlopen('http://localhost/health', timeout=5)\n"
+                "    urllib.request.urlopen(req, None, 2.5)\n"
+                "    urllib.request.urlopen(req, **kw)\n",
+            )
+            hazards = fpc.audit_test_coupling(root, min_severity="high")
+            bad = [h for h in hazards if h.path == "tests/test_urlopen_bad.py"]
+            good = [h for h in hazards if h.path == "tests/test_urlopen_ok.py"]
+            self.assertEqual([h.kind for h in bad], ["unbounded_urlopen"] * 4)
+            self.assertEqual([h.line for h in bad], [4, 5, 6, 7])
+            self.assertEqual(good, [])
+
 
 if __name__ == "__main__":
     unittest.main()
