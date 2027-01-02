@@ -111,7 +111,7 @@ class SanitizeDomainRequestTests(unittest.TestCase):
                     sanitize_domain_request(_make_valid_payload(disk_gib=value))
 
     def test_rejects_disallowed_base_image(self) -> None:
-        for value in ("/tmp/random.qcow2", "alpine", "../../etc/passwd"):
+        for value in ("/var/lib/freetalon/random.qcow2", "alpine", "../../etc/passwd"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     sanitize_domain_request(_make_valid_payload(base_image=value))
