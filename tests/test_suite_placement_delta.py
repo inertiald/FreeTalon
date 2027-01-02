@@ -356,16 +356,13 @@ class _DeltaCase(unittest.TestCase):
         )
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
 
     def tearDown(self):
         self._tmp.cleanup()
-
-    def _restore_env(self):
-        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _run(self, driver, parse, **kwargs):
         with mock.patch.object(planner_module, "call_llm", driver), (
@@ -386,8 +383,8 @@ class _DeltaCase(unittest.TestCase):
 
 
 class TestSuitePlacementDeltaIntegration(_DeltaCase):
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_sole_suite_delta_merged_with_completed_depends_on(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(*_candidate(self.root))
         # The model's delta: step_6 restated, command byte-identical,
         # still no depends_on -- the runs-16/17 delta shape.
@@ -418,8 +415,8 @@ class TestSuitePlacementDeltaIntegration(_DeltaCase):
             },
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_cd_prefixed_delta_completes_and_counter_stamped(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _candidate(self.root)
         step_6 = next(n for n in candidate if n["id"] == "step_6")
         step_6["inputs"] = {"command": MEASURED_COMMAND}
@@ -446,8 +443,8 @@ class TestSuitePlacementDeltaIntegration(_DeltaCase):
             {"fired": 1, "not_fired": 0},
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_non_suite_delta_merged_unchanged(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(*_candidate(self.root))
         delta = _envelope(_bash_dict("step_6", SUITE_COMMAND))
         driver = _PlanDriver([candidate, delta])
