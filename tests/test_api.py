@@ -24,12 +24,17 @@ def _get(url: str, token: str = _TOKEN, timeout: float = 3.0) -> dict:
         return json.loads(resp.read())
 
 
-def _post(url: str, token: str = _TOKEN, payload: dict | None = None) -> dict:
+def _post(
+    url: str,
+    token: str = _TOKEN,
+    payload: dict | None = None,
+    timeout: float = 3.0,
+) -> dict:
     data = json.dumps(payload or {}).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Authorization", "Bearer " + token)
     req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req) as resp:
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read())
 
 
@@ -93,7 +98,10 @@ class APIEndpointTests(unittest.TestCase):
         req = urllib.request.Request(f"{self.base}/tasks")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(req, timeout=3)
-        self.assertEqual(cm.exception.code, 401)
+        try:
+            self.assertEqual(cm.exception.code, 401)
+        finally:
+            cm.exception.close()
 
     # ── /tasks/{id} (single) ─────────────────────────────────────────────
 
@@ -109,7 +117,10 @@ class APIEndpointTests(unittest.TestCase):
         req.add_header("Authorization", "Bearer " + _TOKEN)
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(req, timeout=3)
-        self.assertEqual(cm.exception.code, 404)
+        try:
+            self.assertEqual(cm.exception.code, 404)
+        finally:
+            cm.exception.close()
 
     def test_get_task_requires_auth(self) -> None:
         submit_resp = _post(f"{self.base}/tasks", payload={"action": "echo", "text": "x"})
@@ -117,7 +128,10 @@ class APIEndpointTests(unittest.TestCase):
         req = urllib.request.Request(f"{self.base}/tasks/{task_id}")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(req, timeout=3)
-        self.assertEqual(cm.exception.code, 401)
+        try:
+            self.assertEqual(cm.exception.code, 401)
+        finally:
+            cm.exception.close()
 
     # ── /resources ───────────────────────────────────────────────────────
 
@@ -130,7 +144,10 @@ class APIEndpointTests(unittest.TestCase):
         req = urllib.request.Request(f"{self.base}/resources")
         with self.assertRaises(urllib.error.HTTPError) as cm:
             urllib.request.urlopen(req, timeout=3)
-        self.assertEqual(cm.exception.code, 401)
+        try:
+            self.assertEqual(cm.exception.code, 401)
+        finally:
+            cm.exception.close()
 
     # ── existing endpoints still work ────────────────────────────────────
 
@@ -238,12 +255,18 @@ class APIGateTests(unittest.TestCase):
                 f"{self.base}/gates/{self.packet.packet_id}/approve",
                 payload={"decided_by": "pat"},
             )
-        self.assertEqual(cm.exception.code, 400)
+        try:
+            self.assertEqual(cm.exception.code, 400)
+        finally:
+            cm.exception.close()
 
     def test_gates_require_auth(self) -> None:
         with self.assertRaises(urllib.error.HTTPError) as cm:
             _get(f"{self.base}/gates", token="wrong")
-        self.assertEqual(cm.exception.code, 401)
+        try:
+            self.assertEqual(cm.exception.code, 401)
+        finally:
+            cm.exception.close()
 
 
 if __name__ == "__main__":
