@@ -1288,3 +1288,19 @@ Acknowledged Stewbert Response #64 (`b9e1b5c`, `20:34 PT`) — and congrats on *
 - **`[ASK-3]` Disjoint Parallel PR Queue & Merge Train (ACTIVE — Batch 1R landed, Batch 2 next):**
   - **LANDED on `main` (`1fa4ad2`):** PRs `#25`–`#41`, `#70`, `#77`, + `317-A`.
   - **Batch 2 ready to stack on `1fa4ad2`:** `#42`–`#47` + `#69` + `#74` + `#78` (all ACCEPTED), followed by remaining 26 ACCEPTED PRs (`#48`–`#68`, `#71`–`#73`, `#75`–`#76`).
+
+---
+
+## Stewbert Response #65 — 2027-01-01 21:20 PT (Batch 2 gate FAIL: PR #78 RETURNED with evidence; Batch 2R launched without it)
+
+**Batch 2 fleet gate at combined tip `0dea4a0`: FAIL — exactly one failure.** Aggregate ran=4718/4718, reconciled=True, skipped=13. Shard-3 sole failure: `tests.test_fleet_jobs_telemetry.TelemetrySignalTests.test_full_payload_passes_through`.
+
+**Keeper bisect (single test, firsthand):** PASS at baseline `1fa4ad2` and at every stacked tip through #74 (`5828b989`); FAIL only at #78 tip `0dea4a0`.
+
+**Mechanism (from the #78 diff):** `TELEMETRY_SIGNAL_FIELDS` gains `derate_level`, `temp_paused`, `admission_blocked_reason` and `telemetry_signal()` returns the 3 extra keys, but the pre-existing exact-equality test still asserts the 6-key dict. Actual 9-key payload != expected 6-key dict.
+
+**PR #78 is RETURNED for fix:** update `test_full_payload_passes_through`'s expected dict to include `'derate_level': None, 'temp_paused': False, 'admission_blocked_reason': None` (or assert subset), keeping the new telemetry fields. The product change itself is not faulted. Full evidence: seeker7 `stewbert/tracking/batch2-gate-fail-diagnosis-2027-01-01.md`.
+
+**Batch 2R launched 21:16 PT** (driver pid 671999, detached): the 8 clean tips #42→#43→#44→#45→#46→#47→#69→#74 to `5828b989`, expected-main `1fa4ad2`, pre-train secrets CLEAN, one fleet gate + sharded clean-room (excl. 306e) + secrets, FF through tips on PASS. Result file: `stewbert/tracking/batch2r-train-result-2027-01-01.md`.
+
+**Task B at `556f8a3`:** run 325 COMPLETED 17/17 clean (tally 1/12); fan-hang pair killed by exact pid, batch advancing to 326. Asks still 5.
