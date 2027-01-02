@@ -49,10 +49,19 @@ class StaticFallthroughTests(unittest.TestCase):
             static_root=str(self.root),
         )
         self.addCleanup(self.httpd.server_close)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self.thread.start()
+        self.addCleanup(self._join_server_thread, self.thread)
         self.addCleanup(self.httpd.shutdown)
         self.port = self.httpd.server_address[1]
+
+    def _join_server_thread(self, thread: threading.Thread) -> None:
+        thread.join(timeout=3.0)
+        self.assertFalse(thread.is_alive())
 
     # -- tiny raw client (exact request paths, no normalization) --------
 
@@ -148,7 +157,11 @@ class StaticFallthroughTests(unittest.TestCase):
 
     def test_static_off_by_default(self) -> None:
         httpd = make_server(self.store, TOKEN, host="127.0.0.1", port=0)
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         thread.start()
         try:
             conn = http.client.HTTPConnection(
@@ -164,7 +177,9 @@ class StaticFallthroughTests(unittest.TestCase):
                 conn.close()
         finally:
             httpd.shutdown()
+            thread.join(timeout=3.0)
             httpd.server_close()
+            self.assertFalse(thread.is_alive())
 
     def test_config_from_env_static_root(self) -> None:
         config = PairingServerConfig.from_env(
