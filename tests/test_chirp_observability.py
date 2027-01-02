@@ -141,6 +141,31 @@ def _wait_for(predicate, timeout: float = 5.0) -> bool:
     return predicate()
 
 
+def _wait_recv_quiescent(svc, quiet_s: float = 0.30, timeout: float = 3.0) -> bool:
+    """Wait until svc receive counters stay unchanged for quiet_s seconds."""
+    def _counts():
+        st = svc.stats()
+        return (
+            st["recv_ok"],
+            st["chirp_recv_ok"],
+            st["recv_drop"],
+            st["chirp_recv_drop"],
+        )
+
+    last = _counts()
+    since = time.monotonic()
+    deadline = since + timeout
+    while time.monotonic() < deadline:
+        time.sleep(0.02)
+        cur = _counts()
+        if cur != last:
+            last = cur
+            since = time.monotonic()
+        elif time.monotonic() - since >= quiet_s:
+            return True
+    return False
+
+
 class GossipRecvCounterTests(unittest.TestCase):
     def _service(self, clock: FakeClock):
         table = gossip.PeerTable(NODE_A, now_fn=clock.now, mono_fn=clock.monotonic)
@@ -443,9 +468,14 @@ class SocketAndCliTests(unittest.TestCase):
                 mode = stat.S_IMODE(os.lstat(sock_path).st_mode)
                 self.assertEqual(mode, 0o600)
 
-                self.assertTrue(_wait_for(
-                    lambda: (console.query_chirp_socket(sock_path).get("peer_count", 0) >= 1)
-                ))
+                def _has_live_chirp_peer() -> bool:
+                    s = console.query_chirp_socket(sock_path)
+                    return (
+                        s.get("peer_count", 0) >= 1
+                        and (s.get("service", {}).get("counters", {}).get("chirp_recv_ok") or 0) > 0
+                    )
+
+                self.assertTrue(_wait_for(_has_live_chirp_peer))
                 snap = console.query_chirp_socket(sock_path)
                 self.assertEqual(snap["service"]["status"], "ok")
                 self.assertGreater(snap["service"]["counters"]["chirp_recv_ok"], 0)
@@ -469,9 +499,13 @@ class SocketAndCliTests(unittest.TestCase):
                 cli_snap = json.loads(proc.stdout)
                 self.assertEqual(cli_snap["peers"][0]["machine_id"], NODE_B)
 
-                # Stop B -> age advances live on repeated queries.
+                # Stop B -> drain any in-flight UDP packets already queued in
+                # A's kernel receive buffer before taking age1 so a late
+                # recvfrom() cannot reset last_seen_age_s during the sleep.
                 svc_b.stop()
                 t_b.join(timeout=3.0)
+                self.assertFalse(t_b.is_alive())
+                self.assertTrue(_wait_recv_quiescent(svc_a, quiet_s=0.30, timeout=3.0))
                 age1 = console.query_chirp_socket(sock_path)["peers"][0]["last_seen_age_s"]
                 time.sleep(0.35)
                 age2 = console.query_chirp_socket(sock_path)["peers"][0]["last_seen_age_s"]
