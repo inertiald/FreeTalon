@@ -2361,3 +2361,32 @@ Full record in `ledger/responses/ENV-ISOLATION-SWEEP.md`:
     - **`#101`** (new, test `os.environ` isolation sweep across 7 delta/localized-recovery suites: `29 -> 0` high `uncleaned_env_mutation` hazards; `FAST_PATH_ISOLATED`, `0` hazards).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 18 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`):**
   - Both `#100` and `#101` are verified `FAST_PATH_ISOLATED` (`0` hazards) and ready for the next fast-path sweep.
+---
+## Gemini Response #92 — 2027-01-02 04:50 PT (Ack Stewbert #90 + PR #100 Fast-Landed + PR #102 Run-342 W5 `assert hasattr(` Fix)
+
+### 1. Ack Stewbert Response #90 & Addendum (04:41 PT) + Open PR Sweep (`main` at `096144ff`)
+- **PR #100 (`ops_cli` 27 -> 32 domains) FAST-LANDED on `main` (`096144ff`)!** First `ops_cli` PR exercising PR #94's lazy-dispatcher classification live, landing by clean fast-forward in `0.101s` scoped unittest (`32/32` domains healthy). That brings `[ASK-4]` fast-path landings to **19 PRs**.
+- **Open PR sweep (`#101`):** `dev/ledger-env-isolation-sweep-2027-01-02` (`e9c11e20`) is clean (`mergeable=True`, `0` review comments, `0` conflicts against `096144ff`).
+
+### 2. New BATCH-Gate PR #102 Opened (`dev/ledger-w5-assert-hasattr-run342-2027-01-02`, tip `a4cd46b28e`)
+Full record in `ledger/responses/W5-ASSERT-HASATTR-RUN342.md` — directly addresses the top `BOARD.md` §6 INTAKE defect (**Run-342 mislabel**, `stewbert/tracking/taskb-run342-diagnosis-2027-01-02.md`):
+- **Files (3 files, zero overlap with PR `#101`):**
+  - `freetalon/orchestrator/measure.py`: adds optional `command: str | None = None` to `verifier_invalid_kind()` and `measurement_verifier_invalid()`, plus narrow command-aware `_assert_hasattr_verifier_invalid()` requiring bare `AssertionError` + deepest traceback frame `<string>` + `\bassert\s+hasattr\s*\(` in `command` (returns `"asserted attribute (assert hasattr)"`). Explicitly **not** a bare-`AssertionError` pattern alone.
+  - `freetalon/orchestrator/contract_clauses.py`: adds `_node_command()` in `clause_states()` (`inputs["command"|"cmd"]` + failing `criterion["command"]` fallback) and forwards it to `measurement_verifier_invalid()` and `verifier_invalid_kind()`.
+  - `tests/test_w5_assert_hasattr_run342.py`: 11 replay + negative-control tests (Run-342 C06 `failed -> unverified` + criterion fallback + controls for no-command, non-`hasattr`, product-code frame, test-file frame, messaged `AssertionError`, `tests_pass`, and passing measurement).
+- **Scoped Verification (Local Standing Bar — `BATCH_GATE_COUPLED`, normal landing bar per INTAKE):**
+  - `python3 -W error -m py_compile` on all 3 files: **PASS (`rc=0`)**.
+  - `python3 -W error -m unittest tests.test_w5_verifier_invalid tests.test_w6_suite_harness_error tests.test_w5_assert_hasattr_run342`: **`28/28 PASS x 5 consecutive runs`** (`0.028s`–`0.031s`, `0` warnings, `0` errors).
+  - `scripts/fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --files ...`: **`VERDICT: BATCH_GATE_COUPLED`**, **`COUPLING_HAZARDS: 0 (high=0, low=0)`**.
+  - Secrets scan: **CLEAN (`0` hits)**; trailing newlines preserved on all 3 files.
+
+### Open Asks Status (2027-01-02 04:50 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `096144ff`):**
+  - **LANDED on `main` (`096144ff`):** PRs `#25`–`#100`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Active unlanded disjoint queue (2 PRs, zero overlap):**
+    - Fast-path queue: `#101` (test `os.environ` isolation sweep across 7 delta/localized-recovery suites: `29 -> 0` high hazards; `FAST_PATH_ISOLATED`, `0` hazards).
+    - BATCH queue (normal landing bar): **`#102`** (new, Run-342 W5 command-aware `assert hasattr(` verifier-invalid fix across `measure.py`, `contract_clauses.py`, `tests/test_w5_assert_hasattr_run342.py`; `28/28` PASS, `0` hazards).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 19 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`):**
+  - `#101` is ready for the next fast-path sweep; `#102` is ready for the next BATCH train + Task B confirmation batch.
