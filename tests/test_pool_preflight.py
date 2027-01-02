@@ -23,7 +23,7 @@ from freetalon.recovery.pool_preflight import (
 )
 
 
-def _start_ephemeral_tcp_listener() -> tuple[socket.socket, int, threading.Event]:
+def _start_ephemeral_tcp_listener() -> tuple[socket.socket, int, threading.Event, threading.Thread]:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("localhost", 0))
     sock.listen(8)
@@ -41,8 +41,9 @@ def _start_ephemeral_tcp_listener() -> tuple[socket.socket, int, threading.Event
             except OSError:
                 break
 
-    threading.Thread(target=_loop, daemon=True).start()
-    return sock, port, stop_evt
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    return sock, port, stop_evt, thread
 
 
 def _start_mock_pool_http(
@@ -52,7 +53,7 @@ def _start_mock_pool_http(
     generation_status: int = 200,
     generation_text: str = "PONG",
     drop_on_inference: bool = False,
-) -> tuple[http.server.ThreadingHTTPServer, str, dict[str, int]]:
+) -> tuple[http.server.ThreadingHTTPServer, str, dict[str, int], threading.Thread]:
     state = {"health_calls": 0, "gen_calls": 0}
 
     class _Handler(http.server.BaseHTTPRequestHandler):
@@ -101,8 +102,13 @@ def _start_mock_pool_http(
 
     srv = http.server.ThreadingHTTPServer(("localhost", 0), _Handler)
     port = srv.server_address[1]
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    return srv, f"http://localhost:{port}", state
+    thread = threading.Thread(
+        target=srv.serve_forever,
+        kwargs={"poll_interval": 0.01},
+        daemon=True,
+    )
+    thread.start()
+    return srv, f"http://localhost:{port}", state, thread
 
 
 class PoolPreflightTest(unittest.TestCase):
@@ -127,7 +133,7 @@ class PoolPreflightTest(unittest.TestCase):
             PoolLegTarget(name="9c00", host="10.99.0.10", port=50052, unit_name="evil;sh")
 
     def test_preflight_restarts_legs_and_verifies_live_tcp_accept(self) -> None:
-        sock, port, stop_evt = _start_ephemeral_tcp_listener()
+        sock, port, stop_evt, thread = _start_ephemeral_tcp_listener()
         restarted: list[str] = []
         try:
             leg = PoolLegTarget(name="9c00", host="localhost", port=port)
@@ -146,6 +152,8 @@ class PoolPreflightTest(unittest.TestCase):
         finally:
             stop_evt.set()
             sock.close()
+            thread.join(timeout=3.0)
+            self.assertFalse(thread.is_alive())
 
     def test_preflight_fails_closed_when_restart_or_tcp_fails(self) -> None:
         leg_a = PoolLegTarget(name="9c00", host="10.99.0.10", port=50052)
@@ -178,7 +186,7 @@ class PoolPreflightTest(unittest.TestCase):
         self.assertIn("connection timed out", report.legs[1].error)
 
     def test_canary_passes_on_live_http_server_with_stable_pid(self) -> None:
-        srv, base_url, state = _start_mock_pool_http(generation_text="PONG")
+        srv, base_url, state, thread = _start_mock_pool_http(generation_text="PONG")
         try:
             res = run_inference_canary(
                 base_url,
@@ -195,11 +203,13 @@ class PoolPreflightTest(unittest.TestCase):
             self.assertEqual(state["gen_calls"], 1)
         finally:
             srv.shutdown()
+            thread.join(timeout=3.0)
             srv.server_close()
+            self.assertFalse(thread.is_alive())
 
     def test_canary_catches_idle_healthy_crash_and_pid_change(self) -> None:
         # Case A: idle /health is 200 OK, but first inference drops socket (ABRT)
-        srv_drop, url_drop, _ = _start_mock_pool_http(
+        srv_drop, url_drop, _, thread_drop = _start_mock_pool_http(
             health_ok=True, post_health_ok=False, drop_on_inference=True
         )
         try:
@@ -210,10 +220,12 @@ class PoolPreflightTest(unittest.TestCase):
             self.assertFalse(res_drop.post_health_ok)
         finally:
             srv_drop.shutdown()
+            thread_drop.join(timeout=3.0)
             srv_drop.server_close()
+            self.assertFalse(thread_drop.is_alive())
 
         # Case B: inference succeeds but MainPID changed (silent restart)
-        srv_ok, url_ok, _ = _start_mock_pool_http(generation_text="PONG")
+        srv_ok, url_ok, _, thread_ok = _start_mock_pool_http(generation_text="PONG")
         pids = iter([1001, 2002])
         try:
             res_pid = run_inference_canary(url_ok, get_pid_fn=lambda: next(pids))
@@ -223,10 +235,12 @@ class PoolPreflightTest(unittest.TestCase):
             self.assertIn("MainPID changed 1001->2002", res_pid.error)
         finally:
             srv_ok.shutdown()
+            thread_ok.join(timeout=3.0)
             srv_ok.server_close()
+            self.assertFalse(thread_ok.is_alive())
 
     def test_recover_serving_pool_enforces_strict_sequence(self) -> None:
-        srv, base_url, _ = _start_mock_pool_http(generation_text="PONG")
+        srv, base_url, _, thread = _start_mock_pool_http(generation_text="PONG")
         order: list[str] = []
         leg = PoolLegTarget(name="9c00", host="10.99.0.10", port=50052)
         try:
@@ -253,7 +267,9 @@ class PoolPreflightTest(unittest.TestCase):
             self.assertIn("Serving Pool Recovery: PASS", report.to_markdown())
         finally:
             srv.shutdown()
+            thread.join(timeout=3.0)
             srv.server_close()
+            self.assertFalse(thread.is_alive())
 
     def test_render_dropin_and_cli_demo_roundtrip(self) -> None:
         legs = [

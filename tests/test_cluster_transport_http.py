@@ -31,7 +31,11 @@ class HttpTransportCluster:
         for name in MEMBERS:
             store = ReplicaStore()
             server = serve_replica(store, "127.0.0.1", 0)
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(
+                target=server.serve_forever,
+                kwargs={"poll_interval": 0.01},
+                daemon=True,
+            )
             thread.start()
             self.servers[name] = server
             self.threads[name] = thread
@@ -41,11 +45,16 @@ class HttpTransportCluster:
 
     def kill(self, name: str) -> None:
         self.servers[name].shutdown()
+        self.threads[name].join(timeout=3.0)
         self.servers[name].server_close()
 
     def revive(self, name: str) -> None:
         server = serve_replica(self.stores[name], "127.0.0.1", 0)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         thread.start()
         self.servers[name] = server
         self.threads[name] = thread
@@ -59,6 +68,7 @@ class HttpTransportCluster:
         for name, server in self.servers.items():
             try:
                 server.shutdown()
+                self.threads[name].join(timeout=3.0)
                 server.server_close()
             except Exception:
                 pass

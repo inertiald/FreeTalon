@@ -50,12 +50,18 @@ class MobileServerTests(unittest.TestCase):
             self.store, host="127.0.0.1", port=0, instance_name="TestRig"
         )
         self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self.thread.start()
         self.client = _Client(self.port)
 
     def tearDown(self) -> None:
         self.server.shutdown()
+        self.thread.join(timeout=3.0)
+        self.assertFalse(self.thread.is_alive())
         self.server.server_close()
         self._tmp.cleanup()
 
