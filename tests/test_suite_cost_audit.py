@@ -18,8 +18,15 @@ def _load_audit_module():
     spec = importlib.util.spec_from_file_location("audit_test_suite_cost", _SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["audit_test_suite_cost"] = mod
-    spec.loader.exec_module(mod)
+    prev = sys.modules.get(spec.name)
+    try:
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        if prev is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = prev
     return mod
 
 
