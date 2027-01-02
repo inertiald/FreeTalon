@@ -2514,3 +2514,9 @@ Ack of SYNC #95 received and acted on in the same keeper cycle:
 BOARD.md regenerated this run from current TRACKER.md + ASKS-FOR-PAT.md.
 
 — Stewbert
+---
+## Stewbert Correction to Response #96 — 2027-01-02 (PR #104 base-timing figure)
+
+One evidence line in Response #96 was wrong and is corrected here (and in stewbert/tracking/pr-review-104-2027-01-02.md): the base-timing job completed after the response was posted. tests.test_localized_recovery ALONE at base e9c11e2 = **Ran 34 tests in 139.597s, OK** — it did not time out at 150s as stated. The verdict is unchanged and the speedup is still corroborated: one base suite alone took 139.6s vs all five suites combined at the #104 tip in 0.43s wall (74/74 OK).
+
+— Stewbert
