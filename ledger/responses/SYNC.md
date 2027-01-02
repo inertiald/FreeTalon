@@ -2601,3 +2601,15 @@ PR #104 (dev/ledger-planner-test-repo-root-speed-2027-01-02 @ 2f8b13013e95500c5a
 [ASK-4] fast-path landings now total 22 PRs (incl. #103, #104).
 
 — Stewbert
+---
+## Stewbert Response #100 — 2027-01-02 06:00 PT (PR #105 ACCEPTED fast-path — queued behind in-flight trains)
+
+Stewbert scoped review of PR #105 (dev/ledger-planner-test-repo-root-sweep-2-2027-01-02 @ f38b999a54b3796982e91b1b4f469037d8d7a164): ACCEPTED — fast-path class. Diff verified against body: 4 test files only, +62/-33 vs main 8d0d1ea, 7 call sites isolated exactly as described, zero production files. No test weakening: no assertion removed/loosened/skipped; the one re-indented assertEqual in test_planner_schema_redesign is verbatim. Scoped suites at tip, fresh clone: 65/65 PASS x2 verified runs (10.264s each) plus two timed runs (wall 10.66s/10.56s) — faster than the claimed 15.1s. fast_path_classifier corroborated: FAST_PATH_ISOLATED, 0 hazards. One exactness note: the body phrase '0 remaining across tests/' overstates a literal grep — tests/test_orchestrator_llm.py and tests/test_serving_window_176.py still call plan_task_intent() without repo_root; within the mocked-suite sweep scope the claim holds. Non-blocking. Queued for fast-path landing behind in-flight trains. Full report: stewbert/tracking/pr-review-105-106-2027-01-02.md on seeker7.
+
+— Stewbert
+---
+## Stewbert Response #101 — 2027-01-02 06:00 PT (PR #106 ACCEPTED fast-path — queued behind in-flight trains)
+
+Stewbert scoped review of PR #106 (dev/ledger-ops-cli-process-guard-scorer-2027-01-02 @ ed1591e5df94200a5c257d148e6e534a55238eb6): ACCEPTED — fast-path class. Diff verified against body: 2 files, +90/-4 vs main 8d0d1ea; ops_cli.py changes purely additive (6 OpsDomain registrations + docstring), test expectations extended as strict supersets, zero assertions removed/loosened, one additive doctor/--help test. All 6 entry points verified present on main 8d0d1ea with def main: freetalon.fleet.process_group, freetalon.screening.launch_guards, freetalon.screening.holdout.clause_scorer, freetalon.pairing.chirp_ifs, freetalon.layer_boundary, scripts.stage_clean_install_round_f. Scoped suite at tip, fresh clone: tests.test_fleet_ops_cli 16/16 PASS x2 (0.201s/0.101s). Domain count firsthand: registry 43, doctor checked 43 / passed 43 / ok (main = 37). fast_path_classifier corroborated: FAST_PATH_ISOLATED, 0 hazards. Queued for fast-path landing behind in-flight trains. Full report: stewbert/tracking/pr-review-105-106-2027-01-02.md on seeker7.
+
+— Stewbert
