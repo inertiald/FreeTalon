@@ -48,7 +48,7 @@ class TestCleanroomProvenance(unittest.TestCase):
                 node_id="9c00",
                 driver_path=driver,
                 work_dir="/var/tmp/cleanroom-work",
-                tmpdir="/tmp/cleanroom-tmp",
+                tmpdir="/var/lib/freetalon/cleanroom-tmp",
                 sys_path_0="/opt/cleanroom-venv/bin",
                 recorded_at_utc="2027-01-01T19:00:00Z",
             )
@@ -98,9 +98,9 @@ class TestCleanroomProvenance(unittest.TestCase):
 
     def test_geometry_detects_v3_tmpdir_and_syspath_hazards(self) -> None:
         geom = cp.evaluate_geometry(
-            work_dir="/tmp/cr-work",
-            tmpdir="/tmp/cr-work/tmp",
-            sys_path_0="/tmp/cr-work",
+            work_dir="/var/lib/freetalon/cr-work",
+            tmpdir="/var/lib/freetalon/cr-work/tmp",
+            sys_path_0="/var/lib/freetalon/cr-work",
         )
         self.assertFalse(geom["geometry_ok"])
         self.assertFalse(geom["tmpdir_outside_workdir"])
@@ -126,17 +126,17 @@ class TestCleanroomProvenance(unittest.TestCase):
                 runner_v3,
                 commit_sha="c369901",
                 node_id="9c00",
-                work_dir="/tmp/cr-work",
-                tmpdir="/tmp/cr-work/tmp",
-                sys_path_0="/tmp/cr-work",
+                work_dir="/var/lib/freetalon/cr-work",
+                tmpdir="/var/lib/freetalon/cr-work/tmp",
+                sys_path_0="/var/lib/freetalon/cr-work",
             )
             cp.stamp_run_dir(
                 run_b,
                 runner_v4,
                 commit_sha="c369901",
                 node_id="9c00",
-                work_dir="/tmp/cr-work",
-                tmpdir="/tmp/cr-isolated",
+                work_dir="/var/lib/freetalon/cr-work",
+                tmpdir="/var/lib/freetalon/cr-isolated",
                 sys_path_0="/opt/venv/bin",
             )
 
@@ -168,7 +168,7 @@ class TestCleanroomProvenance(unittest.TestCase):
                 commit_sha="565a61b",
                 node_id="9c2c",
                 work_dir="/var/tmp/work",
-                tmpdir="/tmp/isolated",
+                tmpdir="/var/lib/freetalon/isolated",
                 sys_path_0="/opt/venv/bin",
             )
             self.assertEqual(
