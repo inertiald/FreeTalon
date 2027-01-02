@@ -10,7 +10,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 STATUS_PATH = REPO_ROOT / "STATUS.md"
 PLAN_PATH = REPO_ROOT / "PLAN.md"
 
-MAIN_PIN = "2091df0987fe533a5f885a51a1551421279a8b01"
+MAIN_PIN = "92ed21fb864382bab1c88180d50ce988fe198f81"
 
 LANDED_PATHS = (
     "freetalon/api.py",
@@ -21,8 +21,15 @@ LANDED_PATHS = (
     "freetalon/recovery",
     "freetalon/screening/lane_thermal_guard.py",
     "freetalon/screening/launch_guards.py",
+    "freetalon/fleet/ops_cli.py",
     "scripts/survival_proof_gate.py",
     "scripts/clean_install_gate.py",
+    "scripts/fast_path_classifier.py",
+    "scripts/audit_test_suite_cost.py",
+    "scripts/gate_disk_headroom.py",
+    "scripts/run_ci_test_shard.py",
+    "scripts/screening_thermal.sh",
+    "docs/test-suite-cost-audit.md",
 )
 
 SECRET_PATTERNS = (
@@ -34,7 +41,7 @@ SECRET_PATTERNS = (
 
 
 class TestDocsReconciliation(unittest.TestCase):
-    def test_status_and_plan_exist_and_pin_2091df09(self) -> None:
+    def test_status_and_plan_exist_and_pin_92ed21fb(self) -> None:
         status_text = STATUS_PATH.read_text(encoding="utf-8")
         plan_text = PLAN_PATH.read_text(encoding="utf-8")
 
@@ -42,10 +49,17 @@ class TestDocsReconciliation(unittest.TestCase):
         self.assertIn(MAIN_PIN, plan_text)
         self.assertNotIn("Mainline (`origin/main`):** `a0cbfef", status_text)
         self.assertNotIn("Mainline (`origin/main`):** `980f18a", status_text)
+        self.assertNotIn("Mainline (`origin/main`):** `2091df09", status_text)
         self.assertNotIn("verified `origin/main` at\n`a0cbfef", plan_text)
         self.assertNotIn("verified `origin/main` at\n`980f18a", plan_text)
+        self.assertNotIn("verified `origin/main` at\n`2091df09", plan_text)
         self.assertNotIn("queued in PR #52", plan_text)
         self.assertNotIn("Batch merge-train drain (PRs `#37`–`#75`)", status_text)
+        self.assertNotIn("remaining 15-PR tail drain", status_text)
+        self.assertNotIn("queued in fast-path PR #73", status_text)
+        self.assertNotIn("queued test-suite cost auditor (PR #71)", status_text)
+        self.assertNotIn("PAT MIGRATION OPEN", status_text)
+        self.assertNotIn("PAT MIGRATION OPEN", plan_text)
 
     def test_landed_paths_cited_in_docs_exist_on_disk(self) -> None:
         status_text = STATUS_PATH.read_text(encoding="utf-8")
