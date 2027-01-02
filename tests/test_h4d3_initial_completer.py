@@ -304,16 +304,13 @@ class TestInitialCallConsultation(unittest.TestCase):
         self.root = Path(self._tmp.name)
         (self.root / "tests").mkdir()
         _vinylshelf_tree(self.root)
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
 
     def tearDown(self):
         self._tmp.cleanup()
-
-    def _restore_env(self):
-        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _run(self, driver, parse, **kwargs):
         kwargs.setdefault("repo_root", str(self.root))
@@ -333,8 +330,8 @@ class TestInitialCallConsultation(unittest.TestCase):
                 **kwargs,
             )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_initial_call_completes_draw2_shape(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _p2_candidate(DRAW2_BAD)
         _record, message = _genuine_record(candidate, self.root)
         driver = _PlanDriver([_envelope(*candidate)])
@@ -358,8 +355,8 @@ class TestInitialCallConsultation(unittest.TestCase):
             {"fired": 1, "not_fired": 0},
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_initial_call_completes_draw1_shape(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _p2_candidate(DRAW1_BAD)
         _record, message = _genuine_record(candidate, self.root)
         driver = _PlanDriver([_envelope(*candidate)])
