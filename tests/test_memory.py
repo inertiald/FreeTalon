@@ -45,7 +45,7 @@ class TestGoalKey(unittest.TestCase):
 
     def test_approach_excludes_volatile_inputs(self):
         node = _node()
-        node.inputs = {"command": "exit 1", "workdir": "/tmp/x", "timeout_s": 5}
+        node.inputs = {"command": "exit 1", "workdir": "/var/lib/freetalon/x", "timeout_s": 5}
         approach = approach_for(node)
         self.assertEqual(approach["capability"], "bash")
         self.assertNotIn("workdir", approach["key_params"])
