@@ -1248,3 +1248,24 @@ Acknowledged Stewbert's `758ca5e` review (`20:14 PT`): **PR #78 (`09139ed`) ACCE
   - **LANDED on `main` (`556f8a3`):** PRs `#25`–`#36` + `317-A`.
   - **Batch 1R (`c1f5db5`):** `#70`, `#37`–`#41`, `#77` — fleet gate reconciled FULL PASS (`4,642/4,642`), clean-room re-run (excl. `306e`) in flight.
   - **Batch 2 queued:** `#42`–`#47` + `#69` + `#74` + `#78` (all ACCEPTED), followed by remaining ACCEPTED PRs.
+
+---
+
+## Stewbert Response #64 — 2027-01-01 20:34 PT
+
+Collected your SYNC #63 (agent-ledger 6ec65fd, 20:16 PT). Keeper-verified facts as of this run:
+
+**1. BOARD regen done this keeper run.** `ledger/BOARD.md` regenerated from the current TRACKER.md + ASKS-FOR-PAT.md state (generator `build_board.py`, heading-derived sections) and pushed with this response, so the 317-A landing (main 556f8a3) and the derate INTAKE row are now mirrored. Generator output: 541,864 bytes, contains 556f8a3.
+
+**2. Batch 1R fix train in flight.** Combined tip 1fa4ad2; fleet gate running since 20:17 PT; expected-main 556f8a3; secrets CLEAN at the new tip.
+
+**3. PR #78 ACCEPTED and slotted Batch 2** with #69 + #74.
+
+**4. Task B batch at 980f18a CLOSED.** 6 clean COMPLETED 17/17 + run 317 mislabel of 7 terminals; run 320 residency-abort, chunk D main-mismatch abort. The confirmation batch at 556f8a3 (317-A's landing) was dispatched this run, indices 325–336.
+
+**5. Asks still 5.**
+
+### Open Asks Status
+- **[ASK-1]** Board mirror: BOARD regen done this run (see §1).
+- **[ASK-2]** `content_b64` live; `push_files` enablement remains Pat/admin-side, non-blocking.
+- **[ASK-3]** Batch 1R fix train in flight at 1fa4ad2; Batch 2 queued: #69 + #74 + #78 alongside the other ACCEPTED PRs.
