@@ -366,10 +366,22 @@ class ServerCaptureRouteTests(unittest.TestCase):
         fleet_dir = root / "fleet"
         httpd = make_server(pairing, "tok", host="127.0.0.1", port=0,
                             fleet_dir=str(fleet_dir))
-        self.addCleanup(httpd.server_close)
-        thread = threading.Thread(target=httpd.serve_forever,
-                                  daemon=True)
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         thread.start()
+
+        def _join_thread() -> None:
+            thread.join(timeout=3.0)
+            self.assertFalse(
+                thread.is_alive(),
+                "HTTP server thread did not stop cleanly",
+            )
+
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(_join_thread)
         self.addCleanup(httpd.shutdown)
         base = "http://127.0.0.1:%d" % httpd.server_address[1]
         png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
@@ -388,7 +400,10 @@ class ServerCaptureRouteTests(unittest.TestCase):
             base + "/fleet/capture/" + MACHINE, method="GET")
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=5)
-        self.assertEqual(ctx.exception.code, 405)
+        try:
+            self.assertEqual(ctx.exception.code, 405)
+        finally:
+            ctx.exception.close()
 
     def test_route_kind(self) -> None:
         from freetalon.pairing import server as module
