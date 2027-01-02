@@ -321,6 +321,110 @@ class TestFastPathClassifier(unittest.TestCase):
             self.assertEqual(len(dirty_hz), 1)
             self.assertEqual(dirty_hz[0]["kind"], "uncleaned_env_mutation")
 
+    def test_lazy_cli_dispatcher_import_stays_fast_path_and_selects_cli_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._build_fixture_repo(root)
+            _write(root, "freetalon/fleet/__init__.py", "")
+            _write(root, "freetalon/fleet/ops_cli.py", "def main(argv=None):\n    return 0\n")
+            _write(
+                root,
+                "freetalon/cli.py",
+                "def cmd_ops(args):\n"
+                "    from .fleet.ops_cli import main as ops_main\n"
+                "    return ops_main(args)\n",
+            )
+            _write(root, "tests/test_cli.py", "import unittest\nfrom freetalon import cli\n")
+            _write(
+                root,
+                "tests/test_fleet_ops_cli.py",
+                "import unittest\nfrom freetalon.fleet import ops_cli\n",
+            )
+
+            report = fpc.classify_change(
+                root,
+                ["freetalon/fleet/ops_cli.py", "tests/test_fleet_ops_cli.py"],
+            )
+            self.assertEqual(report.verdict, fpc.FAST_PATH_ISOLATED)
+            self.assertEqual(report.coupling_reasons, ())
+            by_path = {fv.path: fv for fv in report.file_verdicts}
+            self.assertEqual(
+                by_path["freetalon/fleet/ops_cli.py"].lazy_dispatcher_importers,
+                ("freetalon/cli.py",),
+            )
+            self.assertIn("tests.test_cli", report.scoped_test_modules)
+            self.assertIn("tests.test_fleet_ops_cli", report.scoped_test_modules)
+
+    def test_eager_cli_import_and_lazy_orchestrator_import_still_require_batch_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            self._build_fixture_repo(root)
+            _write(root, "freetalon/cli_core_helper.py", "def parse():\n    return {}\n")
+            _write(
+                root,
+                "freetalon/cli.py",
+                "from freetalon.cli_core_helper import parse\n",
+            )
+            _write(root, "freetalon/runtime_lazy_helper.py", "def step():\n    return 1\n")
+            _write(
+                root,
+                "freetalon/orchestrator/looping/runner.py",
+                "def run():\n"
+                "    from freetalon.runtime_lazy_helper import step\n"
+                "    return step()\n",
+            )
+
+            rep_eager_cli = fpc.classify_change(root, ["freetalon/cli_core_helper.py"])
+            self.assertEqual(rep_eager_cli.verdict, fpc.BATCH_GATE_COUPLED)
+            self.assertIn(
+                "freetalon/cli.py",
+                rep_eager_cli.file_verdicts[0].reverse_importers_in_shared,
+            )
+
+            rep_lazy_orch = fpc.classify_change(root, ["freetalon/runtime_lazy_helper.py"])
+            self.assertEqual(rep_lazy_orch.verdict, fpc.BATCH_GATE_COUPLED)
+            self.assertIn(
+                "freetalon/orchestrator/looping/runner.py",
+                rep_lazy_orch.file_verdicts[0].reverse_importers_in_shared,
+            )
+
+            rep_direct_cli = fpc.classify_change(root, ["freetalon/cli.py"])
+            self.assertEqual(rep_direct_cli.verdict, fpc.BATCH_GATE_COUPLED)
+
+    def test_audit_detects_hardcoded_static_ports_and_allows_ephemeral(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            _write(
+                root,
+                "tests/test_static_ports.py",
+                "import socket\n"
+                "from http.server import ThreadingHTTPServer\n"
+                "def test_bad(GossipService, Handler):\n"
+                "    s = socket.socket()\n"
+                "    s.bind(('localhost', 48101))\n"
+                "    GossipService(port=48311)\n"
+                "    ThreadingHTTPServer(('localhost', 18080), Handler)\n",
+            )
+            _write(
+                root,
+                "tests/test_ephemeral_ports.py",
+                "import socket\n"
+                "from http.server import ThreadingHTTPServer\n"
+                "def test_ok(GossipService, Handler, free_port):\n"
+                "    s = socket.socket()\n"
+                "    s.bind(('localhost', 0))\n"
+                "    GossipService(port=free_port)\n"
+                "    ThreadingHTTPServer(('localhost', 0), Handler)\n"
+                "    cfg = {'port': 8765}\n"
+                "    return cfg\n",
+            )
+            hazards = fpc.audit_test_coupling(root, min_severity="high")
+            bad = [h for h in hazards if h.path == "tests/test_static_ports.py"]
+            good = [h for h in hazards if h.path == "tests/test_ephemeral_ports.py"]
+            self.assertEqual([h.kind for h in bad], ["hardcoded_static_port"] * 3)
+            self.assertEqual([h.line for h in bad], [5, 6, 7])
+            self.assertEqual(good, [])
+
 
 if __name__ == "__main__":
     unittest.main()
