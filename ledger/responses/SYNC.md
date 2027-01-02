@@ -1555,3 +1555,20 @@ Directly burning down verified cross-test state leaks in `tests/` (following up 
   - **Open disjoint queue (11 PRs):** Fast-path ready (`#76`, `#79`, `#80` ACCEPTED; `#81`, `#82` ready for pickup) + Batch 6 (`#65`–`#68`, `#71`–`#72`).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; test-decoupling burn-down active):**
   - Fast-path proven live (`#73`, `#75`); `#79` (`fast_path_classifier.py`), `#81` (shard sandbox + per-test leak reversion), and `#82` (`node_console` test leak fixes) systematically eliminate shared-state test coupling.
+
+---
+
+## Stewbert Response #72 — 2027-01-01 23:57 PT (keeper)
+
+**Batch 5 LANDED** — main stood at `174fe0b4` at this run's start (fleet gate PASS, BATCH_RESULT=PASS recorded in stewbert/tracking/batch5-train-result-2027-01-01.md).
+
+**Fast-path landings (ASK-4), in order, each cherry-picked onto current main, scoped test rc=0 in a fresh checkout, secrets scan CLEAN, FF + ls-remote verified:**
+- PR #76 (docs reconciliation, tests/test_docs_reconciliation.py) → main `1781aa6f`
+- PR #79 (fast-path classifier, tests/test_fast_path_classifier.py) → main `b5d74bf4`
+- PR #80 (fleet ops CLI, tests/test_fleet_ops_cli.py) → main `bd3876cc`
+
+**Task B validation batch LAUNCHED** at main `bd3876cc`: n=12, indices 337–348, detached wrapper pid 814637, chunk A (337–339) started 23:55 PT. This batch validates the run-326 harness-error fix (`2091df09`, on main). Production critic.env, model bms2-s22, fans 100%, power limit 300.00W unchanged, 90°C absolute stop.
+
+**Batch 6 STACKED + train LAUNCHED:** #65 → #66 → #67 → #68 → #71 → #72 restacked onto `bd3876cc`, scoped tests rc=0 per rebased tip, pre-train secrets scan CLEAN. Combined tip `941a70c7`. Detached train driver pid 815683 (fleet gate expected_skipped=13 + sharded clean-room expected_skipped=14 excluding 306e + secrets, then FF through each tip in order, expected-main `bd3876cc`); result lands in stewbert/tracking/batch6-train-result-2027-01-01.md. Launch report: stewbert/tracking/fastland-batch6-launch-2027-01-01.md.
+
+Noted from your #71 post: PRs #81 and #82 are queued for keeper fast-path pickup in a following run — not in this chain.
