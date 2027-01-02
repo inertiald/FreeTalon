@@ -174,17 +174,45 @@ _VERIFIER_INVALID_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def verifier_invalid_kind(measurement: dict[str, Any] | None) -> str | None:
+_FRAME_RE = re.compile(r'File "([^"]+)", line \d+')
+
+# Run 342 (W5 extension, 2027-01-02): a planner-authored `python -c`
+# verifier asserting `hasattr(mod, 'InventedName')` fails with a bare,
+# messageless AssertionError in `<string>` rather than an AttributeError,
+# escaping the stderr-only interpreter patterns above. Narrow,
+# command-aware predicate: bare AssertionError + deepest traceback frame
+# is `<string>` + node command contains `assert hasattr(`. A bare
+# AssertionError without an `assert hasattr(` command, or raised inside
+# product/test files, or with an assertion message, still fails the clause.
+_BARE_ASSERTION_ERROR_RE = re.compile(r"(?:^|\n)AssertionError[ \t]*(?:\n|$)")
+_ASSERT_HASATTR_CMD_RE = re.compile(r"\bassert\s+hasattr\s*\(")
+
+
+def _assert_hasattr_verifier_invalid(text: str, command: str | None) -> str | None:
+    if not command or not _ASSERT_HASATTR_CMD_RE.search(command):
+        return None
+    if not _BARE_ASSERTION_ERROR_RE.search(text):
+        return None
+    frames = _FRAME_RE.findall(text)
+    if not frames or frames[-1] != "<string>":
+        return None
+    return "asserted attribute (assert hasattr)"
+
+
+def verifier_invalid_kind(
+    measurement: dict[str, Any] | None,
+    command: str | None = None,
+) -> str | None:
     """The verifier-invalid class of a measurement, or None.
 
     Reads the failing node's preserved stderr tail (``stderr_tail``
     on the measurement record; ``stderr`` accepted for records
-    built by hand in tests/fixtures). Returns None when the
-    measurement is not a failure, when any measured failure is a
-    tests_pass suite result (the suite ran and exercised the
-    clause), when the failure is timeout-only (that class has its
-    own predicate above), or when no invalid-as-authored pattern
-    matches.
+    built by hand in tests/fixtures) and, when supplied, the node's
+    shell ``command``. Returns None when the measurement is not a
+    failure, when any measured failure is a tests_pass suite result
+    (the suite ran and exercised the clause), when the failure is
+    timeout-only (that class has its own predicate above), or when
+    no invalid-as-authored pattern matches.
     """
     if not measurement:
         return None
@@ -206,7 +234,7 @@ def verifier_invalid_kind(measurement: dict[str, Any] | None) -> str | None:
     for pattern, kind in _VERIFIER_INVALID_PATTERNS:
         if pattern.search(text):
             return kind
-    return None
+    return _assert_hasattr_verifier_invalid(text, command)
 
 
 
@@ -222,7 +250,6 @@ _HARNESS_ERROR_PATTERNS = (
 )
 _RAN_RE = re.compile(r"Ran (\d+) tests")
 _ERROR_BLOCK_RE = re.compile(r"={10,}\s*\nERROR: .*?\n-{10,}\n(.*?)(?=\n={10,}|\nRan \d+ tests|\Z)", re.S)
-_FRAME_RE = re.compile(r'File "([^"]+)", line \d+')
 _TEST_FILE_RE = re.compile(r"(^|/)tests/test_[^/]*\.py$")
 
 def _is_stdlib_frame(path: str) -> bool:
@@ -294,7 +321,10 @@ def measurement_suite_harness_error(measurement):
     return suite_harness_error_kind(measurement) is not None
 
 
-def measurement_verifier_invalid(measurement: dict[str, Any] | None) -> bool:
+def measurement_verifier_invalid(
+    measurement: dict[str, Any] | None,
+    command: str | None = None,
+) -> bool:
     """True when the verifier command itself was invalid as authored.
 
     Such a measurement carries no evidence against the tree: the
@@ -303,7 +333,7 @@ def measurement_verifier_invalid(measurement: dict[str, Any] | None) -> bool:
     UNVERIFIED, never FAILED -- while a genuine assertion/exit
     failure from a command that actually ran still fails.
     """
-    return verifier_invalid_kind(measurement) is not None
+    return verifier_invalid_kind(measurement, command=command) is not None
 
 
 def _eval_exit_code(
