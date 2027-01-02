@@ -5,8 +5,8 @@ wiring together standalone operator CLIs that landed across ``freetalon.fleet``,
 ``freetalon.orchestrator``, ``freetalon.recovery``, ``freetalon.runtime``,
 ``freetalon.experiment_project``, ``freetalon.browser_view``,
 ``freetalon.computer_use``, ``freetalon.storage``, ``freetalon.finance``,
-``freetalon.osint``, ``freetalon.research``, and ``scripts`` without eager
-cross-module imports:
+``freetalon.osint``, ``freetalon.research``, ``freetalon.screening``, and
+``scripts`` without eager cross-module imports:
 
 - ``power``                — tiered power-state slot routing & Wake-on-LAN
 - ``node-admin``           — signed-bundle node-admin verifier & 3-leg staging demo
@@ -40,6 +40,11 @@ cross-module imports:
 - ``service-access``       — deterministic programmatic-access inventory & live-probe auditor
 - ``rpc-wedge``            — serving-pool RPC freeze evidence-bundle capture & diagnostic packager
 - ``venue-cost``           — venue execution cost, slippage & net-alpha break-even model CLI
+- ``pool-watchdog``        — serving-pool RPC leg TCP & /slots wedge health watchdog
+- ``product-gates``        — runnable Clean-Install & Survival-Proof product gate verifier
+- ``lane-thermal``         — confirmation-lane thermal guard & roster-as-data placement CLI
+- ``ci-shard``             — deterministic class-level LPT sharded unittest runner for CI
+- ``ship-pinned-head``     — pinned screening HEAD builder, verifier & fleet profile deliverer
 
 Built-in meta-commands:
 - ``list [--json] [--category <cat>]``   — enumerate registered domains and spec availability
@@ -297,6 +302,41 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         module="scripts.venue_cost_model",
         entrypoint="main",
         summary="Venue execution cost, slippage & net-alpha break-even model CLI.",
+    ),
+    OpsDomain(
+        name="pool-watchdog",
+        category="recovery",
+        module="freetalon.recovery.pool_watchdog",
+        entrypoint="main",
+        summary="Serving-pool RPC leg TCP & /slots wedge health watchdog.",
+    ),
+    OpsDomain(
+        name="product-gates",
+        category="gate",
+        module="freetalon.recovery.product_gates",
+        entrypoint="main",
+        summary="Runnable Clean-Install & Survival-Proof product gate verifier.",
+    ),
+    OpsDomain(
+        name="lane-thermal",
+        category="recovery",
+        module="freetalon.screening.lane_thermal_guard",
+        entrypoint="main",
+        summary="Confirmation-lane thermal guard & roster-as-data placement CLI.",
+    ),
+    OpsDomain(
+        name="ci-shard",
+        category="gate",
+        module="scripts.run_ci_test_shard",
+        entrypoint="main",
+        summary="Deterministic class-level LPT sharded unittest runner for CI.",
+    ),
+    OpsDomain(
+        name="ship-pinned-head",
+        category="fleet",
+        module="scripts.ship_pinned_head",
+        entrypoint="main",
+        summary="Pinned screening HEAD builder, verifier & fleet profile deliverer.",
     ),
 )
 
