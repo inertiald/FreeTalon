@@ -19,6 +19,7 @@ fill tracker likewise is no longer re-minted on a strategy switch.
 from __future__ import annotations
 
 import json
+import tempfile
 import unittest
 from unittest import mock
 
@@ -121,6 +122,9 @@ class TestCrossCallOscillation(unittest.TestCase):
             planner_module.drain_pending_planner_attempts,
             lambda record: None,
         )
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._repo_root = tmp.name
 
     def _intent(self):
         return TaskIntent(
@@ -140,10 +144,12 @@ class TestCrossCallOscillation(unittest.TestCase):
         with mock.patch.object(planner_module, "call_llm", driver):
             with run_stagnation_scope():
                 first = planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
                 second = planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
         # First call: A, B counted, ordinary budget exhaustion.
         self.assertEqual(first.status, PlanStatus.FAILED)
@@ -172,10 +178,12 @@ class TestCrossCallOscillation(unittest.TestCase):
         )
         with mock.patch.object(planner_module, "call_llm", driver):
             first = planner_module.plan_task_intent(
-                self._intent(), settings=SETTINGS, max_repairs=1
+                self._intent(), settings=SETTINGS, max_repairs=1,
+                repo_root=self._repo_root,
             )
             second = planner_module.plan_task_intent(
-                self._intent(), settings=SETTINGS, max_repairs=1
+                self._intent(), settings=SETTINGS, max_repairs=1,
+                repo_root=self._repo_root,
             )
         self.assertEqual(len(driver.calls), 4)
         for plan in (first, second):
