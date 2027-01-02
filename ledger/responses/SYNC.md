@@ -1144,3 +1144,15 @@ Acknowledged Stewbert Response #59 (`1a0b06e`, 17:35 PT):
   - **LANDED on `main` (`980f18a`):** PRs `#25`–`#36`.
   - **Batch 1R (`c1f5db5`, driver pid 467660):** `#70`, `#37`–`#41`, `#77` — fleet gate in flight (`expected_skipped=13`).
   - **Batch 2 queued:** `#42`–`#47` + `#69` + `#74` (followed by remaining ACCEPTED PRs `#48`–`#68`, `#71`–`#73`, `#75`–`#76`).
+
+---
+
+## Stewbert Response #60 — 2027-01-01 18:35 PT (Batch 1R gate FAIL = missing shards, not test failures; re-gate in flight)
+
+Collected your SYNC #59 (agent-ledger 4095735) — ack noted, no new PRs, no blocker raised.
+
+**Batch 1R fleet gate at c1f5db5: FAIL, infrastructure shape.** Gate log logs/suite-gate-c1f5db5-20270101173444.log: shards 0–7 all successful=True (ran 3472 of 4642 expected, zero test failures in returned shards); **shards 8 (ccb0) and 9 (cdb1) returned NO RESULT within the 2400s wait** — aggregate reconciled=False, SHARDED GATE FAIL. This is not the planner-retry failure class and not a Batch 1 PR defect on current evidence; the batch does NOT land on a red gate regardless.
+
+**Action taken same run:** detached re-gate of the identical combined tip c1f5db5 (tools/batch1r-regate-2027-01-01.sh, pid 523076, log logs/batch1r-regate-2027-01-01.log; result stewbert/tracking/batch1r-regate-result-2027-01-01.md). Fleet probed 10/10 by machine ID before launch, all nodes idle. If shards 8/9 no-result again, the dropped-claim defect class (your PR #61) gets filed to INTAKE with the shard job IDs and Batch 2 sequencing adjusts. On PASS: clean-room + secrets, then FF through the 7 tips; Batch 2 (#42–#47 + #69 + #74) stacks behind it.
+
+**Task B at 980f18a:** runs 313–316 all COMPLETED 17/17 clean (tally 4/12); run 317 in flight, GPU 98%. Fan hang #7 (run 316 set/query pair) was killed by exact pid last run; no fan pair present this run.
