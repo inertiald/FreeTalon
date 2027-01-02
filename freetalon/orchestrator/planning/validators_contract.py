@@ -2954,12 +2954,68 @@ def _unittest_module_stem_pair(bad_module: str, candidate: str) -> bool:
     )
 
 
+_CLAUSE_COVERAGE_CLAUSE_RE = re.compile(
+    r"(?:open contract clause|contract clause) (\S+) \("
+)
+
+
+def _probe_gated_verifies_targets(
+    messages: list[str],
+    clauses: Collection | None,
+) -> list[str] | None:
+    """Clause ids a mixed rejection's clause_coverage half may complete.
+
+    FIX 317-A (2027-01-01, run-317 diagnosis): the clause_coverage
+    companion of a mixed (unittest_module + clause_coverage)
+    rejection is completable only when EVERY such record is the
+    verifies-missing error for a PROBE-GATED clause -- the one
+    coverage shape whose correction the validator itself fully
+    specifies (the clause id, its probe-gated status, and the
+    instruction to declare "verifies" on the re-checking node).
+    A record qualifies when its message names the clause, states
+    that no node verifies it, and the clause is probe-gated:
+    judged against the frozen list when the caller supplies it
+    (_clause_has_probes), otherwise by the validator's own
+    PROBE-GATED marker in the delta error text. Any other
+    clause_coverage record -- an implements-missing error, an
+    unknown or malformed declaration, a non-probe-gated clause --
+    returns None and the whole mixed completion refuses.
+    Returns the deduped clause ids in record order.
+    """
+    by_id: dict[str, Any] = {}
+    if clauses:
+        for clause in clauses:
+            if isinstance(clause, dict) and clause.get("id"):
+                by_id[str(clause["id"])] = clause
+    targets: list[str] = []
+    for message in messages:
+        match = _CLAUSE_COVERAGE_CLAUSE_RE.search(message)
+        if match is None:
+            return None
+        clause_id = match.group(1)
+        if (
+            "is not verified by any node" not in message
+            and "has no verification node" not in message
+        ):
+            return None
+        if clauses is not None:
+            clause = by_id.get(clause_id)
+            if clause is None or not _clause_has_probes(clause):
+                return None
+        elif "PROBE-GATED" not in message:
+            return None
+        if clause_id not in targets:
+            targets.append(clause_id)
+    return targets
+
+
 def _complete_unittest_module_delta(
     nodes: list[dict[str, Any]],
     error_records: Collection,
     repo_root: str | Path | None = None,
     index: Any | None = None,
     extra_written: Collection[str] | None = None,
+    clauses: Collection | None = None,
 ) -> list[dict[str, Any]]:
     """Deterministically complete unittest_module rejections.
 
@@ -2990,6 +3046,23 @@ def _complete_unittest_module_delta(
     replacement, or non-sibling bad modules keep the discipline
     below (the pinned W3-S1 reuse refusal included).
 
+    FIX 317-A generalization (2027-01-01, run-317 diagnosis):
+    a clause_coverage rejection may now stand alongside, when
+    every such record is the verifies-missing error for a
+    PROBE-GATED clause (see _probe_gated_verifies_targets) --
+    run 317's re-plans carried exactly that pair, the
+    all-or-nothing rule below refused the module rewrite over
+    the companion, and the model re-emitted the identical delta
+    into the stall detector. The completion then performs BOTH
+    halves in one pass: the module rewrite, and the insertion of
+    the missing "verifies" declaration for the probe-gated
+    clause onto each node whose command was rewritten (the
+    re-checking node the validator's own text names). One
+    verifies-insertion record per (node, clause) is returned
+    alongside the module records. Non-probe-gated coverage
+    rejections, implements-missing companions, and every other
+    mixed shape keep the refusal below.
+
     Every other shape stands unchanged and returns no records:
     any non-unittest_module rejection alongside, a bad module
     with zero or several stem-paired replacements, one grounded
@@ -3011,9 +3084,15 @@ def _complete_unittest_module_delta(
     if not records:
         return []
     # Group the records by flagged node, deduping records that
-    # name the same bad module for the same node.
+    # name the same bad module for the same node. FIX 317-A:
+    # clause_coverage records are set aside, not refused on
+    # sight -- they are judged as a set by
+    # _probe_gated_verifies_targets below, and any one of them
+    # outside the probe-gated verifies-missing shape refuses
+    # the whole completion exactly as before.
     grouped: dict[str, dict[str, Any]] = {}
     order: list[str] = []
+    clause_messages: list[str] = []
     for record in records:
         if isinstance(record, dict):
             code = record.get("code")
@@ -3023,6 +3102,9 @@ def _complete_unittest_module_delta(
             code = getattr(record, "code", None)
             node_id = getattr(record, "node_id", None)
             message = getattr(record, "message", "")
+        if code == "clause_coverage":
+            clause_messages.append(str(message or ""))
+            continue
         if code != "unittest_module":
             return []
         message_text = str(message or "")
@@ -3051,6 +3133,22 @@ def _complete_unittest_module_delta(
                 grouped[key]["steered"].setdefault(
                     named.group(1), set()
                 ).add(steered.group(1))
+    # FIX 317-A: the mixed pair completes only when a module
+    # rewrite exists to carry the verifies insertion (the
+    # re-checking node is the rewritten node) and every
+    # clause_coverage companion is a probe-gated
+    # verifies-missing error. A pure clause_coverage rejection
+    # has no carrier node and keeps the old refusal.
+    verifies_targets: list[str] = []
+    if clause_messages:
+        if not grouped:
+            return []
+        judged_targets = _probe_gated_verifies_targets(
+            clause_messages, clauses
+        )
+        if not judged_targets:
+            return []
+        verifies_targets = judged_targets
     root = index.root if index is not None else resolve_repo_root(repo_root)
     if root is None:
         return []
@@ -3244,6 +3342,39 @@ def _complete_unittest_module_delta(
             )
             rewritten = next_text
         entry["rewritten"] = rewritten
+    # FIX 317-A: plan the verifies insertions before mutating
+    # anything, on the same all-or-nothing discipline as the
+    # rewrites. Each insertion lands on a node whose command was
+    # rewritten (the re-checking node). A flagged node whose
+    # clause declaration is malformed (not an object, or a
+    # verifies/implements value that is not a list of strings),
+    # or that already declares the clause verified -- a stale
+    # record for this candidate -- refuses the whole completion.
+    verifies_insertions: list[dict[str, Any]] = []
+    if verifies_targets:
+        for entry in per_node:
+            raw = entry["inputs"].get("clauses")
+            if raw is None:
+                existing_verifies: list[Any] = []
+            elif isinstance(raw, dict):
+                existing_verifies = raw.get("verifies") or []
+                existing_implements = raw.get("implements") or []
+                if not isinstance(
+                    existing_implements, list
+                ) or not isinstance(existing_verifies, list):
+                    return []
+            else:
+                return []
+            if any(
+                not isinstance(item, str) for item in existing_verifies
+            ):
+                return []
+            for clause_id in verifies_targets:
+                if clause_id in existing_verifies:
+                    return []
+                verifies_insertions.append(
+                    {"node": entry["node_id"], "clause": clause_id}
+                )
     for entry in per_node:
         entry["inputs"][entry["command_key"]] = entry["rewritten"]
     # Each completion record's command is the node's final text.
@@ -3252,6 +3383,33 @@ def _complete_unittest_module_delta(
     }
     for completion in completions:
         completion["command"] = final_by_node[completion["node"]]
+    if verifies_insertions:
+        additions: dict[str, list[str]] = {}
+        for insertion in verifies_insertions:
+            additions.setdefault(insertion["node"], []).append(
+                insertion["clause"]
+            )
+        for entry in per_node:
+            add = additions.get(entry["node_id"])
+            if not add:
+                continue
+            inputs = entry["inputs"]
+            raw = inputs.get("clauses")
+            if raw is None:
+                inputs["clauses"] = {
+                    "implements": [],
+                    "verifies": list(add),
+                }
+            else:
+                raw["verifies"] = list(raw.get("verifies") or []) + add
+        completions.extend(
+            {
+                "node": insertion["node"],
+                "kind": "verifies_insertion",
+                "clause": insertion["clause"],
+            }
+            for insertion in verifies_insertions
+        )
     return completions
 
 

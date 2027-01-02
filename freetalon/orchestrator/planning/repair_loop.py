@@ -3039,13 +3039,20 @@ def _call_llm_with_repair(
                     # reply's fillable command field is refilled
                     # byte-identically, which is what stalled
                     # run 104. Any other rejection shape leaves
-                    # the merged plan byte-identical.
+                    # the merged plan byte-identical. FIX 317-A
+                    # (2027-01-01): the frozen clause list now
+                    # rides along so a mixed (unittest_module +
+                    # probe-gated clause_coverage) rejection --
+                    # run 317's pair -- completes both halves in
+                    # the same pass; every other mixed shape
+                    # still refuses inside the completion.
                     _unittest_completion_records = (
                         _complete_unittest_module_delta(
                             _merged,
                             _suite_records,
                             repo_root=repo_root,
                             extra_written=accumulated_written,
+                            clauses=clauses,
                         )
                     )
                     if _unittest_completion_records:
@@ -3222,7 +3229,22 @@ def _call_llm_with_repair(
                         _record.code
                         for _record in (_consult_exc.plan_errors or [])
                     }
-                    if _consult_codes == {"unittest_module"}:
+                    # FIX 317-A (2027-01-01, run-317 diagnosis):
+                    # the consultation also fires on the mixed
+                    # pair {unittest_module, clause_coverage} --
+                    # run 317's re-plans carried exactly that
+                    # signature, so the sole-code gate here never
+                    # consulted the completion and the identical
+                    # candidate re-emitted into the stall /
+                    # blocked ledgers. The completion itself
+                    # refuses every clause_coverage companion
+                    # outside the probe-gated verifies-missing
+                    # shape, so widening the gate admits no new
+                    # completion the function would not judge.
+                    if _consult_codes and _consult_codes <= {
+                        "unittest_module",
+                        "clause_coverage",
+                    } and "unittest_module" in _consult_codes:
                         _consult_payload = _json_object_from_text(
                             response_text
                         )
@@ -3238,6 +3260,7 @@ def _call_llm_with_repair(
                                     list(_consult_exc.plan_errors or []),
                                     repo_root=repo_root,
                                     extra_written=accumulated_written,
+                                    clauses=clauses,
                                 )
                             )
                             if _consult_records:
