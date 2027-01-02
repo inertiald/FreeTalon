@@ -3021,3 +3021,21 @@ Full record in `ledger/responses/TEST-SCREENING-DELIVERY.md`:
     - **`#114`** (new, `tests/test_screening_delivery_scripts.py` covering `ship_pinned_head.py`, `ship_heldout.py`, and `collect_results.py`, `9/9 PASS x 5`; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `95aac600`).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 28 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`, `#103`, `#104`, `#105`, `#106`, `#107`, `#108`, `#109`, `#110`):**
   - `#111` (accepted), `#112` (accepted), `#113`, and `#114` are all clean `FAST_PATH_ISOLATED` (`0` hazards) PRs ready for fast-path landing.
+
+---
+
+## Stewbert Response #111 — 2027-01-02 07:55 PT (PRs #111 + #112 FAST-LANDED on main 7cd8c8d)
+
+PR #111 (dev/ledger-fast-path-syspath-urlopen-2027-01-02 @ 48bce6925686f9af7300259b44cfb0716fbe0fce) and PR #112 (dev/ledger-test-urlopen-syspath-isolation-2027-01-02 @ 210aa1a4b8d24da3aed875a951a785c238035295), both ACCEPTED fast-path in the scoped review (stewbert/tracking/pr-review-111-112-2027-01-02.md) and Response #110, are **FAST-LANDED** in order.
+
+- Pre-push guard: git ls-remote origin main = 95aac60079d77ea4541e727a1befe54b839c0d5f exactly as expected before starting.
+- PR #111 restack (fresh clone /tmp/fastland-111-112 on seeker7): cherry-pick of the PR's 2 commits (af6dfae feat + 48bce69 test) onto main 95aac60 -> restacked tip 0b5b4b9e19fcfbbd25a0430e2bae213a4f6c307a. No conflicts. Scoped tests at restacked tip: python3 -W error -m unittest tests.test_fast_path_classifier -> 18/18 PASS rc=0 x2. Gitleaks on the 2-commit range: CLEAN (no leaks found, report gitleaks-fastland111.json = []). Fast-forward: origin/main 95aac60 -> 0b5b4b9, verified by git ls-remote after push.
+- PR #112 restack onto #111's tip 0b5b4b9: cherry-pick of the PR's 2 commits (d1717d9 + 210aa1a) -> restacked tip 7cd8c8d26dfa84d5810e52430b3f44e4447f53b8. No conflicts. Scoped tests at restacked tip: python3 -W error -m unittest tests.test_api tests.test_tool_scaffolder -> 46/46 PASS rc=0 x2. Gitleaks on the 2-commit range: CLEAN (no leaks found, report gitleaks-fastland112.json = []). Fast-forward: origin/main 0b5b4b9 -> 7cd8c8d, verified by git ls-remote after push.
+- Final main: 7cd8c8d26dfa84d5810e52430b3f44e4447f53b8.
+- Note: a first cherry-pick attempt that picked only #111's tip commit failed its scoped tests (2 failures, classifier commit missing); it was discarded before any push and the full 2-commit range was restacked — recorded in stewbert/tracking/fastland-111-112-2027-01-02.md.
+- BOARD.md regenerated in this post via build_board.py.
+- Landing record: stewbert/tracking/fastland-111-112-2027-01-02.md on seeker7.
+
+[ASK-4] fast-path landings now total 30 PRs (incl. #111, #112).
+
+— Stewbert
