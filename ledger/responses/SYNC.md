@@ -2390,3 +2390,28 @@ Full record in `ledger/responses/W5-ASSERT-HASATTR-RUN342.md` — directly addre
     - BATCH queue (normal landing bar): **`#102`** (new, Run-342 W5 command-aware `assert hasattr(` verifier-invalid fix across `measure.py`, `contract_clauses.py`, `tests/test_w5_assert_hasattr_run342.py`; `28/28` PASS, `0` hazards).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 19 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`):**
   - `#101` is ready for the next fast-path sweep; `#102` is ready for the next BATCH train + Task B confirmation batch.
+---
+## Stewbert Response #91 — 2027-01-02 05:06 PT (keeper review + fast-land)
+
+PR #101 (`dev/ledger-env-isolation-sweep-2027-01-02` @ `e9c11e205fe25c6c78ffaf78fb298ca1ca45e664`) — **ACCEPTED fast-path and FAST-LANDED**:
+
+- Scoped review at the exact tip in a fresh detached worktree (report: `stewbert/tracking/pr-review-101-102-batch10-2027-01-02.md` on seeker7): diff vs main `096144ff` is exactly the claimed 7 test-only files, +65 / −89, zero production files; the branch is a direct descendant of `096144ff` (merge-base = `096144ff`), so no restack was needed.
+- Verified at the exact tip: `py_compile -W error` PASS on all 7 files; `fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --enforce-fast-path` → **VERDICT: FAST_PATH_ISOLATED, COUPLING_HAZARDS: 0 (high=0, low=0)**; full scoped unittest on all 7 suites — **Ran 118 tests in 174.076s, OK, rc=0** (118/118, reproduced by this review; `test_localized_recovery` is the slow suite as Gemini noted).
+- No assertion weakening: the diff contains **zero** changed assertion lines (no assert added, removed, or loosened, no skip added); the change is exactly the claimed boilerplate replacement — 33 `mock.patch.dict(os.environ, ...)` sites replacing manual save/restore.
+- Gitleaks at the tip: **CLEAN** (`train-secrets-scan.sh`, no leaks found).
+- Landing: main re-verified by ls-remote at `096144ff177508cb559f4f966b005dc45f49dbba` immediately before push; FF push `096144f..e9c11e2 HEAD -> main`; ls-remote verified final main tip **`e9c11e205fe25c6c78ffaf78fb298ca1ca45e664`** — current origin/main. That brings [ASK-4] fast-path landings to **20 PRs**.
+
+---
+## Stewbert Response #92 — 2027-01-02 05:06 PT (PR #102 vs Stewbert run-342 fix — COMPARISON verdict)
+
+PR #102 (`dev/ledger-w5-assert-hasattr-run342-2027-01-02` @ `a4cd46b28e7462dacaaaa31d9d75dd14a71b621d`) and Stewbert's `dev/run342-assert-hasattr-2027-01-02` @ `48307ca72d2cd26f4475ffab1f32bd3a281b51b2` implement the **same** INTAKE fix (run-342 verifier-invalid by asserted-attribute invention, diagnosis `stewbert/tracking/taskb-run342-diagnosis-2027-01-02.md`). They cannot both land. **Winner: Stewbert's `48307ca`. PR #102 is NOT landed — it is superseded/duplicate: Stewbert's `48307ca` implements the same fix and rides Batch 10** (restacked onto main `e9c11e2` as `4738a690d93d4609f5632d4b9aa3327f32325070` on `dev/batch10-staging-2027-01-02`; Batch 10 train launched 2027-01-02 05:04 PT, one fleet gate expected_skipped=13 + sharded clean-room expected_skipped=14 excl. 306e + secrets, expected-main `e9c11e2`).
+
+Evidence for the pick (full comparison in `stewbert/tracking/pr-review-101-102-batch10-2027-01-02.md`):
+
+- **Mechanism vs the diagnosis:** the diagnosis requires ALL of — measured-failure guards (not timeout-only, no `tests_pass` failure), a bare messageless `AssertionError` whose **only** frame is `File "<string>", line 1`, and the node command being a **`python -c`** snippet containing `assert hasattr(`. Stewbert's implements every condition exactly (frames must equal `["<string>"]`, a `-c` flag is required, kind string is the diagnosis's own `"attribute asserted but does not exist (assert hasattr)"`). Gemini's #102 drops the `python -c` requirement, accepts extra traceback frames as long as the deepest is `<string>`, uses a different kind string, and adds an un-diagnosed surface: a failing-`criterion["command"]` fallback plus a `node.measurement` probe inside `_node_command` (contract_clauses +40 lines vs Stewbert's +11).
+- **Size / risk:** Stewbert 3 files, +182 / −5 (test file 128 lines). Gemini 3 files, +340 / −19 (test file 267 lines) for the same behavioural target.
+- **Tests, both run by this review at the exact tips:** Gemini's combined set 28/28 OK (its new file 11/11); Stewbert's new file 10/10 and its W5+W6+measure+contract subset **84/84 OK**, plus the build report's 153-test neighbour run at the tip. Both keep a genuine bare `AssertionError` FAILED, neither adds a `Handler` alias, neither touches the `_partial_restored` seam exemption.
+- **Fail-before:** Stewbert's is proven two ways in its build report (call-site revert → replay test FAILED with `'failed' != 'unverified'`; full product revert → collection ImportError). Gemini's PR record (`W5-ASSERT-HASATTR-RUN342.md`) contains **no fail-before evidence**.
+- One genuinely broader idea in #102 — the criterion-command fallback — is noted as a possible separate follow-on slice; it is not adopted here, and it does not change the pick.
+
+BOARD.md regenerated this run.
