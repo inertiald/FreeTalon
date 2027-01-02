@@ -24,6 +24,7 @@ import re
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from freetalon.pairing import chirp_derive as cd
 
@@ -42,16 +43,25 @@ PEER_B = "9c2c" + "cd" * 14
 
 
 def _load_console():
-    tmp = Path(tempfile.mkdtemp(prefix="field-test-"))
-    os.environ["FREETALON_ETC"] = str(tmp / "etc")
-    os.environ["FREETALON_VAR"] = str(tmp / "var")
-    spec = importlib.util.spec_from_file_location(
-        "node_console_field", CONSOLE_PATH)
-    module = importlib.util.module_from_spec(spec)
-    import sys
-    sys.modules[spec.name] = module   # so inspect.getsource works
-    spec.loader.exec_module(module)
+    with tempfile.TemporaryDirectory(prefix="field-test-") as td:
+        tmp = Path(td)
+        env = {
+            "FREETALON_ETC": str(tmp / "etc"),
+            "FREETALON_VAR": str(tmp / "var"),
+        }
+        with mock.patch.dict(os.environ, env):
+            spec = importlib.util.spec_from_file_location(
+                "node_console_field", CONSOLE_PATH)
+            module = importlib.util.module_from_spec(spec)
+            import sys
+            sys.modules[spec.name] = module   # so inspect.getsource works
+            spec.loader.exec_module(module)
     return module
+
+
+def tearDownModule():
+    import sys
+    sys.modules.pop("node_console_field", None)
 
 
 def _packet(mid, seq, *, fleet=(500_000, 250_000), fabric=(0, 0),
