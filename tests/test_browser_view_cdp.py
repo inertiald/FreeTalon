@@ -78,13 +78,15 @@ class _MockChromiumCDPServer:
         self.acks_event = threading.Event()
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self._ws_conns: List[socket.socket] = []
+        self._ws_client_threads: List[threading.Thread] = []
 
         # WebSocket TCP server
         self._ws_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._ws_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._ws_sock.bind((_LOOPBACK, 0))
         self._ws_sock.listen(4)
-        self._ws_sock.settimeout(0.2)
+        self._ws_sock.settimeout(0.05)
         self.ws_port = int(self._ws_sock.getsockname()[1])
         self.ws_url = f"ws://{_LOOPBACK}:{self.ws_port}/devtools/page/PAGE1"
 
@@ -131,7 +133,11 @@ class _MockChromiumCDPServer:
         self._httpd.daemon_threads = True
         self.http_port = int(self._httpd.server_address[1])
         self.http_url = f"http://{_LOOPBACK}:{self.http_port}"
-        self._http_thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._http_thread = threading.Thread(
+            target=self._httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self._http_thread.start()
 
     def _accept_loop(self) -> None:
@@ -143,14 +149,22 @@ class _MockChromiumCDPServer:
             except OSError:
                 break
             t = threading.Thread(target=self._handle_ws, args=(conn,), daemon=True)
+            with self._lock:
+                self._ws_conns.append(conn)
+                self._ws_client_threads.append(t)
             t.start()
 
     def _handle_ws(self, conn: socket.socket) -> None:
-        conn.settimeout(1.0)
+        conn.settimeout(0.1)
         buf = bytearray()
         try:
             while b"\r\n\r\n" not in buf:
-                chunk = conn.recv(4096)
+                if self._stop.is_set():
+                    return
+                try:
+                    chunk = conn.recv(4096)
+                except socket.timeout:
+                    continue
                 if not chunk:
                     return
                 buf.extend(chunk)
@@ -227,7 +241,19 @@ class _MockChromiumCDPServer:
             self._ws_sock.close()
         except OSError:
             pass
+        with self._lock:
+            conns = list(self._ws_conns)
+            client_threads = list(self._ws_client_threads)
+        for conn in conns:
+            try:
+                conn.close()
+            except OSError:
+                pass
         self._httpd.shutdown()
+        self._http_thread.join(timeout=3.0)
+        self._ws_thread.join(timeout=3.0)
+        for t in client_threads:
+            t.join(timeout=3.0)
         self._httpd.server_close()
 
 
