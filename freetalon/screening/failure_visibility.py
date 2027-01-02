@@ -103,6 +103,7 @@ FAILURE_CLASSIFICATION_TIMEOUT = "timeout_retries_exhausted"
 FAILURE_CLASSIFICATION_TEST_FAILURE = "test-failure"
 FAILURE_CLASSIFICATION_JUDGE_INCONCLUSIVE = "judge-inconclusive"
 FAILURE_CLASSIFICATION_PLAN_FAILED = "plan-failed"
+FAILURE_CLASSIFICATION_STALLED = "stalled"
 
 _NOTES_CAP = 300
 
@@ -382,6 +383,7 @@ def completion_verdict_for_record(
         record.get("shipped_tree_root")
         or record.get("restored_tree_root")
         or record.get("tree_root")
+        or record.get("worktree")
     )
     classification = record.get("failure_classification")
     if tree_root or classification:
@@ -480,6 +482,70 @@ def _is_process_terminal(criteria: str, classification: str) -> bool:
     )
 
 
+def _probe_verification_detail(
+    clauses: Optional[list[dict[str, Any]]], tree_root: Path
+) -> tuple[str, list[str], dict[str, Any]]:
+    """The default verification pass, with its failing records.
+
+    Returns (criteria verdict, reasons, info) where info carries
+    ``failed_clauses`` and ``failing_records`` (the raw probe
+    records that failed) so the seam can judge proportionality
+    from the probe shapes themselves (run-347 slice).
+    """
+    info: dict[str, Any] = {"failed_clauses": [], "failing_records": []}
+    if not clauses:
+        return "INCONCLUSIVE", [
+            "verification pass has no contract clauses to probe"
+        ], info
+    try:
+        from freetalon.orchestrator.contract_clauses import (
+            run_contract_probes,
+        )
+
+        records = run_contract_probes(list(clauses), str(tree_root))
+    except Exception as exc:  # noqa: BLE001 - reported, not raised
+        return "INCONCLUSIVE", [
+            f"verification pass errored: {type(exc).__name__}: {exc}"
+        ], info
+    if not records:
+        return "INCONCLUSIVE", [
+            "verification pass produced no probe records for the "
+            "shipped tree"
+        ], info
+    probed: dict[str, bool] = {}
+    for record in records:
+        if isinstance(record, dict):
+            clause_id = str(record.get("clause_id") or "")
+            if clause_id:
+                probed[clause_id] = probed.get(clause_id, True) and bool(
+                    record.get("ok")
+                )
+            if not record.get("ok"):
+                info["failing_records"].append(dict(record))
+    failed = sorted(cid for cid, ok in probed.items() if not ok)
+    info["failed_clauses"] = failed
+    if failed:
+        return "FAIL", [
+            "verification pass over the shipped tree fails "
+            f"clause(s): {', '.join(failed)}"
+        ], info
+    clause_ids = [
+        str(clause.get("id"))
+        for clause in clauses
+        if isinstance(clause, dict) and clause.get("id")
+    ]
+    unprobed = sorted(cid for cid in clause_ids if cid not in probed)
+    if unprobed:
+        return "INCONCLUSIVE", [
+            "verification pass produced no probe evidence for "
+            f"clause(s): {', '.join(unprobed)}"
+        ], info
+    return "PASS", [
+        "verification pass over the shipped tree: every clause "
+        "probed and green"
+    ], info
+
+
 def _probe_verification_pass(
     clauses: Optional[list[dict[str, Any]]], tree_root: Path
 ) -> tuple[str, list[str]]:
@@ -491,54 +557,33 @@ def _probe_verification_pass(
     a probe error is INCONCLUSIVE -- absence of evidence is never
     promoted to PASS.
     """
-    if not clauses:
-        return "INCONCLUSIVE", [
-            "verification pass has no contract clauses to probe"
-        ]
-    try:
-        from freetalon.orchestrator.contract_clauses import (
-            run_contract_probes,
-        )
+    verdict, reasons, _info = _probe_verification_detail(clauses, tree_root)
+    return verdict, reasons
 
-        records = run_contract_probes(list(clauses), str(tree_root))
-    except Exception as exc:  # noqa: BLE001 - reported, not raised
-        return "INCONCLUSIVE", [
-            f"verification pass errored: {type(exc).__name__}: {exc}"
-        ]
-    if not records:
-        return "INCONCLUSIVE", [
-            "verification pass produced no probe records for the "
-            "shipped tree"
-        ]
-    probed: dict[str, bool] = {}
-    for record in records:
-        if isinstance(record, dict):
-            clause_id = str(record.get("clause_id") or "")
-            if clause_id:
-                probed[clause_id] = probed.get(clause_id, True) and bool(
-                    record.get("ok")
-                )
-    failed = sorted(cid for cid, ok in probed.items() if not ok)
-    if failed:
-        return "FAIL", [
-            "verification pass over the shipped tree fails "
-            f"clause(s): {', '.join(failed)}"
-        ]
-    clause_ids = [
-        str(clause.get("id"))
-        for clause in clauses
-        if isinstance(clause, dict) and clause.get("id")
-    ]
-    unprobed = sorted(cid for cid in clause_ids if cid not in probed)
-    if unprobed:
-        return "INCONCLUSIVE", [
-            "verification pass produced no probe evidence for "
-            f"clause(s): {', '.join(unprobed)}"
-        ]
-    return "PASS", [
-        "verification pass over the shipped tree: every clause "
-        "probed and green"
-    ]
+
+def _single_declared_files_failure(
+    info: dict[str, Any],
+) -> Optional[str]:
+    """The clause id when a probe FAIL is one declared_files probe.
+
+    Run-347 proportionality: the FAIL rests on exactly one failing
+    clause and every failing record of that clause is a
+    ``declared_files`` probe. Returns None for any other shape --
+    a behavioural failure, or failures spanning clauses, is a
+    genuine FAIL and is never softened.
+    """
+    failed = list(info.get("failed_clauses") or [])
+    failing = list(info.get("failing_records") or [])
+    if len(failed) != 1 or not failing:
+        return None
+    if any(
+        not isinstance(record, dict)
+        or record.get("probe") != "declared_files"
+        or str(record.get("clause_id") or "") != failed[0]
+        for record in failing
+    ):
+        return None
+    return str(failed[0])
 
 
 def _coerce_verification_result(
@@ -600,6 +645,7 @@ def verdict_seam_resolution(
             }
         )
         return gate
+    probe_info: dict[str, Any] = {}
     if verification_pass is not None:
         try:
             verified, verification_reasons = _coerce_verification_result(
@@ -610,9 +656,49 @@ def verdict_seam_resolution(
                 f"verification pass errored: {type(exc).__name__}: {exc}"
             ]
     else:
-        verified, verification_reasons = _probe_verification_pass(
-            clauses, tree_root
+        verified, verification_reasons, probe_info = (
+            _probe_verification_detail(clauses, tree_root)
         )
+    # Run-347 seam proportionality + classification hygiene
+    # (2027-01-02): a FAIL that rests on exactly one uncovered
+    # declared_files probe, over a tree whose external suite is
+    # fully green, is PARTIAL naming that clause -- one missing
+    # declared file is not a failed tree. The downgrade requires
+    # positive suite evidence (_suite_green); with no score, a
+    # failing score, a behavioural probe failure, or failures
+    # spanning clauses, the FAIL stands untouched. When the
+    # downgrade fires, a ``blocked`` classification is NOT
+    # consumed as the run's classification: in run 347 it came
+    # from verifier branches (an invented test path, a suite
+    # timeout) disjoint from the shipped tree's seam verdict, so
+    # the exported classification names the re-plan stall
+    # (``stalled``) and the original is preserved alongside.
+    proportionality_clause: Optional[str] = None
+    effective_classification = classification
+    if verified == "FAIL":
+        single = _single_declared_files_failure(probe_info)
+        suite_ok, _suite_reasons = _suite_green(score)
+        if single is not None and suite_ok:
+            proportionality_clause = single
+            verified = "PARTIAL"
+            verification_reasons = verification_reasons + [
+                "seam proportionality (run-347): the only failing "
+                f"probe is a single declared_files probe for clause "
+                f"{single} over an otherwise green tree (external "
+                "suite fully passing); the seam outcome is PARTIAL "
+                f"naming {single}, not FAIL"
+            ]
+            if classification == FAILURE_CLASSIFICATION_BLOCKED:
+                effective_classification = FAILURE_CLASSIFICATION_STALLED
+                verification_reasons = verification_reasons + [
+                    "classification hygiene (run-347): the blocked "
+                    "classification came from verifier branches "
+                    "disjoint from the shipped tree's seam verdict "
+                    "and is not consumed as the run's "
+                    "classification; exported as stalled (re-plan "
+                    "stall), original preserved in "
+                    "original_failure_classification"
+                ]
     if verified not in _CRITERIA_VERDICTS:
         verification_reasons = verification_reasons + [
             f"verification pass returned no recognised verdict: "
@@ -643,11 +729,17 @@ def verdict_seam_resolution(
     gate.update(
         {
             "criteria_verdict": effective,
-            "failure_classification": classification or None,
+            "failure_classification": effective_classification or None,
             "terminal_criteria_verdict": criteria or None,
             "verification_invoked": True,
             "verdict_state": verdict_state,
             "verification_reasons": verification_reasons,
+            "seam_proportionality_clause": proportionality_clause,
+            "original_failure_classification": (
+                classification or None
+                if effective_classification != classification
+                else None
+            ),
         }
     )
     return gate

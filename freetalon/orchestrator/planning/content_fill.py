@@ -31,6 +31,7 @@ from ..contract_clauses import (
     frozen_clause_preflight_warnings,
     clauses_from_metadata,
     delta_clause_coverage,
+    deterministic_declared_file_content,
     landed_clause_ids,
     format_clauses_block,
     format_replan_clauses_block,
@@ -3708,6 +3709,43 @@ def _execute_direct_repair_obligation(
             "repository root; a direct repair never writes there"
         )
         return
+    if not resolved.is_file():
+        # Run-347 slice (2027-01-02): a missing declared file the
+        # plan itself was to create gets a deterministic direct
+        # repair attempt here -- before any planner re-plan and
+        # before the verdict seam can fail on its absence. Only
+        # contract-pinned content is written (see
+        # contract_clauses.deterministic_declared_file_content);
+        # anything else falls through to target_unreadable below.
+        content = deterministic_declared_file_content(target, root)
+        if content is not None:
+            try:
+                resolved.parent.mkdir(parents=True, exist_ok=True)
+                resolved.write_text(content, encoding="utf-8")
+            except OSError as exc:
+                outcome["reason"] = "target_unwritable"
+                outcome["detail"] = f"{type(exc).__name__}: {exc}"[:300]
+                return
+            after_sha = hashlib.sha256(content.encode("utf-8")).hexdigest()
+            outcome["attempts"].append(
+                {
+                    "attempt": 1,
+                    "form": "deterministic_declared_files",
+                    "outcome": "accepted",
+                    "errors": [],
+                    "result_sha256": after_sha,
+                }
+            )
+            outcome["status"] = "patched"
+            outcome["changed"] = True
+            outcome["before_sha256"] = None
+            outcome["after_sha256"] = after_sha
+            outcome["detail"] = (
+                "missing declared file created with deterministic "
+                "contract-pinned content; the candidate is the "
+                "probes' to judge"
+            )
+            return
     try:
         standing = resolved.read_bytes().decode("utf-8")
     except (OSError, UnicodeDecodeError) as exc:

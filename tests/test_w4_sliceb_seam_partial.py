@@ -126,8 +126,13 @@ class SeamResolutionSliceBTests(unittest.TestCase):
 
     def test_run236_shape_partial_reaches_seam_and_fails_on_c06(self):
         # PARTIAL + process-terminal classification + a tree that
-        # really lacks __main__.py: the seam is reached and returns
-        # a real FAIL naming C06 -- not a PASS, not a cap.
+        # really lacks __main__.py: the seam is reached and C06 is
+        # named. Superseded in part by the run-347 slice
+        # (2027-01-02): this shape is exactly one uncovered
+        # declared_files probe over a fully green external suite,
+        # so seam proportionality resolves PARTIAL naming C06 --
+        # not a PASS, and no longer a FAIL (run 347 was this shape
+        # at 17/17 and FAILED was the mislabel).
         with tempfile.TemporaryDirectory() as tmp:
             result = verdict_seam_resolution(
                 CLEAN_17,
@@ -139,7 +144,11 @@ class SeamResolutionSliceBTests(unittest.TestCase):
             )
             self.assertTrue(result["verification_invoked"])
             self.assertEqual(result["verdict_state"], "verified")
-            self.assertEqual(result["criteria_verdict"], "FAIL")
+            self.assertEqual(result["criteria_verdict"], "PARTIAL")
+            self.assertEqual(
+                result["seam_proportionality_clause"],
+                "contract-C06-server-construction-server-py",
+            )
             self.assertTrue(
                 any(
                     "contract-C06-server-construction-server-py" in r

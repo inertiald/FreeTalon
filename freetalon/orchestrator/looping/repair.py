@@ -17,6 +17,7 @@ from ..contract_clauses import (
     clause_evidence,
     clause_states,
     clauses_from_metadata,
+    missing_declared_files,
     node_clause_declaration,
     probe_failures,
     probe_flips,
@@ -397,6 +398,15 @@ class _RepairMixin:
             defect_id = member_ids[0]
             record = by_defect[defect_id]
             target = record.get("file")
+            if not isinstance(target, str) or not target:
+                # Run-347 slice: a declared_files record names its
+                # target in its detail (the missing declared file
+                # the plan itself was to create), not in a "file"
+                # key -- derive it so the obligation gets its
+                # direct repair attempt instead of a no-file decline.
+                missing = missing_declared_files(record)
+                if len(missing) == 1:
+                    target = missing[0]
             if not isinstance(target, str) or not target:
                 obligations.append(
                     {

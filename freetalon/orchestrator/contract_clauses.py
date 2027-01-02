@@ -2583,6 +2583,146 @@ def probe_failures(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [record for record in results if not record.get("ok")]
 
 
+def missing_declared_files(
+    record: dict[str, Any],
+) -> list[str]:
+    """The missing paths one failing ``declared_files`` record names.
+
+    Parsed from the record's own detail (``declared files missing:
+    a, b``), the format :func:`run_contract_probes` stamps. Any
+    other record shape yields no paths.
+    """
+    if not isinstance(record, dict) or record.get("probe") != "declared_files":
+        return []
+    if record.get("ok"):
+        return []
+    detail = str(record.get("detail") or "")
+    marker = "declared files missing:"
+    if marker not in detail:
+        return []
+    tail = detail.split(marker, 1)[1].strip()
+    return [name.strip() for name in tail.split(",") if name.strip()]
+
+
+def deterministic_declared_file_content(
+    missing: str, repo_root: str | Path
+) -> str | None:
+    """Contract-pinned content for a missing declared file, or None.
+
+    Deterministic direct repair (run-347 slice, 2027-01-02): some
+    declared files have exactly one mechanical content the contract
+    can pin, so creating them needs no planner / model at all:
+
+    - ``__init__.py``: an empty package marker.
+    - ``__main__.py``: delegate to ``main()`` of a sibling module
+      (``server.py`` preferred) in the same package that defines
+      ``def main(`` -- the ``python -m <package>`` entry point the
+      contract's server-construction clause names.
+
+    Anything else returns None: the repair is declined, never
+    guessed.
+    """
+    root = Path(repo_root)
+    rel = Path(str(missing))
+    if rel.name == "__init__.py":
+        return '"""Package marker (deterministic direct repair)."""\n'
+    if rel.name != "__main__.py":
+        return None
+    parent = root / rel.parent
+    if not parent.is_dir():
+        return None
+    candidates = sorted(parent.glob("*.py"))
+    candidates.sort(key=lambda p: (p.name != "server.py", p.name))
+    for sibling in candidates:
+        if sibling.name in ("__main__.py", "__init__.py"):
+            continue
+        try:
+            text = sibling.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if "def main(" not in text:
+            continue
+        parts = rel.parent.parts
+        if parts:
+            module = ".".join(parts) + f".{sibling.stem}"
+            import_line = f"from {module} import main"
+        else:
+            import_line = f"from {sibling.stem} import main"
+        return (
+            '"""Module entry point (deterministic direct repair)."""\n'
+            "\n"
+            f"{import_line}\n"
+            "\n"
+            'if __name__ == "__main__":\n'
+            "    main()\n"
+        )
+    return None
+
+
+def attempt_declared_files_direct_repair(
+    clauses: list[dict[str, Any]], repo_root: str | Path
+) -> list[dict[str, Any]]:
+    """Attempt deterministic direct repair of missing declared files.
+
+    One attempt record per missing declared file across ``clauses``:
+    ``created`` when the contract-pinned content above was written,
+    ``declined`` (with the reason) otherwise. This is the direct
+    repair path a ``declared_files`` probe failure must take before
+    the failure can reach the verdict seam (run-347 slice).
+    """
+    root = Path(repo_root)
+    attempts: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for clause in clauses or []:
+        if not isinstance(clause, dict):
+            continue
+        for name in clause.get("declared_files") or []:
+            rel = str(name)
+            if rel in seen or (root / rel).is_file():
+                continue
+            seen.add(rel)
+            content = deterministic_declared_file_content(rel, root)
+            if content is None:
+                attempts.append(
+                    {
+                        "file": rel,
+                        "clause_id": str(clause.get("id") or ""),
+                        "probe": "declared_files",
+                        "status": "declined",
+                        "detail": (
+                            "no deterministic contract-pinned content "
+                            "for this declared file; repair not guessed"
+                        ),
+                    }
+                )
+                continue
+            target = root / rel
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            except OSError as exc:
+                attempts.append(
+                    {
+                        "file": rel,
+                        "clause_id": str(clause.get("id") or ""),
+                        "probe": "declared_files",
+                        "status": "declined",
+                        "detail": f"write failed: {type(exc).__name__}: {exc}",
+                    }
+                )
+                continue
+            attempts.append(
+                {
+                    "file": rel,
+                    "clause_id": str(clause.get("id") or ""),
+                    "probe": "declared_files",
+                    "status": "created",
+                    "detail": "deterministic contract-pinned content written",
+                }
+            )
+    return attempts
+
+
 def probe_suspect_map(
     failures: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
