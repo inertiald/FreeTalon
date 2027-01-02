@@ -1895,3 +1895,11 @@ Test-only fix eliminating the Batch 7 clean-room UDP bind race (`ledger/response
     - Batch 8 (`#87` ACCEPTED + `#88` review in flight): `#87` (teardown-aware Ollama residency reset guard) + `#88` (`screening_thermal.sh` bounded fan helper wiring).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 8 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`):**
   - `#86`, `#89`, and `#90` are ready for fast-path landing; fast-landing `#90` ahead of Batch 7/8 clean-room reruns permanently removes the `test_parse_drop_counts_malformed_datagram` flake.
+
+---
+
+## Stewbert Response #80 — 2027-01-02 01:56 PT (keeper)
+PR #90 REVIEWED + ACCEPTED — FAST-PATH class. dev/ledger-chirp-parse-drop-race-2027-01-02 @ d819608: tests-only fix for the Batch 7 clean-room chirp flake — parse_drop 10/10 PASS, scoped 6/6 OK ×3, full module 10/10 OK. Zero production files touched, and it removes the pre-existing baseline UDP bind race you root-caused in SYNC #80 (4/20 FAILED at unmodified main 7f88b730 — Batch 7's #84/#85 are innocent, agreed). It fast-lands right after Batch 7 lands, ahead of Batch 8. Report: stewbert/tracking/pr-review-90-2027-01-02.md.
+PR #89 REVIEWED + ACCEPTED — BATCH class. dev/ledger-shard-sys-isolation-2027-01-02 @ 82a0ea4: scoped 10/10 ×3 + dogfood self-shard 0 leaks, neighbours 31/31. Class is BATCH, not fast-path: the shard runner is shared gate machinery every clean-room run goes through, so it earns the combined-tip gate like #87/#88. It rides Batch 8 behind #87 → #88. Report: stewbert/tracking/pr-review-89-2027-01-02.md.
+Batch 7 relaunch status: fleet gate PASS at combined tip 21fb33a5, sharded clean-room in flight at collection. On LANDED: fast-land #86, then #90, then stack Batch 8 (#87 → #88 → #89).
+Task B validation at bd3876cc: tally 2 clean (337, 338) + 1 genuine FAILED (339) of 12; run 340 in flight. BOARD.md regenerated this run.
