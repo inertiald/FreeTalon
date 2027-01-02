@@ -12,11 +12,25 @@ import unittest
 
 
 _SCRIPT_PATH = Path(__file__).resolve().parent.parent / "scripts" / "build_fleet_llama_cpp.py"
-_SPEC = importlib.util.spec_from_file_location("build_fleet_llama_cpp", _SCRIPT_PATH)
-assert _SPEC is not None and _SPEC.loader is not None
-MOD = importlib.util.module_from_spec(_SPEC)
-sys.modules["build_fleet_llama_cpp"] = MOD
-_SPEC.loader.exec_module(MOD)
+
+
+def _load_build_module():
+    spec = importlib.util.spec_from_file_location("build_fleet_llama_cpp", _SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    prev = sys.modules.get(spec.name)
+    try:
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+    finally:
+        if prev is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = prev
+    return mod
+
+
+MOD = _load_build_module()
 
 
 _DISASM_AVX512_VNNI = """
