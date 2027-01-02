@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -283,22 +284,29 @@ class TestGenerationFuse(unittest.TestCase):
             return _dag([_bash_node()])
 
         intent = TaskIntent(goal="Deploy a service", project_type="ops")
-        with patch(
-            "freetalon.orchestrator.planner.call_llm", side_effect=fake_call
-        ):
-            planner_module.plan_task_intent(intent, settings=LLMSettings())
-        self.assertEqual(
-            captured["settings"].num_predict,
-            planner_module._PLANNER_NUM_PREDICT,
-        )
-        # A caller-set ceiling is respected, never overridden — the
-        # num_ctx rule.
-        with patch(
-            "freetalon.orchestrator.planner.call_llm", side_effect=fake_call
-        ):
-            planner_module.plan_task_intent(
-                intent, settings=LLMSettings(num_predict=42)
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch(
+                "freetalon.orchestrator.planner.call_llm",
+                side_effect=fake_call,
+            ):
+                planner_module.plan_task_intent(
+                    intent, settings=LLMSettings(), repo_root=tmp
+                )
+            self.assertEqual(
+                captured["settings"].num_predict,
+                planner_module._PLANNER_NUM_PREDICT,
             )
+            # A caller-set ceiling is respected, never overridden — the
+            # num_ctx rule.
+            with patch(
+                "freetalon.orchestrator.planner.call_llm",
+                side_effect=fake_call,
+            ):
+                planner_module.plan_task_intent(
+                    intent,
+                    settings=LLMSettings(num_predict=42),
+                    repo_root=tmp,
+                )
         self.assertEqual(captured["settings"].num_predict, 42)
 
     def test_ollama_payload_sends_num_predict_only_when_configured(self) -> None:
