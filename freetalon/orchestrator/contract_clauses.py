@@ -5072,6 +5072,27 @@ def clause_states(
             return False
         return True
 
+    def _node_command(node: Any) -> str | None:
+        inputs = getattr(node, "inputs", None) or {}
+        if isinstance(inputs, dict):
+            cmd = inputs.get("command") or inputs.get("cmd")
+            if isinstance(cmd, str) and cmd.strip():
+                return cmd
+        measurement = getattr(node, "measurement", None)
+        if isinstance(measurement, dict):
+            for res in measurement.get("results") or ():
+                if (
+                    isinstance(res, dict)
+                    and not res.get("passed")
+                    and res.get("measured")
+                ):
+                    crit = res.get("criterion") or {}
+                    if isinstance(crit, dict):
+                        cmd = crit.get("command")
+                        if isinstance(cmd, str) and cmd.strip():
+                            return cmd
+        return None
+
     def node_failed(node_id: str) -> bool:
         node = by_id.get(node_id)
         if node is None or node.status != PlanStatus.FAILED:
@@ -5088,15 +5109,16 @@ def clause_states(
 
         # QUEUE W5 (2027-01-01): a verifier whose command was
         # invalid as authored (wrong-arity call, plan-invented
-        # module, import/attribute error in the verifier itself)
-        # likewise produced no evidence about the tree -- it
-        # failed BEFORE exercising the clause. It cannot fail the
-        # clause either; the clause stays unverified. Run 277:
-        # v4 node-5's `make_server()` TypeError manufactured the
-        # C06 failure that turned a 17/17 run PARTIAL -> FAILED.
+        # module, import/attribute error, or Run 342 `assert hasattr(`
+        # invention in the verifier itself) likewise produced no
+        # evidence about the tree -- it failed BEFORE exercising the
+        # clause. It cannot fail the clause either; the clause stays
+        # unverified.
         return (
             not measurement_timed_out_only(node.measurement)
-            and not measurement_verifier_invalid(node.measurement)
+            and not measurement_verifier_invalid(
+                node.measurement, command=_node_command(node)
+            )
             and not measurement_suite_harness_error(node.measurement)
         )
 
@@ -5107,7 +5129,9 @@ def clause_states(
             return None
         from .measure import verifier_invalid_kind
 
-        return verifier_invalid_kind(node.measurement)
+        return verifier_invalid_kind(
+            node.measurement, command=_node_command(node)
+        )
 
     def node_suite_harness_error(node_id: str) -> str | None:
         """The W6 suite-harness-error kind for a failed node, or None."""
