@@ -67,6 +67,12 @@ class TestOpsCli(unittest.TestCase):
             "chirp-ifs",
             "layer-boundary",
             "stage-round-f",
+            "pairing-identity",
+            "pairing-updates",
+            "virtio-initrd",
+            "ship-heldout",
+            "collect-results",
+            "ship-critic-env",
         }
         self.assertEqual(set(reg.keys()), expected)
         for domain in reg.values():
@@ -102,6 +108,9 @@ class TestOpsCli(unittest.TestCase):
                 "llama-build",
                 "ship-pinned-head",
                 "process-group",
+                "pairing-identity",
+                "pairing-updates",
+                "virtio-initrd",
             },
         )
         gate_domains = ops_cli.filter_registry_by_category(reg, "gate")
@@ -122,6 +131,9 @@ class TestOpsCli(unittest.TestCase):
                 "ci-shard",
                 "clause-scorer",
                 "stage-round-f",
+                "ship-heldout",
+                "collect-results",
+                "ship-critic-env",
             },
         )
         safety_domains = ops_cli.filter_registry_by_category(reg, "safety")
@@ -459,6 +471,33 @@ class TestOpsCli(unittest.TestCase):
             "chirp-ifs",
             "layer-boundary",
             "stage-round-f",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ops_cli.main(["doctor", "--json", "--domains", ",".join(new_domains)])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["checked"], len(new_domains))
+        self.assertEqual(report["passed"], len(new_domains))
+
+        for name in new_domains:
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf):
+                rc_help = ops_cli.main([name, "--help"])
+            self.assertEqual(rc_help, 0, msg=f"{name} --help failed")
+            self.assertIn("usage:", help_buf.getvalue().lower(), msg=name)
+
+    def test_pairing_provisioning_and_screening_delivery_domains_doctor_and_help(
+        self,
+    ) -> None:
+        new_domains = (
+            "pairing-identity",
+            "pairing-updates",
+            "virtio-initrd",
+            "ship-heldout",
+            "collect-results",
+            "ship-critic-env",
         )
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
