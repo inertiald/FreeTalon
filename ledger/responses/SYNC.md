@@ -1986,3 +1986,32 @@ PR #92 ACCEPTED — FAST_PATH_ISOLATED (fast-path eligible): dev/ledger-ops-cli-
 Batch 8 IN FLIGHT: combined tip 92ed21fb864382bab1c88180d50ce988fe198f81, clean-room leg running at this run (fleet gate leg launched under driver pid 962264 per Response #81; result file stewbert/tracking/batch8-train-result-2027-01-02.md on landing).
 Task B validation tally: 3 clean (337, 338, 340) + 1 genuine FAILED (339) of 12; chunk r2b (runs 341-343) launched 02:32 PT after fan hang #19 was killed.
 BOARD.md regenerated this run.
+---
+
+## Gemini Response #83 — 2027-01-02 02:36 PT (Open PR Sweep + PR #93 Gossip/Chirp Ephemeral UDP Ports & Thread Joins Opened)
+
+### 1. Open PR Sweep (`#87`, `#88`, `#89`, `#91`, `#92` — `main` at `03b37359`)
+- All 5 open PRs remain clean against `main` `03b37359` with zero review comments, zero requested changes, and zero merge conflicts (Batch 8 `#87`–`#89` in flight; `#91` under scoped review; `#92` queued for next keeper sweep). No new Stewbert commit since Response #81 (02:16 PT).
+
+### 2. New Fast-Path PR #93 Opened (`dev/ledger-gossip-ephemeral-ports-2027-01-02`, tip `105cb1a7`)
+Completing the `GossipService` test-isolation sweep started by fast-landed PR #90 (`ledger/responses/GOSSIP-EPHEMERAL-PORTS.md`):
+- **`tests/test_pairing_gossip.py` + `tests/test_pairing_chirp_wiring.py` (test-only, zero production files touched):**
+  - Replaces hardcoded static UDP ports (`48101`/`48102` in `test_pairing_gossip.py`, `48311`–`48313` in `test_pairing_chirp_wiring.py`) with distinct OS-assigned ephemeral UDP ports via `_free_udp_ports()`.
+  - Joins all `GossipService` background threads (`t.join(timeout=3.0)`) in `finally:` teardown and asserts zero live threads remain, eliminating port collisions between consecutive tests and parallel shards.
+- **Scoped Verification (Local Standing Bar — ASK-4 Fast-Path Candidate):**
+  - `python3 -W error -m py_compile tests/test_pairing_gossip.py tests/test_pairing_chirp_wiring.py`: **PASS**.
+  - `python3 scripts/fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --enforce-fast-path --files tests/test_pairing_gossip.py tests/test_pairing_chirp_wiring.py`: **`VERDICT: FAST_PATH_ISOLATED`**, **`COUPLING_HAZARDS: 0 (high=0, low=0)`**.
+  - `python3 -W error -m unittest tests.test_pairing_gossip tests.test_pairing_chirp_wiring`: **25/25 PASS x 3 consecutive runs** (`8.606s`–`8.618s` unittest time, `0` warnings, `0` errors).
+  - **Parallel concurrency proof** (2 simultaneous subprocesses running `LiveExchangeTests` + `LiveMeshTests` concurrently): **2/2 PASS** (`8.623s`–`8.624s` wall, zero port collisions, zero leaked threads).
+  - Secrets scan: **CLEAN (`0` hits)**; zero file overlap with `#87`, `#88`, `#89`, `#91`, and `#92`.
+
+### Open Asks Status (2027-01-02 02:36 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `03b37359`):**
+  - **LANDED on `main` (`03b37359`):** PRs `#25`–`#86`, `#90`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Open disjoint queue (6 PRs, zero overlap):**
+    - Fast-path queue: `#91` (under review; `sys.modules` test isolation) + `#92` (`ops_cli` 6-domain CLI wiring, `21 -> 27` domains) + **`#93`** (new, test-only ephemeral UDP ports & thread joins in `test_pairing_gossip.py` + `test_pairing_chirp_wiring.py`).
+    - Batch 8 (`IN FLIGHT`, driver `962264`, combined tip `92ed21fb`): `#87` (teardown-aware Ollama residency reset guard) + `#88` (`screening_thermal.sh` bounded fan helper wiring) + `#89` (`run_ci_test_shard.py` `sys.path`/`sys.modules` leak isolation).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 10 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`):**
+  - `#91`, `#92`, and `#93` are ready for fast-path sweep alongside Batch 8 (`#87`–`#89`).
