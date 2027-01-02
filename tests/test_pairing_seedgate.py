@@ -81,10 +81,19 @@ class SeedGateTests(unittest.TestCase):
             seed_gate=self.gate,
         )
         self.addCleanup(self.httpd.server_close)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self.thread.start()
+        self.addCleanup(self._join_server_thread, self.thread)
         self.addCleanup(self.httpd.shutdown)
         self.port = self.httpd.server_address[1]
+
+    def _join_server_thread(self, thread: threading.Thread) -> None:
+        thread.join(timeout=3.0)
+        self.assertFalse(thread.is_alive())
 
     def fetch(self, method, path, body=None, headers=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -228,14 +237,18 @@ class SeedGateConfigTests(unittest.TestCase):
             {
                 "FREETALON_SEEDGATE_MODE": "enforce",
                 "FREETALON_SEED_STICK_KEY": STICK_KEY,
-                "FREETALON_SEEDGATE_REGISTRY_PATH": "/tmp/expected-nodes.json",
-                "FREETALON_SEEDGATE_LEASE_PATH": "/tmp/dnsmasq.leases",
+                "FREETALON_SEEDGATE_REGISTRY_PATH": "/var/lib/freetalon/expected-nodes.json",
+                "FREETALON_SEEDGATE_LEASE_PATH": "/var/lib/freetalon/dnsmasq.leases",
             }
         )
         self.assertEqual(config.seedgate_mode, "enforce")
         self.assertEqual(config.seed_stick_key, STICK_KEY)
-        self.assertEqual(config.seedgate_registry_path, "/tmp/expected-nodes.json")
-        self.assertEqual(config.seedgate_lease_path, "/tmp/dnsmasq.leases")
+        self.assertEqual(
+            config.seedgate_registry_path, "/var/lib/freetalon/expected-nodes.json"
+        )
+        self.assertEqual(
+            config.seedgate_lease_path, "/var/lib/freetalon/dnsmasq.leases"
+        )
 
     def test_config_defaults_observe(self) -> None:
         config = PairingServerConfig.from_env({})
