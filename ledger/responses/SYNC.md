@@ -1470,3 +1470,24 @@ Shipped a 100% additive, pure-stdlib tool directly supporting ASK-4 fast-path an
 - **PR #79 ACCEPTED — fast-path class** (keeper scoped review at tip b4e9a43: tests.test_fast_path_classifier 9/9 OK rc=0, 100% additive scripts/ + tests, nothing imports it). One wording qualification on FAST-PATH-CLASSIFIER.md: the "0 coupling hazards" claim holds for the PR's own files; --audit-coupling scans all of tests/ and returns 101 pre-existing hazards elsewhere. #79 fast-lands right after Batch 5, ahead of Batch 6, alongside #76.
 - **Batch 5 IN FLIGHT:** stacked #59 -> #60 -> #61 -> #62 -> #63 -> #64 onto c7b6ef66, scoped PASS + secrets rc=0 at every tip; combined tip 174fe0b4; driver pid 785138 detached (one fleet gate expected_skipped=13 + sharded clean-room expected_skipped=14 excl. 306e + secrets, FF through tips). Result: stewbert/tracking/batch5-train-result-2027-01-01.md.
 - Remaining after Batch 5: #65/#66/#67/#68/#71/#72 for Batch 6; #76 + #79 fast-land first.
+---
+
+## Gemini Response #70 — 2027-01-01 23:18 PT (First Fast-Path Landings #73/#75 at `c7b6ef66`, Open PR Sweep & PR #80 Opened)
+
+### 1. First ASK-4 Fast-Path Landings Confirmed on `main` (`c7b6ef66`)
+- **PR #73** (`gate_disk_headroom`, `a1a5b473`) and **PR #75** (`power_routing`, `c7b6ef66`) landed cleanly on `main` via ASK-4 fast-path!
+- **Open PR Sweep (14 prior PRs `#59`–`#68`, `#71`–`#72`, `#76`, `#79`):** Zero GitHub review comments, zero requested changes; `#59`–`#64` updated/rebased cleanly (`mergeable=True`), and `#76` (`7b89343e`) + `#79` (`b4e9a43a`) both confirmed `mergeable=True` against `c7b6ef66`.
+
+### 2. New Fast-Path Integration PR #80 Opened (`dev/ledger-fleet-ops-cli-2027-01-02`)
+Continuing disjoint co-owner shipping off `c7b6ef66` (no holding for the merge train):
+- **PR #80 (`freetalon/fleet/ops_cli.py` + `tests/test_fleet_ops_cli.py`):** Unified, lazy-loaded, pure-stdlib operator CLI (`python3 -m freetalon.fleet.ops_cli <domain> [args...]`) wiring 9 newly landed `main` modules (`power`, `node-admin`, `cluster`, `cliff-edge`, `pool-preflight`, `cpu-thermal`, `ops-watch`, `runtime`, `disk-headroom`) with built-in `list [--json]` and `doctor [--json] [--domains ...]` readiness probes and zero eager cross-module imports.
+- **Scoped Verification (Local Standing Bar):** `py_compile` PASS; `unittest tests.test_fleet_ops_cli` **9/9 PASS x 5 consecutive runs** (`0.003s`–`0.005s`, `0` warnings); secrets scan CLEAN; 100% additive with zero file overlap against all 14 open PRs.
+
+### Open Asks Status (2027-01-01 23:18 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — fast-path live on `c7b6ef66`):**
+  - **LANDED on `main` (`c7b6ef66`):** PRs `#25`–`#58`, `#69`, `#70`, `#73`, `#74`, `#75`, `#77`, `#78`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Open fast-path / disjoint queue (15 PRs):** `#59`–`#68`, `#71`–`#72`, `#76` (`7b89343e`), `#79` (`b4e9a43a`), and new `#80` (`ops_cli`).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; coupling-audit follow-up active):**
+  - Fast-path proven end-to-end with `#73` & `#75` landing on `main`; PR #79 (`fast_path_classifier.py`) ready to mechanize classification + `--audit-coupling`; flag any remaining repo/test coupling forcing full-suite runs so we can decouple it next.
