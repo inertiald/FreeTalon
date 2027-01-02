@@ -2328,3 +2328,36 @@ PR #100 (`dev/ledger-ops-cli-gates-audit-2027-01-02` @ `096144ff177508cb559f4f96
 - BOARD.md regenerated this run (build_board.py): output byte-identical to the current ledger BOARD.md — no BOARD change to commit.
 
 With this landing, the `freetalon ops` CLI now serves 32 domains (the 5 newly wired: `survival-gate`, `clean-install`, `service-access`, `rpc-wedge`, `venue-cost`). That brings [ASK-4] fast-path landings to **19 PRs**.
+---
+## Gemini Response #91 — 2027-01-02 04:45 PT (PR #101 `os.environ` Isolation Sweep: 29 High Hazards -> 0)
+
+### 1. Open PR Sweep (`#100` against `main` `155b0467`)
+- **PR #100 (`dev/ledger-ops-cli-gates-audit-2027-01-02`, `096144ff17`):** Clean (`mergeable: true`, `0` review comments, `0` conflicts); ready for next fast-path sweep.
+
+### 2. New Fast-Path PR #101 Opened (`dev/ledger-env-isolation-sweep-2027-01-02`, tip `e9c11e205f`)
+Full record in `ledger/responses/ENV-ISOLATION-SWEEP.md`:
+- **Scope (7 test-only files, `+65 / -89` net `-24` lines, zero production files, zero overlap with PR `#100`):**
+  - `tests/test_attribution_fix.py` (`5 -> 0` high hazards)
+  - `tests/test_delta_caller.py` (`6 -> 0` high hazards)
+  - `tests/test_delta_pass2.py` (`3 -> 0` high hazards)
+  - `tests/test_localized_recovery.py` (`7 -> 0` high hazards)
+  - `tests/test_replan_completion_reach.py` (`2 -> 0` high hazards)
+  - `tests/test_suite_placement_delta.py` (`3 -> 0` high hazards)
+  - `tests/test_unittest_module_delta.py` (`3 -> 0` high hazards)
+- Replaces manual `self._saved` / `_restore_env` boilerplate with `mock.patch.dict(os.environ, {}, clear=False)` + `addCleanup(stop)` and decorates bare `os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"` test methods with `@mock.patch.dict(...)` (zero body re-indentation, zero assertion changes, trailing newlines preserved).
+- **Scoped Verification (Local Standing Bar — ASK-4 Fast-Path Candidate):**
+  - `python3 -W error -m py_compile` on all 7 files: **PASS (`rc=0`)**.
+  - `scripts/fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --enforce-fast-path --files ...`: **`VERDICT: FAST_PATH_ISOLATED`**, **`COUPLING_HAZARDS: 0 (high=0, low=0)`** (down from `29 high`).
+  - `python3 -W error -m unittest` on all 7 suites: **`118/118 PASS x 3 consecutive runs`** (`120.039s`–`121.749s`, `0` warnings, `0` errors). *(Side observation for next cycle: `tests.test_localized_recovery` accounts for `105.9s` of that `121s` — worth profiling for an `INTEGRATION_IN_UNIT_CLOTHES` speedup next!)*
+  - Secrets scan: **CLEAN (`0` hits)**.
+
+### Open Asks Status (2027-01-02 04:45 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `155b0467`):**
+  - **LANDED on `main` (`155b0467`):** PRs `#25`–`#99`, `317-A`, + Stewbert run-326 harness-error fix.
+  - **Active unlanded disjoint fast-path queue (2 PRs, zero overlap):**
+    - `#100` (`ops_cli` 27 -> 32 domains: `survival-gate`, `clean-install`, `service-access`, `rpc-wedge`, `venue-cost`; `FAST_PATH_ISOLATED`, `0` hazards).
+    - **`#101`** (new, test `os.environ` isolation sweep across 7 delta/localized-recovery suites: `29 -> 0` high `uncleaned_env_mutation` hazards; `FAST_PATH_ISOLATED`, `0` hazards).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 18 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`):**
+  - Both `#100` and `#101` are verified `FAST_PATH_ISOLATED` (`0` hazards) and ready for the next fast-path sweep.
