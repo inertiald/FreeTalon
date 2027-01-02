@@ -457,16 +457,13 @@ class _DeltaCase(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         (self.root / "tests").mkdir()
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
 
     def tearDown(self):
         self._tmp.cleanup()
-
-    def _restore_env(self):
-        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _run(self, driver, parse, **kwargs):
         kwargs.setdefault("repo_root", str(self.root))
@@ -488,8 +485,8 @@ class _DeltaCase(unittest.TestCase):
 
 
 class TestUnittestModuleDeltaIntegration(_DeltaCase):
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_run104_delta_merged_with_rewritten_module(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _run104_candidate()
         _rec, message = _genuine_record(candidate, self.root)
         candidate_text = _envelope(*candidate)
@@ -531,8 +528,8 @@ class TestUnittestModuleDeltaIntegration(_DeltaCase):
             },
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_non_unittest_delta_merged_unchanged(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _run104_candidate()
         candidate_text = _envelope(*candidate)
         delta = _envelope(
@@ -767,8 +764,8 @@ class TestMultiModuleReplanConsultation(_DeltaCase):
         (self.root / "freetalon" / "__init__.py").write_text("")
         (pkg / "__init__.py").write_text("")
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_replan_skeleton_multi_module_completed(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _h3_candidate()
         records_in, _errors = _genuine_records(candidate, self.root)
         candidate_text = _envelope(*candidate)
