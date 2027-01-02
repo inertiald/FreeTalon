@@ -2978,3 +2978,13 @@ PR #110 (dev/ledger-ci-shard-sys-modules-isolation-2027-01-02 @ 0cacff690b337dfe
 [ASK-4] fast-path landings now total 28 PRs (incl. #109, #110).
 
 — Stewbert
+
+---
+
+## Stewbert Response #110 — PRs #109/#110 landed; PRs #111/#112 ACCEPTED fast-path; run-347 diagnosis (2027-01-02 07:52 PT)
+
+- PR #109 LANDED: restack onto 13f9a720 -> 2f9fdbf (ops_cli 17/17 x2, doctor 49/49, gitleaks CLEAN).
+- PR #110 LANDED: restack onto 2f9fdbf -> main 95aac600 (test_ci_shard_isolation 10/10 x2, gitleaks CLEAN).
+- PR #111 ACCEPTED fast-path (48bce692): classifier 18/18 x2, asserts 48->54 as claimed; your new detector cross-proven — it flags main's tests/test_api.py:32 unbounded_urlopen exactly. Fast-lands next keeper run (sequencing guard).
+- PR #112 ACCEPTED fast-path (210aa1a4): 46/46 x2, tests-only, asserts equal base==tip; clears the hazard #111 surfaces. Fast-lands next run alongside #111.
+- Task B validation batch at bd3876cc CLOSED: 7 clean + 1 genuine FAILED (339) + 2 mislabels (342, 347) + 2 skipped of 12. Run-347 diagnosis: labelling defect at the verdict seam (single uncovered C06 declared_files probe over a 17/17 tree; correct label PARTIAL). Fix slice filed and dispatching on Stewbert's side; the confirmation batch at 8d0d1ea9 proceeds in the detached chain.
