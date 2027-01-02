@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
 import urllib.error
 from unittest.mock import patch
@@ -289,13 +290,17 @@ class RunEntryPreflightTests(unittest.TestCase):
             backend="ollama", base_url="http://localhost:11434", model="test"
         )
         report = _report("partial_offload", model_bytes=100, resident_bytes=40)
-        with patch(
-            "freetalon.orchestrator.intake.model_fit_report",
-            return_value=report,
-        ), patch(
-            "freetalon.orchestrator.intake._post_json"
-        ) as post_mock:
-            plan = plan_task_intent(intent, settings=settings)
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch(
+                "freetalon.orchestrator.intake.model_fit_report",
+                return_value=report,
+            ),
+            patch(
+                "freetalon.orchestrator.intake._post_json"
+            ) as post_mock,
+        ):
+            plan = plan_task_intent(intent, settings=settings, repo_root=tmp)
         self.assertEqual(plan.nodes, [])
         failure = plan.metadata["planning_failure"]
         self.assertIn("partially offloads", failure["error"])
@@ -344,14 +349,18 @@ class PreflightPlacementTests(unittest.TestCase):
             }
         )
         report = _report("partial_offload", model_bytes=100, resident_bytes=40)
-        with patch(
-            "freetalon.orchestrator.intake.model_fit_report",
-            return_value=report,
-        ) as fit_mock, patch(
-            "freetalon.orchestrator.planner.call_llm",
-            return_value=skeleton,
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch(
+                "freetalon.orchestrator.intake.model_fit_report",
+                return_value=report,
+            ) as fit_mock,
+            patch(
+                "freetalon.orchestrator.planner.call_llm",
+                return_value=skeleton,
+            ),
         ):
-            plan = plan_task_intent(intent, settings=settings)
+            plan = plan_task_intent(intent, settings=settings, repo_root=tmp)
         self.assertTrue(plan.nodes)
         self.assertNotIn("planning_failure", plan.metadata)
         fit_mock.assert_not_called()
