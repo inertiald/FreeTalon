@@ -525,10 +525,19 @@ class FleetHttpTests(unittest.TestCase):
             fleet_dir=str(self.fleet_dir),
         )
         self.addCleanup(self.httpd.server_close)
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(
+            target=self.httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         self.thread.start()
+        self.addCleanup(self._join_server_thread, self.thread)
         self.addCleanup(self.httpd.shutdown)
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]
+
+    def _join_server_thread(self, thread: threading.Thread) -> None:
+        thread.join(timeout=3.0)
+        self.assertFalse(thread.is_alive())
 
     def request(self, method, path, body=None, token=None):
         data = None
@@ -544,7 +553,12 @@ class FleetHttpTests(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8")
+            try:
+                raw = err.read().decode("utf-8")
+            except ConnectionResetError:
+                raw = ""
+            finally:
+                err.close()
             try:
                 return err.code, json.loads(raw)
             except ValueError:
@@ -682,7 +696,11 @@ class FleetDisabledTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             store = PairingStore(Path(tmp) / "pairing.json", ttl_seconds=600)
             httpd = make_server(store, TOKEN, host="127.0.0.1", port=0)
-            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.01},
+                daemon=True,
+            )
             thread.start()
             try:
                 base = "http://127.0.0.1:%d" % httpd.server_address[1]
@@ -692,7 +710,9 @@ class FleetDisabledTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.code, 404)
             finally:
                 httpd.shutdown()
+                thread.join(timeout=3.0)
                 httpd.server_close()
+                self.assertFalse(thread.is_alive())
 
 
 if __name__ == "__main__":
