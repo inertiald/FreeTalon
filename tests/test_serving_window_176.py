@@ -25,6 +25,7 @@ window must cover prompt + that envelope, not just the prompt.
 
 from __future__ import annotations
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -92,11 +93,13 @@ class TestServingWindow176(unittest.TestCase):
         # (initial + free re-prompts + repairs), each of which
         # carries a prompt in the measured >old-window family.
         empty = '{"nodes": []}'
-        with patch(
+        with tempfile.TemporaryDirectory() as tmp, patch(
             "freetalon.orchestrator.planner.call_llm",
             return_value=empty,
         ) as call_mock:
-            plan = plan_task_intent(self.intent, settings=self.settings)
+            plan = plan_task_intent(
+                self.intent, settings=self.settings, repo_root=tmp
+            )
         self.assertEqual(plan.status, PlanStatus.FAILED)
         self.assertGreater(call_mock.call_count, 1)
         for call in call_mock.call_args_list:
