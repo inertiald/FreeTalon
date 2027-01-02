@@ -232,6 +232,52 @@ def cmd_resources(args: argparse.Namespace) -> int:
     return 0
 
 
+_GLOBAL_VALUE_FLAGS = frozenset(
+    {
+        "--host",
+        "--port",
+        "--workspace",
+        "--state-path",
+        "--audit-log-path",
+        "--token-file",
+    }
+)
+
+
+def _find_ops_subcommand_index(argv: list[str]) -> int | None:
+    """Return the index of the ``ops`` subcommand if it is the active command.
+
+    Skips recognized global connection flags before the subcommand so
+    ``freetalon --port 9001 ops --help`` validates the global flag and then
+    forwards ``["--help"]`` verbatim to ``freetalon.fleet.ops_cli.main``.
+    """
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            return None
+        if tok in _GLOBAL_VALUE_FLAGS:
+            i += 2
+            continue
+        if any(tok.startswith(flag + "=") for flag in _GLOBAL_VALUE_FLAGS):
+            i += 1
+            continue
+        if tok.startswith("-"):
+            return None
+        return i if tok == "ops" else None
+    return None
+
+
+def cmd_ops(args: argparse.Namespace) -> int:
+    from .fleet.ops_cli import main as ops_main
+
+    ops_args = list(getattr(args, "ops_args", []) or [])
+    if ops_args and ops_args[0] == "--":
+        ops_args = ops_args[1:]
+    return int(ops_main(ops_args))
+
+
 def _add_connection_args(parser: argparse.ArgumentParser, *, suppress: bool = False) -> None:
     """Attach the global connection flags to a parser.
 
@@ -307,12 +353,25 @@ def build_parser() -> argparse.ArgumentParser:
     _add_connection_args(resources_p, suppress=True)
     resources_p.add_argument("--token", default=None)
 
+    ops_p = sub.add_parser(
+        "ops",
+        add_help=False,
+        help="Run unified fleet/ops/gate operator CLI",
+    )
+    ops_p.add_argument("ops_args", nargs=argparse.REMAINDER)
+
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    ops_idx = _find_ops_subcommand_index(raw_argv)
+    if ops_idx is not None:
+        args = parser.parse_args(raw_argv[:ops_idx] + ["ops"])
+        args.ops_args = raw_argv[ops_idx + 1 :]
+        return cmd_ops(args)
+    args = parser.parse_args(raw_argv)
     handlers = {
         "start": cmd_start,
         "serve": cmd_serve,
@@ -324,6 +383,7 @@ def main(argv: list[str] | None = None) -> int:
         "tasks": cmd_tasks,
         "task": cmd_task,
         "resources": cmd_resources,
+        "ops": cmd_ops,
     }
     return handlers[args.cmd](args)
 
