@@ -45,6 +45,12 @@ class TestOpsCli(unittest.TestCase):
             "suite-cost",
             "cleanroom-provenance",
             "driver-lint",
+            "browser-view",
+            "computer-use",
+            "storage",
+            "finance",
+            "osint",
+            "research",
         }
         self.assertEqual(set(reg.keys()), expected)
         for domain in reg.values():
@@ -57,7 +63,17 @@ class TestOpsCli(unittest.TestCase):
         cats = ops_cli.list_categories(reg)
         self.assertEqual(
             cats,
-            ("experiment", "fleet", "gate", "recovery", "runtime", "safety"),
+            (
+                "experiment",
+                "fleet",
+                "gate",
+                "interface",
+                "recovery",
+                "runtime",
+                "safety",
+                "storage",
+                "workloads",
+            ),
         )
         gate_domains = ops_cli.filter_registry_by_category(reg, "gate")
         self.assertEqual(
@@ -77,6 +93,18 @@ class TestOpsCli(unittest.TestCase):
         self.assertEqual(
             set(safety_domains.keys()),
             {"cliff-edge", "nvidia-timeouts"},
+        )
+        interface_domains = ops_cli.filter_registry_by_category(reg, "interface")
+        self.assertEqual(
+            set(interface_domains.keys()),
+            {"browser-view", "computer-use"},
+        )
+        storage_domains = ops_cli.filter_registry_by_category(reg, "storage")
+        self.assertEqual(set(storage_domains.keys()), {"storage"})
+        workload_domains = ops_cli.filter_registry_by_category(reg, "workloads")
+        self.assertEqual(
+            set(workload_domains.keys()),
+            {"finance", "osint", "research"},
         )
         with self.assertRaises(ValueError):
             ops_cli.filter_registry_by_category(reg, "nonexistent")
@@ -298,6 +326,31 @@ class TestOpsCli(unittest.TestCase):
         self.assertEqual(rc_txt, 0)
         self.assertIn("PASS cleanroom-provenance (", txt.getvalue())
         self.assertIn("PASS batch-train          (", txt.getvalue())
+
+    def test_interface_storage_and_workload_domains_doctor_and_help(self) -> None:
+        new_domains = (
+            "browser-view",
+            "computer-use",
+            "storage",
+            "finance",
+            "osint",
+            "research",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ops_cli.main(["doctor", "--json", "--domains", ",".join(new_domains)])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["checked"], len(new_domains))
+        self.assertEqual(report["passed"], len(new_domains))
+
+        for name in new_domains:
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf):
+                rc_help = ops_cli.main([name, "--help"])
+            self.assertEqual(rc_help, 0, msg=f"{name} --help failed")
+            self.assertIn("usage:", help_buf.getvalue().lower(), msg=name)
 
 
 if __name__ == "__main__":
