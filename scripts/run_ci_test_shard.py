@@ -11,6 +11,13 @@ without external dependencies:
   tie-breaking). This automatically spreads large multi-class test files
   (such as ``test_orchestrator_llm.py`` and ``test_tool_loop.py``) across all
   shards rather than stranding them on one runner.
+- Optional hermetic shard sandboxing (``--isolate-shard``) gives each shard its
+  own ``TMPDIR``/``TEMP``/``TMP``, ``XDG_CACHE_HOME``, ``XDG_CONFIG_HOME``, and
+  ``FREETALON_STATE_DB_PATH`` so parallel shards never collide on shared paths.
+- Optional per-test state-leak isolation (``--isolate-tests`` /
+  ``--fail-on-leak``) snapshots ``os.environ`` and ``os.getcwd()`` around every
+  test method, records uncleaned leaks, and restores clean state before the
+  next test runs.
 - Records per-class wall-clock durations and prints the slowest classes/modules
   to support suite-cost profiling.
 """
@@ -19,13 +26,25 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import sys
+import tempfile
 import time
 import unittest
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
+
+_SANDBOX_ENV_KEYS: tuple[str, ...] = (
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_HOME",
+    "FREETALON_STATE_DB_PATH",
+)
 
 
 @dataclass(frozen=True)
@@ -40,6 +59,119 @@ class ClassBucket:
     @property
     def count(self) -> int:
         return len(self.tests)
+
+
+@dataclass(frozen=True)
+class TestIsolationLeak:
+    """Uncleaned process-global state mutation left behind by a single test."""
+
+    test_id: str
+    env_added: tuple[str, ...] = ()
+    env_removed: tuple[str, ...] = ()
+    env_modified: tuple[str, ...] = ()
+    cwd_before: str | None = None
+    cwd_after: str | None = None
+
+    @property
+    def has_leak(self) -> bool:
+        return bool(
+            self.env_added
+            or self.env_removed
+            or self.env_modified
+            or (self.cwd_before is not None and self.cwd_before != self.cwd_after)
+        )
+
+    def summary(self) -> str:
+        parts: list[str] = []
+        if self.env_added:
+            parts.append(f"env+=[{','.join(self.env_added)}]")
+        if self.env_removed:
+            parts.append(f"env-=[{','.join(self.env_removed)}]")
+        if self.env_modified:
+            parts.append(f"env~=[{','.join(self.env_modified)}]")
+        if self.cwd_before is not None and self.cwd_before != self.cwd_after:
+            parts.append(f"cwd:{self.cwd_before!r}->{self.cwd_after!r}")
+        return f"{self.test_id}: {'; '.join(parts)}"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "test_id": self.test_id,
+            "env_added": list(self.env_added),
+            "env_removed": list(self.env_removed),
+            "env_modified": list(self.env_modified),
+            "cwd_before": self.cwd_before,
+            "cwd_after": self.cwd_after,
+        }
+
+
+class ShardSandbox:
+    """Context manager isolating temp, XDG, and state-DB paths for one shard."""
+
+    def __init__(
+        self,
+        shard_index: int,
+        *,
+        base_dir: str | Path | None = None,
+        keep: bool = False,
+        override_state_db: bool = False,
+    ) -> None:
+        self.shard_index = int(shard_index)
+        self.base_dir = Path(base_dir) if base_dir is not None else None
+        self.keep = bool(keep)
+        self.override_state_db = bool(override_state_db)
+        self.root: Path | None = None
+        self.tmp_dir: Path | None = None
+        self.xdg_cache_dir: Path | None = None
+        self.xdg_config_dir: Path | None = None
+        self.state_db_path: Path | None = None
+        self._saved_env: dict[str, str | None] = {}
+        self._saved_tempdir: str | None = None
+
+    def __enter__(self) -> "ShardSandbox":
+        if self.base_dir is not None:
+            self.base_dir.mkdir(parents=True, exist_ok=True)
+            root = Path(
+                tempfile.mkdtemp(
+                    prefix=f"ft_shard_{self.shard_index}_",
+                    dir=str(self.base_dir),
+                )
+            )
+        else:
+            root = Path(tempfile.mkdtemp(prefix=f"ft_shard_{self.shard_index}_"))
+
+        self.root = root
+        self.tmp_dir = root / "tmp"
+        self.xdg_cache_dir = root / "xdg_cache"
+        self.xdg_config_dir = root / "xdg_config"
+        state_dir = root / "state"
+        for d in (self.tmp_dir, self.xdg_cache_dir, self.xdg_config_dir, state_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        self.state_db_path = state_dir / f"freetalon_state_shard_{self.shard_index}.db"
+
+        self._saved_env = {k: os.environ.get(k) for k in _SANDBOX_ENV_KEYS}
+        self._saved_tempdir = tempfile.tempdir
+
+        os.environ["TMPDIR"] = str(self.tmp_dir)
+        os.environ["TEMP"] = str(self.tmp_dir)
+        os.environ["TMP"] = str(self.tmp_dir)
+        os.environ["XDG_CACHE_HOME"] = str(self.xdg_cache_dir)
+        os.environ["XDG_CONFIG_HOME"] = str(self.xdg_config_dir)
+        if self.override_state_db or not os.environ.get("FREETALON_STATE_DB_PATH"):
+            os.environ["FREETALON_STATE_DB_PATH"] = str(self.state_db_path)
+
+        # Force Python's tempfile cache to resolve the shard's TMPDIR.
+        tempfile.tempdir = None
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        for key, prev in self._saved_env.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
+        tempfile.tempdir = self._saved_tempdir
+        if self.root is not None and not self.keep:
+            shutil.rmtree(self.root, ignore_errors=True)
 
 
 def _iter_test_cases(suite: unittest.TestSuite) -> Iterable[unittest.TestCase]:
@@ -114,28 +246,108 @@ def assign_shards_lpt(
     return shards
 
 
-class _TimingTextTestResult(unittest.TextTestResult):
-    """TextTestResult that tracks per-class wall-clock durations."""
+def _safe_getcwd() -> str | None:
+    try:
+        return os.getcwd()
+    except OSError:
+        return None
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
+
+def _diff_env(
+    before: dict[str, str],
+    after: dict[str, str],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    added = tuple(sorted(k for k in after if k not in before))
+    removed = tuple(sorted(k for k in before if k not in after))
+    modified = tuple(sorted(k for k in before if k in after and before[k] != after[k]))
+    return added, removed, modified
+
+
+class _TimingTextTestResult(unittest.TextTestResult):
+    """TextTestResult that tracks per-class durations and optional state-leak isolation."""
+
+    def __init__(
+        self,
+        *args: object,
+        isolate_tests: bool = False,
+        fail_on_leak: bool = False,
+        **kwargs: object,
+    ) -> None:
         super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._isolate_tests = bool(isolate_tests or fail_on_leak)
+        self._fail_on_leak = bool(fail_on_leak)
         self._test_starts: dict[str, float] = {}
+        self._env_snapshots: dict[str, dict[str, str]] = {}
+        self._cwd_snapshots: dict[str, str | None] = {}
         self.class_seconds: dict[str, float] = defaultdict(float)
         self.class_counts: dict[str, int] = defaultdict(int)
+        self.isolation_leaks: list[TestIsolationLeak] = []
 
     def startTest(self, test: unittest.TestCase) -> None:
-        self._test_starts[test.id()] = time.monotonic()
+        tid = test.id()
+        self._test_starts[tid] = time.monotonic()
+        if self._isolate_tests:
+            self._env_snapshots[tid] = dict(os.environ)
+            self._cwd_snapshots[tid] = _safe_getcwd()
         super().startTest(test)
 
     def stopTest(self, test: unittest.TestCase) -> None:
-        started = self._test_starts.pop(test.id(), None)
+        tid = test.id()
+        started = self._test_starts.pop(tid, None)
         if started is not None:
             elapsed = max(0.0, time.monotonic() - started)
             cls = test.__class__
             key = f"{getattr(cls, '__module__', 'unknown')}.{getattr(cls, '__qualname__', cls.__name__)}"
             self.class_seconds[key] += elapsed
             self.class_counts[key] += 1
+
+        if self._isolate_tests:
+            env_before = self._env_snapshots.pop(tid, None)
+            cwd_before = self._cwd_snapshots.pop(tid, None)
+            if env_before is not None:
+                env_after = dict(os.environ)
+                cwd_after = _safe_getcwd()
+                added, removed, modified = _diff_env(env_before, env_after)
+                cwd_changed = cwd_before is not None and cwd_before != cwd_after
+                leak = TestIsolationLeak(
+                    test_id=tid,
+                    env_added=added,
+                    env_removed=removed,
+                    env_modified=modified,
+                    cwd_before=cwd_before if cwd_changed else None,
+                    cwd_after=cwd_after if cwd_changed else None,
+                )
+                if leak.has_leak:
+                    self.isolation_leaks.append(leak)
+                    # Restore clean process state before the next test executes.
+                    os.environ.clear()
+                    os.environ.update(env_before)
+                    if any(k in ("TMPDIR", "TEMP", "TMP") for k in (*added, *removed, *modified)):
+                        tempfile.tempdir = None
+                    if cwd_changed and cwd_before is not None and os.path.isdir(cwd_before):
+                        os.chdir(cwd_before)
+                    if self._fail_on_leak:
+                        try:
+                            raise AssertionError(
+                                f"Uncleaned test state leak detected and reverted: {leak.summary()}"
+                            )
+                        except AssertionError:
+                            self.addFailure(test, sys.exc_info())
+
         super().stopTest(test)
+
+
+def _make_result_class(isolate_tests: bool, fail_on_leak: bool) -> type[_TimingTextTestResult]:
+    class _ConfiguredTimingResult(_TimingTextTestResult):
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            super().__init__(
+                *args,
+                isolate_tests=isolate_tests,
+                fail_on_leak=fail_on_leak,
+                **kwargs,
+            )
+
+    return _ConfiguredTimingResult
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -186,12 +398,66 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print shard assignment summary without running tests.",
     )
     parser.add_argument(
+        "--isolate-shard",
+        action="store_true",
+        help=(
+            "Run the shard inside a dedicated temporary sandbox with isolated "
+            "TMPDIR/TEMP/TMP, XDG_CACHE_HOME, XDG_CONFIG_HOME, and "
+            "FREETALON_STATE_DB_PATH."
+        ),
+    )
+    parser.add_argument(
+        "--sandbox-base",
+        default=None,
+        help="Optional parent directory for --isolate-shard sandboxes.",
+    )
+    parser.add_argument(
+        "--keep-sandbox",
+        action="store_true",
+        help="Preserve the --isolate-shard sandbox directory after exit.",
+    )
+    parser.add_argument(
+        "--isolate-tests",
+        action="store_true",
+        help=(
+            "Snapshot os.environ and os.getcwd() around each test, record any "
+            "uncleaned leaks, and restore clean state before the next test."
+        ),
+    )
+    parser.add_argument(
+        "--fail-on-leak",
+        action="store_true",
+        help="Fail any test that leaves behind uncleaned os.environ or cwd mutations (implies --isolate-tests).",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
         help="Enable verbose unittest output (verbosity=2).",
     )
     return parser
+
+
+def _execute_suite(
+    suite: unittest.TestSuite,
+    *,
+    verbose: bool,
+    isolate_tests: bool,
+    fail_on_leak: bool,
+) -> tuple[_TimingTextTestResult, float]:
+    t0 = time.monotonic()
+    result_cls = _make_result_class(
+        isolate_tests=isolate_tests,
+        fail_on_leak=fail_on_leak,
+    )
+    runner = unittest.TextTestRunner(
+        verbosity=2 if verbose else 1,
+        resultclass=result_cls,
+    )
+    result = runner.run(suite)
+    wall_s = max(0.0, time.monotonic() - t0)
+    assert isinstance(result, _TimingTextTestResult)
+    return result, wall_s
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -231,15 +497,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     for bucket in selected:
         suite.addTests(bucket.tests)
 
-    t0 = time.monotonic()
-    runner = unittest.TextTestRunner(
-        verbosity=2 if args.verbose else 1,
-        resultclass=_TimingTextTestResult,
-    )
-    result = runner.run(suite)
-    wall_s = max(0.0, time.monotonic() - t0)
+    tests_isolated = bool(args.isolate_tests or args.fail_on_leak)
+    if args.isolate_shard:
+        with ShardSandbox(
+            args.shard_index,
+            base_dir=args.sandbox_base,
+            keep=args.keep_sandbox,
+        ):
+            result, wall_s = _execute_suite(
+                suite,
+                verbose=args.verbose,
+                isolate_tests=tests_isolated,
+                fail_on_leak=args.fail_on_leak,
+            )
+    else:
+        result, wall_s = _execute_suite(
+            suite,
+            verbose=args.verbose,
+            isolate_tests=tests_isolated,
+            fail_on_leak=args.fail_on_leak,
+        )
 
-    assert isinstance(result, _TimingTextTestResult)
     ranked = sorted(
         result.class_seconds.items(),
         key=lambda kv: (-kv[1], kv[0]),
@@ -254,6 +532,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             cnt = result.class_counts.get(key, 0)
             print(f"  {secs:7.3f}s  ({cnt:3d} tests)  {key}", flush=True)
 
+    if result.isolation_leaks:
+        print(
+            f"\n[ci-shard {args.shard_index}/{args.shard_count}] "
+            f"detected & reverted {len(result.isolation_leaks)} test isolation leak(s):",
+            flush=True,
+        )
+        for leak in result.isolation_leaks:
+            print(f"  LEAK  {leak.summary()}", flush=True)
+
     if args.timing_json:
         out_path = Path(args.timing_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -266,6 +553,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             "shard_tests": shard_tests,
             "wall_seconds": round(wall_s, 4),
             "was_successful": result.wasSuccessful(),
+            "isolation": {
+                "shard_isolated": bool(args.isolate_shard),
+                "tests_isolated": tests_isolated,
+                "fail_on_leak": bool(args.fail_on_leak),
+                "leak_count": len(result.isolation_leaks),
+                "leaks": [leak.to_dict() for leak in result.isolation_leaks],
+            },
             "classes": [
                 {
                     "class": key,
