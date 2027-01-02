@@ -78,6 +78,83 @@ def queue_timeout_for(spec_or_placement: Any) -> float:
     return float(DEFAULT_QUEUE_TIMEOUT_S)
 
 
+def timeout_inversion_issues(
+    wait_timeout_s: float,
+    specs_or_placements: Any,
+) -> list[dict[str, Any]]:
+    """Flag pending specs whose queue_timeout_s exceeds the caller's wait bound.
+
+    INTAKE 2027-01-01 (Batch 1R shards 8/9 never-claim diagnosis): when a
+    gate waits ``wait_timeout_s`` (e.g. 2400s) while submitted jobs inherit
+    ``DEFAULT_QUEUE_TIMEOUT_S`` (3600s), the gate times out and fails while
+    unclaimed jobs remain live in ``queue/pending/`` and claim/run late.
+    Returns one structured record per inverted job/spec.
+    """
+    if (
+        isinstance(wait_timeout_s, bool)
+        or not isinstance(wait_timeout_s, (int, float))
+        or wait_timeout_s <= 0
+    ):
+        return []
+    wait_s = float(wait_timeout_s)
+    items = (
+        [specs_or_placements]
+        if isinstance(specs_or_placements, dict)
+        else list(specs_or_placements or ())
+    )
+    issues: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        q_s = queue_timeout_for(item)
+        if q_s > wait_s:
+            issues.append(
+                {
+                    "job_id": item.get("job_id"),
+                    "node": item.get("node"),
+                    "queue_timeout_s": q_s,
+                    "wait_timeout_s": wait_s,
+                    "inversion_s": round(q_s - wait_s, 3),
+                }
+            )
+    return issues
+
+
+def bounded_queue_timeout_s(
+    wait_timeout_s: float,
+    *,
+    requested_queue_timeout_s: float | None = None,
+    margin_s: float = 0.0,
+) -> float:
+    """Return a non-inverted queue_timeout_s capped to ``wait_timeout_s - margin_s``.
+
+    Guarantees pending jobs expire no later than the caller's own wait
+    deadline (floor 1.0s), honoring a tighter valid ``requested_queue_timeout_s``.
+    """
+    if (
+        isinstance(wait_timeout_s, bool)
+        or not isinstance(wait_timeout_s, (int, float))
+        or wait_timeout_s <= 0
+    ):
+        raise ValueError(f"wait_timeout_s must be positive: {wait_timeout_s!r}")
+    margin = (
+        float(margin_s)
+        if isinstance(margin_s, (int, float))
+        and not isinstance(margin_s, bool)
+        and margin_s > 0
+        else 0.0
+    )
+    cap = max(1.0, float(wait_timeout_s) - margin)
+    if (
+        requested_queue_timeout_s is not None
+        and not isinstance(requested_queue_timeout_s, bool)
+        and isinstance(requested_queue_timeout_s, (int, float))
+        and requested_queue_timeout_s > 0
+    ):
+        return min(float(requested_queue_timeout_s), cap)
+    return cap
+
+
 #: Job classes a placement may declare. "firm" is the historical
 #: default; "spare" jobs run only on donated capacity and yield.
 JOB_CLASSES = frozenset({"firm", "spare"})
@@ -112,20 +189,21 @@ def spare_yield_due(
 #: these fields are the passthrough contract between the two.
 TELEMETRY_SIGNAL_FIELDS = (
     "temp_c", "running", "slots_used", "slots_total", "draining",
-    "slots_budget_census")
+    "slots_budget_census", "derate_level", "temp_paused",
+    "admission_blocked_reason")
 
 
 def telemetry_signal(payload: Any) -> dict[str, Any]:
     """Project a runner telemetry payload onto the signal fields.
 
     Each field degrades independently: an honestly typed value passes
-    through, an absent or mistyped one becomes None (``draining``:
-    False). A sensor that cannot be read is reported as None by the
-    runner — never faked — and a malformed payload must not take the
-    rest of the record down with it. The job server implements the
-    same rule inline in ``_store_telemetry`` (it is a standalone
-    operator tool and cannot import this package); this function is
-    the contract the tests pin.
+    through, an absent or mistyped one becomes None (``draining`` /
+    ``temp_paused``: False). A sensor that cannot be read is reported
+    as None by the runner — never faked — and a malformed payload must
+    not take the rest of the record down with it. The job server
+    implements the same rule inline in ``_store_telemetry`` (it is a
+    standalone operator tool and cannot import this package); this
+    function is the contract the tests pin.
     """
     if not isinstance(payload, dict):
         payload = {}
@@ -140,6 +218,12 @@ def telemetry_signal(payload: Any) -> dict[str, Any]:
             return None
         return v
 
+    def _reason(v: Any) -> str | None:
+        if isinstance(v, str):
+            s = v.strip()
+            return s or None
+        return None
+
     return {
         "temp_c": _number(payload.get("temp_c")),
         "running": _count(payload.get("running")),
@@ -148,6 +232,42 @@ def telemetry_signal(payload: Any) -> dict[str, Any]:
         "draining": payload.get("draining") is True,
         "slots_budget_census": _count(
             payload.get("slots_budget_census")),
+        "derate_level": _count(payload.get("derate_level")),
+        "temp_paused": payload.get("temp_paused") is True,
+        "admission_blocked_reason": _reason(
+            payload.get("admission_blocked_reason")),
+    }
+
+
+def node_derate_summary(payload: Any) -> dict[str, Any]:
+    """Summarize a node's live derate and admission-block state from telemetry.
+
+    Marks ``derated`` True when ``derate_level > 0`` OR when live
+    ``slots_total`` is strictly below ``slots_budget_census`` (covering
+    older runners that report both slot counts before emitting
+    ``derate_level`` explicitly).
+    """
+    sig = telemetry_signal(payload)
+    level = sig["derate_level"]
+    slots_total = sig["slots_total"]
+    census = sig["slots_budget_census"]
+    derated = bool(
+        (level is not None and level > 0)
+        or (
+            slots_total is not None
+            and census is not None
+            and slots_total < census
+        )
+    )
+    return {
+        "derated": derated,
+        "derate_level": level,
+        "slots_total": slots_total,
+        "slots_budget_census": census,
+        "temp_paused": sig["temp_paused"],
+        "admission_blocked_reason": sig["admission_blocked_reason"],
+        "running": sig["running"],
+        "temp_c": sig["temp_c"],
     }
 
 
@@ -451,10 +571,31 @@ def _valid_slots(value: Any) -> int | None:
 #: quiet moment does not instantly re-admit the load that derated.
 DERATE_HOT_TICKS = 3
 DERATE_CALM_TICKS = 3
+DERATE_IDLE_CALM_TICKS = 1
+DEFAULT_MAX_DERATE_LEVEL = 6
 DERATE_LOAD_HOT_PER_CORE = 1.0
 DERATE_LOAD_CALM_PER_CORE = 0.5
 DERATE_TEMP_HOT_HEADROOM_C = 10.0
 DERATE_TEMP_CALM_HEADROOM_C = 15.0
+
+
+def max_derate_level(slots_total: Any) -> int:
+    """Minimum halvings for ``derated_budget(slots_total, level)`` to hit floor 1.
+
+    INTAKE 2027-01-01 (Batch 1R shards 8/9 never-claim diagnosis): ratcheting
+    ``SlotDerateTracker.level`` past the floor level adds zero further slot
+    reduction while accumulating unbounded unwind debt (e.g. level 60 -> 90m
+    blackout on an 8-slot node whose floor is reached at level 3).
+    """
+    slots = _valid_slots(slots_total)
+    if slots is None or slots <= 1:
+        return 0
+    level = 0
+    cur = slots
+    while cur > 1:
+        cur = max(1, -(-cur // 2))
+        level += 1
+    return level
 
 
 def derated_budget(slots_total: Any, derate_level: Any) -> int:
@@ -480,18 +621,37 @@ class SlotDerateTracker:
     load-per-core >= DERATE_LOAD_HOT_PER_CORE or the temperature
     headroom is under DERATE_TEMP_HOT_HEADROOM_C; DERATE_HOT_TICKS
     consecutive hot ticks step the level up by one (never one
-    spike). A tick is CALM when load-per-core is under
-    DERATE_LOAD_CALM_PER_CORE AND headroom is at least
-    DERATE_TEMP_CALM_HEADROOM_C; DERATE_CALM_TICKS consecutive
-    calm ticks step the level down by one, ceiling = census
-    (level 0). Any other tick (mid load, warm band, unknown
-    signals) resets both streaks and changes nothing. This
-    composes with, and never replaces, TempPauseTracker: the
-    pause still fires at the ceiling itself. The runner mirrors
-    this inline; the tests pin it here.
+    spike), capped at ``max_level`` (derived from ``slots_total`` or
+    ``DEFAULT_MAX_DERATE_LEVEL``) so a long hot run never accumulates
+    phantom unwind debt past the 1-slot floor. A tick is CALM when
+    load-per-core is under DERATE_LOAD_CALM_PER_CORE AND headroom is
+    at least DERATE_TEMP_CALM_HEADROOM_C; DERATE_CALM_TICKS
+    consecutive calm ticks step the level down by one (or
+    ``DERATE_IDLE_CALM_TICKS`` when the caller reports ``running=0``,
+    so an idle cool node unwinds rapidly instead of blocking fresh
+    exclusive shards), ceiling = census (level 0). Any other tick
+    (mid load, warm band, unknown signals) resets both streaks and
+    changes nothing. This composes with, and never replaces,
+    TempPauseTracker: the pause still fires at the ceiling itself.
+    The runner mirrors this inline; the tests pin it here.
     """
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_level: int | None = None,
+        slots_total: Any = None,
+    ) -> None:
+        if (
+            isinstance(max_level, int)
+            and not isinstance(max_level, bool)
+            and max_level >= 0
+        ):
+            self.max_level = max_level
+        elif slots_total is not None:
+            self.max_level = max_derate_level(slots_total)
+        else:
+            self.max_level = DEFAULT_MAX_DERATE_LEVEL
         self.level = 0
         self.hot_streak = 0
         self.calm_streak = 0
@@ -501,7 +661,15 @@ class SlotDerateTracker:
         load_per_core: float | None,
         temp_c: float | None,
         temp_ceiling_c: float | None,
+        *,
+        running: int | None = None,
+        slots_total: Any = None,
     ) -> int:
+        cap = (
+            max_derate_level(slots_total)
+            if slots_total is not None
+            else self.max_level
+        )
         hot = False
         calm = True
         if isinstance(load_per_core, (int, float)) \
@@ -520,12 +688,18 @@ class SlotDerateTracker:
             self.hot_streak += 1
             self.calm_streak = 0
             if self.hot_streak >= DERATE_HOT_TICKS:
-                self.level += 1
+                self.level = min(cap, self.level + 1)
                 self.hot_streak = 0
         elif calm:
             self.calm_streak += 1
             self.hot_streak = 0
-            if self.calm_streak >= DERATE_CALM_TICKS and self.level > 0:
+            idle = (
+                isinstance(running, int)
+                and not isinstance(running, bool)
+                and running == 0
+            )
+            need = DERATE_IDLE_CALM_TICKS if idle else DERATE_CALM_TICKS
+            if self.calm_streak >= need and self.level > 0:
                 self.level -= 1
                 self.calm_streak = 0
         else:
@@ -3075,6 +3249,64 @@ class FleetJobsDispatcher:
             return "done-noresult", {}
         return "missing", {}
 
+    def pending_block_diagnostics(
+        self,
+        run_id: str,
+        *,
+        wait_timeout_s: float | None = None,
+        now: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Diagnose still-pending jobs in ``run_id`` with live derate + timeout state.
+
+        Joins each unclaimed job's ``spec.json`` against ``telemetry.json``
+        (``node_derate_summary``) and ``timeout_inversion_issues`` so a timed-out
+        gate immediately distinguishes admission-blocked derating / thermal pause
+        / timeout inversion from a lost or dropped claim.
+        """
+        jobs = self.run_jobs(run_id)
+        if not jobs:
+            return []
+        if now is None:
+            now = time.time()
+        telemetry = self.load_telemetry()
+        diagnostics: list[dict[str, Any]] = []
+        for job in jobs:
+            job_id = job["job_id"]
+            spec_path = self.pending_dir / job_id / "spec.json"
+            if not spec_path.is_file():
+                continue
+            spec = _load_json(spec_path, {})
+            if not isinstance(spec, dict):
+                spec = {}
+            node = spec.get("node") or job.get("node")
+            q_timeout = queue_timeout_for(spec)
+            submitted_at = spec.get("submitted_at")
+            age_s = (
+                round(max(0.0, float(now) - float(submitted_at)), 3)
+                if isinstance(submitted_at, (int, float))
+                and not isinstance(submitted_at, bool)
+                else None
+            )
+            inv = (
+                timeout_inversion_issues(wait_timeout_s, spec)
+                if wait_timeout_s is not None
+                else []
+            )
+            tel = telemetry.get(node) if isinstance(node, str) else None
+            ds = node_derate_summary(tel)
+            diagnostics.append(
+                {
+                    "job_id": job_id,
+                    "node": node,
+                    "queue_age_s": age_s,
+                    "queue_timeout_s": q_timeout,
+                    "timeout_inverted": bool(inv),
+                    "inversion_s": inv[0]["inversion_s"] if inv else 0.0,
+                    **ds,
+                }
+            )
+        return diagnostics
+
     def wait(
         self,
         run_id: str,
@@ -3177,7 +3409,10 @@ class FleetJobsDispatcher:
                     "timed_out": False,
                 }
             if time.time() > deadline:
-                return {
+                pending_diag = self.pending_block_diagnostics(
+                    run_id, wait_timeout_s=timeout_s
+                )
+                out = {
                     "run_id": run_id,
                     "states": states,
                     "results": results,
@@ -3185,6 +3420,12 @@ class FleetJobsDispatcher:
                     "infra_dead": False,
                     "timed_out": True,
                 }
+                if pending_diag:
+                    out["pending_diagnostics"] = pending_diag
+                    out["timeout_inversions"] = [
+                        d for d in pending_diag if d.get("timeout_inverted")
+                    ]
+                return out
             time.sleep(poll_s)
 
 
