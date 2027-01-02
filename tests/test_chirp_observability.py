@@ -200,11 +200,30 @@ class GossipRecvCounterTests(unittest.TestCase):
         self.assertEqual(cache.peers(), [NODE_B])
 
     def test_parse_drop_counts_malformed_datagram(self):
-        clock = FakeClock()
-        svc, _, _ = self._service(clock)
-        svc._port = _free_udp_port()
-        t = threading.Thread(target=svc.run, daemon=True)
-        t.start()
+        # Wait until GossipService.run() has bound its UDP socket and entered
+        # the receive loop before firing one-shot UDP datagrams; otherwise
+        # under shard CPU contention sendto() can race ahead of bind() and
+        # the kernel silently drops the datagrams. Retry on ephemeral port
+        # TOCTOU collision if run() exits early on bind OSError.
+        svc = None
+        t = None
+        for _ in range(3):
+            clock = FakeClock()
+            candidate, _, _ = self._service(clock)
+            candidate._port = _free_udp_port()
+            thread = threading.Thread(target=candidate.run, daemon=True)
+            thread.start()
+            _wait_for(
+                lambda: candidate.stats()["sent_ok"] >= 1 or not thread.is_alive(),
+                timeout=5.0,
+            )
+            if candidate.stats()["sent_ok"] >= 1 and thread.is_alive():
+                svc = candidate
+                t = thread
+                break
+            candidate.stop()
+            thread.join(timeout=3.0)
+        self.assertIsNotNone(svc, "GossipService failed to bind a free UDP port")
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
                 sender.sendto(b"not-json{{{", ("127.0.0.1", svc._port))
@@ -365,6 +384,8 @@ class SocketAndCliTests(unittest.TestCase):
             sock_path = str(tmp / "var" / "chirp.sock")
             port_a = _free_udp_port()
             port_b = _free_udp_port()
+            while port_b == port_a:
+                port_b = _free_udp_port()
 
             table_a = gossip.PeerTable(NODE_A)
             cache_a = cd.ChirpCache(NODE_A)
