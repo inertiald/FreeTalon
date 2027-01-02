@@ -147,13 +147,10 @@ class _DeltaCase(unittest.TestCase):
             planner_module.drain_pending_planner_attempts,
             lambda record: None,
         )
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
-
-    def _restore_env(self):
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _run(self, driver, parse, **kwargs):
         with mock.patch.object(planner_module, "call_llm", driver), (
@@ -201,8 +198,8 @@ class TestDeltaExtraction(unittest.TestCase):
 
 
 class TestDeltaCaller(_DeltaCase):
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_delta_applied_and_merged_plan_revalidated(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(
             _node("step_1", "true"), _node("step_2", "bad-verify")
         )
@@ -244,8 +241,8 @@ class TestDeltaCaller(_DeltaCase):
             },
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_locked_mutation_refused_whole_at_the_caller(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(
             _node("step_1", "true"), _node("step_2", "bad-verify")
         )
@@ -291,12 +288,12 @@ class TestDeltaCaller(_DeltaCase):
             },
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_joint_pair_delta_breaking_other_code_is_rejected(self):
         # The 0342cd9 batch failure, named: (verify_command) +
         # (clause_coverage) jointly. The delta fixes the verify
         # command and loses the clause declaration -- the merged
         # plan is revalidated and rejected, not accepted.
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(_node("step_5", "bad-verify"))
         delta = _envelope(_node("step_5", "python3 -m unittest"))
         good = _envelope(_node("step_5", "python3 -m unittest"))
@@ -392,8 +389,8 @@ def _bash_dag(command, node_id="step_5"):
 
 
 class TestDeltaOscillation(_DeltaCase):
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_abab_still_switches_then_blocks_with_delta_firing(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         driver = _PlanDriver(
             [
                 _bash_dag(GLUED_A),
@@ -431,6 +428,7 @@ class TestDeltaOscillation(_DeltaCase):
 
 
 class TestDeltaRunScope(_DeltaCase):
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_two_calls_share_ledger_deferred_and_accounting(self):
         # Call 1 opens the (verify_command)+(clause_coverage)
         # sequence and spends one delta. Call 2, same run: the
@@ -438,7 +436,6 @@ class TestDeltaRunScope(_DeltaCase):
         # the sequential queue still holds verify_command
         # DEFERRED (the delta repair did not reset it), and the
         # accounting is the same run-scoped object, incremented.
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         budget = RunStagnationBudget()
         candidate = _envelope(_node("step_5", "bad-verify"))
         delta = _envelope(_node("step_5", "python3 -m unittest"))
