@@ -6,8 +6,8 @@ wiring together standalone operator CLIs that landed across ``freetalon.fleet``,
 ``freetalon.experiment_project``, ``freetalon.browser_view``,
 ``freetalon.computer_use``, ``freetalon.storage``, ``freetalon.finance``,
 ``freetalon.osint``, ``freetalon.research``, ``freetalon.screening``,
-``freetalon.pairing``, ``freetalon.layer_boundary``, and ``scripts`` without
-eager cross-module imports:
+``freetalon.pairing``, ``freetalon.provisioning``, ``freetalon.layer_boundary``,
+and ``scripts`` without eager cross-module imports:
 
 - ``power``                — tiered power-state slot routing & Wake-on-LAN
 - ``node-admin``           — signed-bundle node-admin verifier & 3-leg staging demo
@@ -52,6 +52,12 @@ eager cross-module imports:
 - ``chirp-ifs``            — CHIRP mathematically derived fractal-flame visual & framebuffer CLI
 - ``layer-boundary``       — layer-boundary dependency & contract auditor CLI
 - ``stage-round-f``        — clean-install Round F staging & verification CLI
+- ``pairing-identity``     — fleet pairing-name <-> machine-id table builder & lookup CLI
+- ``pairing-updates``      — fleet update channel publisher & state viewer CLI
+- ``virtio-initrd``        — netboot initrd builder carrying virtio_net for fleet provisioning
+- ``ship-heldout``         — heldout screening bundle builder, verifier & fleet deliverer CLI
+- ``collect-results``      — screening results collector & verifier CLI
+- ``ship-critic-env``      — screening critic-environment packager, verifier & fleet deliverer CLI
 
 Built-in meta-commands:
 - ``list [--json] [--category <cat>]``   — enumerate registered domains and spec availability
@@ -386,6 +392,48 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         module="scripts.stage_clean_install_round_f",
         entrypoint="main",
         summary="Clean-install Round F staging & verification CLI.",
+    ),
+    OpsDomain(
+        name="pairing-identity",
+        category="fleet",
+        module="freetalon.pairing.identity",
+        entrypoint="main",
+        summary="Fleet pairing-name <-> machine-id table builder & lookup CLI.",
+    ),
+    OpsDomain(
+        name="pairing-updates",
+        category="fleet",
+        module="freetalon.pairing.updates",
+        entrypoint="main",
+        summary="Fleet update channel publisher & state viewer CLI.",
+    ),
+    OpsDomain(
+        name="virtio-initrd",
+        category="fleet",
+        module="freetalon.provisioning.virtio_initrd",
+        entrypoint="main",
+        summary="Netboot initrd builder carrying virtio_net for fleet provisioning.",
+    ),
+    OpsDomain(
+        name="ship-heldout",
+        category="gate",
+        module="scripts.ship_heldout",
+        entrypoint="main",
+        summary="Heldout screening bundle builder, verifier & fleet deliverer CLI.",
+    ),
+    OpsDomain(
+        name="collect-results",
+        category="gate",
+        module="scripts.collect_results",
+        entrypoint="main",
+        summary="Screening results collector & verifier CLI.",
+    ),
+    OpsDomain(
+        name="ship-critic-env",
+        category="gate",
+        module="scripts.ship_critic_env",
+        entrypoint="main",
+        summary="Screening critic-environment packager, verifier & fleet deliverer CLI.",
     ),
 )
 
