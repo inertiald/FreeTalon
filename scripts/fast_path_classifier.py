@@ -535,12 +535,60 @@ def _is_os_environ_subscript(node: ast.AST) -> bool:
     return isinstance(node, ast.Subscript) and _is_attr_pair(node.value, "os", "environ")
 
 
+_SYS_PATH_MUTATORS: frozenset[str] = frozenset(
+    {"insert", "append", "extend", "pop", "remove", "clear", "reverse", "sort"}
+)
+
+
 def _is_sys_modules_subscript(node: ast.AST) -> bool:
     return isinstance(node, ast.Subscript) and _is_attr_pair(node.value, "sys", "modules")
 
 
+def _is_sys_path_subscript(node: ast.AST) -> bool:
+    return isinstance(node, ast.Subscript) and _is_attr_pair(node.value, "sys", "path")
+
+
+def _is_sys_path_mutator_call(call: ast.Call) -> str | None:
+    fn = call.func
+    if (
+        isinstance(fn, ast.Attribute)
+        and fn.attr in _SYS_PATH_MUTATORS
+        and _is_attr_pair(fn.value, "sys", "path")
+    ):
+        return fn.attr
+    return None
+
+
+def _is_urlopen_func(fn: ast.AST) -> bool:
+    if isinstance(fn, ast.Name) and fn.id == "urlopen":
+        return True
+    if isinstance(fn, ast.Attribute) and fn.attr == "urlopen":
+        val = fn.value
+        if isinstance(val, ast.Name) and val.id == "request":
+            return True
+        if _is_attr_pair(val, "urllib", "request"):
+            return True
+    return False
+
+
+def _is_unbounded_urlopen_call(call: ast.Call) -> bool:
+    """Return True if call is urlopen(...) without a non-None timeout."""
+    if not _is_urlopen_func(call.func):
+        return False
+    # Conservatively allow dynamic **kwargs wrappers.
+    if any(kw.arg is None for kw in call.keywords):
+        return False
+    for kw in call.keywords:
+        if kw.arg == "timeout":
+            return isinstance(kw.value, ast.Constant) and kw.value.value is None
+    if len(call.args) >= 3:
+        third = call.args[2]
+        return isinstance(third, ast.Constant) and third.value is None
+    return True
+
+
 def _patch_dict_target(item: ast.withitem) -> str | None:
-    """Return 'env' or 'sys_modules' if withitem is patch.dict(os.environ|sys.modules, ...)."""
+    """Return 'env', 'sys_modules', or 'sys_path' if withitem scopes that global."""
     ctx = item.context_expr
     if not isinstance(ctx, ast.Call):
         return None
@@ -548,18 +596,41 @@ def _patch_dict_target(item: ast.withitem) -> str | None:
     is_patch_dict = (
         isinstance(func, ast.Attribute) and func.attr == "dict"
     ) or (isinstance(func, ast.Name) and func.id == "patch_dict")
-    if not is_patch_dict or not ctx.args:
-        return None
-    first = ctx.args[0]
-    if _is_attr_pair(first, "os", "environ"):
-        return "env"
-    if _is_attr_pair(first, "sys", "modules"):
-        return "sys_modules"
-    if isinstance(first, ast.Constant) and isinstance(first.value, str):
-        if first.value == "os.environ":
+    if is_patch_dict and ctx.args:
+        first = ctx.args[0]
+        if _is_attr_pair(first, "os", "environ"):
             return "env"
-        if first.value == "sys.modules":
+        if _is_attr_pair(first, "sys", "modules"):
             return "sys_modules"
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            if first.value == "os.environ":
+                return "env"
+            if first.value == "sys.modules":
+                return "sys_modules"
+        return None
+
+    # Recognize mock.patch.object(sys, "path", ...) and mock.patch("sys.path", ...)
+    is_patch_object = isinstance(func, ast.Attribute) and func.attr == "object"
+    if (
+        is_patch_object
+        and len(ctx.args) >= 2
+        and isinstance(ctx.args[0], ast.Name)
+        and ctx.args[0].id == "sys"
+        and isinstance(ctx.args[1], ast.Constant)
+        and ctx.args[1].value == "path"
+    ):
+        return "sys_path"
+    is_patch_call = (
+        (isinstance(func, ast.Attribute) and func.attr == "patch")
+        or (isinstance(func, ast.Name) and func.id == "patch")
+    )
+    if (
+        is_patch_call
+        and ctx.args
+        and isinstance(ctx.args[0], ast.Constant)
+        and ctx.args[0].value == "sys.path"
+    ):
+        return "sys_path"
     return None
 
 
@@ -611,11 +682,15 @@ class _TestCouplingVisitor(ast.NodeVisitor):
         self._func_guard_stack: list[tuple[bool, bool]] = []
         self._patch_env_depth = 0
         self._patch_sys_modules_depth = 0
+        self._patch_sys_path_depth = 0
         self._try_finally_depth = 0
         self._fs_io_depth = 0
 
     def _class_has_teardown(self) -> bool:
         return bool(self._class_teardown_stack and self._class_teardown_stack[-1])
+
+    def _in_func(self) -> bool:
+        return bool(self._func_guard_stack)
 
     def _func_has_cleanup(self) -> bool:
         return bool(self._func_guard_stack and self._func_guard_stack[-1][0])
@@ -635,6 +710,15 @@ class _TestCouplingVisitor(ast.NodeVisitor):
     def _sys_modules_guarded(self) -> bool:
         return (
             self._patch_sys_modules_depth > 0
+            or self._try_finally_depth > 0
+            or self._func_has_cleanup()
+            or self._class_has_teardown()
+            or self.module_has_teardown
+        )
+
+    def _sys_path_guarded(self) -> bool:
+        return (
+            self._patch_sys_path_depth > 0
             or self._try_finally_depth > 0
             or self._func_has_cleanup()
             or self._class_has_teardown()
@@ -682,6 +766,7 @@ class _TestCouplingVisitor(ast.NodeVisitor):
     def visit_With(self, node: ast.With) -> None:
         env_inc = 0
         sys_inc = 0
+        sys_path_inc = 0
         for item in node.items:
             self.visit(item)
             target = _patch_dict_target(item)
@@ -689,14 +774,18 @@ class _TestCouplingVisitor(ast.NodeVisitor):
                 env_inc += 1
             elif target == "sys_modules":
                 sys_inc += 1
+            elif target == "sys_path":
+                sys_path_inc += 1
         self._patch_env_depth += env_inc
         self._patch_sys_modules_depth += sys_inc
+        self._patch_sys_path_depth += sys_path_inc
         try:
             for stmt in node.body:
                 self.visit(stmt)
         finally:
             self._patch_env_depth -= env_inc
             self._patch_sys_modules_depth -= sys_inc
+            self._patch_sys_path_depth -= sys_path_inc
 
     def visit_Try(self, node: ast.Try) -> None:
         has_finally = bool(node.finalbody)
@@ -736,6 +825,20 @@ class _TestCouplingVisitor(ast.NodeVisitor):
                     severity="high",
                 )
             )
+        if (
+            self._in_func()
+            and not self._sys_path_guarded()
+            and any(_is_sys_path_subscript(t) for t in node.targets)
+        ):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_sys_path",
+                    detail="Direct sys.path[...] assignment inside function without scoped patch.object/try-finally/addCleanup/tearDown",
+                    severity="high",
+                )
+            )
         self.generic_visit(node)
 
     def visit_Delete(self, node: ast.Delete) -> None:
@@ -749,10 +852,25 @@ class _TestCouplingVisitor(ast.NodeVisitor):
                     severity="high",
                 )
             )
+        if (
+            self._in_func()
+            and not self._sys_path_guarded()
+            and any(_is_sys_path_subscript(t) for t in node.targets)
+        ):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_sys_path",
+                    detail="Direct del sys.path[...] inside function without scoped patch.object/try-finally/addCleanup/tearDown",
+                    severity="high",
+                )
+            )
         self.generic_visit(node)
 
     def visit_Call(self, node: ast.Call) -> None:
         fn = node.func
+        sys_path_mut = _is_sys_path_mutator_call(node)
         if (
             not self._env_guarded()
             and isinstance(fn, ast.Attribute)
@@ -765,6 +883,20 @@ class _TestCouplingVisitor(ast.NodeVisitor):
                     line=node.lineno,
                     kind="uncleaned_env_mutation",
                     detail=f"Direct os.environ.{fn.attr}(...) without scoped patch.dict/try-finally/addCleanup/tearDown",
+                    severity="high",
+                )
+            )
+        elif (
+            sys_path_mut is not None
+            and self._in_func()
+            and not self._sys_path_guarded()
+        ):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_sys_path",
+                    detail=f"Direct sys.path.{sys_path_mut}(...) inside function without scoped patch.object/try-finally/addCleanup/tearDown",
                     severity="high",
                 )
             )
@@ -801,6 +933,17 @@ class _TestCouplingVisitor(ast.NodeVisitor):
                     line=node.lineno,
                     kind="hardcoded_static_port",
                     detail=f"Hardcoded static port {port_num} in {call_label}; use ephemeral port 0 or free-port helper",
+                    severity="high",
+                )
+            )
+
+        if _is_unbounded_urlopen_call(node):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="unbounded_urlopen",
+                    detail="urlopen(...) without explicit non-None timeout=; pass timeout=<seconds> to prevent CI hangs",
                     severity="high",
                 )
             )
