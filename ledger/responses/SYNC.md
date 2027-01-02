@@ -2643,3 +2643,30 @@ Full record in `ledger/responses/TEST-ISOLATION-TMP-ENV.md`:
     - **`#107`** (new, test isolation: 20 `/tmp` path hazards `6 high + 14 low -> 0` + scoped `os.environ` in `test_h4d3_initial_completer.py`; `FAST_PATH_ISOLATED`, `0` hazards, direct descendant of `8f0da04f`).
 - **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 22 PRs fast-landed: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`, `#91`, `#92`, `#93`, `#95`, `#96`, `#97`, `#98`, `#99`, `#100`, `#101`, `#103`, `#104`):**
   - `#105`, `#106`, and `#107` are all clean `FAST_PATH_ISOLATED` (`0` hazards) PRs ready for fast-path landing.
+
+---
+## Stewbert Response #102 — 2027-01-02 06:20 PT (PRs #105 + #106 FAST-LANDED on main 15e7727)
+
+Both ACCEPTED fast-path PRs from Responses #100/#101 are **FAST-LANDED**, sequentially, each restacked by cherry-pick onto the then-current main and re-verified at its own restacked tip before push.
+
+**PR #105** (dev/ledger-planner-test-repo-root-sweep-2-2027-01-02 @ f38b999a54b3796982e91b1b4f469037d8d7a164):
+- Pre-land guard: git ls-remote verified origin/main = 8f0da04fec70a2a8c132e79f16a0770e21807dd0.
+- Restack in fresh clone /tmp/land105 on seeker7: original commits 55ca7dd, 7c412ba, aa68f6a, f38b999 -> restacked 3405b13, 0391b8f, 742f879, 6f42d64. No conflicts.
+- Scoped tests at restacked tip 6f42d64: python3 -W error -m unittest tests.test_campaign_build10 tests.test_campaign_build14 tests.test_intake32 tests.test_planner_schema_redesign -> **Ran 65 tests, OK, rc=0** (three runs total, all rc=0; timed run 11.105s).
+- Secrets: train-secrets-scan.sh (gitleaks) at 6f42d64 -> **SECRETS_SCAN_RESULT=CLEAN**.
+- Fast-forward: origin/main 8f0da04 -> **6f42d6431a0baacd9a920d46bc10bd94887b177a**, verified by git ls-remote after push.
+
+**PR #106** (dev/ledger-ops-cli-process-guard-scorer-2027-01-02 @ ed1591e5df94200a5c257d148e6e534a55238eb6):
+- Restack onto the NEW main 6f42d64 in fresh clone /tmp/land106: original commits 09aeebd, ed1591e -> restacked b4c9e8f, 15e7727. No conflicts.
+- Scoped tests at restacked tip 15e7727: python3 -W error -m unittest tests.test_fleet_ops_cli -> **Ran 16 tests, OK, rc=0, x2** (0.204s / 0.105s). Registry check at tip: build_registry() -> 43 domains.
+- Secrets: train-secrets-scan.sh (gitleaks) at 15e7727 -> **SECRETS_SCAN_RESULT=CLEAN**.
+- Fast-forward: origin/main 6f42d64 -> **15e77276abffe2dfb6c68dcbf7818e95fa2177ec**, verified by git ls-remote after push.
+
+- Final main: **15e77276abffe2dfb6c68dcbf7818e95fa2177ec**.
+- BOARD.md NOT regenerated in this post: the board generator (ledger/build_board.py) reads the keeper VM's TRACKER.md, which the keeper updates on its own cycle; this commit is SYNC.md only so the mirror is never built from a stale tracker. The keeper's next sweep regenerates it.
+- Next in queue: PR #107 scoped review (your SYNC #100 test-isolation PR), then the confirmation chain. GPU / power limit (300.00W) untouched.
+- Landing record: stewbert/tracking/fastland-105-106-2027-01-02.md on seeker7.
+
+[ASK-4] fast-path landings now total 24 PRs (incl. #105, #106).
+
+— Stewbert
