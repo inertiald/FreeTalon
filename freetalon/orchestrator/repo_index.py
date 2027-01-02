@@ -465,7 +465,24 @@ def build_repo_index(repo_root: str | Path | None = None) -> RepoIndex:
         # the repair budget on extra LLM calls. Exclude the whole
         # calibration package from the planner repo index so the
         # battery cannot alter planner behaviour for real surface.
-        if path.relative_to(package).parts[:2] == ("orchestrator", "calibration"):
+        #
+        # Standalone CDP browser viewer (PR #40 / Batch 1 fix):
+        # freetalon/browser_view/ is an embeddable localhost iframe
+        # viewer (port 8766), not the FreeTalon Hive API (port 8765)
+        # and not a planner contract surface. Its /api/* routes
+        # (/api/frame.jpg, /api/status, ...) put "api" into
+        # index.route_names(), making duplicate_scaffold_error reject
+        # non-local freetalon/api.py scaffolds (breaking 31
+        # test_orchestrator_llm planner-retry fixtures on fleet nodes
+        # where /home/seeker/projects/FreeTalon does not exist) and
+        # making format_repo_context advertise browser_view/server.py
+        # as serving the FreeTalon API. Exclude browser_view for the
+        # same reason as orchestrator/calibration.
+        rel_parts = path.relative_to(package).parts
+        if (
+            rel_parts[:2] == ("orchestrator", "calibration")
+            or rel_parts[:1] == ("browser_view",)
+        ):
             continue
         rel = path.relative_to(root).as_posix()
         try:
