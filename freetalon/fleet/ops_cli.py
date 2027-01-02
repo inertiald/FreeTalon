@@ -35,6 +35,11 @@ cross-module imports:
 - ``finance``              — deterministic finance episode closing & PnL-blind prompt audit
 - ``osint``                — provenance-enforced OSINT discovery & feed validation engine
 - ``research``             — three-track research pipeline (event study, association & null calibration)
+- ``survival-gate``        — runnable survival-proof completion gate (crash/recovery & fault injection)
+- ``clean-install``        — runnable clean-install completion gate (fresh-host bootstrap & smoke check)
+- ``service-access``       — deterministic programmatic-access inventory & live-probe auditor
+- ``rpc-wedge``            — serving-pool RPC freeze evidence-bundle capture & diagnostic packager
+- ``venue-cost``           — venue execution cost, slippage & net-alpha break-even model CLI
 
 Built-in meta-commands:
 - ``list [--json] [--category <cat>]``   — enumerate registered domains and spec availability
@@ -257,6 +262,41 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         module="freetalon.research.__main__",
         entrypoint="main",
         summary="Three-track research pipeline (event study, association & null calibration).",
+    ),
+    OpsDomain(
+        name="survival-gate",
+        category="gate",
+        module="scripts.survival_proof_gate",
+        entrypoint="main",
+        summary="Runnable survival-proof completion gate (crash/recovery & fault injection).",
+    ),
+    OpsDomain(
+        name="clean-install",
+        category="gate",
+        module="scripts.clean_install_gate",
+        entrypoint="main",
+        summary="Runnable clean-install completion gate (fresh-host bootstrap & smoke check).",
+    ),
+    OpsDomain(
+        name="service-access",
+        category="safety",
+        module="scripts.audit_service_access",
+        entrypoint="main",
+        summary="Deterministic programmatic-access inventory & live-probe auditor.",
+    ),
+    OpsDomain(
+        name="rpc-wedge",
+        category="recovery",
+        module="scripts.rpc_wedge_capture",
+        entrypoint="main",
+        summary="Serving-pool RPC freeze evidence-bundle capture & diagnostic packager.",
+    ),
+    OpsDomain(
+        name="venue-cost",
+        category="workloads",
+        module="scripts.venue_cost_model",
+        entrypoint="main",
+        summary="Venue execution cost, slippage & net-alpha break-even model CLI.",
     ),
 )
 
