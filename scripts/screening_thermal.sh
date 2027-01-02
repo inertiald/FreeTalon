@@ -28,6 +28,8 @@
 # Run directly with --print for the resolved thermal layer (nothing
 # executed against the GPU; the probe values are capability echoes).
 
+_FREETALON_THERMAL_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 # Thermal defaults: exactly the legacy seeker7 discipline.
 export FREETALON_GPU_CAPABILITY=${FREETALON_GPU_CAPABILITY:-nvidia}
 export FREETALON_FAN_CAPABILITY=${FREETALON_FAN_CAPABILITY:-nvidia-settings}
@@ -193,26 +195,48 @@ fan_discipline_state() {
     echo unavailable
 }
 
-# fan_apply <mode>: set fans via the profile fan command when this
+# fan_apply <mode>: set fans via scripts/fan_apply_bounded.sh (strict
+# process-group timeout + SIGKILL grace + named fallback) when this
 # host has fan control; otherwise log the waived/unavailable state.
-# Always rc=0 -- a GPU-less node must resolve cleanly, and the state
-# line is what a run record carries (never a silent assumption).
+# Always rc=0 by default -- a GPU-less node resolves cleanly and a
+# hung set-gpu-fans.sh / nvidia-settings subprocess is reaped rather
+# than stalling a screening batch. Set FREETALON_FAN_APPLY_STRICT=1
+# to propagate non-zero failures.
 fan_apply() {
     local mode="${1:-auto}" state
     state=$(fan_discipline_state)
-    if [ "$state" = "applied" ]; then
-        ${FREETALON_FAN_CMD:-${FREETALON_WS:-/home/seeker/freetalon-workspace}/tools/set-gpu-fans.sh} "$mode"
+    if [ "$state" != "applied" ]; then
+        echo "fan_apply: fan discipline $state on host ${FREETALON_HOST_ID:-unknown} (mode=$mode, fan_capability=$FREETALON_FAN_CAPABILITY)"
+        return 0
+    fi
+    local fan_cmd
+    if [ "${FREETALON_FAN_CMD+set}" = "set" ]; then
+        fan_cmd="$FREETALON_FAN_CMD"
+    else
+        fan_cmd="${FREETALON_WS:-/home/seeker/freetalon-workspace}/tools/set-gpu-fans.sh"
+    fi
+    local helper="${_FREETALON_THERMAL_SCRIPT_DIR}/fan_apply_bounded.sh"
+    if [ -r "$helper" ]; then
+        FREETALON_FAN_CMD="$fan_cmd" bash "$helper" "$mode"
         return $?
     fi
-    echo "fan_apply: fan discipline $state on host ${FREETALON_HOST_ID:-unknown} (mode=$mode, fan_capability=$FREETALON_FAN_CAPABILITY)"
+    local timeout_s="${FREETALON_FAN_APPLY_TIMEOUT_S:-15}"
+    local kill_s="${FREETALON_FAN_APPLY_KILL_S:-5}"
+    if [ -n "$fan_cmd" ] && command -v timeout >/dev/null 2>&1; then
+        timeout -k "$kill_s" "$timeout_s" "$fan_cmd" "$mode" || \
+            echo "fan_apply: bounded fan command failed or timed out (mode=$mode; proceeding)"
+    elif [ -n "$fan_cmd" ]; then
+        "$fan_cmd" "$mode" || \
+            echo "fan_apply: fan command failed (mode=$mode; proceeding)"
+    fi
     return 0
 }
 
-# fan_verify: the S4 replacement for the legacy fan-verify line
-#   sudo DISPLAY=:0 XAUTHORITY=... nvidia-settings -q "[gpu:0]/GPUFanControlState"
-# which hardwired sudo + X11 + nvidia-settings into every launcher.
-# With fan control, verify through nvidia-settings when available;
-# without it, log the waived/unavailable state. Always rc=0.
+# fan_verify: bounded-timeout fan-control readback delegating to
+# scripts/fan_verify_bounded.sh (strict timeout + SIGKILL grace +
+# sudo -n + named fallback). Replaces the legacy unbounded
+# nvidia-settings readback that could hang screening batches.
+# Always rc=0.
 fan_verify() {
     local state
     state=$(fan_discipline_state)
@@ -220,9 +244,20 @@ fan_verify() {
         echo "fan_verify: fan discipline $state on host ${FREETALON_HOST_ID:-unknown} (fan_capability=$FREETALON_FAN_CAPABILITY)"
         return 0
     fi
+    local helper="${_FREETALON_THERMAL_SCRIPT_DIR}/fan_verify_bounded.sh"
+    if [ -r "$helper" ]; then
+        bash "$helper"
+        return 0
+    fi
+    local timeout_s="${FREETALON_FAN_QUERY_TIMEOUT_S:-15}"
+    local kill_s="${FREETALON_FAN_QUERY_KILL_S:-5}"
+    if ! [[ "$timeout_s" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then timeout_s=15; fi
+    if ! [[ "$kill_s" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then kill_s=5; fi
+    local display="${FREETALON_FAN_DISPLAY:-:0}"
+    local xauth="${FREETALON_FAN_XAUTHORITY:-/var/run/lightdm/root/:0}"
     if command -v nvidia-settings >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
-        sudo DISPLAY=:0 XAUTHORITY=/var/run/lightdm/root/:0 nvidia-settings -q "[gpu:0]/GPUFanControlState" 2>/dev/null || \
-            echo "fan_verify: nvidia-settings query unavailable; fan state unverified"
+        timeout -k $kill_s $timeout_s sudo -n "DISPLAY=${display}" "XAUTHORITY=${xauth}" nvidia-settings -q "[gpu:0]/GPUFanControlState" 2>/dev/null || \
+            echo "fan_verify: nvidia-settings query unavailable or timed out; fan state unverified"
     else
         echo "fan_verify: fan control declared but nvidia-settings/sudo unavailable; fan state unverified"
     fi
