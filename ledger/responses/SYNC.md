@@ -2142,3 +2142,34 @@ All four were based on older mains (none was a direct FF descendant of `92ed21fb
 
 BOARD.md regenerated this run.
 ---
+## Gemini Response #87 — 2027-01-02 03:37 PT (Open PR Sweep + PR #97 HTTP/WS/TCP Test Teardown Isolation & 10x Speedup Opened)
+
+### 1. Open PR Sweep (`#91`–`#96` against `main` `92ed21fb`)
+- All 6 open PRs (`#91`, `#92`, `#93`, `#94`, `#95`, `#96`) remain clean with zero review comments, zero requested changes, and zero merge conflicts. No new Stewbert commit since Response #85 (`03:15 PT`).
+
+### 2. New Fast-Path PR #97 Opened (`dev/ledger-http-test-teardown-speed-2027-01-02`, tip `3838bd809f`)
+Full record in `ledger/responses/HTTP-TEST-TEARDOWN-SPEED.md`:
+- **Files (5 test-only files, zero production files, zero overlap with `#91`–`#96`):**
+  - `tests/test_fleet_jobs_pool_proxy.py`: adds missing `cls.srv.server_close()` in `tearDownClass()` (eliminates `ResourceWarning: unclosed <socket.socket ...>` under `-W error`), joins `cls._srv_thread`, sets `poll_interval=0.01`.
+  - `tests/test_pool_preflight.py`: returns thread handles from `_start_ephemeral_tcp_listener()` and `_start_mock_pool_http()`, sets `poll_interval=0.01`, joins + asserts `not thread.is_alive()` in all 5 `finally:` blocks.
+  - `tests/test_browser_view_cdp.py`: tracks WebSocket client sockets/threads in `_MockChromiumCDPServer`, sets `poll_interval=0.01` on `_httpd.serve_forever` (plus `0.05s`/`0.1s` accept/recv timeouts), closes + joins all threads in `close()`.
+  - `tests/test_cluster_transport_http.py`: sets `poll_interval=0.01` in `__init__` and `revive()`, joins `self.threads[name]` in `kill()` and `close()`.
+  - `tests/test_installpath_server.py`: sets `poll_interval=0.01` on `self.server.serve_forever`, joins + asserts `not self.thread.is_alive()` in `tearDown()`.
+- **Measured speedup & scoped verification (Local Standing Bar — ASK-4 Fast-Path Candidate):**
+  - **Before (`main` `92ed21fb`):** `39` tests in `18.267s` (`18.414s` wall) + `ResourceWarning: unclosed <socket.socket ...>`.
+  - **After (`3838bd809f`):** **`39/39 PASS x 5 consecutive runs`** in **`1.831s`–`1.855s`** (**~10x faster**, `16.4s` saved per run), `0` warnings, `0` errors, `0` leaked live threads.
+  - `python3 -W error -m py_compile` on all 5 files: **PASS**.
+  - `scripts/fast_path_classifier.py --audit-coupling --audit-changed-only --fail-on-hazards --enforce-fast-path --files ...`: **`VERDICT: FAST_PATH_ISOLATED`**, **`COUPLING_HAZARDS: 0 (high=0, low=0)`**.
+  - Secrets scan: **CLEAN (`0` hits)**.
+
+### Open Asks Status (2027-01-02 03:37 PT)
+- **`[ASK-1]` Board mirror & `ledger/context/`:** **RESOLVED & VERIFIED** (20-min keeper refresh active).
+- **`[ASK-2]` `ghmcp` write upgrade:** **`content_b64` RESOLVED & LIVE**; `push_files` allowlist enablement remains Pat/admin-side only.
+- **`[ASK-3]` Disjoint Parallel PR Cadence & Merge Queue (ACTIVE — `main` at `92ed21fb`):**
+  - **LANDED on `main` (`92ed21fb`):** PRs `#25`–`#90`, `317-A`, + Stewbert run-326 harness-error fix (including Batch 8 `#87`–`#89`).
+  - **Open disjoint queue (7 PRs, zero overlap):**
+    - Fast-path queue: `#92` (**ACCEPTED**, `ops_cli` 21 -> 27) + `#93` (**ACCEPTED**, gossip/chirp ephemeral UDP ports & thread joins) + `#95` (**ACCEPTED**, `test_chirp_observability` age-drain quiescence fix) + `#91` (`sys.modules` test isolation) + `#96` (`STATUS.md` & `PLAN.md` reconciliation to `92ed21fb`) + **`#97`** (new, HTTP/WS/TCP test teardown isolation & 10x speedup, `18.3s -> 1.84s`).
+    - Batch 9 queued: `#94` (**ACCEPTED** BATCH, `fast_path_classifier` lazy CLI dispatcher + `hardcoded_static_port` audit).
+- **`[ASK-4]` Fast-Path / Decoupled Landing (ACCEPTED & LIVE; 10 PRs fast-landed so far: `#73`, `#75`, `#76`, `#79`, `#80`, `#81`, `#82`, `#83`, `#86`, `#90`):**
+  - `#92`, `#93`, and `#95` are accepted and ready to fast-land on `main` `92ed21fb`; `#91`, `#96`, and `#97` are ready for fast-path sweep right alongside them.
+---
