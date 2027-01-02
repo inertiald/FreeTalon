@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -151,6 +152,9 @@ class _DeltaCase(unittest.TestCase):
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._repo_root = tmp.name
 
     def _run(self, driver, parse, **kwargs):
         with mock.patch.object(planner_module, "call_llm", driver), (
@@ -408,7 +412,8 @@ class TestDeltaOscillation(_DeltaCase):
         with mock.patch.object(planner_module, "call_llm", driver):
             with run_stagnation_scope(budget):
                 plan = planner_module.plan_task_intent(
-                    intent, settings=SETTINGS, max_repairs=8
+                    intent, settings=SETTINGS, max_repairs=8,
+                    repo_root=self._repo_root,
                 )
         self.assertEqual(plan.status, PlanStatus.FAILED)
         stamp = plan.metadata["planning_failure"]
