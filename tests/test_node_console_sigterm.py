@@ -31,6 +31,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CONSOLE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -39,12 +40,15 @@ CONSOLE_PATH = (
 
 
 def _load_console(tmp: Path):
-    os.environ["FREETALON_ETC"] = str(tmp / "etc")
-    os.environ["FREETALON_VAR"] = str(tmp / "var")
-    spec = importlib.util.spec_from_file_location(
-        "node_console_sigterm_test", CONSOLE_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    env = {
+        "FREETALON_ETC": str(tmp / "etc"),
+        "FREETALON_VAR": str(tmp / "var"),
+    }
+    with mock.patch.dict(os.environ, env):
+        spec = importlib.util.spec_from_file_location(
+            "node_console_sigterm_test", CONSOLE_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
     return module
 
 
