@@ -277,6 +277,9 @@ class TestStuckPayloadIdentity(unittest.TestCase):
     """Fix B: stuck detection keys on code + payload identity."""
 
     def setUp(self) -> None:
+        self._repo_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._repo_tmp.cleanup)
+        self._repo_root = self._repo_tmp.name
         # plan_task_intent without a sink buffers initial-phase
         # records (fix D); leave the global buffer as found.
         self.addCleanup(
@@ -291,7 +294,7 @@ class TestStuckPayloadIdentity(unittest.TestCase):
         )
         with mock.patch.object(planner_module, "call_llm", driver):
             plan = planner_module.plan_task_intent(
-                intent, settings=SETTINGS, **kwargs
+                intent, settings=SETTINGS, repo_root=self._repo_root, **kwargs
             )
         return plan, driver.calls
 
@@ -318,7 +321,10 @@ class TestStuckPayloadIdentity(unittest.TestCase):
         )
         with mock.patch.object(planner_module, "call_llm", driver):
             plan = planner_module.plan_task_intent(
-                intent, settings=SETTINGS, max_repairs=4
+                intent,
+                settings=SETTINGS,
+                repo_root=self._repo_root,
+                max_repairs=4,
             )
         self.assertEqual(len(driver.calls), 3)
         # Build #26: the stuck escalation returns as the FAILED
