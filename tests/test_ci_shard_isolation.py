@@ -20,15 +20,8 @@ def _load_shard_module():
     spec = importlib.util.spec_from_file_location("run_ci_test_shard_iso", SHARD_SCRIPT)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    prev = sys.modules.get(spec.name)
-    sys.modules[spec.name] = mod
-    try:
+    with mock.patch.dict(sys.modules, {spec.name: mod}):
         spec.loader.exec_module(mod)
-    finally:
-        if prev is None:
-            sys.modules.pop(spec.name, None)
-        else:
-            sys.modules[spec.name] = prev
     return mod
 
 
