@@ -18,6 +18,7 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 CONSOLE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -32,14 +33,17 @@ BASE_CFG = {
 
 
 def _load_console(tmp: Path):
-    os.environ["FREETALON_ETC"] = str(tmp / "etc")
-    os.environ["FREETALON_VAR"] = str(tmp / "var")
-    os.environ["FREETALON_APPLY"] = "0"
-    os.environ["FREETALON_MACHINE_ID"] = "f" * 32
-    spec = importlib.util.spec_from_file_location(
-        "node_console_beacon_test", CONSOLE_PATH)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    env = {
+        "FREETALON_ETC": str(tmp / "etc"),
+        "FREETALON_VAR": str(tmp / "var"),
+        "FREETALON_APPLY": "0",
+        "FREETALON_MACHINE_ID": "f" * 32,
+    }
+    with mock.patch.dict(os.environ, env):
+        spec = importlib.util.spec_from_file_location(
+            "node_console_beacon_test", CONSOLE_PATH)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
     return module
 
 
@@ -142,22 +146,18 @@ class ActuatorTests(BeaconCase):
         fake.write_text(
             "#!/bin/sh\necho \"$@\" >> %s\nexit 0\n" % record)
         fake.chmod(fake.stat().st_mode | stat.S_IEXEC)
-        os.environ["FREETALON_ETHTOOL"] = str(fake)
-        try:
+        with mock.patch.dict(os.environ, {"FREETALON_ETHTOOL": str(fake)}):
             rc = self.mod._beacon_blink_once("eth9", 1.0)
-        finally:
-            del os.environ["FREETALON_ETHTOOL"]
         self.assertEqual(rc, 0)
         self.assertEqual(record.read_text().strip(), "-p eth9 1")
         log = (self.tmp / "var" / "beacon.log").read_text()
         self.assertIn("blink iface=eth9 seconds=1 exit=0", log)
 
     def test_blink_once_failure_is_reported_not_raised(self):
-        os.environ["FREETALON_ETHTOOL"] = "/nonexistent/ethtool"
-        try:
+        with mock.patch.dict(
+            os.environ, {"FREETALON_ETHTOOL": "/nonexistent/ethtool"}
+        ):
             rc = self.mod._beacon_blink_once("eth9", 1.0)
-        finally:
-            del os.environ["FREETALON_ETHTOOL"]
         self.assertIsNone(rc)
         log = (self.tmp / "var" / "beacon.log").read_text()
         self.assertIn("exit=None", log)
