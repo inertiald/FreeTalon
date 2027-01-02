@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import socket
 import stat
 import tempfile
 import threading
@@ -250,11 +251,27 @@ class KeyIssuanceTests(unittest.TestCase):
                 httpd.server_close()
 
 
+def _free_udp_ports(count: int) -> tuple[int, ...]:
+    """Allocate ``count`` distinct OS-assigned ephemeral UDP ports."""
+    socks = []
+    try:
+        ports = []
+        for _ in range(count):
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.bind(("127.0.0.1", 0))
+            socks.append(s)
+            ports.append(s.getsockname()[1])
+        return tuple(ports)
+    finally:
+        for s in socks:
+            s.close()
+
+
 class LiveExchangeTests(unittest.TestCase):
     def test_two_services_hear_each_other(self) -> None:
         clock = time.time
         ring = {1: KEY1}
-        port_a, port_b = 48101, 48102
+        port_a, port_b = _free_udp_ports(2)
         table_a = gossip.PeerTable(NODE_A)
         table_b = gossip.PeerTable(NODE_B)
         common = dict(
@@ -284,6 +301,9 @@ class LiveExchangeTests(unittest.TestCase):
         finally:
             svc_a.stop()
             svc_b.stop()
+            for t in threads:
+                t.join(timeout=3.0)
+        self.assertTrue(all(not t.is_alive() for t in threads))
 
 
 CONSOLE_PATH = (
