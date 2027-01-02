@@ -131,12 +131,18 @@ class ForwardTests(unittest.TestCase):
     def setUpClass(cls):
         cls.srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubUpstream)
         cls.port = cls.srv.server_address[1]
-        threading.Thread(target=cls.srv.serve_forever,
-                         daemon=True).start()
+        cls._srv_thread = threading.Thread(
+            target=cls.srv.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
+        cls._srv_thread.start()
 
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls._srv_thread.join(timeout=3.0)
+        cls.srv.server_close()
 
     def _forward(self, method, raw, body=b"", headers=None):
         chunks = []
