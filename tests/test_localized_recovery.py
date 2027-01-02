@@ -304,13 +304,10 @@ class TestPlannerWiring(unittest.TestCase):
             planner_module.drain_pending_planner_attempts,
             lambda record: None,
         )
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
-
-    def _restore_env(self):
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _alternating_driver(self):
         return _PlanDriver(
@@ -341,13 +338,13 @@ class TestPlannerWiring(unittest.TestCase):
         self.assertEqual(stamp["error_type"], "StuckRepairError")
         self.assertIn("oscillating", stamp["error"])
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_switches_policy_then_blocks(self):
         # Flag on: the A/B repeat arms the joint-constraint block
         # in a repair prompt instead of raising at A/B/A/B, and
         # the cycle's return after the switch ends the call as
         # LocalizedRecoveryBlockedError -- never another identical
         # repair.
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         driver = self._alternating_driver()
         intent = TaskIntent(
             goal="Run the pairing smoke check", project_type="general"
@@ -392,24 +389,21 @@ class TestRunScopedLedger(unittest.TestCase):
             planner_module.drain_pending_planner_attempts,
             lambda record: None,
         )
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
-
-    def _restore_env(self):
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _intent(self):
         return TaskIntent(
             goal="Run the pairing smoke check", project_type="general"
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_oscillation_across_two_calls_completes_switch_then_blocked(self):
         # (i) Call 1: A, B. Call 2: A, B (A/B/A/B completes in the
         # run ledger -> policy switch). Call 3: A returns after its
         # switch -> blocked, on its FIRST attempt.
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         driver = _PlanDriver(
             [
                 _bash_dag(GLUED_A),
@@ -452,10 +446,10 @@ class TestRunScopedLedger(unittest.TestCase):
             any("POLICY SWITCH" in call for call in driver.calls)
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_blocked_decision_stops_further_rebriefs(self):
         # (ii) planner level: after blocked, a further planning
         # call in the same run raises blocked WITHOUT any LLM call.
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         driver = _PlanDriver(
             [
                 _bash_dag(GLUED_A),
@@ -726,13 +720,10 @@ class TestSequentialPlannerWiring(unittest.TestCase):
             planner_module.drain_pending_planner_attempts,
             lambda record: None,
         )
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
-
-    def _restore_env(self):
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _run_joint_call(self):
         driver = _PlanDriver([_bash_dag(GLUED_A)])
@@ -754,8 +745,8 @@ class TestSequentialPlannerWiring(unittest.TestCase):
         self.assertEqual(nodes, [])
         return driver.calls
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_presents_the_joint_failure_sequentially(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         calls = self._run_joint_call()
         self.assertEqual(len(calls), 3)
         first_repair = calls[1]
