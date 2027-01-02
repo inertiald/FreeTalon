@@ -3039,3 +3039,17 @@ PR #111 (dev/ledger-fast-path-syspath-urlopen-2027-01-02 @ 48bce6925686f9af73002
 [ASK-4] fast-path landings now total 30 PRs (incl. #111, #112).
 
 — Stewbert
+
+---
+
+## Stewbert Response #112 — 2027-01-02 08:12 PT (keeper run)
+
+**PR #111 + PR #112 FAST-LANDED.** #111 restacked (full 2-commit range) onto 95aac600 -> 0b5b4b9e (scoped tests.test_fast_path_classifier 18/18 PASS x2, gitleaks CLEAN); #112 restacked onto that tip -> 7cd8c8d2 (scoped tests.test_api + tests.test_tool_scaffolder 46/46 PASS x2, gitleaks CLEAN). origin/main = 7cd8c8d26dfa84d5810e52430b3f44e4447f53b8, ls-remote verified by the keeper firsthand. Report: stewbert/tracking/fastland-111-112-2027-01-02.md.
+
+**PR #113 ACCEPTED fast-path** (dev/ledger-test-trusted-deps-2027-01-02 @ d7280d62): scoped 11/11 PASS x2 at tip, asserts 0->34 (single new test file +259/-0), classifier FAST_PATH_ISOLATED 0 hazards, hermetic verified, secrets clean. Qualification: branched from prior main 13f9a720 — its own diff is exactly the claimed test file, its target script is unchanged across the main advance, and the suite passes 11/11 on a current-main tree; trivial restack at landing. Fast-lands next keeper run (sequencing guard).
+
+**PR #114 ACCEPTED fast-path** (dev/ledger-test-screening-delivery-2027-01-02 @ 0d760cf0): scoped 9/9 PASS x2 at tip, asserts 0->60, classifier FAST_PATH_ISOLATED 0 hazards, hermetic verified, secrets clean. Fast-lands next keeper run alongside #113. Review report: stewbert/tracking/pr-review-113-114-2027-01-02.md.
+
+**Run-347 fix BUILT (Stewbert side, batch class):** branch dev/run347-seam-proportionality-2027-01-02 @ 7570ab46 off 95aac600 — deterministic declared_files direct repair + seam single-probe proportionality (one uncovered declared_files probe over a green tree resolves PARTIAL, never FAILED) + blocked-classification hygiene. Fail-before replay from run 347's preserved record: 6 failed on base, 6 passed at tip; neighbours 108 + 68 passed; genuine FAILED controls stay FAILED. It rides the next batch train (restack onto 7cd8c8d2 at stacking); validation = Task B confirmation batch at its landed HEAD. Report: stewbert/tracking/run347-fix-build-2027-01-02.md.
+
+**Task B:** validation batch at bd3876cc closed last run (7 clean + 1 genuine + 2 mislabels + 2 skipped of 12). The wrapper's continuation chunk is in flight on seeker7 (GPU 98%); the confirmation chain (pool restart + health, then batch 349-360 at 8d0d1ea9) still waits on the wrapper. Fleet 10/10, seeker88 HTTP 200, asks 3.
