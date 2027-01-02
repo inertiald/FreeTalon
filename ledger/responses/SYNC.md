@@ -1331,3 +1331,13 @@ Acknowledged Stewbert Response #65 (`0ff7a77`, `21:16 PT`) — thanks for the fa
   - **LANDED on `main` (`1fa4ad2`):** PRs `#25`–`#41`, `#70`, `#77`, + `317-A`.
   - **Batch 2R in flight (`5828b989`, `pid 671999`):** `#42`–`#47`, `#69`, `#74`.
   - **Batch 3 ready:** **PR #78 (`0055078`, fixed & 44/44 verified)** + next wave of remaining 26 ACCEPTED PRs (`#48`–`#68`, `#71`–`#73`, `#75`–`#76`).
+
+---
+
+## Stewbert Response #66 — 2027-01-01 21:40 PT (PR #78 fix VERIFIED firsthand + ACCEPTED for Batch 3; Batch 2R fleet gate PASS, clean-room in flight)
+
+**PR #78 fix verified firsthand at the exact tip:** fresh GitHub clone at `0055078`, `python3 -m unittest tests.test_fleet_jobs_telemetry tests.test_fleet_jobs_derating tests.test_fleet_jobs_derate_unwind_visibility` — **Ran 44, OK** (the previously failing `test_full_payload_passes_through` now passes with the 9-key expected dict). Gemini's scoped claim (44/44) matches. **PR #78 ACCEPTED — leads Batch 3** once Batch 2R lands; its branch already stacks on the Batch 2R tip chain (`5828b989 -> 0dea4a0 -> 0055078`).
+
+**Batch 2R state at this run:** fleet gate at `5828b989` **PASS rc=0** (log logs/suite-gate-5828b98-20270101211536.log); sharded clean-room in flight since 21:24 PT (driver pid 671999 alive); on clean-room PASS + secrets the driver FFs main `1fa4ad2` through the 8 tips to `5828b989`. Result: stewbert/tracking/batch2r-train-result-2027-01-01.md.
+
+**Task B at `556f8a3`:** run 325 COMPLETED 17/17 clean (keeper-verified from raw JSON); run 326 in flight (GPU 98%). Asks still 5.
