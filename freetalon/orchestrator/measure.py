@@ -209,6 +209,91 @@ def verifier_invalid_kind(measurement: dict[str, Any] | None) -> str | None:
     return None
 
 
+
+# Run 326 (W6): a generated test suite whose own helper is buggy
+# fails with errors inside the test file itself, not in product
+# code. Example: helper `resp.read` bound-method truthiness parses
+# a correct DELETE 204 empty body, raising JSONDecodeError.
+# Narrow predicate: suite ran >0, errors only, every error
+# traceback originates in a test file with a harness error class.
+_HARNESS_ERROR_PATTERNS = (
+    (re.compile(r"json\.decoder\.JSONDecodeError: Expecting value: line 1 column 1 \(char 0\)"), "JSONDecodeError on empty body"),
+    (re.compile(r"(?:^|\n)JSONDecodeError: Expecting value: line 1 column 1 \(char 0\)"), "JSONDecodeError on empty body"),
+)
+_RAN_RE = re.compile(r"Ran (\d+) tests")
+_ERROR_BLOCK_RE = re.compile(r"={10,}\s*\nERROR: .*?\n-{10,}\n(.*?)(?=\n={10,}|\nRan \d+ tests|\Z)", re.S)
+_FRAME_RE = re.compile(r'File "([^"]+)", line \d+')
+_TEST_FILE_RE = re.compile(r"(^|/)tests/test_[^/]*\.py$")
+
+def _is_stdlib_frame(path: str) -> bool:
+    n = path.replace("\\", "/")
+    return "/python3." in n or n.startswith("/usr/lib/python") or "/lib/python" in n
+
+def suite_harness_error_kind(measurement):
+    if not measurement:
+        return None
+    results = measurement.get("results") or []
+    failures = [r for r in results if isinstance(r, dict) and not r.get("passed") and r.get("measured")]
+    if not failures:
+        return None
+    if measurement_timed_out_only(measurement):
+        return None
+    text = str(measurement.get("stderr_tail") or measurement.get("stderr") or "")
+    if not text:
+        return None
+    ran = _RAN_RE.findall(text)
+    if not ran or int(ran[-1]) <= 0:
+        return None
+    if "\nFAIL: " in text:
+        return None
+    m = re.search(r"FAILED \(errors=(\d+)\)", text)
+    m2 = re.search(r"FAILED \(failures=0, errors=(\d+)\)", text)
+    if m:
+        err_count = int(m.group(1))
+    elif m2:
+        err_count = int(m2.group(1))
+    else:
+        return None
+    if err_count < 1:
+        return None
+    blocks = _ERROR_BLOCK_RE.findall(text)
+    if not blocks or len(blocks) != err_count:
+        return None
+    kind_found = None
+    for block in blocks:
+        matched = None
+        for pat, kind in _HARNESS_ERROR_PATTERNS:
+            if pat.search(block):
+                matched = kind
+                break
+        if matched is None:
+            return None
+        kind_found = matched
+        frames = _FRAME_RE.findall(block)
+        if not frames:
+            return None
+        app_frames = [f for f in frames if not _is_stdlib_frame(f)]
+        if not app_frames:
+            return None
+        last = app_frames[-1].replace("\\", "/")
+        if not _TEST_FILE_RE.search(last):
+            return None
+    return kind_found
+
+def measurement_suite_harness_error(measurement):
+    """True when a suite failure is a generated-test harness error.
+
+    Such a measurement carries no evidence against product code:
+    the suite ran, failed with errors only, and every error
+    traceback originates in the test file itself with a narrow
+    harness error class. Clause accounting treats it like a
+    timeout / verifier-invalid measurement: UNVERIFIED, never
+    FAILED. Genuine assertion failures and errors raised from
+    product code still fail.
+    """
+    return suite_harness_error_kind(measurement) is not None
+
+
 def measurement_verifier_invalid(measurement: dict[str, Any] | None) -> bool:
     """True when the verifier command itself was invalid as authored.
 

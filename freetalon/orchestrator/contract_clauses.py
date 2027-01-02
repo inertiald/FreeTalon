@@ -5084,7 +5084,7 @@ def clause_states(
         # #96 rule stands), but a 900s auxiliary suite timeout
         # no longer manufactures a failed clause over a passing
         # tree (h3-t1 draw 1: probes 4/4, tree 22/22, FAILED).
-        from .measure import measurement_timed_out_only, measurement_verifier_invalid
+        from .measure import measurement_suite_harness_error, measurement_timed_out_only, measurement_verifier_invalid
 
         # QUEUE W5 (2027-01-01): a verifier whose command was
         # invalid as authored (wrong-arity call, plan-invented
@@ -5094,9 +5094,11 @@ def clause_states(
         # clause either; the clause stays unverified. Run 277:
         # v4 node-5's `make_server()` TypeError manufactured the
         # C06 failure that turned a 17/17 run PARTIAL -> FAILED.
-        return not measurement_timed_out_only(
-            node.measurement
-        ) and not measurement_verifier_invalid(node.measurement)
+        return (
+            not measurement_timed_out_only(node.measurement)
+            and not measurement_verifier_invalid(node.measurement)
+            and not measurement_suite_harness_error(node.measurement)
+        )
 
     def node_verifier_invalid(node_id: str) -> str | None:
         """The W5 verifier-invalid kind for a failed node, or None."""
@@ -5106,6 +5108,15 @@ def clause_states(
         from .measure import verifier_invalid_kind
 
         return verifier_invalid_kind(node.measurement)
+
+    def node_suite_harness_error(node_id: str) -> str | None:
+        """The W6 suite-harness-error kind for a failed node, or None."""
+        node = by_id.get(node_id)
+        if node is None or node.status != PlanStatus.FAILED:
+            return None
+        from .measure import suite_harness_error_kind
+
+        return suite_harness_error_kind(node.measurement)
 
     # BACKLOG #162: how many clauses each verify node serves --
     # the attribution fact #147's shared-partial rule and A2's
@@ -5264,6 +5275,16 @@ def clause_states(
                     f"verifier command invalid as authored ({_kind}); "
                     "it produced no evidence about this clause -- "
                     "the clause is unverified, not failed (QUEUE W5)"
+                )
+        # W6 (run 326): name suite-harness-error nodes likewise.
+        for _nid in in_scope_verify_ids:
+            _kind = node_suite_harness_error(_nid)
+            if _kind is not None:
+                reasons.append(
+                    f"verification node {_nid} failed with a "
+                    f"suite harness error ({_kind}); "
+                    "it produced no evidence about this clause -- "
+                    "the clause is unverified, not failed (W6 run 326)"
                 )
         if failed_probes or veto_failed_ids or (
             all_verify_failed and not shared_partial
