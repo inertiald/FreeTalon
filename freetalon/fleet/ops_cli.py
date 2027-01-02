@@ -2,22 +2,29 @@
 
 Provides a single discoverable entrypoint (``python3 -m freetalon.fleet.ops_cli``)
 wiring together standalone operator CLIs that landed across ``freetalon.fleet``,
-``freetalon.orchestrator``, ``freetalon.recovery``, ``freetalon.runtime``, and
-``scripts`` without eager cross-module imports:
+``freetalon.orchestrator``, ``freetalon.recovery``, ``freetalon.runtime``,
+``freetalon.experiment_project``, and ``scripts`` without eager cross-module
+imports:
 
-- ``power``          — tiered power-state slot routing & Wake-on-LAN
-- ``node-admin``     — signed-bundle node-admin verifier & 3-leg staging demo
-- ``cluster``        — quorum cluster status, read/write/CAS & sync
-- ``cliff-edge``     — deterministic cliff-edge classifier & connector auditor
-- ``pool-preflight`` — serving-pool RPC preflight, canary & drop-in renderer
-- ``cpu-thermal``    — adaptive CPU thermal envelope & derate policy
-- ``ops-watch``      — push-alarm, cron-freshness sweep & gate-log resolver
-- ``runtime``        — persistent project runtime engine demo & status
-- ``disk-headroom``  — gate disk/inode headroom check, pruner & log classifier
+- ``power``           — tiered power-state slot routing & Wake-on-LAN
+- ``node-admin``      — signed-bundle node-admin verifier & 3-leg staging demo
+- ``cluster``         — quorum cluster status, read/write/CAS & sync
+- ``root-escalation`` — application-layer root-need escalation & trust modes
+- ``llama-build``     — cross-target fleet llama.cpp builder, ISA verifier & packager
+- ``cliff-edge``      — deterministic cliff-edge classifier & connector auditor
+- ``pool-preflight``  — serving-pool RPC preflight, canary & drop-in renderer
+- ``cpu-thermal``     — adaptive CPU thermal envelope & derate policy
+- ``ops-watch``       — push-alarm, cron-freshness sweep & gate-log resolver
+- ``claim-recovery``  — dropped-response fleet-jobs claim recovery & fencing verifier
+- ``runtime``         — persistent project runtime engine demo & status
+- ``experiment``      — pre-registered experiment runner & verdict ledger CLI
+- ``disk-headroom``   — gate disk/inode headroom check, pruner & log classifier
+- ``worktree-audit``  — deterministic git worktree & branch auditor and safe pruner
+- ``fast-path``       — ASK-4 fast-path PR classifier, scoped tests & coupling audit
 
 Built-in meta-commands:
-- ``list [--json]``   — enumerate registered domains and spec availability
-- ``doctor [--json]`` — verify module importability and callable ``main`` hooks
+- ``list [--json] [--category <cat>]``   — enumerate registered domains and spec availability
+- ``doctor [--json] [--domains ...] [--category <cat>]`` — verify module importability and callable ``main`` hooks
 
 Pure Python standard library; zero third-party dependencies.
 """
@@ -70,6 +77,20 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         summary="Quorum cluster status, read/write/CAS & peer sync.",
     ),
     OpsDomain(
+        name="root-escalation",
+        category="fleet",
+        module="freetalon.fleet.root_escalation",
+        entrypoint="main",
+        summary="Application-layer root-need escalation & standing trust modes.",
+    ),
+    OpsDomain(
+        name="llama-build",
+        category="fleet",
+        module="scripts.build_fleet_llama_cpp",
+        entrypoint="main",
+        summary="Cross-target fleet llama.cpp builder, ISA verifier & packager.",
+    ),
+    OpsDomain(
         name="cliff-edge",
         category="safety",
         module="freetalon.orchestrator.cliff_edge",
@@ -98,6 +119,13 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         summary="Push-alarm tracker, cron-freshness sweep & gate-log resolver.",
     ),
     OpsDomain(
+        name="claim-recovery",
+        category="recovery",
+        module="scripts.verify_dropped_claim_recovery",
+        entrypoint="main",
+        summary="Dropped-response fleet-jobs claim recovery & fencing verifier.",
+    ),
+    OpsDomain(
         name="runtime",
         category="runtime",
         module="freetalon.runtime.__main__",
@@ -105,11 +133,32 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         summary="Persistent project runtime engine demo & status.",
     ),
     OpsDomain(
+        name="experiment",
+        category="experiment",
+        module="freetalon.experiment_project.__main__",
+        entrypoint="main",
+        summary="Pre-registered experiment runner & hash-chained verdict ledger CLI.",
+    ),
+    OpsDomain(
         name="disk-headroom",
         category="gate",
         module="scripts.gate_disk_headroom",
         entrypoint="main",
         summary="Gate disk/inode headroom check, staging pruner & ENOSPC log classifier.",
+    ),
+    OpsDomain(
+        name="worktree-audit",
+        category="gate",
+        module="scripts.worktree_branch_audit",
+        entrypoint="main",
+        summary="Deterministic git worktree & branch auditor and safe pruner.",
+    ),
+    OpsDomain(
+        name="fast-path",
+        category="gate",
+        module="scripts.fast_path_classifier",
+        entrypoint="main",
+        summary="ASK-4 fast-path PR classifier, scoped-test selector & coupling auditor.",
     ),
 )
 
@@ -124,6 +173,28 @@ def build_registry(
             raise ValueError(f"duplicate ops domain: {domain.name!r}")
         registry[domain.name] = domain
     return registry
+
+
+def list_categories(registry: Mapping[str, OpsDomain]) -> tuple[str, ...]:
+    """Return sorted unique category names present in *registry*."""
+    return tuple(sorted({domain.category for domain in registry.values()}))
+
+
+def filter_registry_by_category(
+    registry: Mapping[str, OpsDomain],
+    category: str,
+) -> dict[str, OpsDomain]:
+    """Return a subset of *registry* matching *category*, or raise ValueError."""
+    valid = list_categories(registry)
+    if category not in valid:
+        raise ValueError(
+            f"unknown category {category!r}; valid categories: {', '.join(valid)}"
+        )
+    return {
+        name: domain
+        for name, domain in registry.items()
+        if domain.category == category
+    }
 
 
 def check_spec_available(module_name: str) -> bool:
@@ -235,8 +306,8 @@ def _format_usage(registry: Mapping[str, OpsDomain]) -> str:
         "usage: python3 -m freetalon.fleet.ops_cli <command> [args...]",
         "",
         "Meta-commands:",
-        "  list [--json]                   List registered operator domains.",
-        "  doctor [--json] [--domains ...] Verify domain imports & entrypoints.",
+        "  list [--json] [--category <cat>]                    List registered operator domains.",
+        "  doctor [--json] [--domains ...] [--category <cat>]  Verify domain imports & entrypoints.",
         "",
         "Operator domains:",
     ]
@@ -256,20 +327,45 @@ def _cmd_list(
     *,
     spec_checker: Callable[[str], bool] = check_spec_available,
 ) -> int:
-    as_json = "--json" in sub_argv
-    unknown = [a for a in sub_argv if a not in ("--json", "-h", "--help")]
-    if "-h" in sub_argv or "--help" in sub_argv:
-        sys.stdout.write("usage: ops_cli list [--json]\n")
-        return 0
-    if unknown:
-        sys.stderr.write(f"ops_cli list: unrecognized arguments: {' '.join(unknown)}\n")
-        return 2
+    as_json = False
+    category: str | None = None
+    idx = 0
+    args = list(sub_argv)
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("-h", "--help"):
+            sys.stdout.write("usage: ops_cli list [--json] [--category <cat>]\n")
+            return 0
+        if tok == "--json":
+            as_json = True
+            idx += 1
+        elif tok == "--category":
+            if idx + 1 >= len(args):
+                sys.stderr.write("ops_cli list: --category requires a value\n")
+                return 2
+            category = args[idx + 1].strip()
+            idx += 2
+        elif tok.startswith("--category="):
+            category = tok.split("=", 1)[1].strip()
+            idx += 1
+        else:
+            sys.stderr.write(f"ops_cli list: unrecognized argument: {tok}\n")
+            return 2
+
+    target_registry: Mapping[str, OpsDomain] = registry
+    if category is not None:
+        try:
+            target_registry = filter_registry_by_category(registry, category)
+        except ValueError as exc:
+            sys.stderr.write(f"ops_cli list: {exc}\n")
+            return 2
+
     rows = [
         {
             **domain.to_dict(),
             "spec_available": bool(spec_checker(domain.module)),
         }
-        for domain in registry.values()
+        for domain in target_registry.values()
     ]
     if as_json:
         sys.stdout.write(json.dumps({"domains": rows}, indent=2, sort_keys=True) + "\n")
@@ -277,7 +373,7 @@ def _cmd_list(
         for row in rows:
             mark = "OK" if row["spec_available"] else "MISSING"
             sys.stdout.write(
-                f"{row['name']:<16} [{row['category']:<8}] {mark:<7} "
+                f"{row['name']:<16} [{row['category']:<10}] {mark:<7} "
                 f"{row['module']}:{row['entrypoint']} - {row['summary']}\n"
             )
     return 0
@@ -291,12 +387,15 @@ def _cmd_doctor(
 ) -> int:
     as_json = False
     selected: list[str] | None = None
+    category: str | None = None
     idx = 0
     args = list(sub_argv)
     while idx < len(args):
         tok = args[idx]
         if tok in ("-h", "--help"):
-            sys.stdout.write("usage: ops_cli doctor [--json] [--domains d1,d2]\n")
+            sys.stdout.write(
+                "usage: ops_cli doctor [--json] [--domains d1,d2] [--category <cat>]\n"
+            )
             return 0
         if tok == "--json":
             as_json = True
@@ -311,11 +410,28 @@ def _cmd_doctor(
             raw = tok.split("=", 1)[1]
             selected = [d.strip() for d in raw.split(",") if d.strip()]
             idx += 1
+        elif tok == "--category":
+            if idx + 1 >= len(args):
+                sys.stderr.write("ops_cli doctor: --category requires a value\n")
+                return 2
+            category = args[idx + 1].strip()
+            idx += 2
+        elif tok.startswith("--category="):
+            category = tok.split("=", 1)[1].strip()
+            idx += 1
         else:
             sys.stderr.write(f"ops_cli doctor: unrecognized argument: {tok}\n")
             return 2
 
-    report = run_doctor(registry, selected=selected, importer=importer)
+    target_registry: Mapping[str, OpsDomain] = registry
+    if category is not None:
+        try:
+            target_registry = filter_registry_by_category(registry, category)
+        except ValueError as exc:
+            sys.stderr.write(f"ops_cli doctor: {exc}\n")
+            return 2
+
+    report = run_doctor(target_registry, selected=selected, importer=importer)
     if as_json:
         sys.stdout.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
     else:
