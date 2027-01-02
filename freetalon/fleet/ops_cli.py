@@ -1,10 +1,12 @@
-"""Unified lazy-loaded operator CLI for FreeTalon fleet, recovery, and safety modules.
+"""Unified lazy-loaded operator CLI for FreeTalon fleet, recovery, safety, and domain modules.
 
 Provides a single discoverable entrypoint (``python3 -m freetalon.fleet.ops_cli``)
 wiring together standalone operator CLIs that landed across ``freetalon.fleet``,
 ``freetalon.orchestrator``, ``freetalon.recovery``, ``freetalon.runtime``,
-``freetalon.experiment_project``, and ``scripts`` without eager cross-module
-imports:
+``freetalon.experiment_project``, ``freetalon.browser_view``,
+``freetalon.computer_use``, ``freetalon.storage``, ``freetalon.finance``,
+``freetalon.osint``, ``freetalon.research``, and ``scripts`` without eager
+cross-module imports:
 
 - ``power``                — tiered power-state slot routing & Wake-on-LAN
 - ``node-admin``           — signed-bundle node-admin verifier & 3-leg staging demo
@@ -27,6 +29,12 @@ imports:
 - ``suite-cost``           — test-structure & suite-cost static scan, profiler & cut validator
 - ``cleanroom-provenance`` — clean-room runner provenance & pinned-head verification auditor
 - ``driver-lint``          — train-driver argument, expected-skipped & gate-log static linter
+- ``browser-view``         — live Chromium CDP screencast viewer with Watch/Takeover controls
+- ``computer-use``         — deterministic computer-use controls self-check & demo CLI
+- ``storage``              — content-addressed artifact storage domain (put/verify/list/manifest/migrate)
+- ``finance``              — deterministic finance episode closing & PnL-blind prompt audit
+- ``osint``                — provenance-enforced OSINT discovery & feed validation engine
+- ``research``             — three-track research pipeline (event study, association & null calibration)
 
 Built-in meta-commands:
 - ``list [--json] [--category <cat>]``   — enumerate registered domains and spec availability
@@ -207,6 +215,48 @@ DEFAULT_DOMAINS: tuple[OpsDomain, ...] = (
         module="scripts.lint_train_drivers",
         entrypoint="main",
         summary="Train-driver argument, expected-skipped & gate-log static linter.",
+    ),
+    OpsDomain(
+        name="browser-view",
+        category="interface",
+        module="freetalon.browser_view.__main__",
+        entrypoint="main",
+        summary="Live Chromium CDP screencast viewer with Watch/Takeover controls.",
+    ),
+    OpsDomain(
+        name="computer-use",
+        category="interface",
+        module="freetalon.computer_use.__main__",
+        entrypoint="main",
+        summary="Deterministic computer-use controls self-check & demo CLI.",
+    ),
+    OpsDomain(
+        name="storage",
+        category="storage",
+        module="freetalon.storage.__main__",
+        entrypoint="main",
+        summary="Content-addressed artifact storage domain (put/verify/list/manifest/migrate).",
+    ),
+    OpsDomain(
+        name="finance",
+        category="workloads",
+        module="freetalon.finance.__main__",
+        entrypoint="main",
+        summary="Deterministic finance episode closing & PnL-blind prompt audit.",
+    ),
+    OpsDomain(
+        name="osint",
+        category="workloads",
+        module="freetalon.osint.__main__",
+        entrypoint="main",
+        summary="Provenance-enforced OSINT discovery & feed validation engine.",
+    ),
+    OpsDomain(
+        name="research",
+        category="workloads",
+        module="freetalon.research.__main__",
+        entrypoint="main",
+        summary="Three-track research pipeline (event study, association & null calibration).",
     ),
 )
 
