@@ -137,10 +137,10 @@ class ProductionFactoryTests(unittest.TestCase):
 
     def test_default_model_path_is_configurable(self):
         with mock.patch.dict(
-            os.environ, {"FREETALON_PLATE_MODEL": "/tmp/somewhere/plate.onnx"}
+            os.environ, {"FREETALON_PLATE_MODEL": "/var/lib/freetalon/somewhere/plate.onnx"}
         ):
             self.assertEqual(
-                str(plate_blur.default_model_path()), "/tmp/somewhere/plate.onnx"
+                str(plate_blur.default_model_path()), "/var/lib/freetalon/somewhere/plate.onnx"
             )
 
 
