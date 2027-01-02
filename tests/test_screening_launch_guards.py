@@ -4,18 +4,24 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from freetalon.screening.launch_guards import (
+    DEFAULT_RESIDENCY_REISSUE_INTERVAL_S,
+    DEFAULT_RESIDENCY_TIMEOUT_S,
+    LaunchGuardError,
+    OllamaResidentEntry,
     assert_not_backward_push,
     check_sequencer_launch_discipline,
     main,
+    parse_ollama_timestamp,
+    reset_ollama_residency,
     sync_train_clone,
     wait_for_batch_preflight,
 )
@@ -179,6 +185,150 @@ class BatchPreflightWaitTests(unittest.TestCase):
         self.assertIn("bms2-s22", res.reason)
 
 
+class ResidencyResetTests(unittest.TestCase):
+    def test_defaults_meet_intake_bounds(self) -> None:
+        self.assertGreaterEqual(DEFAULT_RESIDENCY_TIMEOUT_S, 120.0)
+        self.assertAlmostEqual(DEFAULT_RESIDENCY_REISSUE_INTERVAL_S, 15.0)
+
+    def test_parse_ollama_timestamp_handles_z_offsets_and_nanoseconds(self) -> None:
+        ts_z = parse_ollama_timestamp("2027-01-02T08:41:12.123456789Z")
+        ts_off = parse_ollama_timestamp("2027-01-02T00:41:12.123456789-08:00")
+        self.assertIsNotNone(ts_z)
+        self.assertIsNotNone(ts_off)
+        assert ts_z is not None and ts_off is not None
+        self.assertAlmostEqual(ts_z, ts_off, places=5)
+        self.assertIsNone(parse_ollama_timestamp(""))
+        self.assertIsNone(parse_ollama_timestamp("not-a-timestamp"))
+
+    def test_past_expires_at_teardown_exceeding_30s_succeeds_with_15s_reissues(self) -> None:
+        # Mirrors the Task B run 338 failure: 17.9 GB runner takes 42s to exit
+        # after unload rewrites expires_at into the past.
+        mono = [0.0]
+        base_wall = 1_800_000_000.0
+        unloads: list[tuple[float, str]] = []
+
+        def fake_sleep(dt: float) -> None:
+            mono[0] += dt
+
+        def fake_ps() -> list[OllamaResidentEntry]:
+            t = mono[0]
+            if t >= 42.0:
+                return []
+            if t == 0.0:
+                # Initial poll before first unload: active future expiry.
+                return [OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall + 300.0)]
+            # After unload: expires_at rewritten into the past while runner tears down.
+            return [OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall - 5.0)]
+
+        res = reset_ollama_residency(
+            read_ps_entries=fake_ps,
+            unload_model=lambda m: unloads.append((mono[0], m)),
+            target_model="bms2-s22",
+            timeout_s=120.0,
+            poll_interval_s=2.0,
+            reissue_interval_s=15.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: mono[0],
+            wall_clock_fn=lambda: base_wall + mono[0],
+        )
+        self.assertTrue(res.ok)
+        self.assertEqual(res.reason, "residency_cleared")
+        self.assertAlmostEqual(res.elapsed_s, 42.0)
+        self.assertEqual(res.teardown_observed_models, ("bms2-s22:latest",))
+        self.assertEqual(res.aborted_refreshed_models, ())
+        # Initial unload at t=0, re-issues at t=16 and t=32 (2s poll grid >= 15s).
+        self.assertEqual(res.unload_requests, 3)
+        self.assertEqual(res.reissue_count, 2)
+        self.assertEqual([t for t, _ in unloads], [0.0, 16.0, 32.0])
+
+    def test_aborts_immediately_when_teardown_model_gets_refreshed_future_expiry(self) -> None:
+        mono = [0.0]
+        base_wall = 1_800_000_000.0
+        unloads: list[str] = []
+
+        def fake_sleep(dt: float) -> None:
+            mono[0] += dt
+
+        def fake_ps() -> list[OllamaResidentEntry]:
+            t = mono[0]
+            if t == 0.0:
+                return [OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall + 300.0)]
+            if t == 2.0:
+                return [OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall - 1.0)]
+            # External caller reloaded the model -> future expires_at after teardown!
+            return [OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall + 600.0)]
+
+        res = reset_ollama_residency(
+            read_ps_entries=fake_ps,
+            unload_model=lambda m: unloads.append(m),
+            timeout_s=120.0,
+            poll_interval_s=2.0,
+            reissue_interval_s=15.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: mono[0],
+            wall_clock_fn=lambda: base_wall + mono[0],
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.aborted_refreshed_models, ("bms2-s22:latest",))
+        self.assertIn("aborted_refreshed_future_expiry", res.reason)
+        self.assertAlmostEqual(res.elapsed_s, 4.0)
+        self.assertEqual(len(unloads), 1)
+
+    def test_aborts_immediately_when_future_expiry_advances_forward(self) -> None:
+        mono = [0.0]
+        base_wall = 1_800_000_000.0
+
+        def fake_sleep(dt: float) -> None:
+            mono[0] += dt
+
+        snapshots = iter([
+            [OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall + 300.0)],
+            [OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall + 360.0)],
+        ])
+
+        res = reset_ollama_residency(
+            read_ps_entries=lambda: next(snapshots),
+            unload_model=lambda _m: None,
+            timeout_s=120.0,
+            poll_interval_s=2.0,
+            reissue_interval_s=15.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: mono[0],
+            wall_clock_fn=lambda: base_wall + mono[0],
+        )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.aborted_refreshed_models, ("bms2-s22:latest",))
+        self.assertAlmostEqual(res.elapsed_s, 2.0)
+
+    def test_times_out_cleanly_and_reports_transient_unload_error(self) -> None:
+        mono = [0.0]
+        base_wall = 1_800_000_000.0
+
+        def fake_sleep(dt: float) -> None:
+            mono[0] += dt
+
+        def flaky_unload(model: str) -> None:
+            raise LaunchGuardError(f"temporary 503 unloading {model}")
+
+        res = reset_ollama_residency(
+            read_ps_entries=lambda: [
+                OllamaResidentEntry(name="bms2-s22:latest", expires_at_epoch=base_wall - 10.0)
+            ],
+            unload_model=flaky_unload,
+            timeout_s=20.0,
+            poll_interval_s=5.0,
+            reissue_interval_s=15.0,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: mono[0],
+            wall_clock_fn=lambda: base_wall + mono[0],
+        )
+        self.assertFalse(res.ok)
+        self.assertIn("timeout:", res.reason)
+        self.assertIn("teardown_incomplete=", res.reason)
+        self.assertIn("temporary 503", res.reason)
+        self.assertEqual(res.reissue_count, 1)
+
+
 class LaunchGuardsCliTests(unittest.TestCase):
     def test_cli_sync_clone_json_exit_zero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -202,6 +352,22 @@ class LaunchGuardsCliTests(unittest.TestCase):
             data = json.loads(buf.getvalue())
             self.assertTrue(data["ok"])
             self.assertFalse(data["was_stale"])
+
+    def test_cli_reset_residency_json_exit_zero(self) -> None:
+        buf = io.StringIO()
+        with mock.patch(
+            "freetalon.screening.launch_guards.fetch_ollama_ps_entries",
+            return_value=[],
+        ), mock.patch(
+            "freetalon.screening.launch_guards.request_ollama_unload",
+            return_value=True,
+        ), redirect_stdout(buf):
+            rc = main(["reset-residency", "--ollama-base", "http://localhost:11434", "--json"])
+        self.assertEqual(rc, 0)
+        data = json.loads(buf.getvalue())
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["reason"], "residency_cleared")
+        self.assertEqual(data["unload_requests"], 0)
 
 
 if __name__ == "__main__":
