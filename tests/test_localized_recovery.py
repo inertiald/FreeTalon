@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 import unittest
 from unittest import mock
 
@@ -308,6 +309,9 @@ class TestPlannerWiring(unittest.TestCase):
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._repo_root = tmp.name
 
     def _alternating_driver(self):
         return _PlanDriver(
@@ -330,7 +334,8 @@ class TestPlannerWiring(unittest.TestCase):
         )
         with mock.patch.object(planner_module, "call_llm", driver):
             plan = planner_module.plan_task_intent(
-                intent, settings=SETTINGS, max_repairs=8
+                intent, settings=SETTINGS, max_repairs=8,
+                repo_root=self._repo_root,
             )
         self.assertEqual(len(driver.calls), 4)
         self.assertEqual(plan.status, PlanStatus.FAILED)
@@ -351,7 +356,8 @@ class TestPlannerWiring(unittest.TestCase):
         )
         with mock.patch.object(planner_module, "call_llm", driver):
             plan = planner_module.plan_task_intent(
-                intent, settings=SETTINGS, max_repairs=8
+                intent, settings=SETTINGS, max_repairs=8,
+                repo_root=self._repo_root,
             )
         self.assertEqual(plan.status, PlanStatus.FAILED)
         stamp = plan.metadata["planning_failure"]
@@ -393,6 +399,9 @@ class TestRunScopedLedger(unittest.TestCase):
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._repo_root = tmp.name
 
     def _intent(self):
         return TaskIntent(
@@ -417,13 +426,16 @@ class TestRunScopedLedger(unittest.TestCase):
         with mock.patch.object(planner_module, "call_llm", driver):
             with run_stagnation_scope(budget):
                 first = planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
                 second = planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
                 third = planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
         for plan in (first, second):
             self.assertEqual(plan.status, PlanStatus.FAILED)
@@ -464,11 +476,13 @@ class TestRunScopedLedger(unittest.TestCase):
             with run_stagnation_scope(budget):
                 for _ in range(3):
                     planner_module.plan_task_intent(
-                        self._intent(), settings=SETTINGS, max_repairs=1
+                        self._intent(), settings=SETTINGS, max_repairs=1,
+                        repo_root=self._repo_root,
                     )
                 calls_at_blocked = len(driver.calls)
                 fourth = planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
         self.assertEqual(len(driver.calls), calls_at_blocked)
         self.assertEqual(
@@ -547,10 +561,12 @@ class TestRunScopedLedger(unittest.TestCase):
         with mock.patch.object(planner_module, "call_llm", driver):
             with run_stagnation_scope(budget):
                 planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
                 second = planner_module.plan_task_intent(
-                    self._intent(), settings=SETTINGS, max_repairs=1
+                    self._intent(), settings=SETTINGS, max_repairs=1,
+                    repo_root=self._repo_root,
                 )
         self.assertIsNone(budget.recovery_ledger)
         self.assertIsNone(budget.recovery_blocked)
