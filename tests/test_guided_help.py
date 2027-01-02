@@ -151,9 +151,22 @@ class FleetHelpRouteTests(unittest.TestCase):
             port=0,
             fleet_dir=str(fleet_dir) if fleet_dir else None,
         )
-        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=httpd.serve_forever,
+            kwargs={"poll_interval": 0.01},
+            daemon=True,
+        )
         thread.start()
+
+        def _join_thread() -> None:
+            thread.join(timeout=3.0)
+            self.assertFalse(
+                thread.is_alive(),
+                "HTTP server thread did not stop cleanly",
+            )
+
         self.addCleanup(httpd.server_close)
+        self.addCleanup(_join_thread)
         self.addCleanup(httpd.shutdown)
         return "http://127.0.0.1:%d" % httpd.server_address[1]
 
@@ -162,7 +175,10 @@ class FleetHelpRouteTests(unittest.TestCase):
             with urllib.request.urlopen(base + path, timeout=5) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            try:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+            finally:
+                exc.close()
 
     def test_help_served_when_fleet_channel_on(self) -> None:
         with tempfile.TemporaryDirectory() as fleet:
@@ -187,7 +203,10 @@ class FleetHelpRouteTests(unittest.TestCase):
                 urllib.request.urlopen(req, timeout=5)
                 self.fail("POST /fleet/help should be refused")
             except urllib.error.HTTPError as exc:
-                self.assertEqual(exc.code, 405)
+                try:
+                    self.assertEqual(exc.code, 405)
+                finally:
+                    exc.close()
 
     def test_help_404_when_fleet_channel_off(self) -> None:
         base = self._serve(None)
