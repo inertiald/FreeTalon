@@ -574,16 +574,13 @@ class _LoopCase(unittest.TestCase):
         )
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
 
     def tearDown(self):
         self._tmp.cleanup()
-
-    def _restore_env(self):
-        os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _run(self, driver, parse, **kwargs):
         kwargs.setdefault("repo_root", str(self.root))
@@ -612,8 +609,8 @@ class TestWholePlanConsultation(_LoopCase):
         super().setUp()
         _notes_tree(self.root)
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_machine_repair_precedes_signature_counting(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = copy.deepcopy(FIXTURES["RUN107_1"])
         errors = planner_module._unittest_module_errors(
             _nodes(candidate), self.root
@@ -681,6 +678,7 @@ class TestLoopFreeze(_LoopCase):
         super().setUp()
         _logstream_tree(self.root)
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_frozen_clauses_reach_the_next_candidate(self):
         # The recorded inv 1 sequence, as the machinery processes
         # it: #1 rejected {clause_coverage, unittest_module x2}
@@ -694,7 +692,6 @@ class TestLoopFreeze(_LoopCase):
         # node -- the shipped delta_locked_mutation), so the next
         # repair is a whole-plan prompt, the driver repeats #3,
         # and the freeze is imposed on it before parse judges it.
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         cand1 = copy.deepcopy(FIXTURES["RUN43_1"])
         cand2 = copy.deepcopy(FIXTURES["RUN43_2"])
         cand3 = copy.deepcopy(FIXTURES["RUN43_3"])
