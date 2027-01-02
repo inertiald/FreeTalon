@@ -123,13 +123,10 @@ class _DeltaCase(unittest.TestCase):
             planner_module.drain_pending_planner_attempts,
             lambda record: None,
         )
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
-
-    def _restore_env(self):
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
     def _run(self, driver, parse, **kwargs):
         with mock.patch.object(planner_module, "call_llm", driver), (
@@ -148,8 +145,8 @@ class _DeltaCase(unittest.TestCase):
 
 
 class TestDeltaPass2Completion(_DeltaCase):
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_delta_nodes_completed_before_apply(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(
             _node("step_1", "true"), _node("step_2", "bad-verify")
         )
@@ -199,8 +196,8 @@ class TestDeltaPass2Completion(_DeltaCase):
             {"calls": 1, "fields_filled": 1, "nodes_completed": 1},
         )
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_flag_on_unparseable_completion_keeps_raw_delta(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(
             _node("step_1", "true"), _node("step_2", "bad-verify")
         )
