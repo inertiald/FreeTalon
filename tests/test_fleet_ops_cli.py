@@ -56,6 +56,11 @@ class TestOpsCli(unittest.TestCase):
             "service-access",
             "rpc-wedge",
             "venue-cost",
+            "pool-watchdog",
+            "product-gates",
+            "lane-thermal",
+            "ci-shard",
+            "ship-pinned-head",
         }
         self.assertEqual(set(reg.keys()), expected)
         for domain in reg.values():
@@ -80,6 +85,18 @@ class TestOpsCli(unittest.TestCase):
                 "workloads",
             ),
         )
+        fleet_domains = ops_cli.filter_registry_by_category(reg, "fleet")
+        self.assertEqual(
+            set(fleet_domains.keys()),
+            {
+                "power",
+                "node-admin",
+                "cluster",
+                "root-escalation",
+                "llama-build",
+                "ship-pinned-head",
+            },
+        )
         gate_domains = ops_cli.filter_registry_by_category(reg, "gate")
         self.assertEqual(
             set(gate_domains.keys()),
@@ -94,6 +111,8 @@ class TestOpsCli(unittest.TestCase):
                 "driver-lint",
                 "survival-gate",
                 "clean-install",
+                "product-gates",
+                "ci-shard",
             },
         )
         safety_domains = ops_cli.filter_registry_by_category(reg, "safety")
@@ -104,7 +123,15 @@ class TestOpsCli(unittest.TestCase):
         recovery_domains = ops_cli.filter_registry_by_category(reg, "recovery")
         self.assertEqual(
             set(recovery_domains.keys()),
-            {"pool-preflight", "cpu-thermal", "ops-watch", "claim-recovery", "rpc-wedge"},
+            {
+                "pool-preflight",
+                "cpu-thermal",
+                "ops-watch",
+                "claim-recovery",
+                "rpc-wedge",
+                "pool-watchdog",
+                "lane-thermal",
+            },
         )
         interface_domains = ops_cli.filter_registry_by_category(reg, "interface")
         self.assertEqual(
@@ -371,6 +398,30 @@ class TestOpsCli(unittest.TestCase):
             "service-access",
             "rpc-wedge",
             "venue-cost",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ops_cli.main(["doctor", "--json", "--domains", ",".join(new_domains)])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["checked"], len(new_domains))
+        self.assertEqual(report["passed"], len(new_domains))
+
+        for name in new_domains:
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf):
+                rc_help = ops_cli.main([name, "--help"])
+            self.assertEqual(rc_help, 0, msg=f"{name} --help failed")
+            self.assertIn("usage:", help_buf.getvalue().lower(), msg=name)
+
+    def test_recovery_gate_and_fleet_domains_doctor_and_help(self) -> None:
+        new_domains = (
+            "pool-watchdog",
+            "product-gates",
+            "lane-thermal",
+            "ci-shard",
+            "ship-pinned-head",
         )
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
