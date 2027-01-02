@@ -61,6 +61,12 @@ class TestOpsCli(unittest.TestCase):
             "lane-thermal",
             "ci-shard",
             "ship-pinned-head",
+            "process-group",
+            "launch-guards",
+            "clause-scorer",
+            "chirp-ifs",
+            "layer-boundary",
+            "stage-round-f",
         }
         self.assertEqual(set(reg.keys()), expected)
         for domain in reg.values():
@@ -95,6 +101,7 @@ class TestOpsCli(unittest.TestCase):
                 "root-escalation",
                 "llama-build",
                 "ship-pinned-head",
+                "process-group",
             },
         )
         gate_domains = ops_cli.filter_registry_by_category(reg, "gate")
@@ -113,12 +120,14 @@ class TestOpsCli(unittest.TestCase):
                 "clean-install",
                 "product-gates",
                 "ci-shard",
+                "clause-scorer",
+                "stage-round-f",
             },
         )
         safety_domains = ops_cli.filter_registry_by_category(reg, "safety")
         self.assertEqual(
             set(safety_domains.keys()),
-            {"cliff-edge", "nvidia-timeouts", "service-access"},
+            {"cliff-edge", "nvidia-timeouts", "service-access", "layer-boundary"},
         )
         recovery_domains = ops_cli.filter_registry_by_category(reg, "recovery")
         self.assertEqual(
@@ -131,12 +140,13 @@ class TestOpsCli(unittest.TestCase):
                 "rpc-wedge",
                 "pool-watchdog",
                 "lane-thermal",
+                "launch-guards",
             },
         )
         interface_domains = ops_cli.filter_registry_by_category(reg, "interface")
         self.assertEqual(
             set(interface_domains.keys()),
-            {"browser-view", "computer-use"},
+            {"browser-view", "computer-use", "chirp-ifs"},
         )
         storage_domains = ops_cli.filter_registry_by_category(reg, "storage")
         self.assertEqual(set(storage_domains.keys()), {"storage"})
@@ -422,6 +432,33 @@ class TestOpsCli(unittest.TestCase):
             "lane-thermal",
             "ci-shard",
             "ship-pinned-head",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ops_cli.main(["doctor", "--json", "--domains", ",".join(new_domains)])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["checked"], len(new_domains))
+        self.assertEqual(report["passed"], len(new_domains))
+
+        for name in new_domains:
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf):
+                rc_help = ops_cli.main([name, "--help"])
+            self.assertEqual(rc_help, 0, msg=f"{name} --help failed")
+            self.assertIn("usage:", help_buf.getvalue().lower(), msg=name)
+
+    def test_process_guard_scorer_visual_boundary_and_round_f_domains_doctor_and_help(
+        self,
+    ) -> None:
+        new_domains = (
+            "process-group",
+            "launch-guards",
+            "clause-scorer",
+            "chirp-ifs",
+            "layer-boundary",
+            "stage-round-f",
         )
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
