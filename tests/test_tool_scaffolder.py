@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Any
 
 from freetalon.audit import AuditLogger
@@ -147,12 +148,9 @@ class TestToolScaffolder(unittest.TestCase):
         """ToolScaffolder.__init__ raises AssertionError if base_dir is on sys.path."""
         # Temporarily insert the quarantine dir into sys.path to trigger the guard.
         self.base_dir.mkdir(parents=True, exist_ok=True)
-        sys.path.insert(0, str(self.base_dir.resolve()))
-        try:
+        with mock.patch.object(sys, "path", [str(self.base_dir.resolve()), *sys.path]):
             with self.assertRaises(AssertionError):
                 ToolScaffolder(base_dir=self.base_dir)
-        finally:
-            sys.path.pop(0)
 
     # ── Validation ────────────────────────────────────────────────────────
 
