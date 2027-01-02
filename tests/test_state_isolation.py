@@ -28,9 +28,9 @@ from freetalon.orchestrator.state_store import (
 
 class DefaultDbPathTests(unittest.TestCase):
     def test_override_wins(self) -> None:
-        with mock.patch.dict(os.environ, {STATE_DB_PATH_ENV: "/tmp/elsewhere.db"}):
+        with mock.patch.dict(os.environ, {STATE_DB_PATH_ENV: "/var/lib/freetalon/elsewhere.db"}):
             self.assertEqual(
-                default_db_path(Path("/prod/x.db")), Path("/tmp/elsewhere.db")
+                default_db_path(Path("/prod/x.db")), Path("/var/lib/freetalon/elsewhere.db")
             )
 
     def test_fallback_without_override(self) -> None:
