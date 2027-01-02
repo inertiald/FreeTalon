@@ -15,9 +15,11 @@ without external dependencies:
   own ``TMPDIR``/``TEMP``/``TMP``, ``XDG_CACHE_HOME``, ``XDG_CONFIG_HOME``, and
   ``FREETALON_STATE_DB_PATH`` so parallel shards never collide on shared paths.
 - Optional per-test state-leak isolation (``--isolate-tests`` /
-  ``--fail-on-leak``) snapshots ``os.environ`` and ``os.getcwd()`` around every
-  test method, records uncleaned leaks, and restores clean state before the
-  next test runs.
+  ``--fail-on-leak``) snapshots ``os.environ``, ``os.getcwd()``, ``sys.path``,
+  and ``sys.modules`` around every test method, records uncleaned leaks
+  (including ``sys.modules`` removals, replacements, and ``None`` import-block
+  sentinels without flagging legitimate lazy imports), and restores clean state
+  before the next test runs.
 - Records per-class wall-clock durations and prints the slowest classes/modules
   to support suite-cost profiling.
 """
@@ -71,6 +73,12 @@ class TestIsolationLeak:
     env_modified: tuple[str, ...] = ()
     cwd_before: str | None = None
     cwd_after: str | None = None
+    sys_path_added: tuple[str, ...] = ()
+    sys_path_removed: tuple[str, ...] = ()
+    sys_path_reordered: bool = False
+    modules_removed: tuple[str, ...] = ()
+    modules_replaced: tuple[str, ...] = ()
+    modules_poisoned_none: tuple[str, ...] = ()
 
     @property
     def has_leak(self) -> bool:
@@ -79,6 +87,12 @@ class TestIsolationLeak:
             or self.env_removed
             or self.env_modified
             or (self.cwd_before is not None and self.cwd_before != self.cwd_after)
+            or self.sys_path_added
+            or self.sys_path_removed
+            or self.sys_path_reordered
+            or self.modules_removed
+            or self.modules_replaced
+            or self.modules_poisoned_none
         )
 
     def summary(self) -> str:
@@ -91,6 +105,18 @@ class TestIsolationLeak:
             parts.append(f"env~=[{','.join(self.env_modified)}]")
         if self.cwd_before is not None and self.cwd_before != self.cwd_after:
             parts.append(f"cwd:{self.cwd_before!r}->{self.cwd_after!r}")
+        if self.sys_path_added:
+            parts.append(f"sys.path+=[{','.join(self.sys_path_added)}]")
+        if self.sys_path_removed:
+            parts.append(f"sys.path-=[{','.join(self.sys_path_removed)}]")
+        if self.sys_path_reordered:
+            parts.append("sys.path~=reordered")
+        if self.modules_removed:
+            parts.append(f"sys.modules-=[{','.join(self.modules_removed)}]")
+        if self.modules_replaced:
+            parts.append(f"sys.modules~=[{','.join(self.modules_replaced)}]")
+        if self.modules_poisoned_none:
+            parts.append(f"sys.modules:None=[{','.join(self.modules_poisoned_none)}]")
         return f"{self.test_id}: {'; '.join(parts)}"
 
     def to_dict(self) -> dict[str, Any]:
@@ -101,6 +127,12 @@ class TestIsolationLeak:
             "env_modified": list(self.env_modified),
             "cwd_before": self.cwd_before,
             "cwd_after": self.cwd_after,
+            "sys_path_added": list(self.sys_path_added),
+            "sys_path_removed": list(self.sys_path_removed),
+            "sys_path_reordered": self.sys_path_reordered,
+            "modules_removed": list(self.modules_removed),
+            "modules_replaced": list(self.modules_replaced),
+            "modules_poisoned_none": list(self.modules_poisoned_none),
         }
 
 
@@ -263,6 +295,30 @@ def _diff_env(
     return added, removed, modified
 
 
+def _diff_sys_path(
+    before: list[str],
+    after: list[str],
+) -> tuple[tuple[str, ...], tuple[str, ...], bool]:
+    if before == after:
+        return (), (), False
+    before_set = set(before)
+    after_set = set(after)
+    added = tuple(sorted(p for p in after_set if p not in before_set))
+    removed = tuple(sorted(p for p in before_set if p not in after_set))
+    reordered = not added and not removed
+    return added, removed, reordered
+
+
+def _diff_sys_modules(
+    before: dict[str, Any],
+    after: dict[str, Any],
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    removed = tuple(sorted(k for k in before if k not in after))
+    replaced = tuple(sorted(k for k in before if k in after and after[k] is not before[k]))
+    poisoned_none = tuple(sorted(k for k in after if k not in before and after[k] is None))
+    return removed, replaced, poisoned_none
+
+
 class _TimingTextTestResult(unittest.TextTestResult):
     """TextTestResult that tracks per-class durations and optional state-leak isolation."""
 
@@ -279,6 +335,8 @@ class _TimingTextTestResult(unittest.TextTestResult):
         self._test_starts: dict[str, float] = {}
         self._env_snapshots: dict[str, dict[str, str]] = {}
         self._cwd_snapshots: dict[str, str | None] = {}
+        self._sys_path_snapshots: dict[str, list[str]] = {}
+        self._sys_modules_snapshots: dict[str, dict[str, Any]] = {}
         self.class_seconds: dict[str, float] = defaultdict(float)
         self.class_counts: dict[str, int] = defaultdict(int)
         self.isolation_leaks: list[TestIsolationLeak] = []
@@ -289,6 +347,8 @@ class _TimingTextTestResult(unittest.TextTestResult):
         if self._isolate_tests:
             self._env_snapshots[tid] = dict(os.environ)
             self._cwd_snapshots[tid] = _safe_getcwd()
+            self._sys_path_snapshots[tid] = list(sys.path)
+            self._sys_modules_snapshots[tid] = dict(sys.modules)
         super().startTest(test)
 
     def stopTest(self, test: unittest.TestCase) -> None:
@@ -304,11 +364,25 @@ class _TimingTextTestResult(unittest.TextTestResult):
         if self._isolate_tests:
             env_before = self._env_snapshots.pop(tid, None)
             cwd_before = self._cwd_snapshots.pop(tid, None)
+            sys_path_before = self._sys_path_snapshots.pop(tid, None)
+            sys_modules_before = self._sys_modules_snapshots.pop(tid, None)
             if env_before is not None:
                 env_after = dict(os.environ)
                 cwd_after = _safe_getcwd()
                 added, removed, modified = _diff_env(env_before, env_after)
                 cwd_changed = cwd_before is not None and cwd_before != cwd_after
+                if sys_path_before is not None:
+                    sp_added, sp_removed, sp_reordered = _diff_sys_path(
+                        sys_path_before, list(sys.path)
+                    )
+                else:
+                    sp_added, sp_removed, sp_reordered = (), (), False
+                if sys_modules_before is not None:
+                    mod_removed, mod_replaced, mod_poisoned = _diff_sys_modules(
+                        sys_modules_before, dict(sys.modules)
+                    )
+                else:
+                    mod_removed, mod_replaced, mod_poisoned = (), (), ()
                 leak = TestIsolationLeak(
                     test_id=tid,
                     env_added=added,
@@ -316,6 +390,12 @@ class _TimingTextTestResult(unittest.TextTestResult):
                     env_modified=modified,
                     cwd_before=cwd_before if cwd_changed else None,
                     cwd_after=cwd_after if cwd_changed else None,
+                    sys_path_added=sp_added,
+                    sys_path_removed=sp_removed,
+                    sys_path_reordered=sp_reordered,
+                    modules_removed=mod_removed,
+                    modules_replaced=mod_replaced,
+                    modules_poisoned_none=mod_poisoned,
                 )
                 if leak.has_leak:
                     self.isolation_leaks.append(leak)
@@ -326,6 +406,13 @@ class _TimingTextTestResult(unittest.TextTestResult):
                         tempfile.tempdir = None
                     if cwd_changed and cwd_before is not None and os.path.isdir(cwd_before):
                         os.chdir(cwd_before)
+                    if sys_path_before is not None and (sp_added or sp_removed or sp_reordered):
+                        sys.path[:] = sys_path_before
+                    if sys_modules_before is not None:
+                        for mod_name in (*mod_removed, *mod_replaced):
+                            sys.modules[mod_name] = sys_modules_before[mod_name]
+                        for mod_name in mod_poisoned:
+                            sys.modules.pop(mod_name, None)
                     if self._fail_on_leak:
                         try:
                             raise AssertionError(
@@ -420,14 +507,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--isolate-tests",
         action="store_true",
         help=(
-            "Snapshot os.environ and os.getcwd() around each test, record any "
-            "uncleaned leaks, and restore clean state before the next test."
+            "Snapshot os.environ, os.getcwd(), sys.path, and sys.modules around "
+            "each test, record any uncleaned leaks, and restore clean state "
+            "before the next test."
         ),
     )
     parser.add_argument(
         "--fail-on-leak",
         action="store_true",
-        help="Fail any test that leaves behind uncleaned os.environ or cwd mutations (implies --isolate-tests).",
+        help=(
+            "Fail any test that leaves behind uncleaned os.environ, cwd, "
+            "sys.path, or sys.modules mutations (implies --isolate-tests)."
+        ),
     )
     parser.add_argument(
         "-v",
