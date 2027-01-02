@@ -51,6 +51,11 @@ class TestOpsCli(unittest.TestCase):
             "finance",
             "osint",
             "research",
+            "survival-gate",
+            "clean-install",
+            "service-access",
+            "rpc-wedge",
+            "venue-cost",
         }
         self.assertEqual(set(reg.keys()), expected)
         for domain in reg.values():
@@ -87,12 +92,19 @@ class TestOpsCli(unittest.TestCase):
                 "suite-cost",
                 "cleanroom-provenance",
                 "driver-lint",
+                "survival-gate",
+                "clean-install",
             },
         )
         safety_domains = ops_cli.filter_registry_by_category(reg, "safety")
         self.assertEqual(
             set(safety_domains.keys()),
-            {"cliff-edge", "nvidia-timeouts"},
+            {"cliff-edge", "nvidia-timeouts", "service-access"},
+        )
+        recovery_domains = ops_cli.filter_registry_by_category(reg, "recovery")
+        self.assertEqual(
+            set(recovery_domains.keys()),
+            {"pool-preflight", "cpu-thermal", "ops-watch", "claim-recovery", "rpc-wedge"},
         )
         interface_domains = ops_cli.filter_registry_by_category(reg, "interface")
         self.assertEqual(
@@ -104,7 +116,7 @@ class TestOpsCli(unittest.TestCase):
         workload_domains = ops_cli.filter_registry_by_category(reg, "workloads")
         self.assertEqual(
             set(workload_domains.keys()),
-            {"finance", "osint", "research"},
+            {"finance", "osint", "research", "venue-cost"},
         )
         with self.assertRaises(ValueError):
             ops_cli.filter_registry_by_category(reg, "nonexistent")
@@ -335,6 +347,30 @@ class TestOpsCli(unittest.TestCase):
             "finance",
             "osint",
             "research",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = ops_cli.main(["doctor", "--json", "--domains", ",".join(new_domains)])
+        self.assertEqual(rc, 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report["ok"])
+        self.assertEqual(report["checked"], len(new_domains))
+        self.assertEqual(report["passed"], len(new_domains))
+
+        for name in new_domains:
+            help_buf = io.StringIO()
+            with contextlib.redirect_stdout(help_buf):
+                rc_help = ops_cli.main([name, "--help"])
+            self.assertEqual(rc_help, 0, msg=f"{name} --help failed")
+            self.assertIn("usage:", help_buf.getvalue().lower(), msg=name)
+
+    def test_completion_gate_safety_recovery_and_venue_domains_doctor_and_help(self) -> None:
+        new_domains = (
+            "survival-gate",
+            "clean-install",
+            "service-access",
+            "rpc-wedge",
+            "venue-cost",
         )
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
