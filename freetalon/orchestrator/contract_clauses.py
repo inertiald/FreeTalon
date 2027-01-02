@@ -4984,6 +4984,15 @@ def _node_executes_verification(node: "PlanNode | None") -> bool:
     )
 
 
+def _node_command(node: "PlanNode | None") -> str | None:
+    """The node's recorded command (inputs["command"]/["cmd"]), or None."""
+    if node is None:
+        return None
+    inputs = getattr(node, "inputs", None) or {}
+    command = inputs.get("command") or inputs.get("cmd")
+    return command if isinstance(command, str) else None
+
+
 def clause_states(
     clauses: list[dict[str, Any]],
     nodes: list["PlanNode"],
@@ -5096,7 +5105,7 @@ def clause_states(
         # C06 failure that turned a 17/17 run PARTIAL -> FAILED.
         return (
             not measurement_timed_out_only(node.measurement)
-            and not measurement_verifier_invalid(node.measurement)
+            and not measurement_verifier_invalid(node.measurement, command=_node_command(node))
             and not measurement_suite_harness_error(node.measurement)
         )
 
@@ -5107,7 +5116,7 @@ def clause_states(
             return None
         from .measure import verifier_invalid_kind
 
-        return verifier_invalid_kind(node.measurement)
+        return verifier_invalid_kind(node.measurement, command=_node_command(node))
 
     def node_suite_harness_error(node_id: str) -> str | None:
         """The W6 suite-harness-error kind for a failed node, or None."""

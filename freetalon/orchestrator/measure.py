@@ -174,7 +174,7 @@ _VERIFIER_INVALID_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
-def verifier_invalid_kind(measurement: dict[str, Any] | None) -> str | None:
+def verifier_invalid_kind(measurement: dict[str, Any] | None, command: str | None = None) -> str | None:
     """The verifier-invalid class of a measurement, or None.
 
     Reads the failing node's preserved stderr tail (``stderr_tail``
@@ -206,7 +206,47 @@ def verifier_invalid_kind(measurement: dict[str, Any] | None) -> str | None:
     for pattern, kind in _VERIFIER_INVALID_PATTERNS:
         if pattern.search(text):
             return kind
+    if command is not None:
+        return _assert_hasattr_kind(text, command)
     return None
+
+
+_ASSERT_HASATTR_KIND = "attribute asserted but does not exist (assert hasattr)"
+_BARE_ASSERTION_RE = re.compile(r"(?:^|\n)AssertionError\s*$")
+_STRING_FRAME_RE = re.compile(r'File "<string>", line 1\b')
+_FRAME_ANY_RE = re.compile(r'File "([^"]+)", line \d+')
+
+
+def _assert_hasattr_kind(text: str, command: str) -> str | None:
+    """W7 (run 342): assert-hasattr form of verifier-invalid.
+
+    ALL must hold: the node command is a ``python -c`` snippet
+    containing ``assert hasattr(``; stderr is a bare ``AssertionError``
+    (no message) whose only frame is ``File "<string>", line 1``.
+    The command condition keeps this narrow: a bare AssertionError
+    from any other command shape stays genuine evidence.
+    """
+    if not isinstance(command, str) or "assert hasattr(" not in command:
+        return None
+    if not re.search(r"\s-c(?:\s|[\"'])", command):
+        # require a python -c snippet; the run-342 command carries
+        # ``python -c "..."`` (possibly via ./.venv/bin/python)
+        return None
+    if not _BARE_ASSERTION_RE.search(text.strip()):
+        return None
+    frames = _FRAME_ANY_RE.findall(text)
+    if frames != ["<string>"] or not _STRING_FRAME_RE.search(text):
+        return None
+    return _ASSERT_HASATTR_KIND
+
+
+def verifier_invalid_kind_for_node(measurement, command=None):
+    """Command-aware verifier-invalid kind (W5 + W7 assert-hasattr)."""
+    return verifier_invalid_kind(measurement, command=command)
+
+
+def measurement_verifier_invalid_for_node(measurement, command=None) -> bool:
+    return verifier_invalid_kind_for_node(measurement, command) is not None
 
 
 
@@ -294,7 +334,7 @@ def measurement_suite_harness_error(measurement):
     return suite_harness_error_kind(measurement) is not None
 
 
-def measurement_verifier_invalid(measurement: dict[str, Any] | None) -> bool:
+def measurement_verifier_invalid(measurement: dict[str, Any] | None, command: str | None = None) -> bool:
     """True when the verifier command itself was invalid as authored.
 
     Such a measurement carries no evidence against the tree: the
@@ -303,7 +343,7 @@ def measurement_verifier_invalid(measurement: dict[str, Any] | None) -> bool:
     UNVERIFIED, never FAILED -- while a genuine assertion/exit
     failure from a command that actually ran still fails.
     """
-    return verifier_invalid_kind(measurement) is not None
+    return verifier_invalid_kind(measurement, command=command) is not None
 
 
 def _eval_exit_code(
