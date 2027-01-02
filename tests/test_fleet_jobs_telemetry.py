@@ -37,7 +37,10 @@ class TelemetrySignalTests(unittest.TestCase):
         self.assertEqual(sig, {"temp_c": 61.5, "running": 1,
                                "slots_used": 1, "slots_total": 1,
                                "draining": False,
-                               "slots_budget_census": None})
+                               "slots_budget_census": None,
+                               "derate_level": None,
+                               "temp_paused": False,
+                               "admission_blocked_reason": None})
 
     def test_missing_fields_degrade_independently(self):
         sig = telemetry_signal({"load1": 0.5})
