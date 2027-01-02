@@ -92,6 +92,7 @@ class CouplingHazard:
     line: int
     kind: str
     detail: str
+    severity: str = "high"
 
 
 def _norm_rel(path: str) -> str:
@@ -316,16 +317,368 @@ def classify_change(
     )
 
 
-def audit_test_coupling(repo_root: pathlib.Path) -> tuple[CouplingHazard, ...]:
-    """Scan tests/ for common shared-state hazards that break test isolation."""
-    tests_dir = repo_root / "tests"
-    if not tests_dir.exists():
-        return ()
+_FS_IO_CALL_NAMES: frozenset[str] = frozenset(
+    {
+        "open",
+        "Path",
+        "PosixPath",
+        "WindowsPath",
+    }
+)
+
+_FS_IO_ATTR_CALLS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("os", "makedirs"),
+        ("os", "mkdir"),
+        ("os", "remove"),
+        ("os", "unlink"),
+        ("os", "rename"),
+        ("os", "replace"),
+        ("os", "chmod"),
+        ("shutil", "rmtree"),
+        ("shutil", "copy"),
+        ("shutil", "copy2"),
+        ("shutil", "copyfile"),
+        ("shutil", "copytree"),
+        ("shutil", "move"),
+        ("sqlite3", "connect"),
+        ("pathlib", "Path"),
+    }
+)
+
+_SEVERITY_ORDER: dict[str, int] = {"low": 0, "high": 1}
+
+
+def _is_attr_pair(node: ast.AST, obj_name: str, attr_name: str) -> bool:
+    return (
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == obj_name
+        and node.attr == attr_name
+    )
+
+
+def _is_os_environ_subscript(node: ast.AST) -> bool:
+    return isinstance(node, ast.Subscript) and _is_attr_pair(node.value, "os", "environ")
+
+
+def _is_sys_modules_subscript(node: ast.AST) -> bool:
+    return isinstance(node, ast.Subscript) and _is_attr_pair(node.value, "sys", "modules")
+
+
+def _patch_dict_target(item: ast.withitem) -> str | None:
+    """Return 'env' or 'sys_modules' if withitem is patch.dict(os.environ|sys.modules, ...)."""
+    ctx = item.context_expr
+    if not isinstance(ctx, ast.Call):
+        return None
+    func = ctx.func
+    is_patch_dict = (
+        isinstance(func, ast.Attribute) and func.attr == "dict"
+    ) or (isinstance(func, ast.Name) and func.id == "patch_dict")
+    if not is_patch_dict or not ctx.args:
+        return None
+    first = ctx.args[0]
+    if _is_attr_pair(first, "os", "environ"):
+        return "env"
+    if _is_attr_pair(first, "sys", "modules"):
+        return "sys_modules"
+    if isinstance(first, ast.Constant) and isinstance(first.value, str):
+        if first.value == "os.environ":
+            return "env"
+        if first.value == "sys.modules":
+            return "sys_modules"
+    return None
+
+
+def _is_fs_io_call(call: ast.Call) -> bool:
+    func = call.func
+    if isinstance(func, ast.Name) and func.id in _FS_IO_CALL_NAMES:
+        return True
+    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
+        return (func.value.id, func.attr) in _FS_IO_ATTR_CALLS
+    return False
+
+
+def _func_has_local_guards(func_node: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[bool, bool]:
+    """Return (has_cleanup_or_monkeypatch, has_rmtree) within a single function body."""
+    arg_names = {
+        a.arg
+        for a in (
+            list(func_node.args.posonlyargs)
+            + list(func_node.args.args)
+            + list(func_node.args.kwonlyargs)
+        )
+    }
+    has_cleanup = "monkeypatch" in arg_names
+    has_rmtree = False
+    for child in ast.walk(func_node):
+        if isinstance(child, ast.Call):
+            fn = child.func
+            if isinstance(fn, ast.Attribute):
+                if fn.attr == "addCleanup":
+                    has_cleanup = True
+                elif fn.attr == "rmtree":
+                    has_rmtree = True
+            elif isinstance(fn, ast.Name):
+                if fn.id == "addCleanup":
+                    has_cleanup = True
+                elif fn.id == "rmtree":
+                    has_rmtree = True
+    return has_cleanup, has_rmtree
+
+
+class _TestCouplingVisitor(ast.NodeVisitor):
+    """Scope-aware AST scanner for shared-state hazards in test modules."""
+
+    def __init__(self, rel_path: str, module_has_teardown: bool) -> None:
+        self.rel_path = rel_path
+        self.module_has_teardown = module_has_teardown
+        self.hazards: list[CouplingHazard] = []
+        self._class_teardown_stack: list[bool] = []
+        self._func_guard_stack: list[tuple[bool, bool]] = []
+        self._patch_env_depth = 0
+        self._patch_sys_modules_depth = 0
+        self._try_finally_depth = 0
+        self._fs_io_depth = 0
+
+    def _class_has_teardown(self) -> bool:
+        return bool(self._class_teardown_stack and self._class_teardown_stack[-1])
+
+    def _func_has_cleanup(self) -> bool:
+        return bool(self._func_guard_stack and self._func_guard_stack[-1][0])
+
+    def _func_has_rmtree(self) -> bool:
+        return bool(self._func_guard_stack and self._func_guard_stack[-1][1])
+
+    def _env_guarded(self) -> bool:
+        return (
+            self._patch_env_depth > 0
+            or self._try_finally_depth > 0
+            or self._func_has_cleanup()
+            or self._class_has_teardown()
+            or (self.module_has_teardown and not self._class_teardown_stack)
+        )
+
+    def _sys_modules_guarded(self) -> bool:
+        return (
+            self._patch_sys_modules_depth > 0
+            or self._try_finally_depth > 0
+            or self._func_has_cleanup()
+            or self._class_has_teardown()
+            or self.module_has_teardown
+        )
+
+    def _mkdtemp_guarded(self) -> bool:
+        return (
+            self._try_finally_depth > 0
+            or self._func_has_cleanup()
+            or self._func_has_rmtree()
+            or self._class_has_teardown()
+            or self.module_has_teardown
+        )
+
+    def _chdir_guarded(self) -> bool:
+        return (
+            self._try_finally_depth > 0
+            or self._func_has_cleanup()
+            or self._class_has_teardown()
+        )
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        has_td = any(
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name in ("tearDown", "tearDownClass")
+            for stmt in node.body
+        )
+        self._class_teardown_stack.append(has_td)
+        self.generic_visit(node)
+        self._class_teardown_stack.pop()
+
+    def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        guards = _func_has_local_guards(node)
+        self._func_guard_stack.append(guards)
+        self.generic_visit(node)
+        self._func_guard_stack.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_func(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_func(node)
+
+    def visit_With(self, node: ast.With) -> None:
+        env_inc = 0
+        sys_inc = 0
+        for item in node.items:
+            self.visit(item)
+            target = _patch_dict_target(item)
+            if target == "env":
+                env_inc += 1
+            elif target == "sys_modules":
+                sys_inc += 1
+        self._patch_env_depth += env_inc
+        self._patch_sys_modules_depth += sys_inc
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self._patch_env_depth -= env_inc
+            self._patch_sys_modules_depth -= sys_inc
+
+    def visit_Try(self, node: ast.Try) -> None:
+        has_finally = bool(node.finalbody)
+        if has_finally:
+            self._try_finally_depth += 1
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+            for handler in node.handlers:
+                self.visit(handler)
+            for stmt in node.orelse:
+                self.visit(stmt)
+            for stmt in node.finalbody:
+                self.visit(stmt)
+        finally:
+            if has_finally:
+                self._try_finally_depth -= 1
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        if not self._env_guarded() and any(_is_os_environ_subscript(t) for t in node.targets):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_env_mutation",
+                    detail="Direct os.environ[...] assignment without scoped patch.dict/try-finally/addCleanup/tearDown",
+                    severity="high",
+                )
+            )
+        if not self._sys_modules_guarded() and any(_is_sys_modules_subscript(t) for t in node.targets):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_sys_modules",
+                    detail="Direct sys.modules[...] assignment without scoped patch.dict/try-finally/addCleanup/tearDown",
+                    severity="high",
+                )
+            )
+        self.generic_visit(node)
+
+    def visit_Delete(self, node: ast.Delete) -> None:
+        if not self._env_guarded() and any(_is_os_environ_subscript(t) for t in node.targets):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_env_mutation",
+                    detail="Direct del os.environ[...] without scoped patch.dict/try-finally/addCleanup/tearDown",
+                    severity="high",
+                )
+            )
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        fn = node.func
+        if (
+            not self._env_guarded()
+            and isinstance(fn, ast.Attribute)
+            and fn.attr in ("setdefault", "update", "clear")
+            and _is_attr_pair(fn.value, "os", "environ")
+        ):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_env_mutation",
+                    detail=f"Direct os.environ.{fn.attr}(...) without scoped patch.dict/try-finally/addCleanup/tearDown",
+                    severity="high",
+                )
+            )
+        elif not self._mkdtemp_guarded() and (
+            _is_attr_pair(fn, "tempfile", "mkdtemp")
+            or (isinstance(fn, ast.Name) and fn.id == "mkdtemp")
+        ):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_mkdtemp",
+                    detail="tempfile.mkdtemp() without rmtree/try-finally/addCleanup/tearDown (use TemporaryDirectory)",
+                    severity="high",
+                )
+            )
+        elif not self._chdir_guarded() and _is_attr_pair(fn, "os", "chdir"):
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="uncleaned_chdir",
+                    detail="os.chdir(...) without scoped try-finally/addCleanup/tearDown restoration",
+                    severity="high",
+                )
+            )
+
+        is_io = _is_fs_io_call(node)
+        if is_io:
+            self._fs_io_depth += 1
+        try:
+            self.generic_visit(node)
+        finally:
+            if is_io:
+                self._fs_io_depth -= 1
+
+    def visit_Constant(self, node: ast.Constant) -> None:
+        if (
+            isinstance(node.value, str)
+            and node.value.startswith("/tmp/")
+            and len(node.value) > 5
+        ):
+            sev = "high" if self._fs_io_depth > 0 else "low"
+            detail = (
+                f"Hardcoded shared /tmp path in filesystem I/O call: {node.value!r}"
+                if sev == "high"
+                else f"Hardcoded shared /tmp path literal: {node.value!r}"
+            )
+            self.hazards.append(
+                CouplingHazard(
+                    path=self.rel_path,
+                    line=node.lineno,
+                    kind="hardcoded_tmp_path",
+                    detail=detail,
+                    severity=sev,
+                )
+            )
+
+
+def audit_test_coupling(
+    repo_root: pathlib.Path,
+    paths: Sequence[str] | None = None,
+    min_severity: str = "low",
+) -> tuple[CouplingHazard, ...]:
+    """Scan tests/ (or explicit test file paths) for shared-state isolation hazards."""
+    if min_severity not in _SEVERITY_ORDER:
+        raise ValueError(f"Unsupported min_severity {min_severity!r}; expected 'low' or 'high'")
+    threshold = _SEVERITY_ORDER[min_severity]
+
+    if paths is not None:
+        candidates: list[pathlib.Path] = []
+        for raw in sorted({_norm_rel(p) for p in paths if p.strip()}):
+            if not raw.endswith(".py") or not raw.startswith("tests/"):
+                continue
+            cand = repo_root / raw
+            if cand.is_file() and "__pycache__" not in cand.parts:
+                candidates.append(cand)
+    else:
+        tests_dir = repo_root / "tests"
+        if not tests_dir.exists():
+            return ()
+        candidates = [
+            p for p in sorted(tests_dir.rglob("test_*.py")) if "__pycache__" not in p.parts
+        ]
 
     hazards: list[CouplingHazard] = []
-    for py_path in sorted(tests_dir.rglob("test_*.py")):
-        if "__pycache__" in py_path.parts:
-            continue
+    for py_path in candidates:
         rel = _norm_rel(str(py_path.relative_to(repo_root)))
         try:
             source = py_path.read_text(encoding="utf-8")
@@ -333,48 +686,16 @@ def audit_test_coupling(repo_root: pathlib.Path) -> tuple[CouplingHazard, ...]:
         except (OSError, SyntaxError, UnicodeDecodeError):
             continue
 
-        has_cleanup_guard = any(
-            token in source
-            for token in ("patch.dict", "addCleanup", "tearDown", "monkeypatch")
+        module_has_teardown = any(
+            isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef))
+            and stmt.name == "tearDownModule"
+            for stmt in tree.body
         )
-
-        for node in ast.walk(tree):
-            # Flag direct os.environ[...] = ... mutations when no cleanup guard exists.
-            if (
-                isinstance(node, ast.Assign)
-                and not has_cleanup_guard
-                and any(
-                    isinstance(t, ast.Subscript)
-                    and isinstance(t.value, ast.Attribute)
-                    and isinstance(t.value.value, ast.Name)
-                    and t.value.value.id == "os"
-                    and t.value.attr == "environ"
-                    for t in node.targets
-                )
-            ):
-                hazards.append(
-                    CouplingHazard(
-                        path=rel,
-                        line=node.lineno,
-                        kind="uncleaned_env_mutation",
-                        detail="Direct os.environ[...] assignment without patch.dict/addCleanup/tearDown",
-                    )
-                )
-            # Flag hardcoded /tmp/<fixed> string literals in tests.
-            elif (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and node.value.startswith("/tmp/")
-                and len(node.value) > 5
-            ):
-                hazards.append(
-                    CouplingHazard(
-                        path=rel,
-                        line=node.lineno,
-                        kind="hardcoded_tmp_path",
-                        detail=f"Hardcoded shared /tmp path literal: {node.value!r}",
-                    )
-                )
+        visitor = _TestCouplingVisitor(rel, module_has_teardown)
+        visitor.visit(tree)
+        for h in visitor.hazards:
+            if _SEVERITY_ORDER.get(h.severity, 1) >= threshold:
+                hazards.append(h)
 
     return tuple(hazards)
 
@@ -412,6 +733,22 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--added-files", nargs="*", default=[], help="Newly added file paths")
     parser.add_argument("--git-diff", default="", help="Optional git diff range (e.g. origin/main...HEAD)")
     parser.add_argument("--audit-coupling", action="store_true", help="Scan tests/ for shared-state hazards")
+    parser.add_argument(
+        "--audit-changed-only",
+        action="store_true",
+        help="When --audit-coupling is set, scan only changed test files from --files/--git-diff",
+    )
+    parser.add_argument(
+        "--min-severity",
+        choices=("low", "high"),
+        default="low",
+        help="Minimum coupling hazard severity to report (default: low)",
+    )
+    parser.add_argument(
+        "--fail-on-hazards",
+        action="store_true",
+        help="Exit 2 if --audit-coupling finds any hazards at or above --min-severity",
+    )
     parser.add_argument("--enforce-fast-path", action="store_true", help="Exit 2 if verdict is BATCH_GATE_COUPLED")
     parser.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
@@ -430,6 +767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     payload: dict[str, object] = {}
     verdict = FAST_PATH_ISOLATED
+    hazards_found: tuple[CouplingHazard, ...] = ()
 
     if changed:
         report = classify_change(repo_root, changed, added_files=added)
@@ -437,8 +775,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload["classification"] = report.to_dict()
 
     if args.audit_coupling:
-        hazards = audit_test_coupling(repo_root)
-        payload["coupling_hazards"] = [asdict(h) for h in hazards]
+        audit_paths = changed if args.audit_changed_only else None
+        hazards_found = audit_test_coupling(
+            repo_root, paths=audit_paths, min_severity=args.min_severity
+        )
+        payload["coupling_hazards"] = [asdict(h) for h in hazards_found]
 
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
@@ -452,11 +793,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"COUPLING: {reason}")
         if "coupling_hazards" in payload:
             hz = payload["coupling_hazards"]
-            print(f"COUPLING_HAZARDS: {len(hz)}")
+            high_n = sum(1 for h in hz if h.get("severity") == "high")
+            low_n = len(hz) - high_n
+            print(f"COUPLING_HAZARDS: {len(hz)} (high={high_n}, low={low_n})")
             for h in hz:
-                print(f"  {h['path']}:{h['line']} [{h['kind']}] {h['detail']}")
+                print(f"  {h['path']}:{h['line']} [{h['kind']}:{h['severity']}] {h['detail']}")
 
     if args.enforce_fast_path and verdict == BATCH_GATE_COUPLED:
+        return 2
+    if args.fail_on_hazards and hazards_found:
         return 2
     return 0
 
