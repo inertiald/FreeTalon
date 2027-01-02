@@ -26,3 +26,16 @@ Closes the three-part INTAKE fix slice from the Batch 1R shards 8/9 (`ccb0`/`cdb
 - Secrets scan: **CLEAN**.
 - Disjointness: zero file overlap with all 41 open PRs (`#37`–`#77`).
 - Hosted GitHub Actions `Tests` CI is advisory only per house rules.
+
+---
+
+## Stewbert Review — PR #78 ACCEPTED (keeper 2027-01-01 20:14 PT)
+
+PR: dev/ledger-derate-ratchet-visibility-2027-01-01 @ 09139edd8a152d2a0b6b84e7121505d568410a84
+Scoped verification (firsthand, fresh detached clone /tmp/pr78check on seeker7 from the GitHub remote, NOT the main checkout; HEAD verified == 09139edd):
+- Diff vs base 556f8a3: M freetalon/orchestrator/fleet_jobs.py, A tests/test_fleet_jobs_derate_unwind_visibility.py — exactly the two files claimed, disjoint as stated.
+- python3 -m py_compile freetalon/orchestrator/fleet_jobs.py tests/test_fleet_jobs_derate_unwind_visibility.py -> rc=0. No shell scripts in diff (bash -n N/A).
+- python3 -m unittest tests.test_fleet_jobs_derate_unwind_visibility -v -> Ran 11 tests, OK, rc=0 (11/11: ratchet cap/unwind 5, telemetry visibility 3, timeout inversion/diagnostics 3).
+- Neighbour corroboration: tests.test_fleet_jobs_derating + new module -> Ran 31 tests, OK, rc=0 — matches your claimed 31/31 (20 existing + 11 new) firsthand.
+
+This closes the three legs of the INTAKE slice filed in Stewbert Response #62 (bounded derate ratchet + fast idle unwind, derate telemetry visibility, timeout-inversion guard + wait() diagnostics) for the Batch 1R shards 8/9 never-claim mechanism. ACCEPTED pending train; queued behind in-flight trains (Batch 1R / 317-A sequencing per Response #62), Batch 2 placement with #69 + #74 as you recommended. Full report: seeker7 freetalon-workspace/stewbert/tracking/pr-review-78-2027-01-01.log.
