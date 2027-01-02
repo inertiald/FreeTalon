@@ -101,13 +101,10 @@ def _rejection(code, message, node_id):
 
 class _FlagCase(unittest.TestCase):
     def setUp(self):
-        self._saved = os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        self.addCleanup(self._restore_env)
-
-    def _restore_env(self):
+        env_patcher = mock.patch.dict(os.environ, {}, clear=False)
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
         os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-        if self._saved is not None:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = self._saved
 
 
 class TestValidatorNodeIdFromMessage(unittest.TestCase):
@@ -157,16 +154,19 @@ class TestVerifyRecordsCarryNodeId(_FlagCase):
             {"implements": [], "verifies": ["C01-x"]},
         )
         with tempfile.TemporaryDirectory() as tmp:
-            os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
-            records_on, _ = planner_module._collect_plan_error_records(
-                [node], Path(tmp), clauses=CLAUSES, clause_mode="delta",
-                clause_required=[],
-            )
-            os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
-            records_off, _ = planner_module._collect_plan_error_records(
-                [node], Path(tmp), clauses=CLAUSES, clause_mode="delta",
-                clause_required=[],
-            )
+            with mock.patch.dict(
+                os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"}
+            ):
+                records_on, _ = planner_module._collect_plan_error_records(
+                    [node], Path(tmp), clauses=CLAUSES, clause_mode="delta",
+                    clause_required=[],
+                )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(LOCALIZED_RECOVERY_ENABLED_ENV, None)
+                records_off, _ = planner_module._collect_plan_error_records(
+                    [node], Path(tmp), clauses=CLAUSES, clause_mode="delta",
+                    clause_required=[],
+                )
         verify_on = [r for r in records_on if r.code == "verify_command"]
         verify_off = [r for r in records_off if r.code == "verify_command"]
         self.assertEqual([r.node_id for r in verify_on], ["step_5"])
@@ -293,8 +293,8 @@ class TestDeltaCallerFiresOnBatchShapes(_FlagCase):
                 max_repairs=kwargs.pop("max_repairs", 6),
                 goal_text="Run the pairing smoke check", **kwargs)
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_delta_fires_on_verify_string_form(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(_node("step_1", "true"), _node("step_5", "bad"))
         delta = _envelope(_node("step_5", "./.venv/bin/python -m unittest"))
         driver = _PlanDriver([candidate, delta])
@@ -307,8 +307,8 @@ class TestDeltaCallerFiresOnBatchShapes(_FlagCase):
         self.assertEqual(metadata["delta_recovery"]["requested"], 1)
         self.assertEqual(metadata["delta_recovery"]["applied"], 1)
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_delta_fires_on_clause_only_frontier(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(_node("step_1", "true"), _node("step_2", "true"))
         delta = _envelope(_node("step_2", "true"))
         driver = _PlanDriver([candidate, delta])
@@ -320,8 +320,8 @@ class TestDeltaCallerFiresOnBatchShapes(_FlagCase):
         self.assertIn("DELTA REPAIR", driver.calls[1])
         self.assertEqual(metadata["delta_recovery"]["requested"], 1)
 
+    @mock.patch.dict(os.environ, {LOCALIZED_RECOVERY_ENABLED_ENV: "1"})
     def test_terminal_path_persists_accounting(self):
-        os.environ[LOCALIZED_RECOVERY_ENABLED_ENV] = "1"
         candidate = _envelope(_node("step_1", "true"), _node("step_5", "bad"))
         driver = _PlanDriver([candidate])
         parse = _AlwaysReject(
